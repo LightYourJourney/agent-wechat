@@ -231,6 +231,14 @@ class _AllowlistedRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+# 4xx 里仍值得重试的：限流（429）与请求超时（408）。其余 4xx 是「服务端已清理」，重试无用。
+_RETRYABLE_4XX = frozenset({408, 429})
+
+
+class _UnexpectedStatus(Exception):
+    """响应不是 200（如 204 / 206）。只有类型名会进错误消息，所以不带 URL。"""
+
+
 def _default_opener() -> urllib.request.OpenerDirector:
     """**强制直连**（不读 `http_proxy` 等环境变量）+ **跨跳域白名单**。
 
@@ -300,8 +308,12 @@ def fetch(m: moments.SnsMedia, *, timeout: float = 20.0, attempts: int = 3,
             req = urllib.request.Request(
                 url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
             with op.open(req, timeout=timeout) as resp:
+                # 测试桩可能没有 `status`；真实响应一定有。
+                status = getattr(resp, "status", 200)
                 raw = resp.read(MAX_FETCH_BYTES + 1)    # 多读 1 字节才分得出「正好上限」与「超了」
                 enc = str(resp.headers.get("x-enc") or "").strip()
+                declared = str(resp.headers.get("Content-Length") or "").strip()
+                chunked = "chunked" in str(resp.headers.get("Transfer-Encoding") or "").lower()
         except SnsMediaError:
             raise
         except urllib.error.HTTPError as exc:
@@ -309,7 +321,7 @@ def fetch(m: moments.SnsMedia, *, timeout: float = 20.0, attempts: int = 3,
                 # `_AllowlistedRedirect` 拒绝跨跳后 urllib 抛 3xx HTTPError：确定性拒绝，不重复重试外发 token
                 raise SnsMediaError(
                     f"拒绝非白名单或非 https 重定向（HTTPError {exc.code}），不再重试") from None
-            if 400 <= exc.code < 500:
+            if 400 <= exc.code < 500 and exc.code not in _RETRYABLE_4XX:
                 raise SnsMediaError(
                     f"服务端已清理（HTTP {exc.code}），不再重试：该媒体已不可取") from None
             last = exc
@@ -321,6 +333,19 @@ def fetch(m: moments.SnsMedia, *, timeout: float = 20.0, attempts: int = 3,
                 # 自然不会落半截文件。
                 raise SnsMediaError(
                     f"媒体超过 {MAX_FETCH_BYTES // (1 << 20)} MB 下载上限，已中止、未保存")
+            # 只认 200，且（有 `Content-Length`、非 chunked 时）体长必须等于它：204 / 206 不是整份媒体；
+            # 连接中途断开时 `read` 不抛、只返回半截体，魔数对就会被当成功落盘（审查合成复现）。
+            # 两者都按**可重试**失败——下次也许就是整份。
+            bad: Exception | None = None
+            if status != 200:
+                bad = _UnexpectedStatus(status)
+            elif declared.isdigit() and not chunked and len(raw) != int(declared):
+                bad = http.client.IncompleteRead(raw, int(declared) - len(raw))
+            if bad is not None:
+                last = bad
+                if i < attempts - 1:
+                    time.sleep(sleep)
+                continue
             # 解密放在重试面**之外**（EA-007）：它只依赖响应体与 XML、与网络无关。此前它在
             # `try` 内，任何解密失败（如 `key` 不是数字）都被宽 `except` 吞掉重试三次，最后
             # 只剩「下载失败（重试 3 次）」——真正的原因反而丢了（同上方 `m.encrypted and not m.key` 那条早退的理由）。

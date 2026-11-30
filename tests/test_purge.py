@@ -111,13 +111,21 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     monkeypatch.setattr(purge, "_run",
                         lambda *a, **kw: type("R", (), {"stdout": "", "stderr": "",
                                                         "returncode": 0})())
+    # `--all` 的「看起来像数据目录」闸门（`_check_home_looks_like_ours`）在本文件里放行：这里的
+    # `--all` 用例几乎都用「只有一两个散落文件 / 链接」的最小目录去测别的东西（链接判据、
+    # 计数、幂等），带上真闸门它们一个都走不到被测代码。闸门本身（含经 `plan` / `execute`
+    # 的整条路）由 tests/test_review3_core.py 用真函数覆盖。
+    monkeypatch.setattr(purge, "_check_home_looks_like_ours", lambda home: None)
     # 遍历 known_artifacts() 而不是 artifacts()：后者只含有 CLI 开关的那几个，scope=None
     # 的（models/、tasks.json）同样会被删，也必须逐个确认路径被重定向过。
     arts = purge.known_artifacts()
     # 10 → 11：F-A（T7 复验）给 tasks 加了跨进程锁文件，已按本用例的红线要求逐条核对
     # （它是 tasks.lock_file()，跟随被 patch 的 TASKS_FILE，落点仍在 tmp 内）。
-    assert len(arts) == 11, \
-        f"红线：清单条目数由 11 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
+    # 11 → 14（第三轮审查）：密钥缓存的留底副本与锁文件（`keys.corrupt_copy()` / `keys.lock_file()`，
+    # 跟随被 patch 的 CACHE_FILE）、翻页提示缓存（`reader.hints_path()`，跟随被 patch 的 HOME_DIR）。
+    # 三条都逐个核对过落点在 tmp 内（下面的循环也会再查一遍）。
+    assert len(arts) == 14, \
+        f"红线：清单条目数由 14 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
     for a in arts:
         assert a.path != REAL_HOME and REAL_HOME not in a.path.parents, \
             f"红线：{a.path} 指向真实数据目录"
@@ -150,9 +158,10 @@ def test_plan_marks_missing_artifacts():
     """产物不存在时标 exists=False，而不是报错（幂等的前半，spec §5.1 第 5 步）。"""
     p = purge.plan(frozenset({"keys"}))
     keys_items = [i for i in p.items if i.artifact.scope == "keys"]
-    assert len(keys_items) == 1
-    assert keys_items[0].exists is False
-    assert keys_items[0].size == 0
+    # 缓存本体 + 损坏时的留底副本 + 锁文件（后两个由 `keys.save_cached_hex` 产生）
+    assert [i.artifact.path.name for i in keys_items] == [
+        "passphrase.json", "passphrase.json.corrupt", "passphrase.json.lock"]
+    assert all(i.exists is False and i.size == 0 for i in keys_items)
 
 
 def test_plan_index_has_three_items():
@@ -1957,7 +1966,11 @@ def test_known_artifacts_keeps_the_sensitivity_and_rebuild_flags():
     import dataclasses as dc
     rows = {a.scope: a for a in purge.known_artifacts() if a.scope}
     for scope in ("keys", "index", "media", "moments", "tmp"):
-        assert rows[scope].sensitive is True, scope
+        # 锁文件是空的、不敏感；同一开关下其余条目（含装着密钥的留底副本）都敏感
+        assert all(a.sensitive is True for a in purge.known_artifacts()
+                   if a.scope == scope and a.path.suffix != ".lock"), scope
+    assert {a.path.name: a.sensitive for a in purge.known_artifacts() if a.scope == "keys"} == {
+        "passphrase.json": True, "passphrase.json.corrupt": True, "passphrase.json.lock": False}
     loose = {a.path.name: a for a in purge.known_artifacts() if a.scope is None}
     # models/ 与 tasks.json(+lock) 是可重建的派生品，不算敏感；
     # exclusions.db 反之——它是唯一的「删了就回不来」。

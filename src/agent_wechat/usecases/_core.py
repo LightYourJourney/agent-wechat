@@ -6,27 +6,60 @@
 """
 from __future__ import annotations
 
+import functools
 import re
 import sqlite3
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import ParamSpec, TypeVar
 
 from .. import account as acc_mod
-from .. import errors, reader, store
+from .. import errors, reader, store, tasks
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def in_flight(kind: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    """同步执行、会写数据目录的用例：运行期间在任务表里占一条记录（`tasks.claim`）。
+
+    与销毁（`purge`）双向互斥靠这条记录：有销毁在跑时这里拒绝入场（`TaskBusy`），本用例在跑
+    时销毁的在飞闸门看得见它。回填（`appmsg rebuild` 等）与朋友圈导出此前不登记——`purge
+    --all` / `--index` 删完之后，它们照样把索引库或导出物写回来。"""
+    def deco(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+        @functools.wraps(fn)
+        def inner(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            with tasks.claim(kind, account=kwargs.get("account")):
+                return fn(*args, **kwargs)
+        return inner
+    return deco
+
 
 # ---------- 参数归一化 ----------
 
 # limit 一律夹下界 1：非正值会原样进 SQL——`LIMIT -1` 在 SQLite 里表示「不限量」，
 # reader.recent 再被 `pieces[-limit:]` 错位切片，于是 `-n -1` 静默丢一条消息、
 # `-n 0` 返回空、search 退化成全表扫描。上界只夹文档化了区间的工具
-# （TOOLS.md §3 = 1-500、§8 = 1-50）；contacts 与 search_history 文档只写「返回
-# 上限」无区间，故不设上界。
+# （TOOLS.md §3 = 1-500、§8 = 1-50）；contacts 文档只写「返回上限」无区间，故不设上界。
+# search_history 另有显式上界（retrieve.LIMIT_HISTORY）：它返回完整正文，不夹会在体积预算
+# 之前把全部命中读进内存。
 # 「能导出什么」的清单。**贴纸在列**（2026-09-23 恢复导出后收编）：它的字节来源是
 # CDN 取件，默认关（`--with-cdn`），故它是可导出 kind、但不是「默认就能导出的 kind」。
 MEDIA_KINDS = ("image", "voice", "video", "sticker")
 
 # 月份入参格式：与 media.month_of / 磁盘目录名（`%Y-%m`）逐字符同形。月份部分限定 01-12：
-# `2026-13` 同样比不中任何目录，一起被拒（只放行 `\d{2}` 会漏掉它）。
-MONTH_RE = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])")
+# `2026-13` 同样比不中任何目录，一起被拒（只放行 `\d{2}` 会漏掉它）。数字限定 ASCII：`\d`
+# 接受全角数字，`２０２６-01` 过得了校验却比不中 ASCII 的目录名，静默 0 命中。
+MONTH_RE = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
+
+
+def validate_months(months: Sequence[str] | None) -> None:
+    """格式错的月份串永远比不中磁盘目录，不拦就是静默 0 命中、exit 0（用户看到「这个月没有
+    媒体」而不是「月份写错了」）：各用例共用这一句报错。"""
+    bad = [m for m in (months or []) if not MONTH_RE.fullmatch(m)]
+    if bad:
+        raise errors.SearchInputError(f"月份格式应为 YYYY-MM：{', '.join(bad)}")
+
 
 LIMIT_RECENT = (1, 500)
 LIMIT_SEMANTIC = (1, 50)

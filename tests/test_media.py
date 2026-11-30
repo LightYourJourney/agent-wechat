@@ -2726,7 +2726,7 @@ def test_scan_dats_reads_only_the_tail(tmp_path, monkeypatch):
     monkeypatch.setattr(_p.Path, "read_bytes", _boom)
     xor_key, v2_sample = m._scan_dats(dats)          # EA-020：同一次扫描顺带挑 V2 样本
     assert xor_key == 0x5A
-    assert v2_sample is None                          # 这批是 V0（无 V2 魔数）
+    assert v2_sample == []                            # 这批是 V0（无 V2 魔数）
 
 
 def test_a_damaged_v2_dat_is_rejected_instead_of_half_decrypted():
@@ -2832,15 +2832,15 @@ def test_scan_dats_picks_the_majority_xor_key_and_the_first_v2_sample(tmp_path):
 
     key, sample = media._scan_dats(good + other + [tiny])
     assert key == 0x31, "4 个一致才算数（2 个 0x55 不够）"
-    assert sample == good[0], "首个 V2 样本"
+    assert sample == good, "V2 样本（至多 5 个，保持顺序；首个在最前）"
 
     # 只有 2 个一致 ⇒ 达不到阈值（`+1` 变 `+2` 时这里会误判为 0x31）
     assert media._scan_dats(good[:2])[0] is None
     # 8 字节整的文件**要**被扫（`< 8` 变 `<= 8` 时会跳过它，样本因此丢掉）
     eight = [dat(f"e{i}.dat", media.V2_SIG + tail) for i in range(4)]
-    assert media._scan_dats(eight) == (0x31, eight[0])
+    assert media._scan_dats(eight) == (0x31, eight)
     # 扫描上限：limit=4 时**恰好**够凑满 4 个一致 ⇒ 少扫一个就掉到阈值下
-    assert media._scan_dats(good, limit=4) == (0x31, good[0])
+    assert media._scan_dats(good, limit=4) == (0x31, good)
     assert media._scan_dats(good + other, limit=1)[0] is None
 
 

@@ -16,7 +16,7 @@ from mcp.types import CallToolResult, TextContent
 from mcp.types import Tool as MCPTool
 from mcp.types import ToolAnnotations
 
-from . import appmsg, errors, messages, msgextra, paths, retrieval, usecases
+from . import appmsg, errors, messages, msgextra, paths, retrieval, store, usecases
 
 if TYPE_CHECKING:
     # 仅类型检查期：reader 已由 usecases 间接载入，这里只为让注解可解析
@@ -90,13 +90,18 @@ def _for_agent(obj: Any) -> Any:
             continue
         out[k] = _for_agent(v)
         if (is_msg and k in ("time", "ts") and isinstance(v, int) and not isinstance(v, bool)
-                and v > 0 and "when" not in obj):
-            out["when"] = _when(v)
+                and v > 0 and "when" not in obj and (w := _when(v))):
+            out["when"] = w
     return out
 
 
 def _when(ts: int) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    """本机时间到分钟；越界时间戳（`localtime(2**62)` 抛 OSError）返回空串，调用处据此不给 `when`。
+    后处理在 `_guard` 之外，不兜住就成了 SDK 的通用工具错误。"""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    except (OverflowError, OSError, ValueError):
+        return ""
 
 
 def _slim_message(d: dict) -> dict:
@@ -113,8 +118,8 @@ def _slim_message(d: dict) -> dict:
         if v is None or k in ("is_self", "untrusted") or (k == "type" and v == "text"):
             continue
         if k == "time":
-            if isinstance(v, int) and v > 0:
-                out["when"] = _when(v)
+            if isinstance(v, int) and v > 0 and (w := _when(v)):
+                out["when"] = w
             continue
         out[k] = v
     if d.get("is_self"):
@@ -223,6 +228,9 @@ _IDEMPOTENT = ToolAnnotations(read_only_hint=False, destructive_hint=False,
                               idempotent_hint=True, open_world_hint=False)
 _IDEMPOTENT_NET = ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                   idempotent_hint=True, open_world_hint=True)
+# build_vector_index 单独一组：rebuild=true 会清空向量索引（重建数小时），不是「同参重调安全」。
+_DESTRUCTIVE_NET = ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                                   idempotent_hint=False, open_world_hint=True)
 
 
 def _guard(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -258,6 +266,19 @@ def _guard(fn: Callable[..., Any]) -> Callable[..., Any]:
             return errors.to_payload(exc)
         except Exception as exc:      # 第三方裸异常（fastembed/sqlite3…）兜底
             return errors.generic_payload(exc)
+    return wrapper
+
+
+def _needs_index(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """依赖本地索引的**只读**工具：索引库不存在时直接答「还没有」，不进用例。
+
+    这些工具标了 readOnlyHint，不该在空数据目录下凭空建出 index.db / -wal / -shm 与
+    exclusions.db（用例里的 `store.open()` 会建）。放在 `_guard` 之内。"""
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        if not store.DB_PATH.exists():
+            return {"error": "本地索引还不存在", "hint": "请先运行 export_full_history"}
+        return fn(*args, **kwargs)
     return wrapper
 
 
@@ -361,6 +382,7 @@ def get_task_status(task_id: str | None = None, wait: int = 0) -> dict | list:
 
 @server.tool(annotations=_READ_ONLY)
 @_guard
+@_needs_index
 def search_history(query: str, contact: str | None = None, limit: int = 20,
                    before_ts: int | None = None, account: str | None = None) -> dict:
     """全文检索本地索引（精确子串，1–2 字也能搜），返回命中的**完整正文**。
@@ -399,6 +421,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
 
 @server.tool(annotations=_READ_ONLY)
 @_guard
+@_needs_index
 def semantic_search(query: str, contact: str | None = None, limit: int = 10,
                     offset: int = 0, account: str | None = None) -> dict:
     """按意思检索（关键词记不清时，如「上次说的那个爬山的安排」），返回命中的完整正文。
@@ -418,12 +441,15 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     res["hits"], res["truncated"], res["untrusted"] = hits[:keep], keep < len(hits), True
     if keep < len(hits):
         res["total"], res["omitted"] = keep, len(hits) - keep
-        res["next_offset"] = offset + keep
-        res["hint"] = "结果过大，只给了最相近的部分：传 offset=next_offset 续读，或调小 limit"
+        if offset + keep <= usecases.retrieve.SEMANTIC_OFFSET_MAX:
+            res["next_offset"] = offset + keep
+            res["hint"] = "结果过大，只给了最相近的部分：传 offset=next_offset 续读，或调小 limit"
+        else:     # 照 offset+keep 续读会被用例以「offset 最大 1000」拒掉
+            res["hint"] = "已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举"
     return res
 
 
-@server.tool(annotations=_IDEMPOTENT_NET)
+@server.tool(annotations=_DESTRUCTIVE_NET)
 @_guard
 def build_vector_index(rebuild: bool = False, account: str | None = None) -> dict:
     """[长任务] 构建本地向量索引，供 semantic_search / search_messages 的语义路使用。
@@ -439,6 +465,7 @@ def build_vector_index(rebuild: bool = False, account: str | None = None) -> dic
 
 @server.tool(annotations=_READ_ONLY)
 @_guard
+@_needs_index
 def search_messages(query: str, contact: str | None = None,
                     after_ts: int | None = None, before_ts: int | None = None,
                     limit: int = 20, mode: str = "hybrid",
@@ -466,6 +493,7 @@ def search_messages(query: str, contact: str | None = None,
 
 @server.tool(annotations=_READ_ONLY)
 @_guard
+@_needs_index
 def get_message_context(contact: str, msg_key: str, before: int = 2, after: int = 2,
                         account: str | None = None) -> dict:
     """按 msg_key 取完整原文与同会话前后各 before/after 条（各 ≤10）。
@@ -519,6 +547,7 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
 
 @server.tool(annotations=_READ_ONLY)
 @_guard
+@_needs_index
 def get_message_media(contact: str, keys: str | None = None, months: str | None = None,
                       limit: int = 200, out_dir: str | None = None,
                       account: str | None = None) -> dict:
@@ -625,15 +654,25 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
         out_dir=out_dir, account=account, deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
-    return {"chat_id": res.chat_id, "out_dir": res.out_dir,
-            "files": list(res.files), "counts": res.counts,
-            "truncated": res.truncated, "unparsed": res.unparsed,
-            "rejected": res.rejected,
-            "degraded": [d.envelope() for d in res.degraded]}
+    # 写盘失败不许回成功信封（CLI 同一判据退 1）：一个都没写成是 error；写成一部分时照常
+    # 返回，但点名缺了哪种。
+    names = ", ".join(f"index.{m}" for m in res.missing)
+    write_hint = "检查输出目录的磁盘空间与权限（是否只读挂载）后重试"
+    if res.missing and not res.files:
+        return {"error": f"产物没写成：{names}", "hint": write_hint}
+    out = {"chat_id": res.chat_id, "out_dir": res.out_dir,
+           "files": list(res.files), "counts": res.counts,
+           "truncated": res.truncated, "unparsed": res.unparsed,
+           "rejected": res.rejected,
+           "degraded": [d.envelope() for d in res.degraded]}
+    if res.missing:
+        out["missing"], out["hint"] = list(res.missing), f"{names} 没写成：{write_hint}"
+    return out
 
 
 @server.tool(annotations=_READ_ONLY)
 @_guard
+@_needs_index
 def get_message_parts(contact: str, keys: str, account: str | None = None) -> dict:
     """取 appmsg 的结构化内容：引用 / 链接 / 文件 / 转账 / 其余类型；另有位置、名片。
 

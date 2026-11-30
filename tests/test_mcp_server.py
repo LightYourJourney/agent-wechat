@@ -22,6 +22,15 @@ from agent_wechat import (account, errors, export, media, messages, mcp_server, 
 # 合成微信目录（真实 sqlcipher 解密链路；路径全部指向 tmp_path，绝不碰真实数据）
 from test_reader_export_pipeline import ACCT, drift_tree, env, wechat  # noqa: F401
 
+
+@pytest.fixture(autouse=True)
+def _index_exists():
+    """依赖索引的读工具在索引库不存在时直接答「本地索引还不存在」（`mcp_server._needs_index`）；
+    本文件的用例要进到用例层，先放一个空索引库（专测「不存在」的在 test_review3_iface.py）。"""
+    from agent_wechat import store
+    store.DB_PATH.touch()
+
+
 BOGUS = "wxid_does_not_exist_0000"
 
 
@@ -320,6 +329,7 @@ def test_search_history_envelope_carries_degraded_key(env, tmp_path, monkeypatch
     # 本模块的 autouse 夹具把 account_dirs 钉成空（「不存在的账号确定不存在」），
     # 这条要解析合成账号，故覆盖回真实扫描（后打的 patch 生效在前，teardown 逆序）。
     monkeypatch.setattr(paths, "account_dirs", lambda: [ACCT])
+    store.DB_PATH.touch()      # 索引库不存在时 search_history 不进用例（`_needs_index`）
     res = mcp_server.search_history(query="会议记录", account=ACCT)
     assert "degraded" in res, res
     assert [d["capability"] for d in res["degraded"]] == ["roster"]
@@ -592,6 +602,7 @@ def test_get_message_media_empty_index_carries_hint(env, monkeypatch):
     monkeypatch.setattr(usecases, "message_media", lambda *a, **k: usecases.MessageMediaResult(
         chat_id="wxid_x", out_dir="/tmp/m", states=[],
         counts={"none": 0, "exported": 0, "exportable": 0, "gone": 0}))
+    store.DB_PATH.touch()      # 库存在但里面没有消息（库根本不存在时 `_needs_index` 直接报错）
     res = mcp_server.get_message_media(contact="张三")
     assert res["hint"] == "本地索引为空：请先运行 export_full_history"
     # 答案本身不变：hint 是附加说明，不是错误信封

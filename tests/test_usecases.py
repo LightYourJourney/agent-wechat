@@ -15,6 +15,15 @@ from agent_wechat import (account, cli, errors, keys, mcp_server, messages, path
 # 合成微信目录（真实 sqlcipher 解密链路；路径全部指向 tmp_path，绝不碰真实数据）
 from test_reader_export_pipeline import ACCT, FRIEND, env, wechat  # noqa: F401
 
+
+@pytest.fixture(autouse=True)
+def _index_exists():
+    """依赖索引的读工具在索引库不存在时直接答「本地索引还不存在」（`mcp_server._needs_index`）；
+    本文件的用例要进到用例层，先放一个空索引库（专测「不存在」的在 test_review3_iface.py）。"""
+    from agent_wechat import store
+    store.DB_PATH.touch()
+
+
 # reader 的行形状：多出 remark/nick_name/alias，对外只保留三字段
 CANDS = [{"username": "wxid_a", "display": "张三", "kind": "direct",
           "remark": "张三", "nick_name": "zc", "alias": "z3"},

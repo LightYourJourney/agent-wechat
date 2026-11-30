@@ -264,6 +264,11 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
             derived_hits = dres["hits"]
         except errors.DerivedInputError:
             derived_hits = []
+        except errors.IndexUnavailable as exc:
+            # 派生文本是旁证：它的库侧失败（锁/损坏）不该让整次检索失败，降级成只有关键词与语义
+            derived_hits = []
+            degraded.append({"capability": "derived",
+                             "effect": f"派生文本检索不可用（{exc}）；结果只来自关键词与语义"})
 
     if mode == "hybrid":
         ordered, deduped_total = fuse(keyword_hits, semantic_hits, derived_hits, limit)
@@ -342,18 +347,22 @@ def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) 
                 f"找不到消息 {msg_key}",
                 hint="它可能还没导出：先运行一次 export_full_history / export")
         ensure_allowed(row["chat_id"])
-        # 同会话邻居：按 (ts, local_id) 定序，前后各取有限条
+        # 同会话邻居：按 (ts, local_id) 定序，前后各取有限条。会话按真名 / 退化 id 两种形态一并算，
+        # 否则命中行是退化形态时前后文只取到同形态的那一半。
+        # 邻居也要避开墓碑：purge 删行事务未提交时墓碑里的消息还在表里。
+        chat_sql, chat_args = search.chat_filter(con, account, row["chat_id"])
+        alive = search.not_tombstoned()
         prev_rows = con.execute(
-            select + " WHERE m.account=? AND m.chat_id=?"
+            select + f" WHERE m.account=? AND {chat_sql} AND {alive}"
                      " AND (m.ts < ? OR (m.ts = ? AND m.local_id < ?))"
                      " ORDER BY m.ts DESC, m.local_id DESC LIMIT ?",
-            (account, row["chat_id"], row["ts"], row["ts"], row["local_id"], before)
+            (account, *chat_args, row["ts"], row["ts"], row["local_id"], before)
         ).fetchall()
         next_rows = con.execute(
-            select + " WHERE m.account=? AND m.chat_id=?"
+            select + f" WHERE m.account=? AND {chat_sql} AND {alive}"
                      " AND (m.ts > ? OR (m.ts = ? AND m.local_id > ?))"
                      " ORDER BY m.ts, m.local_id LIMIT ?",
-            (account, row["chat_id"], row["ts"], row["ts"], row["local_id"], after)
+            (account, *chat_args, row["ts"], row["ts"], row["local_id"], after)
         ).fetchall()
 
     def _out(r: Mapping) -> dict:

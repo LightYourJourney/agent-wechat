@@ -115,6 +115,10 @@ def test_purge_all_with_tasks_claim_does_not_recreate_home_dir(tmp_path, monkeyp
     (home / "dummy.txt").write_text("hi", encoding="utf-8")
     monkeypatch.setattr(paths, "HOME_DIR", home)
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
+    # `--all` 只删「看起来像数据目录」的目录：至少要有一个本工具的文件型产物。
+    # 另外两个 import 期绑定的路径（密钥缓存、模型目录）由 conftest 指到临时目录——此前它们
+    # 指着真实 ~/.agent-wechat，这条用例在有真实数据的机器上会把它们报成「未删除」而失败。
+    (home / "tasks.json").write_text("{}", encoding="utf-8")
 
     p = purge.plan(frozenset(), all_=True)
     rep = purge.execute(p)

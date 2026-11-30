@@ -132,7 +132,15 @@ def _who(row: sqlite3.Row | messages.MessageRow) -> str:
 
 
 def _date(ts: int) -> str:
-    return time.strftime("%Y-%m-%d", time.localtime(ts))
+    """越界时间戳（脏数据 / 对手可控字段）不可表示 → 空串，不抛。
+
+    `time.localtime` 对越界值抛裸 `OverflowError` / `OSError` / `ValueError`：前向构建会
+    每次都在同一条上中断。与 `chat_text.when` 同立场：不可表示的时间就印空，不编日期。
+    """
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(ts))
+    except (OverflowError, OSError, ValueError):
+        return ""
 
 
 def doc_text(row: sqlite3.Row | messages.MessageRow, prev: str | None) -> str:
@@ -710,6 +718,17 @@ def _next_embed_key(con: sqlite3.Connection, row: Mapping) -> str | None:
     return None
 
 
+def _doc_changed(con: sqlite3.Connection, key: str, embedded_text: str) -> bool:
+    """这条消息**现在**的 `doc_text` 是否已不是刚嵌入的那份（或已不再可嵌入）。
+
+    正文、发送者、时间、上一条的上文前缀任何一项变了都算——`doc_text` 就是向量的全部输入。
+    必须在写事务（`BEGIN IMMEDIATE`）里调用，这样读到的就是写之前最后一刻的状态。
+    """
+    cur = con.execute(_DIRTY_ROW_SQL, (key,)).fetchone()
+    return (cur is None or not should_embed(cur)
+            or doc_text(cur, _prev_text(con, cur)) != embedded_text)
+
+
 def _queued(con: sqlite3.Connection, key: str) -> tuple[int | None, str | None]:
     """队列行的 `(changed_at, reason)`；不在队列里时两者都是 None。"""
     row = con.execute("SELECT changed_at, reason FROM pending_reembed WHERE msg_key=?",
@@ -722,6 +741,11 @@ def _queued(con: sqlite3.Connection, key: str) -> tuple[int | None, str | None]:
 # （每轮 4 批地推进，队列长期挂着一条）。其余原因照旧级联（保守：触发器的 ON CONFLICT 会用后来
 # 的原因覆盖先前的，`sender` 可能盖住了 `content`）。
 _NO_CASCADE_REASON = "prefix"
+
+# 重嵌要看的一行：消费时读一次，写之前（`_doc_changed`）在写锁下再读一次，两处同一份列清单
+_DIRTY_ROW_SQL = ("SELECT id, msg_key, account, chat_md5, chat_id, ts, local_id, msg_type,"
+                  " sender_id, sender_name, is_self, content, media_hint"
+                  " FROM messages WHERE msg_key=?")
 
 
 def _queued_keys(con: sqlite3.Connection, accounts: Sequence[str] | None,
@@ -739,7 +763,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                 embedder: FastEmbedEmbedder | None = None,
                 covered_above: Mapping[str, int] | None = None,
                 queued_before: Mapping[str, int] | None = None) -> dict:
-    """消费最多 `limit` 条重嵌队列，返回 `{embedded, dropped, deferred, failed}`。
+    """消费最多 `limit` 条重嵌队列，返回 `{embedded, dropped, deferred, failed, changed}`。
 
     判定顺序（每一支都决定「这条队列行还要不要」）：
 
@@ -759,12 +783,17 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
     `{msg_key: changed_at}`；给了它时，扫描开始之后才进队列（或 `changed_at` 变了）的行
     不算嵌过，照常重嵌。
 
+    **嵌入期间又被改**（`changed`）：嵌入在锁外要几秒，写之前在写锁下按当前数据重算一遍
+    `doc_text`，与嵌入时的快照不一致就**不写、不出队**——此前只按 (id, msg_key) 复查存活，
+    旧正文的向量会被写入、新的重嵌请求（触发器更新了队列行）被一并出队吞掉，向量永远停在旧文本上。
+    留在队列里，下一轮按当前内容重嵌。
+
     嵌入失败时：整批记失败账本、保留队列行、提交失败记录，然后抛 `VectorError`——
     下一次运行会重试同一批，直到收敛。**不静默吞掉**。
     """
     limit = DIRTY_BATCH if limit is None else limit
     embedder = embedder or default_embedder()
-    stats = {"embedded": 0, "dropped": 0, "deferred": 0, "failed": 0}
+    stats = {"embedded": 0, "dropped": 0, "deferred": 0, "failed": 0, "changed": 0}
     todo: list[tuple[str, Mapping, str, str]] = []     # (key, row, text, preview)
     reasons: dict[str, str | None] = {}
 
@@ -775,10 +804,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
 
     try:
         for key in keys:
-            row = con.execute(
-                "SELECT id, msg_key, account, chat_md5, chat_id, ts, local_id, msg_type,"
-                " sender_id, sender_name, is_self, content, media_hint"
-                " FROM messages WHERE msg_key=?", (key,)).fetchone()
+            row = con.execute(_DIRTY_ROW_SQL, (key,)).fetchone()
             if row is None or _is_excluded(con, key):
                 if row is not None:
                     _delete_vec(con, row["id"])
@@ -860,6 +886,8 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                         _delete_vec(con, row["id"])
                     store.dequeue_reembed(con, key)
                     stats["dropped"] += 1
+                elif _doc_changed(con, key, item[2]):
+                    stats["changed"] += 1          # 队列行原样保留：下一轮重嵌
                 else:
                     live.append((item, v))
             for (key, row, _text, preview), v in live:
@@ -984,10 +1012,14 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         ids = [r["msg_rowid"] for r in rows]
         msgs = {m["id"]: m for m in con.execute(
             _SELECT_MSGS.format(ph=",".join("?" * len(ids))), ids)}
+        # 回表后剔掉已立碑的消息：purge 的删行事务未提交（或第二段失败）期间行还在、向量还在，
+        # 不剔就会返回 `get_context` 已报「已销毁」的消息。按消息判（同 `search.not_tombstoned`），
+        # 不按会话——purge 之后新到的消息照常可检索；KNN 已多取了余量（`k = … * 3`）。
+        tombstoned = exclusions.excluded_keys(con, [m["msg_key"] for m in msgs.values()])
         hits = []
         for r in rows:
             m = msgs.get(r["msg_rowid"])
-            if m is None:
+            if m is None or m["msg_key"] in tombstoned:
                 continue
             hits.append({"chat_id": m["chat_id"], "ts": m["ts"],
                          "sender": m["sender_name"] or m["sender_id"] or "?",

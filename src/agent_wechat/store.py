@@ -722,15 +722,17 @@ def fts_bulk(con: sqlite3.Connection, *, enabled: bool = True) -> Iterator[bool]
     with _bulk_lock:
         _bulk_active += 1
     try:
-        if not fts_bulk_begin(con):
-            with _bulk_lock:
-                _bulk_active -= 1
-            yield False
-            return
+        entered = fts_bulk_begin(con)
     except BaseException:
         with _bulk_lock:
             _bulk_active -= 1
         raise
+    if not entered:
+        # 「+1」只对应一次「-1」：先减再 yield，with 体里的异常不会再被下面的 finally 减第二次
+        with _bulk_lock:
+            _bulk_active -= 1
+        yield False
+        return
     try:
         try:
             yield True
@@ -909,14 +911,14 @@ def upsert_batch(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> in
     if not con.in_transaction:
         _begin_immediate(con)
     now = int(time.time())
-    skip = _filter_excluded(con, [r["msg_key"] for r in rows])
-    keep = [r for r in rows if r["msg_key"] not in skip]
-    if keep:
-        try:
+    try:  # 排除库的读也在内：读失败不许裸 sqlite3.Error 穿出 core
+        skip = _filter_excluded(con, [r["msg_key"] for r in rows])
+        keep = [r for r in rows if r["msg_key"] not in skip]
+        if keep:
             con.executemany(_INSERT_SQL, [{**r, "exported_at": now} for r in keep])
             _heal_degraded_chat_ids(con, keep)
-        except (sqlite3.Error, OSError) as exc:
-            raise index_unavailable(exc) from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
     wm: dict[tuple[str, str, str], tuple[int, int]] = {}
     for r in rows:  # 水位线：批内按会话聚合后一条语句推进（单调 max）
         k = (r["account"], r["shard"], r["chat_md5"])
@@ -1110,8 +1112,10 @@ def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
         parts.append(f"SELECT account FROM {t} WHERE {ident.chat_id_where}")
         args += [ident.chat_id, ident.degraded_id]
     if has_table(con, "vec_messages"):
-        # 孤儿向量也可能只留在 vec_messages 里（仅当连接加载了 sqlite-vec 时可读）
-        with contextlib.suppress(sqlite3.Error, errors.IndexUnavailable):
+        # 孤儿向量也可能只留在 vec_messages 里（仅当连接加载了 sqlite-vec 时可读）。调用方
+        # （purge --chat / --undo 解析目标）用不加载扩展的 `store.open()`：`_vec_exec` 此时抛
+        # `PurgeRefused`，接不到扩展就跳过这一支，别的来源照常。
+        with contextlib.suppress(sqlite3.Error, errors.IndexUnavailable, errors.PurgeRefused):
             suffix = "|" + ident.md5
             for (acct,) in _vec_exec(
                     con,
@@ -1305,16 +1309,16 @@ def upsert_media_refs(con: sqlite3.Connection,
         return 0
     if not con.in_transaction:
         _begin_immediate(con)
-    skip = _filter_excluded(con, [r[0] for r in rows])
-    keep = [r for r in rows if r[0] not in skip]
-    if keep:
-        try:
+    try:  # 排除库的读也在内（与 upsert_batch 同款）
+        skip = _filter_excluded(con, [r[0] for r in rows])
+        keep = [r for r in rows if r[0] not in skip]
+        if keep:
             con.executemany(
                 "INSERT INTO media_refs (msg_key, media_kind, file_key, xml_md5) VALUES (?,?,?,?) "
                 "ON CONFLICT(msg_key) DO UPDATE SET media_kind=excluded.media_kind, "
                 "file_key=excluded.file_key, xml_md5=excluded.xml_md5", keep)
-        except (sqlite3.Error, OSError) as exc:
-            raise index_unavailable(exc) from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
     return len(rows) - len(keep)
 
 
@@ -1431,16 +1435,16 @@ def upsert_extras(con: sqlite3.Connection,
         return 0
     if not con.in_transaction:
         _begin_immediate(con)
-    skip = _filter_excluded(con, [r[0] for r in rows])
-    keep = [r for r in rows if r[0] not in skip]
-    if keep:
-        try:
+    try:  # 排除库的读也在内（与 upsert_batch 同款）
+        skip = _filter_excluded(con, [r[0] for r in rows])
+        keep = [r for r in rows if r[0] not in skip]
+        if keep:
             con.executemany(
                 "INSERT INTO msg_extras (msg_key, msg_type, payload) VALUES (?,?,?) "
                 "ON CONFLICT(msg_key) DO UPDATE SET msg_type=excluded.msg_type, "
                 "payload=excluded.payload", keep)
-        except (sqlite3.Error, OSError) as exc:
-            raise index_unavailable(exc) from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
     return len(rows) - len(keep)
 
 
@@ -1481,18 +1485,18 @@ def upsert_msg_parts(con: sqlite3.Connection,
         return 0
     if not con.in_transaction:
         _begin_immediate(con)
-    skip = _filter_excluded(con, [r[0] for r in rows])
-    keep = [r for r in rows if r[0] not in skip]
-    if keep:
-        try:
+    try:  # 排除库的读也在内（与 upsert_batch 同款）
+        skip = _filter_excluded(con, [r[0] for r in rows])
+        keep = [r for r in rows if r[0] not in skip]
+        if keep:
             con.executemany(
                 "INSERT INTO msg_parts (msg_key, appmsg_type, ref_svrid, ref_msg_key, raw_xml) "
                 "VALUES (?,?,?,?,?) "
                 "ON CONFLICT(msg_key) DO UPDATE SET appmsg_type=excluded.appmsg_type, "
                 "ref_svrid=excluded.ref_svrid, ref_msg_key=excluded.ref_msg_key, "
                 "raw_xml=excluded.raw_xml", keep)
-        except (sqlite3.Error, OSError) as exc:
-            raise index_unavailable(exc) from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
     return len(rows) - len(keep)
 
 
@@ -1617,8 +1621,12 @@ def _resolve_short_key(con: sqlite3.Connection, account: str, key: str,
             try:
                 rows = con.execute(f"SELECT msg_key FROM {table} WHERE msg_key >= ? AND msg_key < ?",
                                    (lo, lo + "~")).fetchall()
-            except sqlite3.OperationalError:       # 旁表不在（如 exclusions.db 没挂上）
-                continue
+            except sqlite3.OperationalError as exc:
+                # 只有「旁表不在」（如 exclusions.db 没挂上）才继续；`database is locked` 等
+                # 不能当成「没有」——那会把一条存在的消息答成「找不到」
+                if "no such table" in str(exc) or "unknown database" in str(exc):
+                    continue
+                raise index_unavailable(exc) from exc
             found |= {r[0] for r in rows if match(r[0])}
     if len(found) > 1:
         raise errors.SearchInputError(
@@ -1675,6 +1683,7 @@ def save_audit_cursors(con: sqlite3.Connection, account: str,
             [(account, s, m, lid, now) for (s, m), lid in marks.items()])
         con.commit()
     except (sqlite3.Error, OSError) as exc:
+        con.rollback()
         raise index_unavailable(exc) from exc
 
 

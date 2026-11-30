@@ -383,6 +383,7 @@ def run_sync(account: str | None = None, *, full: bool = False,
     res = SyncResult(account=account or "", status=FAILED, started_at=started)
     stats: dict = {}
     skipped_rows = {"n": 0}
+    record = True
 
     try:
         st = account_mod.status()
@@ -486,6 +487,11 @@ def run_sync(account: str | None = None, *, full: bool = False,
         res.status, res.detail, res.hint = exc.status, exc.detail, exc.hint
     except errors.SyncBusy as exc:
         res.status, res.detail, res.hint = CONCURRENT, str(exc), exc.hint
+    except errors.TaskBusy as exc:
+        # 有销毁（purge）在跑：本轮不开始，也**不落终态**——终态写在索引库里，`purge --all`
+        # / `--index` 正在删的就是它，写一笔会把刚删的库建回来。
+        res.status, res.detail, res.hint = CONCURRENT, str(exc), exc.hint
+        record = False
     except errors.AccountNotFound as exc:
         res.status, res.detail = ACCOUNT_NOT_FOUND, str(exc)
     except errors.AgentWeChatError as exc:
@@ -496,7 +502,7 @@ def run_sync(account: str | None = None, *, full: bool = False,
         res.status, res.detail = FAILED, errors.redact(f"{type(exc).__name__}: {exc}")
     finally:
         res.finished_at = int(now if now is not None else time.time())
-        if res.account:
+        if res.account and record:
             _record(res, stats)
             _append_log({"ts": res.finished_at, "account": res.account,
                          "status": res.status, "exported": res.exported,
@@ -553,7 +559,7 @@ def launchd_plist(*, account: str | None = None,
     args = [_program(), "sync", "--json"]
     if account:
         args += ["--account", account]
-    payload = {
+    payload: dict[str, object] = {
         "Label": LABEL,
         "ProgramArguments": args,
         "StartInterval": int(interval_minutes) * 60,
@@ -561,6 +567,11 @@ def launchd_plist(*, account: str | None = None,
         "StandardOutPath": str(paths.HOME_DIR / LAUNCHD_LOGS[0]),
         "StandardErrorPath": str(paths.HOME_DIR / LAUNCHD_LOGS[1]),
     }
+    # 自定义数据目录要带进定时任务：launchd 起的进程没有当前 shell 的环境变量，不写的话它会
+    # 同步进默认的 `~/.agent-wechat`，而上面两个日志路径却指着自定义目录——安装时看着一切正常，
+    # 实际同步到了另一个地方。只在数据目录不是默认值时写（默认安装的 plist 保持原样）。
+    if paths.HOME_DIR != pathlib.Path.home() / ".agent-wechat":
+        payload["EnvironmentVariables"] = {"AGENT_WECHAT_HOME": str(paths.HOME_DIR)}
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False).decode("utf-8")
 
 

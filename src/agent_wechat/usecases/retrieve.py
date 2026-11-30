@@ -5,6 +5,11 @@ from .. import errors, messages, retrieval, search, store, tasks, vector
 from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm, _display_or_id,
                     _refresh_roster, pkg_clamp_limit, pkg_context, to_accounts)
 
+# 返回完整正文的工具要有上界：只夹下界时 `limit=10**8` 会在体积预算之前把全部命中的正文读进内存。
+# 整秒补全那次内部查询（`1 << 31`）是有意不设限的，见 search_history。
+LIMIT_HISTORY = (1, 1000)
+
+
 def search_history(query: str, contact: str | None = None, limit: int = 20,
                    account: str | None = None, before_ts: int | None = None, *,
                    deny: frozenset[str] = frozenset(),
@@ -24,7 +29,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
         return chat_id
     retrieval.ensure_allowed(chat_id, deny)
     _refresh_roster(ctx)
-    lim = pkg_clamp_limit(limit)
+    lim = pkg_clamp_limit(limit, LIMIT_HISTORY)
     res = search.search(query, chat_id=chat_id, limit=lim + 1 if whole_second else lim,
                         account=ctx.account, before_ts=before_ts, exclude_chats=deny)
     hits = res.get("hits", [])

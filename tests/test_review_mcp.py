@@ -134,6 +134,7 @@ POINT_READS = [
 @pytest.mark.parametrize(("name", "args"), POINT_READS)
 def test_denied_chat_is_refused_by_every_point_read(wx, monkeypatch, name, args, deny):
     wx([(1, T0, "会议")])
+    _index([])          # 依赖索引的读工具在索引库不存在时不进用例（mcp_server._needs_index）
     monkeypatch.setenv("AGENT_WECHAT_DENY", deny)
     res = _call(name, {"contact": "张三", **args})
     assert "不在读取范围内" in res.get("error", ""), res
@@ -151,6 +152,7 @@ def test_search_history_pushes_the_deny_list_into_sql(wx, monkeypatch):
 
 def test_semantic_search_pushes_the_deny_list_into_knn(wx, monkeypatch):
     wx([(1, T0, "x")])
+    _index([])
     seen = {}
     monkeypatch.setattr(vector, "semantic_search",
                         lambda *a, **k: seen.update(k) or {"hits": [], "total": 0})
@@ -170,7 +172,8 @@ def test_the_cli_path_is_not_scoped_by_the_deny_list(wx, monkeypatch):
 
 # ---------- 6. semantic_search 的命中也省略空值 ----------
 
-def test_semantic_hits_omit_null_fields(monkeypatch):
+def test_semantic_hits_omit_null_fields(wx, monkeypatch):
+    _index([])
     monkeypatch.setattr(usecases, "semantic_search", lambda *a, **k: {
         "hits": [{"msg_key": f"a|b|c|1|{T0}", "ts": T0, "content": "x",
                   "media_hint": None, "distance": 0.1}], "total": 1, "degraded": []})

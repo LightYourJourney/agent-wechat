@@ -17,12 +17,15 @@
 from __future__ import annotations
 
 import hashlib
+import contextlib
+import fcntl
 import hmac as hmac_mod
 import json
 import os
 import pathlib
 import struct
 import time
+from collections.abc import Iterator
 
 from . import paths
 from .errors import HomeUnavailable, KeyNotFound
@@ -89,6 +92,45 @@ def _deprivilege(path: pathlib.Path) -> str | None:
     return None
 
 
+def lock_file() -> pathlib.Path:
+    """缓存读-改-写的锁文件（空文件）。**调用时求值**：测试重定向 `CACHE_FILE` 后要跟着走；
+    `purge` 的产物清单从这里取路径（路径的唯一来源是拥有它的模块）。"""
+    return CACHE_FILE.with_name(CACHE_FILE.name + ".lock")
+
+
+def corrupt_copy() -> pathlib.Path:
+    """损坏缓存的留底副本。**它装着密钥**（与缓存同级敏感），`purge --keys` 要一并删。"""
+    return CACHE_FILE.with_name(CACHE_FILE.name + ".corrupt")
+
+
+@contextlib.contextmanager
+def _cache_lock(lock_path: pathlib.Path) -> Iterator[None]:
+    """缓存读-改-写的跨进程互斥：`flock` 打在单独的锁文件上（缓存本身每次被 `os.replace`
+    换掉 inode，锁在它上面没有意义）。同进程的两个线程各开各的 fd，flock 照样互斥。"""
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)          # 关 fd 即释放锁
+
+
+def _corrupt_raw() -> bytes | None:
+    """既有缓存**非空**却解析不出合法形状（`_load_cache` 会把它当空缓存）时返回原始字节，否则 None。"""
+    try:
+        data = CACHE_FILE.read_bytes()
+    except OSError:
+        return None
+    if not data.strip():
+        return None
+    try:
+        raw = json.loads(data)
+    except ValueError:        # JSONDecodeError 与 UnicodeDecodeError 都是它的子类
+        return data
+    accounts = raw.get("accounts") if isinstance(raw, dict) else None
+    return None if isinstance(accounts, dict) else data
+
+
 def save_cached_hex(bare: str, passphrase_hex: str) -> str | None:
     """写入密钥缓存。返回 None = 一切正常；否则是一句**给用户看的警告**（缓存已落盘）。
 
@@ -96,30 +138,43 @@ def save_cached_hex(bare: str, passphrase_hex: str) -> str | None:
     那条契约），裸 OSError 会穿透两个适配层（CLI 一整个 traceback、MCP 落
     generic_payload）。文案沿用 `_load_cache` 同一句。
     """
-    cache = _load_cache()
-    cache.setdefault("accounts", {})[bare] = {
-        "passphrase_hex": passphrase_hex, "captured_at": int(time.time()),
-    }
     # F1（T9 复审）：目录的**建与判**都归 `paths.ensure_home_dirs`——这里此前自建目录，
     # 于是 EA-003 的「必须是绝对路径」那道闸（长在 ensure_home_dirs 上）对**密钥缓存这条
     # 代价最高的写入路径**完全不起作用：AGENT_WECHAT_HOME 是相对值时 passphrase.json 照样
     # 落进进程 CWD。ensure_home_dirs 同时负责 mkdir（0700）与备份排除尝试。
     paths.ensure_home_dirs()
-    # **临时文件 + `os.replace`**：此前是 `CACHE_FILE.write_text` 原地截断再写，进程在中途
-    # 被杀（SIGKILL / 断电）就留下半截 JSON——`_load_cache` 把它当「没有缓存」，**所有账号**
-    # 的密钥一起丢，恢复要 sudo 重新引导 + 在微信里重新登录（全项目代价最高的一次恢复）。
-    # 现在走 `paths.atomic_write`（与任务注册表、媒体产物共用）：任何一步失败，盘上那份
-    # 既有缓存都原样不动；临时文件以 0600 建出，任何中断都把它抹掉——它装着全部账号的
-    # 密钥，sudo 下属主还是 root，留在盘上就没人清。崩溃（SIGKILL）留下的
-    # `passphrase.json.<pid>.tmp` 同理，写之前顺手收掉。
-    paths.sweep_stale_tmp(CACHE_FILE)
+    # 读整份 → 改本账号 → 整份写，三步之间没有锁时，两个并发的 bootstrap（不同账号）会各读各的、
+    # 后写的盖掉先写的，丢一个账号的条目（要 sudo 重新引导 + 重新登录才能找回）。所以整个
+    # 读-改-写在跨进程锁里做，**锁内重读**：拿到锁时看到的才是别人刚落盘的那份。
+    lock_path = lock_file()
     try:
-        paths.atomic_write(CACHE_FILE, json.dumps(cache, indent=2))
+        with _cache_lock(lock_path):
+            cache = _load_cache()
+            cache.setdefault("accounts", {})[bare] = {
+                "passphrase_hex": passphrase_hex, "captured_at": int(time.time()),
+            }
+            # `_load_cache` 把损坏文件当空缓存；紧接着整份覆盖就会静默丢掉其它账号。既有文件
+            # 非空却解析不出来时，先留一份 `.corrupt`（0600，覆盖旧的），人还能从里面捞回密钥。
+            if (bad := _corrupt_raw()) is not None:
+                paths.atomic_write(corrupt_copy(), bad)
+            # **临时文件 + `os.replace`**：此前是 `CACHE_FILE.write_text` 原地截断再写，进程在中途
+            # 被杀（SIGKILL / 断电）就留下半截 JSON——`_load_cache` 把它当「没有缓存」，**所有账号**
+            # 的密钥一起丢，恢复要 sudo 重新引导 + 在微信里重新登录（全项目代价最高的一次恢复）。
+            # 现在走 `paths.atomic_write`（与任务注册表、媒体产物共用）：任何一步失败，盘上那份
+            # 既有缓存都原样不动；临时文件以 0600 建出，任何中断都把它抹掉——它装着全部账号的
+            # 密钥，sudo 下属主还是 root，留在盘上就没人清。崩溃（SIGKILL）留下的
+            # `passphrase.json.<pid>.tmp` 同理，写之前顺手收掉。
+            paths.sweep_stale_tmp(CACHE_FILE)
+            paths.atomic_write(CACHE_FILE, json.dumps(cache, indent=2))
     except OSError as exc:
         raise HomeUnavailable(
             f"无法写入密钥缓存：{CACHE_FILE}",
             hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可用") from exc
-    warns = [w for w in (_deprivilege(CACHE_FILE), _deprivilege(paths.HOME_DIR)) if w]
+    # 锁文件也要归还属主：sudo 下它是 root 建的 0600，不还的话之后普通用户保存缓存时打不开它
+    side = [corrupt_copy()] if corrupt_copy().exists() else []
+    warns = [w for w in (_deprivilege(CACHE_FILE), _deprivilege(lock_path),
+                         *(_deprivilege(x) for x in side),
+                         _deprivilege(paths.HOME_DIR)) if w]
     return warns[0] if warns else None
 
 

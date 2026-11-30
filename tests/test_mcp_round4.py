@@ -4,9 +4,15 @@ import asyncio
 import json
 import time
 
-from agent_wechat import export, mcp_server, usecases
+from agent_wechat import export, mcp_server, store, usecases
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import T0
+
+
+def _touch_index():
+    """依赖索引的读工具在索引库不存在时不进用例（`mcp_server._needs_index`）：桩用例先放个空库。"""
+    with store.open():
+        pass
 
 
 def _call(name, args):
@@ -23,7 +29,11 @@ def test_every_tool_says_whether_it_is_read_only():
                "export_moments", "export_chat"}
     assert all(a is not None for a in tools.values())
     assert {n for n, a in tools.items() if a.read_only_hint} == set(tools) - writers
-    assert all(tools[n].read_only_hint is False and tools[n].idempotent_hint for n in writers)
+    # build_vector_index 的 rebuild=true 会清空向量索引：单独一组（destructive、非幂等）
+    assert all(tools[n].read_only_hint is False and tools[n].idempotent_hint
+               for n in writers - {"build_vector_index"})
+    assert tools["build_vector_index"].destructive_hint is True
+    assert tools["build_vector_index"].idempotent_hint is False
 
 
 # ---------- get_task_status(wait) ----------
@@ -118,6 +128,7 @@ def test_search_history_before_ts_alone_filters(wx):
 
 
 def test_semantic_search_over_budget_says_how_many_were_left_out(monkeypatch):
+    _touch_index()
     hits = [{"msg_key": f"a|b|c|{i}|{T0}", "ts": T0, "content": "长" * 400, "distance": i / 10}
             for i in range(8)]
     monkeypatch.setattr(usecases, "semantic_search",
@@ -132,6 +143,7 @@ def test_semantic_search_over_budget_says_how_many_were_left_out(monkeypatch):
 
 
 def test_semantic_offset_is_passed_through_and_bounded(monkeypatch):
+    _touch_index()
     seen, real = {}, usecases.semantic_search
     monkeypatch.setattr(usecases, "semantic_search",
                         lambda *a, **k: seen.update(k) or {"hits": [], "total": 0, "degraded": []})

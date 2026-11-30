@@ -506,6 +506,8 @@ def test_purge_all_dry_run_renders_loose_rows(tmp_path, monkeypatch, capsys):
     spec §3「枚举 HOME_DIR 顶层条目逐条列出」那条要求的落点。"""
     home = _isolate(tmp_path, monkeypatch)
     (home / "leaked.db").write_bytes(b"stray")      # 真散落：不属于任何已知产物
+    # `--all` 只接受「看起来像数据目录」的目录：至少有一个本工具的文件型产物
+    (home / "tasks.json").write_bytes(b"{}")
     with pytest.raises(SystemExit) as ei:
         cli.main(["purge", "--all"])
     assert ei.value.code == 0

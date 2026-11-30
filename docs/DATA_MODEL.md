@@ -8,15 +8,21 @@
 ```
 ~/.agent-wechat/            # 目录 0700（AGENT_WECHAT_HOME 可覆盖）
 ├── passphrase.json         # 密钥缓存（0600），按账号分键
+├── passphrase.json.lock    # 缓存读-改-写的跨进程锁（空文件）；缓存损坏时另会留一份 passphrase.json.corrupt（同样装着密钥）；`purge --keys` 把缓存、`.corrupt` 与这把锁一起删
 ├── index.db                # 本地检索库（SQLite, WAL 模式，明文 + FileVault）
 ├── index.db-wal / -shm     # WAL 伴生文件
 ├── exclusions.db           # 排除清单：被销毁会话的墓碑；**唯一不可重建的产物**（见 §3、§9）
 ├── tasks.json              # 导出长任务的状态与进度（已结束的最多留 200 条、30 天；purge --chat 删掉指名该会话的已结束记录）
+├── tasks.json.lock         # tasks.json 的跨进程锁（空文件）
+├── sync.lock               # sync 的全局互斥锁（空文件）
+├── derived.lock            # 本地 OCR/ASR 识别（derived ingest）的互斥锁（空文件）
 ├── media/                  # 媒体导出产物（图片/语音 WAV/视频，0700，明文）
 ├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）
 ├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）
-├── shard_hints.json        # 翻页缓存：「这个分片里没有早于 X 的消息」按分片签名（0600；签名一变即作废，不是数据源）
+├── shard_hints.json        # 翻页缓存：「这个分片里没有早于 X 的消息」按分片签名；每条含分片绝对路径、会话 md5、签名摘要与时间界，不存正文（0600；签名一变即作废，不是数据源；purge --chat 剔掉该会话的条目，整个文件随 purge --all 删）
 ├── sync.log                # 同步日志（JSONL，只记计数：不写正文、密钥、媒体路径；见 sync.py）
+├── sync.launchd.out.log    # launchd 定时同步的 stdout / stderr（schedule install 之后才会有）
+├── sync.launchd.err.log
 └── tmp/                    # 解密临时目录（默认只放密文快照；CLI 回退时是单分片明文；用后即焚）
 ```
 
@@ -32,7 +38,7 @@ CREATE TABLE messages (
     shard       TEXT NOT NULL,            -- 来源分片（message_N.db）
     local_id    INTEGER NOT NULL,         -- 分片内消息 id
     server_id   INTEGER,                  -- 预留字段：当前导出版本恒为 NULL
-    ts          INTEGER NOT NULL,         -- unix 秒
+    ts          INTEGER NOT NULL,         -- unix 秒（源库里 create_time 为 NULL 的按 0 入库，与 msg_key 第五段同口径）
     msg_type    INTEGER NOT NULL,         -- 微信消息类型（掩码规则见 §5）
     sender_id   TEXT,                     -- 发送者 username（Name2Id 解析）
     sender_name TEXT,                     -- 导出时从内容前缀取的原值（群聊为 <sender> 原文）；
@@ -549,8 +555,13 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 
 `status` 四态：`candidate`（Agent/用户提交，未经确认）/ `confirmed`（用户确认）/
 `retracted`（撤回）/ `disputed`（有争议，`conflicts_with` 指向另一条 claim）。
-**没有自动抽取**：新增恒为 `candidate`。`purge` 删除同会话主张与证据；证据被销毁后
-没有证据的主张自动转 `retracted`（`note=evidence_purged`）。
+**没有自动抽取**：新增恒为 `candidate`。`purge --chat` 删除同会话主张与证据；删除完成后，该账号下
+**所有状态不是 `retracted`、且 `fact_evidence` 里已没有任何证据行的主张**（典型是证据在被销毁会话里的
+其它会话主张）转 `retracted`（`note` 为空时写 `evidence_purged`，已有备注则保留）。当前限制：
+
+- 新增时证据必须是本账号索引里存在、且没被 `purge` 排除的 `msg_key`，否则报错；
+- 没有证据的主张不能 `confirm` / `dispute`（报错，只能保持 `retracted` 或删除）；
+- `conflicts_with` 必须是**同账号**已有的另一条主张，不能指向自己。
 
 
 > Phase 07 没有 schema 变更（当时为 main v7，当前最新为 v11）；工作台只读索引库，唯一写操作是派生文本删除。

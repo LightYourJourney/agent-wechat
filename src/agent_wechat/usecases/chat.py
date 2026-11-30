@@ -10,9 +10,9 @@ from .. import (appmsg, chatview, errors, exclusions, export, keys, media, messa
                 migrations, msgextra, paths, reader, retrieval, search, store, tasks)
 from .. import account as acc_mod
 from .. import chat_index as index_html
-from ._core import (LIMIT_RECENT, MONTH_RE, Degradation, ExportPlan,
+from ._core import (LIMIT_RECENT, Degradation, ExportPlan,
                     NeedConfirm, RecentMessages, _display_or_id, pkg_call,
-                    pkg_clamp_limit, pkg_context)
+                    pkg_clamp_limit, pkg_context, validate_months)
 from .media import _decode_extra, _decode_part, _resolve_out
 
 # ---------- 工具用例（每个工具一个函数） ----------
@@ -242,6 +242,10 @@ class ChatExportResult:
     unparsed: int
     rejected: int
     degraded: tuple[Degradation, ...] = ()
+    #: 请求了却没写成的格式（磁盘满 / 权限 / 只读挂载）。`chatview.write` 吞掉单文件的写失败、
+    #: 只回真正落盘的那些；「少了哪种」在这里算一次，CLI（退 1）与 MCP（error / hint）共用——
+    #: 此前只有 CLI 对这笔账，MCP 在全部写失败时照样回一个 `files: []` 的成功信封。
+    missing: tuple[str, ...] = ()
 
 
 def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 500,
@@ -274,9 +278,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny)
-    bad_months = [m for m in (months or []) if not MONTH_RE.fullmatch(m)]
-    if bad_months:
-        raise errors.SearchInputError(f"月份格式应为 YYYY-MM：{', '.join(bad_months)}")
+    validate_months(months)
     after_ts = before_ts = None
     if months:
         bounds = media.month_bounds(months)
@@ -407,10 +409,12 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
             extras=extras)
         files = chatview.write(view, formats=formats)
         _discard_if_purged_meanwhile(keys, files)
+    written = {p.suffix.lstrip(".") for p in files}
     return ChatExportResult(
         chat_id=chat_id, out_dir=view.out_dir, files=tuple(str(p) for p in files),
         counts=view.counts, truncated=truncated, unparsed=unparsed, rejected=rejected,
-        degraded=view.degraded)
+        degraded=view.degraded,
+        missing=tuple(f for f in dict.fromkeys(formats) if f not in written))
 
 
 def _discard_if_purged_meanwhile(keys: list[str], files: list[pathlib.Path]) -> None:
@@ -608,11 +612,11 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
 
     `out_dir` 落在微信容器目录之内时**拒绝**（C-11）——在任何读取之前叫停。
 
-    **与 `purge --chat` 互斥**（只在默认导出根上）：purge 会删总目录页与 `media/<md5>/`，
-    而本命令是「先枚举目录、再写页」——两者交错时，枚举发生在删除之前、写页发生在删除之后，
-    被删的会话就那样留在索引页上（死链 + 条数）。互斥用任务注册表：本命令与
-    `purge.execute_chat` 各自先登记一条 running 记录、再查 `running()`（排除自己）——先登记的
-    看得到后登记的，不可能两边同时进入写盘段。自定义 `--out` 不在 purge 的删除面里
+    **与 `purge` 互斥**（只在默认导出根上）：`purge --chat` / `--media` / `--all` 会删总目录页
+    与 `media/<md5>/`，而本命令是「先枚举目录、再写页」——两者交错时，枚举发生在删除之前、
+    写页发生在删除之后，被删的会话就那样留在索引页上（死链 + 条数）。互斥用任务注册表：
+    `tasks.claim` 在有销毁在跑时拒绝登记；销毁那边登记后查 `running()`，看见本命令的记录也
+    拒绝——两种先后顺序各有一方看得见对方。自定义 `--out` 不在 purge 的删除面里
     （SECURITY.md），不占记录、保持零依赖。
     """
     if out_dir:
@@ -623,12 +627,9 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
     if (out_root != media.export_root().resolve()   # `_resolve_out` 解析过符号链接，这边同口径
             or not out_root.exists()):               # 导出根都没有：没有页可写，保持零依赖
         return _write_index(out_root, account)
-    with tasks.claim("chat_index") as own:
-        running = [t for t in tasks.running() if t.get("id") != own]
-        if any(t.get("kind") == "purge_chat" for t in running):
-            raise errors.TaskBusy(
-                "正在按会话销毁（purge --chat），暂不重建总目录页",
-                hint="等它结束后重跑 chat index；它删的会话本来也不该留在索引页上")
+    # 登记本身就是互斥：有销毁（`purge` 任一形态）在跑时 `tasks.claim` 抛 `TaskBusy`；本命令
+    # 登记之后才开始的销毁则在它自己的 `running()` 检查里看见这条记录而拒绝。
+    with tasks.claim("chat_index"):
         return _write_index(out_root, account)
 
 
@@ -638,7 +639,15 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
     # 于是用 `--format md` 导出的会话**永远不出现在索引页上**（`has_md` 只覆盖反方向）。
     # 排序让页面顺序不依赖文件系统。
     found: dict[str, set[str]] = {}
-    for p in out_root.glob("*/chat/index.*"):
+    try:
+        # `glob` 是惰性的，OSError（子目录没权限、符号链接环）在**迭代时**才抛：物化要在 try 里，
+        # 否则它从 for 循环裸穿出 core（CLI 印 traceback）。
+        candidates = sorted(out_root.glob("*/chat/index.*"))
+    except OSError as exc:
+        raise errors.MediaOutputError(
+            f"读不了导出目录：{out_root}",
+            hint=f"{exc}；检查该目录及其子目录的权限后重试") from exc
+    for p in candidates:
         # 白名单：只认**真的两种产物名**（复审 #3）——`index.txt` / `index.md.bak` 这类
         # 外部文件会让条目带一条**必死链**，而 `has_md` 存在的全部意义就是「不印死链」。
         if p.name in ("index.html", "index.md") and index_html.is_chat_dir(p.parent.parent.name):

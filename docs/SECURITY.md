@@ -31,9 +31,12 @@
 在返回消息正文。本次新增的 `get_message_parts` 沿同一约定，按 `msg_key` 返回 appmsg 的结构化
 内容，**包括转账（type 2000）的金额 `amount_desc`、备注 `memo`、双方用户名 `payer` /
 `receiver` 与交易号 `transaction_id`**（凭据类字段另有剔除：字段名或 URL 参数名以 `aeskey` / `passphrase` /
-`token` / `key` / `ticket` / `signature(s)` / `sig` / `sessionid` / `password` / `secret` / `_sign` 结尾的，参数名
+`token` / `key` / `ticket` / `signature(s)` / `sig` / `session_id`（含 `sessionid`）/ `password` / `passwd` / `pwd` / `secret` / `_sign` /
+`cookie` / `authorization` / `credential(s)` 结尾的（凭据词后可跟数字，如 `key1`），名字整名为 `sid` 的，参数名
 整名为 `sign` 的，以及字段路径末段整名为 `byPassInfoString` 的（`finderLive` 下那个：视频号直播的进场
-凭据，名字以 `String` 结尾、值只有 12 个字符，后缀规则与值规则都看不见它）；字段路径里整段叫 `sign` 的是个性签名，保留。
+凭据，名字以 `String` 结尾、值只有 12 个字符，后缀规则与值规则都看不见它）；值开头的裸查询串（`key=…`）、
+URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL 也剔除；内层 XML 载荷（`recorditem` / `refermsg`）
+在任何嵌套深度都不进字段表，嵌套超过 64 层的子树整棵跳过；字段路径里整段叫 `sign` 的是个性签名，保留。
 规则见 TOOLS.md §13）。**这是刻意的、
 有据的**——2026-09-16 的裁定 8：与 `search_history` 已在信封返回正文一致，**不为转账单开例外**，
 不是遗漏。不想让某类内容离开本机，就不要调用会返回它的工具。
@@ -173,6 +176,9 @@
   操作**当前登录账号**，可用 `--account` 显式指定本机已有账号。**技术上无法访问
   未在本机登录过的他人账号数据**（没有其密钥）
 - **权限边界**：不使用辅助功能权限；不需要关闭 SIP；MCP 走 stdio，不监听任何网络端口
+- **标了只读的 MCP 工具**（`readOnlyHint`）不改微信数据、不改索引内容；依赖本地索引的那六个在索引库不存在时直接答
+  「本地索引还不存在」，**不建库**（不会在空数据目录下凭空建出 `index.db` 与 `exclusions.db`）。它们会写的只有两处
+  小缓存：检索前刷新的名册缓存（`display_names`，在索引库内）与翻页提示缓存 `shard_hints.json`
 
 **上面那条「不存在写路径」的边界**：产品面的两个同族口子（`AGENT_WECHAT_HOME` 指进容器、
 容器的祖先不收）已于 **2026-10-18** 收进判据（用户裁定「两条都收」）。**产品面上没有
@@ -192,7 +198,7 @@
 | 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；唯一例外是 `decrypt --out` 显式导出的明文库（见上表） |
 | 传输 | MCP 走 stdio；无网络监听、无云同步路径 |
 | 销毁 | `agent-wechat purge --all --yes` 清除**整个 `~/.agent-wechat/` 超集**——不只是「密钥 + 索引」，还包括 `media/`、`moments/`、`models/`、`tasks.json`、`tmp/` 等全部产物；不加 `--yes` 只预览，删完给出残留核查。手工 `rm -rf ~/.agent-wechat` 仍是等价后备 |
-| 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、`media/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录——核查同样覆盖它），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。默认导出根的 `chat index` 总目录页（`media/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
+| 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、`media/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录——核查同样覆盖它），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）与空锁文件 `passphrase.json.lock`。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。默认导出根的 `chat index` 总目录页（`media/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
 | 会话转录 | `~/.claude/projects/`、`~/.claude/file-history/` 等承载内容的位置**已移出 Time Machine 备份范围**（`tmutil addexclusion`），配置与插件照常备份。**注意：这是"移出备份"，不是"清除"——转录本身仍在盘上** |
 
 > **按消息查媒体归属**（`media locate` / MCP `get_message_media`）**不新增任何例外**：不联网、
@@ -277,14 +283,14 @@ Time Machine 的排除是绑在 **inode** 上的扩展属性，文件一旦被�
 | 2 | **git 提交**（含提交信息） | `pre-commit` + `commit-msg` 两个钩子，命中即拦。**这是本仓库唯一反复复发过的出口（2026-09-13 / 09-17 / 09-27 三次）**。机制：钩子**源随仓库入库**（`security/hooks/`，带执行位），每个 clone 跑一次 `git config core.hooksPath security/hooks`；`pull` 后**立即生效、不需要重装**，且**安装路径**上丢不了执行位（由 git 跟踪）——但本地 `chmod -x` 仍会让 git 跳过钩子，自检会报出来。⚠️ 该 clone 下 `.git/hooks/` 被**整体旁路**。**自检**：`uv run python security/scan.py --check-hooks`（五态；它的失效形态可以完全静默，所以要主动跑）。本机**已装且已验**：2026-10-12 实测伪造值提交被 `pre-commit` 拦、只进提交信息的同串被 `commit-msg` 拦（四条与收尾自证见 spec §7 的执行记录）——「**已装**」与「**已验**」是两件事，这行现在两者都有 |
 | 3 | 备份 | 承载内容的位置已 `tmutil addexclusion`（见 §4），**当下七条全在排除范围内**。⚠️ 其中 `~/.claude/bash-commands.log` 是**活跃日志**：文件重建后排除随旧 inode 一起丢失（实测发生过一次），**要定期用 `tmutil isexcluded` 复查、丢了就 `tmutil addexclusion` 重做**。**清单是短的、人工确认的**——不要照抄扫描输出（扫描会把第三方插件夹具也列进来） |
 | 4 | `/tmp` | 一次性清理，不改配置。系统重启也会清 |
-| 5 | MCP 信封 → LLM | **无机制，且已不可撤回**（见 §1）。读取范围 `AGENT_WECHAT_DENY` 约束 MCP 所有读会话内容的工具（点名读取报错、检索在 SQL/KNN 里排除，按 `chat_md5` 判；`export_full_history` 只写本地索引，不受约束），CLI 上只约束 `retrieve`/`context`。它是本地配置，不是安全边界——数据仍在索引里，管的只是「哪些会话不进信封」 |
+| 5 | MCP 信封 → LLM | **无机制，且已不可撤回**（见 §1）。读取范围 `AGENT_WECHAT_DENY` 约束 MCP 所有读会话内容的工具（含 `export_moments`；点名读取报错、检索在 SQL/KNN 里排除，按 `chat_md5` 判；`get_message_media` / `get_message_parts` 只对 `contact` 判，`keys` 里属于被拒或其它会话的 key 进 `unanswered`；`export_full_history` 只写本地索引，不受约束），CLI 上只约束 `retrieve`/`context`，另有本地工作台（`ui`）。它是本地配置，不是安全边界——数据仍在索引里，管的只是「哪些会话不进信封」 |
 
 **自动层的触发边界**（EA-066）：`pre-commit` / `commit-msg` 只由 `git commit` 触发（`merge`
 会触发 `commit-msg`）；`cherry-pick` / `revert` / `rebase` **两枚都不触发**。经这些路径进来的
 内容不在自动层的覆盖里——`git log` 里出现了没被 `--staged` 看过的行，不是矛盾，是这条边界。
 
 **`pre-push` 那一枚覆盖到 push**（2026-10-14 加，spec §7）：它跑 `scripts/check.sh` 的全量门禁
-（运行时 import 环 / vulture 候选集不超基线 / ruff（F 规则）/ pyright / `pytest` / `scan --all` / 钩子自检）。
+（运行时 import 环 / vulture 候选集不超基线 / ruff（F 规则）/ pyright / `pytest` / `scan --all` / allowlist 校验 / 钩子自检）。
 **它同样不是「内容出门的最后一道」**：`git push --no-verify` 会跳过它。这个仓库已公开，
 唯一还靠人守的红线是「**不要把真实聊天数据 / 密钥 / 本机路径推上去**」——形状扫描拦得住
 形状，拦不住语义（见下）。它挡的是
@@ -346,7 +352,7 @@ Time Machine 的排除是绑在 **inode** 上的扩展属性，文件一旦被�
 
 ## Phase 07 补充：本地工作台的信任边界
 
-- 只监听 loopback：CLI `ui` 默认绑 `127.0.0.1`，通过 `--host ::1` 也支持 IPv6 loopback（走 IPv6 套接字），其它地址拒绝；`Host`/`Origin` 钉死在本机地址，防 DNS rebinding 与跨站请求。
+- 只监听 loopback：CLI `ui` 默认绑 `127.0.0.1`，通过 `--host ::1` 也支持 IPv6 loopback（走 IPv6 套接字），`--host` 只接受字面的 `127.0.0.1` 或 `::1`（`127.0.0.2` 这类其它 loopback 地址同样拒绝）；`Host`/`Origin` 钉死在本机地址，防 DNS rebinding 与跨站请求。
 - 访问边界与能力：工作台提供只读检索浏览 + 派生文本删除（唯一 POST 接口）；其中 `/api/media` 探测语音四态时与 `media locate` 同源，会临时快照并解密本机 `media_*.db`（不落明文，用后即焚）；受 `AGENT_WECHAT_DENY` 约束。
 - **访问令牌**：loopback 挡不住**本机的其他账户与进程**（它们一样连得上 `127.0.0.1`，Host 校验也挡不住）。所以每次启动生成一个随机令牌，只出现在终端打印的链接里（`/?token=…`，同 Jupyter）；首次打开时换成 HttpOnly、SameSite=Strict 的 cookie（`aw_token_<端口>`）并 302 到不带令牌的 `/`，令牌不留在地址栏与历史里。没有它，首页、静态资源与接口一律 403。令牌的边界：看得到这个终端输出的人拿得到它；同一账户下的进程本就能直接读 `~/.agent-wechat/`，不在它的防护范围内。
 - 每进程随机 CSRF 令牌：**`/api/*` 的 GET 也要带**（`X-AW-CSRF` 头）——Host 校验挡不住跨站的简单 GET，任意网页都能触发检索与模型加载；POST 另加 Origin 校验，唯一 POST 是派生文本删除。

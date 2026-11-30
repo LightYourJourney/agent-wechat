@@ -197,6 +197,31 @@ def _persist_locked(changed: dict[str, dict], drop: frozenset[str] = frozenset()
         ) from exc
 
 
+# 销毁类任务的 kind。它们与**一切**写入方互斥，而且是双向的：purge 入场时查 `running()`
+# （有别的任务就拒绝），别的任务入场时查这里（有 purge 在跑就拒绝）。只做前一半的话，purge
+# 通过检查、开始删除之后才登记的导出 / 同步照样把产物写回去（`purge --chat` 的墓碑只挡索引行，
+# 挡不住 `media/<md5>/` 里的文件；`--all` 之后 `store.open()` 还会把索引库建回来）。
+PURGE_KINDS = ("purge", "purge_chat")
+# 同步任务（`claim`）没有 runner 替它报进度：隔这么久自己刷一次心跳，免得超过
+# STALE_RUNNING_SECONDS 的长操作（全量 OCR/ASR、超大媒体导出）被别的进程当成陈旧记录收割掉，
+# purge 的在飞闸门从此看不见它。
+CLAIM_HEARTBEAT_SECONDS = 600.0
+
+
+def _refuse_during_purge_locked(kind: str) -> None:
+    """有销毁在跑就拒绝新任务入场。**必须在 `_lock` + `_file_lock` 内、`_load_locked()` 之后调**：
+    与 purge 的登记在同一把跨进程锁下排队，「purge 先登记」与「本任务先登记」两种顺序各有一方
+    看得见对方。销毁类自己不受这条约束（两个 purge 之间由 purge 的 `running()` 检查互斥）。"""
+    if kind in PURGE_KINDS:
+        return
+    for rec in _tasks.values():
+        if rec.get("status") == "running" and rec.get("kind") in PURGE_KINDS:
+            what = "purge --chat" if rec.get("kind") == "purge_chat" else "purge"
+            raise errors.TaskBusy(
+                f"正在销毁数据（{what}），本次操作没有开始",
+                hint="等销毁结束后重试；它删的内容本来也不该被这次操作写回来")
+
+
 def start(kind: str, runner: Callable[[str], int | None], **fields: object) -> str:
     """登记任务并在后台线程执行 runner(task_id)。runner 的返回值写 rows 终值。
 
@@ -214,6 +239,7 @@ def start(kind: str, runner: Callable[[str], int | None], **fields: object) -> s
     paths.ensure_home_dirs()
     with _lock, _file_lock():
         _load_locked()
+        _refuse_during_purge_locked(kind)
         for tid, rec in _tasks.items():
             if (rec.get("status") == "running" and rec.get("kind") == kind
                     and all(rec.get(k) == fields.get(k) for k in _IDENTITY_KEYS)
@@ -263,15 +289,27 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
            "started_at": now, "updated_at": now, "error": None, "pid": os.getpid(), **fields}
     with _lock, _file_lock():
         _load_locked()
+        _refuse_during_purge_locked(kind)
         _tasks[task_id] = rec
         try:
             _persist_locked({task_id: rec})
         except (OSError, errors.AgentWeChatError):
             _tasks.pop(task_id, None)
             raise
+    stop = threading.Event()
+
+    def _beat() -> None:
+        while not stop.wait(CLAIM_HEARTBEAT_SECONDS):
+            with contextlib.suppress(Exception):     # 心跳失败不影响正在做的事
+                update(task_id)
+
+    # 销毁类不刷心跳：`--all` 会删掉任务表本身，心跳的落盘会把刚删的数据目录建回来。
+    if kind not in PURGE_KINDS:
+        threading.Thread(target=_beat, daemon=True).start()
     try:
         yield task_id
     finally:
+        stop.set()
         with contextlib.suppress(OSError, errors.AgentWeChatError):
             with _lock:
                 _tasks.pop(task_id, None)

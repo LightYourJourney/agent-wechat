@@ -362,8 +362,10 @@ def account_dirs() -> list[str]:
 
 
 def _name_shape(name: str) -> str:
-    """目录名 → 形状：字母→a、数字→0、其余字符原样。排障要的是命名规则，不是名字本身。"""
-    return "".join("a" if c.isascii() and c.isalpha() else "0" if c.isdigit() else c
+    """目录名 → 形状：ASCII 字母→a、数字→0、ASCII 标点原样（`_` `-` `.` `@` 对排障有用）、
+    **非 ASCII 字符→?**。排障要的是命名规则，不是名字本身——含中文的目录名原样打出来，
+    就与「只给形状」的隐私说明不符。"""
+    return "".join("?" if not c.isascii() else "a" if c.isalpha() else "0" if c.isdigit() else c
                    for c in name)
 
 
@@ -570,7 +572,11 @@ def _atomic(dest: pathlib.Path, fill: Callable[[pathlib.Path], object], mode: in
 
 def sweep_stale_tmp(dest: pathlib.Path) -> None:
     """清掉崩溃遗留的 `<dest>.<pid>.<tid>.tmp`（`atomic_write` 的产物）。**只清死 pid 的**——活进程的
-    tmp 可能正在被写，绝不碰（与 `decrypt.sweep_stale_tempdirs` 同一立场）。尽力而为。"""
+    tmp 可能正在被写，绝不碰（与 `decrypt.sweep_stale_tempdirs` 同一立场）。尽力而为。
+
+    例外：pid 活着、但那个进程**确定晚于**该文件的 mtime 才启动（`pid_started_after`）——它只是
+    复用了这个 pid，写 tmp 的那个早已死了。不加这条，pid 被无关进程复用后残留永不清理（密钥
+    缓存的半成品也在其列）。判不出来时 `pid_started_after` 答 False，保守不清。"""
     prefix = dest.name + "."
     try:
         entries = list(dest.parent.iterdir())
@@ -581,8 +587,15 @@ def sweep_stale_tmp(dest: pathlib.Path) -> None:
         if not n.startswith(prefix) or not n.endswith(".tmp"):
             continue
         pid = n[len(prefix):-len(".tmp")].split(".", 1)[0]   # `<pid>` 或 `<pid>.<tid>`
-        if not pid.isdigit() or pid_alive(int(pid)):
+        if not pid.isdigit():
             continue
+        if pid_alive(int(pid)):
+            try:
+                mtime = int(p.stat().st_mtime)
+            except OSError:
+                continue
+            if not pid_started_after(int(pid), mtime):
+                continue
         try:
             p.unlink()
         except OSError:

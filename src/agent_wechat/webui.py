@@ -50,7 +50,7 @@ _INDEX_HTML = """<!doctype html>
 <section>
   <h2>账号 / 会话</h2>
   <label>账号 <select id="account"></select></label>
-  <label>会话 <input id="chat" list="chats" placeholder="名称或 wxid">
+  <label>会话 <input id="chat" list="chats" placeholder="从列表选择，或填 wxid / 群 id">
     <datalist id="chats"></datalist></label>
   <button id="loadChats">刷新会话</button>
 </section>
@@ -119,9 +119,15 @@ async function loadChats() {
     return o;
   }));
 }
+// 日期输入是本地日历日：直接解析 'YYYY-MM-DD' 字符串按 UTC 零点算（东八区漏掉当天 0–8 点），
+// 且服务端的 before 是开区间——「止」要取次日本地零点，当天才整天包含在内。
+function dayStart(str, addDays) {
+  const [y, m, d] = str.split('-').map(Number);
+  return new Date(y, m - 1, d + addDays).getTime() / 1000;
+}
 async function doSearch() {
-  const after = $('after').value ? Date.parse($('after').value) / 1000 : null;
-  const before = $('before').value ? Date.parse($('before').value) / 1000 : null;
+  const after = $('after').value ? dayStart($('after').value, 0) : null;
+  const before = $('before').value ? dayStart($('before').value, 1) : null;
   const res = await api('/api/search?' + params({
     account: acct(), chat: $('chat').value, q: $('q').value,
     mode: $('mode').value, limit: $('limit').value, after, before }));
@@ -495,12 +501,15 @@ def _route(path: str, qs: dict) -> dict:
             "索引库不存在", hint="先运行一次 `agent-wechat sync` 或导出")
     denied = retrieval.denied_chat_ids()
     if path == "/api/chats":
-        rows = usecases.chats(acct, query=_one(qs, "q"), limit=_limit(qs, 50))
+        limit = _limit(qs, 50)
+        # 先过滤再截断：只取 limit 条再滤，被拒会话占满最近几条时下拉就空了。同一会话在索引里
+        # 可能有真名与 `md5:` 两种 chat_id，所以按每个被拒项两行多取（取数侧上限 100，不另改它）。
+        rows = usecases.chats(acct, query=_one(qs, "q"), limit=limit + 2 * len(denied))
         if denied:
             from . import messages as msg_mod
             denied_md5 = {msg_mod.chat_md5(c) for c in denied}
             rows = [r for r in rows if msg_mod.chat_md5(r["chat_id"]) not in denied_md5]
-        return {"chats": rows}
+        return {"chats": rows[:limit]}
     if path == "/api/timeline":
         chat = _one(qs, "chat")
         if not chat:
@@ -576,7 +585,9 @@ def create_server(host: str = "127.0.0.1", port: int = DEFAULT_PORT
     except ValueError as exc:      # `localhost` 这类主机名：裸 ValueError 会印一整屏 traceback
         raise errors.ScopeDenied(f"不是一个 IP 地址：{host}",
                                  hint="用 127.0.0.1 或 ::1") from exc
-    if not ip.is_loopback:
+    # 不用 `ip.is_loopback`：它放行 127.0.0.2、::ffff:127.0.0.1 等，而 Host/Origin 白名单只认
+    # 127.0.0.1 / localhost / [::1]——那样启动成功却所有请求 421。
+    if ip not in (ipaddress.IPv4Address("127.0.0.1"), ipaddress.IPv6Address("::1")):
         raise errors.ScopeDenied("工作台只允许监听 loopback 地址",
                                  hint="用 127.0.0.1 或 ::1")
     # ThreadingHTTPServer 默认只开 IPv4 套接字：`::1` 要显式换 AF_INET6，否则 bind 抛 gaierror。

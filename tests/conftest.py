@@ -32,15 +32,16 @@
 `ensure_home_dirs` 走便宜路径（连子进程都不起）。要测 tmutil 本身的用例自己桩
 `paths.subprocess.run`（`test_paths.py` 的两条就是），它们在本夹具之后生效、互不冲突。
 
-**刻意不管**另外两个 **import 期绑定**的常量（它们不经过上面三道闸，各有各的理由）：
-`keys.CACHE_FILE` 的写点全在用例内自带 patch（2026-10-14 grep 复核过）；
-`vector.MODEL_CACHE_DIR` 归**文件级**闸——`tests/test_vector.py` 有自己的 autouse fixture
-（EA-064：那两条走 `_embedder._ensure()` 的用例此前会对**真实** `~/.agent-wechat/models`
-执行 mkdir）；真模型用例在 `test_vector_real.py`（`-m slow`），那才是需要真实缓存的。
+**第六个闸（2026-11-30 补）**：`keys.CACHE_FILE` 与 `vector.MODEL_CACHE_DIR` 也是 import 期绑定，
+此前「刻意不管」（理由是写点都在用例内自带 patch）。实测不够：`purge.known_artifacts()` 会把这
+两个路径列进销毁计划——一条只 patch 了 `paths.HOME_DIR` 的 `purge.plan(all_=True)` 用例，计划里
+就带着**真实**的 `~/.agent-wechat/passphrase.json` 与 `models/`（核查把它们报成「未删除」，本机
+门禁因此变红；换成 `--keys` 范围就是真的删掉密钥缓存）。现在默认一并指到临时目录；标了
+`real` / `slow` 的真机用例除外——它们要的正是真实的密钥缓存与模型缓存。
 """
 import pytest
 
-from agent_wechat import exclusions, paths, purge, store, tasks
+from agent_wechat import exclusions, keys, paths, purge, store, tasks, vector
 
 
 @pytest.fixture(autouse=True)
@@ -84,11 +85,20 @@ def _reset_process_caches(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_index_db(tmp_path, monkeypatch):
+def _isolate_index_db(tmp_path, monkeypatch, request):
     """每条用例一个自己的 HOME_DIR 与 index.db —— 谁也不可能写到用户真实的那个。"""
     monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
+    if not any(request.node.get_closest_marker(m) for m in ("real", "slow")):
+        # 第六个闸：销毁计划（`purge.known_artifacts`）会列出这两个路径，必须跟着走
+        monkeypatch.setattr(keys, "CACHE_FILE", tmp_path / "home" / "passphrase.json")
+        monkeypatch.setattr(vector, "MODEL_CACHE_DIR", tmp_path / "home" / "models")
+        # 只查这两个常量本身：在这里调 `purge.known_artifacts()` 会让**每条**用例都执行到
+        # decrypt / media / moments 的代码行，映射探针（tests/test_b_mapping.py）的负对照
+        # 就永远报「命中」了。清单里每一项的落点由 tests/test_purge.py 的红线夹具逐条查。
+        assert keys.CACHE_FILE.is_relative_to(tmp_path), "密钥缓存会落到真实 ~/.agent-wechat"
+        assert vector.MODEL_CACHE_DIR.is_relative_to(tmp_path), "模型目录会落到真实 ~/.agent-wechat"
     # 断言查的是**结果**，不是「patch 了哪些常量」——漏掉一条的那一刻就要当场红
     assert exclusions.path().is_relative_to(tmp_path), "排除清单会落到真实 ~/.agent-wechat"
     assert store.DB_PATH.is_relative_to(tmp_path), "索引库会落到真实 ~/.agent-wechat"

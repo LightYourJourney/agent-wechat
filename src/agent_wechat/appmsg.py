@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
@@ -154,8 +155,14 @@ _NAMED_LEAVES = {KIND_LINK: ("url", "des")}
 # （`photoaccountnamecard.sign` 1579 条）；URL 参数名正好是 `sign` 的另见 `_SECRET_PARAM_EXACT`。
 # 不误伤（测试逐个列出）：`auth_icon*` / `authorUsername` / `designershared.*` / `designerid`
 # （`sign` 在词中、不在尾）、`secretmsg.issecretmsg`（`secret` 不在尾）、`geoauth` / `author_share`。
+#
+# 第三轮审查（依据是**审查合成复现**，不是真机计数）补：`session_id`、`passwd`、`pwd`、`cookie`、
+# `authorization`、`credential(s)`，并容忍凭据词后跟数字（`key1` / `token2`）。**都是后缀锚定**，
+# 所以 `cookiecutter` / `pwdless` / `inside` 这类只含该词、不以它结尾的普通词不受影响。
+# `sid` 太短，按后缀会误伤以 `sid` 结尾的普通词，只认**整名**（`^sid\d*$`，段或参数名恰好是它）。
 _SECRET_SEG = re.compile(
-    r"(aeskey|passphrase|token|key|ticket|signatures?|sig|sessionid|password|secret|_sign)$", re.I)
+    r"(?:(?:aeskey|passphrase|token|key|ticket|signatures?|sig|session_?id|password|passwd|pwd"
+    r"|secret|_sign|cookie|authorization|credentials?)\d*|^sid\d*)$", re.I)
 # 参数名**整名**就是它才算的凭据：`?sign=` 是签名，字段路径里整段的 `sign` 却是个性签名，
 # 所以它不能进 `_SECRET_SEG`（那张表同时判字段路径段）。只在参数位上多这一个整名。
 _SECRET_PARAM_EXACT = ("sign",)
@@ -176,13 +183,28 @@ _SECRET_NAMES_EXACT = frozenset({"bypassinfostring"})
 #
 # 参数名字符集含 `-` 与 `.`：只认 `[A-Za-z0-9_]` 时 `?X-Amz-Security-Token=` /
 # `?access-token=` / `&sig.token=` 会在 `-`/`.` 处断开、整体放行（实测）。
-_SECRET_PARAM = re.compile(r"[?&;,#]([A-Za-z0-9_.\-]+)=")
+#
+# 参数名也允许出现在**值开头**（`^`）：整个值就是一条裸查询串（`aeskey=…` / `token=…&x=1`）时
+# 前面没有任何分隔符（审查合成复现，修前原样放行）。
+_SECRET_PARAM = re.compile(r"(?:^|[?&;,#])([A-Za-z0-9_.\-]+)=")
+# URL userinfo（`https://user:pw@host/…`）：口令直接写在 URL 里。`?` / `#` 也排除在外——
+# 否则 `https://h:8080?email=a@b.com` 里查询串中的 `@` 会被当成 userinfo 的结尾（误伤）。
+_URL_USERINFO = re.compile(r"://[^/@\s?#]+:[^/@\s?#]*@")
 
 
 def _has_credential_param(value: str) -> bool:
-    """值里是否带着凭据查询参数（`?filekey=…` / `;token=…`）。"""
-    return any(_SECRET_SEG.search(m.group(1)) or m.group(1).lower() in _SECRET_PARAM_EXACT
-               for m in _SECRET_PARAM.finditer(value))
+    """值里是否带着凭据：查询参数（`?filekey=…` / `;token=…` / 值开头的 `key=…`）或 URL userinfo。
+
+    原值与**百分号解码一次**后的值任一命中即算：嵌套 URL 常被编码进另一个 URL 的参数里
+    （`?u=https%3A%2F%2Fb.com%2F%3Ftoken%3D…`），不解码就看不见内层的 `token=`。
+    """
+    for v in (value, urllib.parse.unquote(value)):
+        if _URL_USERINFO.search(v):
+            return True
+        if any(_SECRET_SEG.search(m.group(1)) or m.group(1).lower() in _SECRET_PARAM_EXACT
+               for m in _SECRET_PARAM.finditer(v)):
+            return True
+    return False
 
 
 def _is_secret(path: str, value: str) -> bool:
@@ -210,12 +232,19 @@ def _is_secret(path: str, value: str) -> bool:
 #
 # **限制改成数一律重测**：阈值两端的数据都在真机语料里，不要凭印象调。
 _OPAQUE_MIN = 128
-_OPAQUE_B64 = re.compile(r"^[A-Za-z0-9+/]{%d,}={0,2}$" % _OPAQUE_MIN)
+# 字母表并入 URL-safe 的 `-` `_`，且判形状前先去掉所有空白（MIME 每 76 字符折行、人为夹空格）：
+# 只认无空白的标准字母表时，折行 / URL-safe 的同样载荷原样进字段表（审查合成复现）。阈值不变。
+_OPAQUE_B64 = re.compile(r"^[A-Za-z0-9+/_\-]{%d,}={0,2}$" % _OPAQUE_MIN)
 
 
 def _is_opaque_blob(value: str) -> bool:
     """该值是否为长 Base64 不透明块（对 LLM 无信息量，且可能藏着凭据）。"""
-    return bool(_OPAQUE_B64.match(value))
+    compact = "".join(value.split())
+    if not _OPAQUE_B64.match(compact):
+        return False
+    # 去空白后才成形的值多一道防线：含空白的纯字母串是一句话，不是 Base64（真 Base64 块
+    # 128 字符以上几乎必含数字或 `+/_-`）。没有空白的值判据不变。
+    return compact == value or any(not c.isalpha() for c in compact)
 
 
 # 跨模块复用点（`msgextra` 的字段表过同一道过滤）：判据只应有**一份**——「什么叫像密钥的
@@ -340,26 +369,35 @@ def _int(el: ET.Element | None, tag: str) -> int | None:
     return _to_int(_text(el, tag))
 
 
+# 字段表的最大嵌套深度（相对 `<appmsg>`，直接子节点为 1）。真实 appmsg 远浅于此；更深的子树整棵
+# 跳过。不设上限时载荷对手可控的 `<a><a><a>…` 会让下面逐层拼路径变成 O(n²)——深 5 万层、叶子
+# 路径十几万字符（审查合成复现：8 万层 `parse` 2 秒多）。
+_MAX_FIELD_DEPTH = 64
+
+
 def _leaf_fields(appmsg_el: ET.Element, kind: int) -> list[tuple[str, str]]:
     """未具名建模的叶子字段，(点分路径, 值)，文档序。
 
     **只收叶子**（无子元素）：非叶子的 `text` 只是标签间的空白，收进来是噪声。
     「只收叶子」**不够**——`recorditem` 本身就是叶子（它没有子元素，整段内层 XML 在
-    `text` 里），所以还要显式跳过 `_INNER_XML_PAYLOADS`。
+    `text` 里），所以还要显式跳过 `_INNER_XML_PAYLOADS`——**任何深度**都跳（它是内层 XML 载荷，
+    不论包在几层容器里；只跳直接子节点时 `<x><recorditem>` 会漏进字段表）。
+    `_NAMED_SUBTREES` / `_NAMED_LEAVES` / `_SELF_NAMES` 的语义就是「`<appmsg>` 顶层」，仍只在顶层生效。
     密材过滤不在这里做 —— 它还要看**值**，由 `parse` 统一过一道。
     """
-    skip = (set(_NAMED_SUBTREES.get(kind, ())) | set(_INNER_XML_PAYLOADS)
-            | set(_NAMED_LEAVES.get(kind, ())))
+    skip = set(_NAMED_SUBTREES.get(kind, ())) | set(_NAMED_LEAVES.get(kind, ()))
     out: list[tuple[str, str]] = []
     # 显式栈而不是递归：载荷对手可控，`<a><a><a>…` 一万层会把递归爆成 RecursionError，
     # 而 `parse` 的契约是「对任意 str 全定义、不抛」。push 时反序，pop 出来就是文档序。
-    stack = [(c, c.tag) for c in reversed(list(appmsg_el))
+    stack = [(c, c.tag, 1) for c in reversed(list(appmsg_el))
              if c.tag not in skip and c.tag not in _SELF_NAMES]
     while stack:
-        el, path = stack.pop()
+        el, path, depth = stack.pop()
+        if el.tag in _INNER_XML_PAYLOADS or depth > _MAX_FIELD_DEPTH:
+            continue
         kids = list(el)
         if kids:
-            stack.extend((c, f"{path}.{c.tag}") for c in reversed(kids))
+            stack.extend((c, f"{path}.{c.tag}", depth + 1) for c in reversed(kids))
         else:
             out.append((path, el.text or ""))
     return out

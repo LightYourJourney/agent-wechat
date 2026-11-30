@@ -23,7 +23,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 from . import (bootstrap, decrypt, errors, exclusions, keys, media, messages, moments, paths,
-               store, tasks, vector)
+               reader, store, tasks, vector)
 
 _run = subprocess.run          # 模块级替换点（同 account._run）：测试注入桩
 
@@ -93,7 +93,11 @@ def known_artifacts() -> tuple[Artifact, ...]:
     ——它们的拥有者 09-15/09-16 才落地，而这两张表都停在 09-13）。
     """
     out = [Artifact("keys", keys.CACHE_FILE, "file", True,
-                    "重建需 sudo + 在微信内退出登录再重新登录")]
+                    "重建需 sudo + 在微信内退出登录再重新登录"),
+           # 损坏缓存的留底副本**装着密钥**（`keys.save_cached_hex` 在覆盖坏文件前留的），
+           # 与缓存同级敏感、同一个开关删；锁文件是空的，跟着一起收。
+           Artifact("keys", keys.corrupt_copy(), "file", True, "无"),
+           Artifact("keys", keys.lock_file(), "file", False, "无")]
     out += [Artifact("index", p, "file", True, "重建 ≈2.5–3 小时（68 万向量）")
             for p in store.db_paths()]
     # 本表的顺序即计划表的行序，也即 CLI 那句「必须指定至少一个范围：…」里的开关序
@@ -109,6 +113,9 @@ def known_artifacts() -> tuple[Artifact, ...]:
         # ——不列进来 `--all` 会把它当 loose 行渲染（本模块开篇那条「产物清单归 owner
         # 模块、这里必须跟着演进」的约定就是这么要求 media/moments 的）。
         Artifact(None, tasks.lock_file(), "file", False, "无"),
+        # 翻页提示缓存：存着分片路径与会话 md5（与 `media/<md5>/` 的目录名同级敏感）。
+        # `purge --chat` 只剔该会话的条目（`reader.forget_hints`），整个文件随 `--all` 删。
+        Artifact(None, reader.hints_path(), "file", True, "无"),
         # 唯一一个删了就不可重建的产物：它没了，被删的内容下次导出就全回来了（spec §4.1③）
         Artifact(None, exclusions.path(), "file", True,
                  "不可重建：它没了，被删内容下次导出会回来", unrebuildable=True),
@@ -292,6 +299,38 @@ def _check_home_is_sane(home: pathlib.Path) -> None:
             hint="请先修正父目录权限后重试")
 
 
+def _check_home_looks_like_ours(home: pathlib.Path) -> None:
+    """`--all` 专用：目标必须**看起来像本工具的数据目录**，否则拒绝。
+
+    `_check_home_is_sane` 是黑名单（根、主目录及其上级、系统目录、微信容器）；黑名单之外的
+    真实目录它拦不住——`AGENT_WECHAT_HOME=~/Documents` 时 `purge --all --yes` 会把整个目录
+    rmtree 掉。这里补一道正面判据，满足任一条即放行：
+      · 目录不存在或是空的（幂等删除）；
+      · 里面有任何一个本工具的**文件型**产物（索引库、密钥缓存、排除清单、任务表…）；
+      · 顶层条目**全是**已知产物（例如 `purge --index --keys` 之后只剩 `media/`、`models/`）。
+    都不满足＝一个装着别的东西、却没有任何本工具文件的目录：不删，让人自己确认。
+    """
+    try:
+        entries = list(home.iterdir()) if home.is_dir() else []
+    except OSError as exc:
+        raise errors.PurgeRefused(
+            f"读不了待销毁目录，拒绝执行 --all：{home}",
+            hint=f"{exc}；请先修正权限后重试") from exc
+    if not entries:
+        return
+    known = {a.path: a.kind for a in known_artifacts()}
+    if any(kind == "file" and name_there(path) and path.parent == home
+           for path, kind in known.items()):
+        return
+    if all(e in known for e in entries):
+        return
+    raise errors.PurgeRefused(
+        f"拒绝 --all：{home} 里没有任何本工具的文件（索引库 / 密钥缓存 / 排除清单 / 任务表），"
+        "却有别的内容——它看起来不是数据目录",
+        hint="AGENT_WECHAT_HOME 指错了？确认无误的话请手工删除该目录；"
+             "只想删某一类产物用具名范围（--media / --tmp 等）")
+
+
 def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
     """生成删除计划。**纯只读**：不创建、不删除、不写任何东西。
 
@@ -309,6 +348,8 @@ def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
     # 闸门在 plan 里而不是只在 execute 里：dry-run 的那张表就是用户据以说 --yes 的东西，
     # 计划表照常渲染完再由 execute 拒绝，等于默许了一张「将删除当前目录」的表。
     _check_home_is_sane(home)
+    if all_:
+        _check_home_looks_like_ours(home)      # dry-run 也拒：那张表就是用户据以说 --yes 的东西
     # 请求的范围必须真有产物认领。否则一次改名（或 CLI 开关与那张表各改一处）会让 purge 变成
     # **静默空操作**：dry-run 印一张空表、--yes 报「已删除 0 项，释放 0 B」并退 0——一门专门
     # 用来销毁数据的命令报成功却一个字节没删，是这个模块最不该产出的假象。
@@ -466,18 +507,28 @@ def execute(plan: PurgePlan) -> PurgeReport:
     # execute 之间 paths.HOME_DIR 可能被改指（或首次 plan 走的不是这条路径），到这里就
     # 只剩「已经开始删」了。
     _check_home_is_sane(paths.HOME_DIR)
+    if plan.all_:
+        _check_home_looks_like_ours(paths.HOME_DIR)
     # 仅在 HOME_DIR 已存在且非符号链接时通过 tasks.claim("purge") 与并发长任务互斥；
     # HOME_DIR 本就不存在时跳过 claim，避免空目录幂等删除凭空造出目录与 tasks.json。
     if paths.HOME_DIR.exists() and not paths.HOME_DIR.is_symlink():
         # 记录进 claim 前的整树体积（供 --all 计算 freed，不把本次 claim 临时写入的 tasks.json 算进去）
         pre_size = _tree_size(paths.HOME_DIR) if plan.all_ else 0
-        try:
-            with tasks.claim("purge") as own:
+        with contextlib.ExitStack() as stack:
+            # **只容忍「登记不进注册表」**（任务表坏了、写不动）：那时没有互斥、照常删。
+            # 此前 try 包住的是整个 `_execute_locked`——删到一半抛 OSError 也会落进这里，
+            # 对着已经半删的树在**没有 claim** 的情况下整个再跑一遍。
+            try:
+                own: str | None = stack.enter_context(tasks.claim("purge"))
+            except (OSError, errors.AgentWeChatError):
+                own = None
+            try:
                 return _execute_locked(plan, own, pre_size=pre_size)
-        except (OSError, errors.AgentWeChatError) as exc:
-            if isinstance(exc, errors.PurgeRefused):
-                raise
-            return _execute_locked(plan, None, pre_size=pre_size)
+            except OSError as exc:
+                # core 只抛项目异常；删除是幂等的，修正后重跑同一条命令即可收口
+                raise errors.PurgeRefused(
+                    f"销毁中途出错，部分产物可能已删除：{exc}",
+                    hint="修正后重跑同一条命令（幂等）；删完会再做一次残留核查") from exc
     return _execute_locked(plan, None)
 
 
@@ -1131,6 +1182,9 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
     md5s = _chat_md5s(plan)
     with contextlib.suppress(OSError, errors.AgentWeChatError):
         tasks.forget(lambda rec: _task_names_chat(rec, md5s))
+    # 翻页提示缓存里也有该会话的 md5（与 `media/<md5>/` 的目录名同级敏感）：剔掉它的条目。
+    # `forget_hints` 自己不抛（读不出来时整个文件删掉）。
+    reader.forget_hints(md5s)
     return tuple(out)
 
 

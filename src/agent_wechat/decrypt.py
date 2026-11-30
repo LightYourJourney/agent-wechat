@@ -85,8 +85,20 @@ def sweep_stale_tempdirs() -> int:
         return 0                       # tmp 读不了：清扫是尽力而为，绝不因此挡住解密
     for d in entries:
         m = _STALE_TMP_RE.match(d.name)
-        if not m or paths.pid_alive(int(m.group(1))):
+        if not m:
             continue
+        pid = int(m.group(1))
+        if paths.pid_alive(pid):
+            # pid 活着也可能是**复用者**：原进程被 SIGKILL 后这个号给了无关进程，只看死活的话
+            # 这份明文永远没人清。目录最后一次被写（mtime）时原主必然还活着——现在占着这个
+            # pid 的进程若是在那之后才启动的，它不可能是原主。判不出来（False）就留着。
+            try:
+                reused = (pid != os.getpid()         # 本进程自己的目录：不必起 `ps` 去问
+                          and paths.pid_started_after(pid, int(d.lstat().st_mtime)))
+            except OSError:
+                reused = False
+            if not reused:
+                continue
         try:
             shutil.rmtree(d, ignore_errors=True)
         except OSError:
@@ -166,8 +178,10 @@ def snapshot(db: pathlib.Path, td: pathlib.Path) -> pathlib.Path:
     可能读出 malformed，也可能 `integrity_check` 通过、却**中间缺几行而其后的行都在**——增量
     导出随即把水位线推过那段空洞，前向扫描再也看不见它们（合成库复现：
     tests/test_decrypt_open_db.py 的 torn 用例）。checkpoint 必然写主库，所以判据是**主库在整个
-    三元组复制的前后没变**（inode / 大小 / mtime）：变了就整组重拍；只有 WAL 被追加（没有
-    checkpoint）时拍到的是一致的前缀，不必重拍。
+    三元组复制的前后没变**（inode / 大小 / mtime）：变了就整组重拍。
+    `-wal` 在它自己与 `-shm` 被复制的那一小段里变了也重拍——只是 WAL 被追加时拍到的其实是
+    一致的前缀（半截的尾帧过不了校验和、会被忽略），这一条比必要的更严；克隆只要毫秒，多拍
+    一次便宜，换来的是不必再论证「追加中的 WAL + 稍晚的 -shm」在每种时序下都自洽。
     """
     dst = td / db.name
     try:

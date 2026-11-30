@@ -81,4 +81,6 @@ MCP 与 CLI 两个入口共享的一层：参数归一化、账号/会话解析�
 `tasks.update(rows=)` 写进度（本轮已处理行数，单调递增），跑完由 runner 返回值覆盖为终值。`_harvest()`
 按 PID 存活（`pid_alive`）、进程启动时刻（防 PID 复用）与 24 小时心跳过期把死掉的 `running` 收割为
 `failed`（无 `interrupted` 枚举值），不会误杀另一进程正在跑的任务。**任务登记归 usecases / 运维编排**，
-core 管道只负责执行。出处：`tasks.py`、`usecases/chat.py`、`usecases/retrieve.py`。
+core 管道只负责执行。同步执行的写盘工作（`media_export` / `chat_export` / `moments_export` / `chat_index` /
+`cli_export` / `cli_vector` / `rebuild` / `sync` / `derived_ingest`）经 `tasks.claim` 登记在飞记录，每 10 分钟自刷心跳；销毁类（`purge` /
+`purge_chat`）与它们**双向互斥**——一方在跑时另一方拒绝开始。出处：`tasks.py`、`usecases/chat.py`、`usecases/retrieve.py`。

@@ -320,6 +320,28 @@ def _insert(con: sqlite3.Connection, *, row: sqlite3.Row, kind: str, text: str,
     return cur.rowcount > 0
 
 
+def _unwritten_reason(con: sqlite3.Connection, row: sqlite3.Row, kind: str) -> str:
+    """`_insert` 没写进去时，**写完之后**回查当前状态，说清是哪一种。
+
+    此前一律记成 `excluded`（「识别期间被销毁」）：识别期间用户编辑了 / 删除了这条派生文本
+    同样会让写入不生效，却被报成销毁——与事实不符。优先级与 `_insert` 的语句同序：
+    源消息没了 / 已立碑 = 销毁；其次派生墓碑 / 已删；最后 `edited`。
+    """
+    key = row["msg_key"]
+    if (con.execute("SELECT 1 FROM messages WHERE msg_key=?", (key,)).fetchone() is None
+            or exclusions.is_excluded(con, key)):
+        return "excluded"
+    st = con.execute("SELECT status FROM derived_text WHERE derivation_id=?",
+                     (f"{key}|{kind}",)).fetchone()
+    if (st is not None and st["status"] == "deleted") or con.execute(
+            "SELECT 1 FROM derived_tombstone WHERE msg_key IN (?, ?) AND kind=?",
+            (key, messages.legacy_key(key), kind)).fetchone():
+        return "deleted"
+    if st is not None and st["status"] == "edited":
+        return "edited"
+    return "excluded"
+
+
 def ingest(account: str, chat: str | None = None, *,
            kinds: tuple[str, ...] = ("ocr", "asr"), limit: int = MAX_BATCH,
            ocr: TesseractOcr | None = None, asr: WhisperCliAsr | None = None,
@@ -439,7 +461,7 @@ def ingest(account: str, chat: str | None = None, *,
                 if written:
                     hit(kind)
                 else:
-                    skip("excluded")      # 识别期间被销毁（见 `_insert`）
+                    skip(_unwritten_reason(con, row, kind))
 
     if result["skipped"].get("engine_unavailable"):
         result["degraded"].append(
@@ -549,11 +571,9 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     cols = ("SELECT d.derivation_id, d.msg_key, d.chat_id, d.kind, d.text, d.engine, m.ts,"
             f" {store._SENDER_EXPR} AS sender, m.is_self")
     joins = f" JOIN messages m ON m.msg_key = d.msg_key {store._SENDER_JOIN}"
-    filt = " AND d.status != 'deleted'"
+    # 源消息已立碑（purge 两段式的中间态：墓碑已提交、删行未提交）也不返回，口径同 `search.search`
+    filt = f" AND d.status != 'deleted' AND {search.not_tombstoned()}"
     args: list[object] = [account]
-    if chat_id:
-        filt += " AND d.chat_id = ?"
-        args.append(chat_id)
     if after_ts is not None:
         filt += " AND m.ts >= ?"
         args.append(int(after_ts))
@@ -565,9 +585,15 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
         # 同一个 md5，一个谓词覆盖两者（同 `search.search`）。
         filt += f" AND m.chat_md5 NOT IN ({','.join('?' * len(exclude_chats))})"
         args.extend(messages.chat_md5(c) for c in exclude_chats)
-    base = cols + " FROM derived_text d" + joins + " WHERE d.account = ?" + filt
     q_stripped = query.strip()
     with store.open() as con:
+        if chat_id:
+            # 按**消息行**的会话判（派生表没有 chat_md5 列，且它的 chat_id 可能停在另一种形态），
+            # 真名与退化 id 两种形态都算——同 `search.search`
+            chat_sql, chat_args = search.chat_filter(con, account, chat_id)
+            filt += f" AND {chat_sql}"
+            args.extend(chat_args)      # 片段接在 filt 末尾，参数也接在末尾（占位符顺序一致）
+        base = cols + " FROM derived_text d" + joins + " WHERE d.account = ?" + filt
         rows: list[sqlite3.Row] = []
         fts_failed = False
         if len(q_stripped) >= 3:
@@ -578,7 +604,11 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                     + " WHERE derived_fts MATCH ? AND d.account = ?" + filt
                     + " ORDER BY rank LIMIT ?",
                     (search.fts_phrase(q_stripped), *args, limit)).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                # 只有「结构不完整」才是 FTS 不可用、可退 LIKE；`database is locked` 这类库侧
+                # 运行时错误此前也被一并吞成「FTS 不可用」，真故障看起来像没搜到
+                if not search._is_structural(str(exc)):
+                    raise search._runtime_failure(str(exc)) from exc
                 rows = []
                 fts_failed = True
         if not rows and (len(q_stripped) <= 2 or fts_failed):

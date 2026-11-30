@@ -279,7 +279,7 @@ Agent 端到端：见 §7.2。
 
 | 改动 | 位置 | 兼容性 |
 |---|---|---|
-| 工具注解：10 个只读工具 `readOnlyHint`，5 个导出类 `idempotentHint` | `mcp_server._READ_ONLY` / `_IDEMPOTENT` | 只加 `annotations` 字段（给客户端的元数据；`/context` 的增量与新参数说明的增量相符） |
+| 工具注解：10 个只读工具 `readOnlyHint`，其余 5 个写本地文件的工具带 `idempotentHint` 等写类注解——联网 / 写盘的导出类另带 `open_world_hint=True`；其中 `build_vector_index` 单独标 `destructiveHint: true`、`idempotentHint: false`（`rebuild=true` 会清空向量索引） | `mcp_server.py` 的注解常量（`_READ_ONLY` / `_IDEMPOTENT` / `_IDEMPOTENT_NET` / `_DESTRUCTIVE_NET`） | 只加 `annotations` 字段（给客户端的元数据；`/context` 的增量与新参数说明的增量相符） |
 | `get_task_status(task_id, wait=0)`：任务还在跑时最多等 `wait` 秒（上限 60），一结束立即返回 | `mcp_server.get_task_status` | 新参数默认 0 = 旧行为；同步工具跑在 SDK 线程池里，等待不挡别的调用（有测试） |
 | 完整正文类工具共用一个体积预算：18k token（按字符类别估算，见 §9.4）且 ≤4 万字符，同时低于 25k token 与 5 万字符两道上限 | `mcp_server._fit_budget` / `_est_tokens` / `_whole_second` | 中文会话的截断位置与旧的「13k 粗估」基本相同；英文、链接、emoji 多的会话会更早截断（以前会被低估） |
 | `search_history` 超预算时丢掉较旧的命中，返回 `truncated: true` 与 `next_before_ts`；新增 `before_ts` 参数续搜（核心的 `search.search` 本来就支持） | `mcp_server.search_history`、`usecases.search_history` | 新增 `truncated`（总是有）、`before_ts`；`total` 仍等于本次返回条数 |
@@ -414,6 +414,9 @@ Agent 端到端：见 §7.2。
   SQLCipher 连接上）：「这一片里没有更早的消息」现在按分片签名落盘（`~/.agent-wechat/shard_hints.json`，
   签名不符即作废）。同一进程里第二次同样的跳转 0.265 s → 0.009 s；新进程（包括每条 CLI 命令）复用上一趟的提示，
   签名没变的稳定分片直接跳过——微信还在写的活跃分片仍要重开，从没翻过的分片组合仍要逐片打开一次。
+- **`get_recent_messages` 首页也按消息时间取**（此前首页按消息编号取，编号与时间顺序不一致的会话会有一段翻不到）：
+  `create_time` 上没有索引，每次要扫该会话在最新分片里的整张表，大会话首读变慢（合成加密库实测：2 万条约多 40 ms，
+  10 万条约多 250 ms）。`sort_seq` 有索引但只是约等于时间，拿它排序同样可能漏，所以没用。
 - `get_account_status` 的 `index` 计数仍是三次全表扫描（30 万条约 24ms）。这个工具确实需要这些数，
   而且不在热路径上。
 - server 冷启动的大头仍是 MCP SDK 自身的 import（约八成），本项目这一侧能省的已经省了。

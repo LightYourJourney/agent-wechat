@@ -161,80 +161,104 @@ def _attach_dats(account: str) -> list[pathlib.Path]:
     return _safe_iter(paths.XWECHAT_FILES / account / "msg/attach", "*/*/Img/*.dat")
 
 
-def _scan_dats(dats: Sequence[pathlib.Path], limit: int = 200
-               ) -> tuple[int | None, pathlib.Path | None]:
-    """扫样本 dat 一次，返回 `(xor_key, 首个 V2 样本)`。
+# 验证门用的 V2 样本个数上限：只拿一个样本时，恰好是截断/损坏的 dat 会让所有 code 都解不开，
+# 被误报成「密钥码不匹配」并关停全部图片导出；多取几个，任一个验证通过即放行。
+_V2_SAMPLES = 5
+
+
+def _scan_dats(dats: Sequence[pathlib.Path], limit: int = 200, v2_wanted: int = _V2_SAMPLES
+               ) -> tuple[int | None, list[pathlib.Path]]:
+    """扫样本 dat 一次，返回 `(xor_key, 至多 v2_wanted 个 V2 样本)`。
 
     - xor_key：**尾部两字节**（EA-086：不整文件读）b[-2]^0xFF == b[-1]^0xD9（JPEG EOI）
-      取众数；≥4 个一致才认可。
-    - 首个 V2 样本（EA-020）：验证门验的是「样本能解出已知魔数」，而**样本的格式决定了它
+      取众数；≥4 个一致才认可。**尾部采样仍只看前 `limit` 个**。
+    - V2 样本（EA-020）：验证门验的是「样本能解出已知魔数」，而**样本的格式决定了它
       验什么**——V0/V1 样本走纯 XOR 分支，输出与 `aes_key_ascii` 无关，于是「第一个 code
       就过」，错钥被放行（后续 V2 图只体现在 `image.failed` 涨）。挑出 V2 样本，验证门才
       真的验到 aesKey。同一次 open 里顺手读头 6 字节（不新增遍历）。头读不了的样本自然
       不算 V2 候选。
+      前 `limit` 个里找不够 V2 时（前面全是旧格式）**继续顺序读其余 dat 的头 6 字节**（只读头、
+      不读尾）直到找够，否则验证门会退化成只验 xorKey。
     """
     counts: dict[int, int] = {}
-    v2_sample: pathlib.Path | None = None
+    v2_samples: list[pathlib.Path] = []
     scanned = 0
     for p in dats:
-        if scanned >= limit:
+        tail_phase = scanned < limit
+        if not tail_phase and len(v2_samples) >= v2_wanted:
             break
+        tail = b""
         try:
             if p.stat().st_size < 8:
                 continue
             with p.open("rb") as f:
                 head = f.read(len(V2_SIG))
-                if v2_sample is None and head == V2_SIG:
-                    v2_sample = p
-                f.seek(-2, os.SEEK_END)
-                tail = f.read(2)
+                if head == V2_SIG and len(v2_samples) < v2_wanted:
+                    v2_samples.append(p)
+                if tail_phase:
+                    f.seek(-2, os.SEEK_END)
+                    tail = f.read(2)
         except OSError:
             continue
-        if len(tail) == 2:            # F8：先判长度再索引（stat 与读之间的截断竞态）
-            k = tail[0] ^ 0xFF
-            if k == tail[1] ^ 0xD9:
-                counts[k] = counts.get(k, 0) + 1
-        scanned += 1
+        if tail_phase:
+            if len(tail) == 2:            # F8：先判长度再索引（stat 与读之间的截断竞态）
+                k = tail[0] ^ 0xFF
+                if k == tail[1] ^ 0xD9:
+                    counts[k] = counts.get(k, 0) + 1
+            scanned += 1
     if not counts:
-        return None, v2_sample
+        return None, v2_samples
     k, n = max(counts.items(), key=lambda kv: kv[1])
-    return (k if n >= 4 else None), v2_sample
+    return (k if n >= 4 else None), v2_samples
 
 
 def derive_keys(account: str) -> MediaKeys:
     """推导并**验证**图片密钥。无 code / 无样本 / 验证不过 → MediaKeyError（能力级降级）。"""
     codes = _kvcomm_codes()
     dats = list(_attach_dats(account))        # EA-086：物化一次，两个消费者共用
-    xor_key, v2_sample = _scan_dats(dats)
+    xor_key, v2_samples = _scan_dats(dats)
     # 样本选择（F10，T9 复审——上一版这段注释不实，说「排序让 V2 样本的选择也不依赖文件
     # 系统顺序」，而实际只对**回落**那半边排了序）：`dats` 保持 glob 顺序，**不排序**——
     # 排序在这里不可观测（`derive_keys` 不暴露「用了哪个样本」），只会给「哪个样本被选中」
-    # 引入一份没有测试守护的行为变化。而「挑中哪一个 V2 样本」**不影响正确性**：任一个
+    # 引入一份没有测试守护的行为变化。而「挑中哪几个 V2 样本」**不影响正确性**：任一个
     # V2 样本都能同等验到 aesKey（这正是这一门要验的东西）。回落取首个（glob 顺序）。
-    sample = v2_sample if v2_sample is not None else (dats[0] if dats else None)
-    if sample is None:
+    samples = v2_samples if v2_samples else (dats[:1] if dats else [])
+    if not samples:
         raise errors.MediaKeyError("msg/attach 下没有样本 dat，图片密钥无从验证")
     if xor_key is None:
         raise errors.MediaKeyError("样本 dat 尾部统计不出一致的 xorKey")
+    blobs: list[bytes] = []
+    read_err: OSError | None = None
+    for sample in samples:
+        try:
+            blobs.append(sample.read_bytes())
+        except OSError as exc:
+            # 读不了一个样本只是少一个验证手段；一个都读不了才没法验证、只能能力级降级。
+            # 裸 OSError 逃出去会击穿 core 的错误契约（适配层翻译不了它）。
+            read_err = read_err or exc
+    if not blobs:
+        raise errors.MediaKeyError(
+            "验证用的样本 dat 读不出来，图片密钥无从验证",
+            hint=f"{read_err}；图片解密不可用，语音/视频不受影响") from read_err
+    if not codes:
+        raise errors.MediaKeyError(
+            "没有可用的 kvcomm 密钥码",
+            hint="图片解密不可用；语音/视频不受影响。检查微信容器下 app_data/net/kvcomm "
+                 "是否有 key_<数字>_… 文件（微信未登录过或刚更新时可能暂缺）")
     bare = paths.bare_wxid(account)
     for code in codes:
         keys = MediaKeys(
             xor_key=xor_key,
             aes_key_ascii=hashlib.md5((code + bare).encode()).hexdigest()[:16].encode("ascii"),
             code=code,
-            aes_verified=v2_sample is not None)
-        try:
-            out = decrypt_dat(sample.read_bytes(), keys)
-        except OSError as exc:
-            # 样本是**唯一**的验证手段（设计上只取一个）：读不了就没法验证，只能能力级降级。
-            # 裸 OSError 逃出去会击穿 core 的错误契约（适配层翻译不了它）。
-            raise errors.MediaKeyError(
-                "验证用的样本 dat 读不出来，图片密钥无从验证",
-                hint=f"{exc}；图片解密不可用，语音/视频不受影响") from exc
-        except errors.DecryptError:
-            continue
-        if detect_ext(out):
-            return keys
+            aes_verified=bool(v2_samples))
+        for blob in blobs:
+            try:
+                out = decrypt_dat(blob, keys)
+            except errors.DecryptError:
+                continue                  # 这个样本（可能截断/损坏）验不过，试下一个
+            if detect_ext(out):
+                return keys
     raise errors.MediaKeyError(
         "kvcomm 密钥码与账号不匹配（或样本 dat 损坏）",
         hint="图片解密不可用；语音/视频不受影响。若微信刚更新过可重试，或检查 kvcomm 目录")
@@ -970,9 +994,11 @@ def export_media(account: str, chat_ids: list[str], *, kinds: list[str],
 def _discard_if_purged_meanwhile(account: str, chat_ids: list[str], out_root: pathlib.Path) -> None:
     """导出**期间**被 `purge --chat` 销毁的会话：删掉它在默认导出根下的目录，然后拒绝。
 
-    入口那道 `_refuse_purged` 只判一次，而导出要跑几分钟（CLI `media export` 不登记任务，
-    purge 的在飞闸门看不见它）：purge 在中途删完 `media/<md5>/`、核查报 ✅ 之后，这边照样把
-    剩下的明文媒体写回去。这里在**最后一次写之后**逐会话再判一次——判到墓碑：purge 的 rmtree
+    入口那道 `_refuse_purged` 只判一次，而导出要跑几分钟：purge 在中途删完 `media/<md5>/`、
+    核查报 ✅ 之后，这边照样把剩下的明文媒体写回去。常规入口（`usecases.media_export`）现在会
+    `tasks.claim("media_export")`，purge 的在飞闸门看得见它、两边互斥；本函数只兜 claim 够不着
+    的边界：直接调用 `export_media`（不经用例层）、登记之前的窗口；另外它只在导出正常走完时才执行，
+    异常退出的那一次它兜不到。这里在**最后一次写之后**逐会话再判一次——判到墓碑：purge 的 rmtree
     在它之前或之后都一样，那棵树里此刻的东西只可能是本次写的，删掉；判不到：本次的写全部早于
     墓碑，也就早于 purge 随后的 rmtree，由 purge 删。两种顺序都不留东西。
     自定义 `--out` 根不在 purge 的删除面里（SECURITY.md），那里只拒绝、不删。
@@ -1053,6 +1079,16 @@ class _ExportState:
             self.progress(self.produced)
 
 
+def _image_complete(buf: bytes, ext: str) -> bool:
+    """解出的图是否收了尾：JPEG 末尾 EOI（`FF D9`）、PNG 的 `IEND`，允许其后有少量填充字节
+    （末 64 字节内出现即可）。**只对这两种格式校验**，其它格式（gif/webp/wxgf）一律放行。"""
+    if ext == "jpg":
+        return b"\xff\xd9" in buf[-64:]
+    if ext == "png":
+        return b"IEND" in buf[-64:]
+    return True
+
+
 def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
     try:
         mk = derive_keys(st.account)
@@ -1091,7 +1127,8 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                         st.report.image.remaining += 1
                         continue
                     try:
-                        buf = decrypt_dat(dat.read_bytes(), mk)
+                        dat_bytes = dat.read_bytes()
+                        buf = decrypt_dat(dat_bytes, mk)
                     except (errors.DecryptError, OSError):
                         # 后半是 Ruling 9：文件在但读不了（权限/导出中途被微信重写）算
                         # failed（导出失败），裸 OSError 不得逃出 core 层。
@@ -1099,6 +1136,12 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                         continue
                     ext = detect_ext(buf)
                     if ext is None:
+                        st.report.image.failed += 1
+                        continue
+                    if dat_bytes[:6] != V2_SIG and not _image_complete(buf, ext):
+                        # V0/V1（纯 XOR）没有长度字段可校验，微信还在下载的半截图魔数照样对：
+                        # 当成功导出会被 `already()` 永久跳过。算 failed、不落盘，下次重试。
+                        # V2 自带长度字段，截断在 `decrypt_dat` 里就抛了。
                         st.report.image.failed += 1
                         continue
                     if ext == "wxgf":
@@ -1432,36 +1475,60 @@ def sticker_cdn_urls(account: str, items: Sequence[tuple[str, str, int]]
     from .reader import MessageReader      # 惰性：避开 reader↔media 的环（reader 顶层 import 本模块）
     out: dict[tuple[str, str, int], tuple[str, str]] = {}
     failed_shards: list[tuple[str, int]] = []
+    failed_tables: list[tuple[str, str, int]] = []     # (分片, 会话 md5, 条目数)
     # 按分片分组：同一个 (shard) 只开一次
     by_shard: dict[str, list[tuple[str, int]]] = {}
     for chat_md5, shard, local_id in items:
         by_shard.setdefault(shard, []).append((chat_md5, local_id))
     for shard, wanted in by_shard.items():
         try:
-            rows = MessageReader(account).raw_contents(shard, wanted)
+            rows_by_group = [MessageReader(account).raw_contents(shard, wanted)]
         except Exception:                    # noqa: BLE001 —— 见 `_fetch_cdn_bytes` 的说明（core 层只抛项目异常）
-            failed_shards.append((shard, len(wanted)))
-            continue                         # 该分片整体取不到：这些键不出现在返回值里
-        for (chat_md5, local_id), xml in rows.items():
-            if not xml:
-                continue
-            # **必须与 `extract_sticker_ref` 用同一套正则**（`_emoji_attr_re`）：属性的空白
-            # 形态因消息而异，写死 `attr="` 会漏掉 48%（实测：cdnurl 严格 163/400、宽松 356/400）。
-            m, h = _emoji_attr_re("cdnurl").search(xml), _STICKER_MD5.search(xml)
-            if not (m and h):
-                continue                     # 没凭据 → 这个键不出现 → **一次请求都不发**
-            out[(chat_md5, shard, local_id)] = (m.group(1).replace("&amp;", "&"),
-                                                h.group(1).lower())
-    note = None
+            # 整片读不出来，**也可能只是其中一个 `Msg_<md5>` 表不存在**（`raw_contents` 对缺表照抛）。
+            # 为了不让一张坏表带走同一分片里所有会话的贴纸，退到按会话分组、逐组再取；常态（全部
+            # 正常）仍是整片一次打开，批量的前提不变。逐组也全失败才按「整片读不出来」记账。
+            by_chat: dict[str, list[tuple[str, int]]] = {}
+            for chat_md5, local_id in wanted:
+                by_chat.setdefault(chat_md5, []).append((chat_md5, local_id))
+            rows_by_group = []
+            bad: list[tuple[str, str, int]] = []
+            for chat_md5, group in by_chat.items():
+                try:
+                    rows_by_group.append(MessageReader(account).raw_contents(shard, group))
+                except Exception:            # noqa: BLE001 —— 同上
+                    bad.append((shard, chat_md5, len(group)))
+            if not rows_by_group:            # 每一组都失败：说明是分片本身的问题
+                failed_shards.append((shard, len(wanted)))
+                continue                     # 该分片整体取不到：这些键不出现在返回值里
+            failed_tables.extend(bad)
+        for rows in rows_by_group:
+            for (chat_md5, local_id), xml in rows.items():
+                if not xml:
+                    continue
+                # **必须与 `extract_sticker_ref` 用同一套正则**（`_emoji_attr_re`）：属性的空白
+                # 形态因消息而异，写死 `attr="` 会漏掉 48%（实测：cdnurl 严格 163/400、宽松 356/400）。
+                m, h = _emoji_attr_re("cdnurl").search(xml), _STICKER_MD5.search(xml)
+                if not (m and h):
+                    continue                 # 没凭据 → 这个键不出现 → **一次请求都不发**
+                out[(chat_md5, shard, local_id)] = (m.group(1).replace("&amp;", "&"),
+                                                    h.group(1).lower())
+    parts: list[str] = []
     if failed_shards:
         n_keys = sum(n for _, n in failed_shards)
         # 文案（复审 N6）：不能写成「N 条贴纸查不到凭据——这与『没有凭据』不是一回事」——
         # 字面自相矛盾。要区分的是「**没法查**」与「查过了、确实没有」。计数单位是**回源条目**
         # （`(chat_md5, local_id)`，同一贴纸的多个候选各计一条），不是「条贴纸」。
-        note = (f"{len(failed_shards)} 个消息分片读不出来（首个：{failed_shards[0][0]}），"
-                f"其中 {n_keys} 条回源条目无法查证是否有凭据"
-                "（分片损坏 / 密钥失效 / 结构漂移）——这与「查过了、确实没有凭据」不是一回事，"
-                "请先查库与密钥")
+        parts.append(f"{len(failed_shards)} 个消息分片读不出来（首个：{failed_shards[0][0]}），"
+                     f"其中 {n_keys} 条回源条目无法查证是否有凭据"
+                     "（分片损坏 / 密钥失效 / 结构漂移）——这与「查过了、确实没有凭据」不是一回事，"
+                     "请先查库与密钥")
+    if failed_tables:
+        n_keys = sum(n for _, _, n in failed_tables)
+        parts.append(f"{len(failed_tables)} 个会话表读不出来（首个：{failed_tables[0][0]} 的 "
+                     f"Msg_{failed_tables[0][1][:8]}…，表缺失或损坏），"
+                     f"其中 {n_keys} 条回源条目无法查证是否有凭据——这与「查过了、确实没有凭据」"
+                     "不是一回事；同分片其余会话不受影响")
+    note = "；".join(parts) or None
     return out, note
 
 

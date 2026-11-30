@@ -301,7 +301,8 @@ def _notice_lines(view: ChatView) -> list[str]:
 
 def render(view: ChatView, media_prefix: str = "..") -> str:
     """`ChatView` → Markdown 文档字符串。纯函数、零 IO、确定性（不读时钟）。"""
-    lines = [f"# 会话：{_esc_md(view.title or view.chat_id)}", ""]
+    # H1 是单行槽位：标题含换行时用 `_esc_md`，第二行会落到标题之外成了独立段落
+    lines = [f"# 会话：{_esc_md_inline(view.title or view.chat_id)}", ""]
     lines += _notice_lines(view)
     lines.append("")
     if not view.msgs:

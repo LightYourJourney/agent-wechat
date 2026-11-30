@@ -154,6 +154,9 @@ agent-wechat/
 │   ├── mcp_server.py      MCP 工具层
 │   └── cli.py             命令行入口
 ├── tests/                 集成测试（合成加密库，不依赖真机）
+├── scripts/               门禁与评测脚本（check.sh、mcp_bench.py 等）
+├── security/              提交前安全扫描（scan.py）、allowlist 与 git hooks
+├── .github/               CI 工作流（workflows/ci.yml）与安全策略（SECURITY.md）
 ├── skills/                随仓库分发的 Claude Code Skill（wechat-reply）
 ├── spike/                 密钥可行性探索脚本（一次性，留档）
 └── docs/

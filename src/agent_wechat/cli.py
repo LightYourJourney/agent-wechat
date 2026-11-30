@@ -113,6 +113,13 @@ def _db_under_storage(acc: str, rel: str) -> pathlib.Path:
     return cand
 
 
+def _unreadable_db(exc: sqlite3.Error) -> errors.DecryptError:
+    """解密后的库查不动（损坏 / 微信升级后结构变化）：裸 sqlite3 错误会印整屏 traceback。"""
+    return errors.DecryptError(
+        "库读不出来（损坏 / 微信升级后结构变化）",
+        hint=f"{type(exc).__name__}: {exc}；确认库文件完整、密钥有效；微信刚升级过则稍后重试或重新 bootstrap")
+
+
 def cmd_decrypt(args: argparse.Namespace) -> int:
     if args.out:
         # C-11：整库明文（SECURITY.md §1 标为极高敏感）**绝不**落进微信自己的容器目录。
@@ -130,8 +137,11 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
     passphrase = keys.get_passphrase(acc)
     if not args.out:
         # 只做完整性检查：走与日常读取同一个后端（进程内时不需要 sqlcipher 命令，也不落明文）
-        with decrypt.open_db(db, passphrase) as con:
-            ok = con.execute("PRAGMA quick_check").fetchone()[0]
+        try:
+            with decrypt.open_db(db, passphrase) as con:
+                ok = con.execute("PRAGMA quick_check").fetchone()[0]
+        except sqlite3.Error as exc:
+            raise _unreadable_db(exc) from exc
         print(f"quick_check: {ok}")
         return 0
     # `--out` 要的就是一份整库明文文件：只有 CLI 后端的 sqlcipher_export 产得出来
@@ -161,26 +171,29 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         print(f"库不存在: {db}", file=sys.stderr)
         return 1
     passphrase = keys.get_passphrase(acc)
-    with decrypt.open_db(db, passphrase) as con:
-        # 库里有非 UTF-8 的 TEXT 列，默认解码会直接抛异常；统一按 bytes 取，展示时再防御解码
-        con.text_factory = bytes
-        print(f"== {args.db} ==")
-        for (name, sql) in con.execute(
-                "SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name"):
-            name = _decode(name)
-            sql = _decode(sql)
-            # 解不成 str 的表名（非 UTF-8）拼不进下面的 SQL，也印不出来：跳过，不抛
-            if not isinstance(name, str) or name.startswith("sqlite_"):
-                continue
-            quoted = '"' + name.replace('"', '""') + '"'
-            n = con.execute(f"SELECT count(*) FROM {quoted}").fetchone()[0]
-            print(f"\n--- {name}  ({n} 行) ---\n{sql}")
-            if args.sample and n:
-                cols = [_decode(c[1]) for c in con.execute(f"PRAGMA table_info({quoted})")]
-                rows = con.execute(f"SELECT * FROM {quoted} LIMIT ?", (args.sample,)).fetchall()
-                for row in rows:
-                    sample = {c: _shorten(_decode(v)) for c, v in zip(cols, row)}
-                    print("  " + json.dumps(sample, ensure_ascii=False, default=str))
+    try:
+        with decrypt.open_db(db, passphrase) as con:
+            # 库里有非 UTF-8 的 TEXT 列，默认解码会直接抛异常；统一按 bytes 取，展示时再防御解码
+            con.text_factory = bytes
+            print(f"== {args.db} ==")
+            for (name, sql) in con.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name"):
+                name = _decode(name)
+                sql = _decode(sql)
+                # 解不成 str 的表名（非 UTF-8）拼不进下面的 SQL，也印不出来：跳过，不抛
+                if not isinstance(name, str) or name.startswith("sqlite_"):
+                    continue
+                quoted = '"' + name.replace('"', '""') + '"'
+                n = con.execute(f"SELECT count(*) FROM {quoted}").fetchone()[0]
+                print(f"\n--- {name}  ({n} 行) ---\n{sql}")
+                if args.sample and n:
+                    cols = [_decode(c[1]) for c in con.execute(f"PRAGMA table_info({quoted})")]
+                    rows = con.execute(f"SELECT * FROM {quoted} LIMIT ?", (args.sample,)).fetchall()
+                    for row in rows:
+                        sample = {c: _shorten(_decode(v)) for c, v in zip(cols, row)}
+                        print("  " + json.dumps(sample, ensure_ascii=False, default=str))
+    except sqlite3.Error as exc:
+        raise _unreadable_db(exc) from exc
     return 0
 
 
@@ -247,7 +260,7 @@ def _note_skipped(n: int) -> None:
 
 
 def cmd_export(args: argparse.Namespace) -> int:
-    from . import export, store, usecases
+    from . import export, store, tasks, usecases
     plan = usecases.export_plan(contact=args.contact, full=args.full, account=args.account)
     if isinstance(plan, usecases.NeedConfirm):
         return _need_confirm(args.contact, plan)
@@ -261,11 +274,15 @@ def cmd_export(args: argparse.Namespace) -> int:
         """导出只返回行数，而漂移记在它用的那份 reader 上（spec §6 的 `username_pool`）。"""
         degraded.extend(usecases.collect_degradations(r))
 
-    n = export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
-                          progress=progress, on_reader=note_reader,
-                          on_skipped=_note_skipped)
-    with store.open() as con:
-        print(f"完成：本轮 {n} 行；索引总量 {store.counts(con)}")
+    # 同步执行的导出也在任务表里占一条记录（kind 与 MCP 后台任务的 `export` 不同，见
+    # `tasks.claim`）：`purge` 的在飞闸门此前看不见 CLI 的导出，删完之后它照样把行写回来；
+    # 反过来有销毁在跑时这里拒绝入场。
+    with tasks.claim("cli_export", account=plan.account, chat_id=plan.chat_id):
+        n = export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
+                              progress=progress, on_reader=note_reader,
+                              on_skipped=_note_skipped)
+        with store.open() as con:
+            print(f"完成：本轮 {n} 行；索引总量 {store.counts(con)}")
     _render_degradations(degraded)      # 降级走 stderr：成功但有保留（spec §7）
     return 0
 
@@ -287,13 +304,14 @@ def cmd_search(args: argparse.Namespace) -> int:
 def cmd_vector_build(args: argparse.Namespace) -> int:
     """构建向量索引。故意不解析当前账号：省略 --account 表示「全部账号」，
     与其它子命令（省略即当前登录账号）语义相反，别照抄 resolve_account。"""
-    from . import usecases, vector
+    from . import tasks, usecases, vector
 
     def progress(n: int) -> None:
         print(f"  已嵌入 {n} 行…", flush=True)
 
-    res = vector.build_index(accounts=usecases.to_accounts(args.account),
-                             rebuild=args.rebuild, progress=progress)
+    with tasks.claim("cli_vector", account=args.account):   # 理由同 cmd_export
+        res = vector.build_index(accounts=usecases.to_accounts(args.account),
+                                 rebuild=args.rebuild, progress=progress)
     print(f"完成：本轮嵌入 {res['embedded_this_run']} 行，跳过 {res['skipped_this_run']} 行")
     return 0
 
@@ -310,7 +328,10 @@ def cmd_vector_status(args: argparse.Namespace) -> int:
                 "by_reason": {}}    # 键集与 `vector.freshness` 一致：有没有索引，形状不变
     else:
         with store.open_readonly() as con:
-            info = vector.freshness(con, args.account)
+            try:
+                info = vector.freshness(con, args.account)
+            except sqlite3.Error as exc:     # `open_readonly` 只翻译连接段；垃圾库在查询段才露馅
+                raise store.index_unavailable(exc) from exc
     print(json.dumps(info, ensure_ascii=False, indent=2))
     return 0
 
@@ -678,10 +699,9 @@ def cmd_chat_export(args: argparse.Namespace) -> int:
     for f in res.files:
         print(f"产物：{f}")
     _render_degradations(res.degraded)
-    # `chatview.write` 吞掉单文件的写失败、只回真正落盘的那些：这里拿请求的格式对一遍，
-    # 少了就点名并退 1——否则全部写失败也是「零行产物 + exit 0」，stderr 一个字都没有。
-    missing = [fmt for fmt in dict.fromkeys(formats)
-               if not any(str(f).endswith(f".{fmt}") for f in res.files)]
+    # `chatview.write` 吞掉单文件的写失败、只回真正落盘的那些：少了哪种由用例算好（`missing`，
+    # MCP 共用同一笔账），这里点名并退 1——否则全部写失败也是「零行产物 + exit 0」。
+    missing = res.missing
     if missing:
         print(f"没写成：{', '.join(f'index.{m}' for m in missing)}"
               "（磁盘满 / 权限 / 只读挂载？）", file=sys.stderr)

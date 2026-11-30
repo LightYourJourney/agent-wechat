@@ -62,10 +62,13 @@ def test_purge_chat_preview_without_index_still_exits_zero(tmp_path, monkeypatch
 # ---------- 2. chat export：请求的格式没写成 ----------
 
 def _fake_export(files: tuple[str, ...]):
-    def fake(contact, **kw):
+    def fake(contact, *, formats=("html", "md"), **kw):
+        # 「少了哪种」由用例算（`ChatExportResult.missing`，CLI 与 MCP 共用同一笔账）
+        written = {f.rsplit(".", 1)[-1] for f in files}
         return usecases.ChatExportResult(
             chat_id="wxid_otherchat", out_dir="/tmp/x", files=files,
-            counts={"text": 1}, truncated=False, unparsed=0, rejected=0)
+            counts={"text": 1}, truncated=False, unparsed=0, rejected=0,
+            missing=tuple(f for f in formats if f not in written))
     return fake
 
 

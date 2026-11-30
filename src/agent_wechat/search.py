@@ -30,6 +30,42 @@ def fts_phrase(q: str) -> str:
     return '"' + q.replace('"', '""') + '"'
 
 
+def chat_filter(con: sqlite3.Connection, account: str, chat_id: str,
+                alias: str = "m") -> tuple[str, list[str]]:
+    """「这个会话」的 WHERE 片段与参数：真名与退化 `md5:<hex>` 两种 `chat_id` 形态都算。
+
+    此前关键词 / 派生 / 上下文邻居各自写 `chat_id = ?`，语义路却按 `chat_md5`——同一会话两种
+    形态并存（自愈是尽力而为）时，带会话过滤的关键词只搜到与入参同形态的那一半。判据本身与
+    `messages.ChatIdentity` 一致（md5 或两种 id 之一）。
+
+    **不一律写 `chat_md5 = ? OR …`**：`chat_md5` 上没有索引，OR 一带上它就是整账号扫描
+    （60 万行合成库实测 30 ms → 2.3 s）。真名入参时全部形态就是「真名 + 退化 id」两种
+    （md5 由真名算出，不会有第三种名），按 `idx_msg_chat_ts` 走；退化形态只有真的存在时才带上。
+    入参本身是退化 id 时真名不可反推，只能靠 `chat_md5` 找（那条路径少见：会话名本就没解析出来）。
+    """
+    ident = messages.ChatIdentity.of(account, chat_id)
+    a = alias
+    if ident.md5 != messages.md5_of(chat_id):
+        return (f"({a}.chat_md5 = ? OR {a}.chat_id IN (?, ?))",
+                [ident.md5, chat_id, ident.degraded_id])
+    if con.execute("SELECT 1 FROM messages WHERE account=? AND chat_id=? LIMIT 1",
+                   (account, ident.degraded_id)).fetchone() is None:
+        return f"{a}.chat_id = ?", [chat_id]
+    return f"{a}.chat_id IN (?, ?)", [chat_id, ident.degraded_id]
+
+
+def not_tombstoned(alias: str = "m") -> str:
+    """WHERE 片段：消息**本身**不在排除清单里（`purge --chat` 的墓碑）。
+
+    `purge --chat` 是两段式（先单独提交墓碑、再开事务删行）：删行事务没提交的窗口里（或第二段
+    失败后），消息行还在——三路检索要自己认墓碑，不能指望行已经被删。**按消息判、不按会话判**：
+    `--undo` 会清掉整个会话的墓碑，而 purge 之后新到的消息照常进索引、应可检索。
+    与 `exclusions.count_unblocked` 同口径（新键 + v10 之前 4 段旧键），按主键查、只作用在候选行上。
+    """
+    return ("NOT EXISTS (SELECT 1 FROM exclusions.excluded x WHERE x.msg_key IN "
+            f"({alias}.msg_key, {messages.LEGACY_KEY_SQL.format(p=alias + '.')}))")
+
+
 def _is_structural(msg: str) -> bool:
     """sqlite 报的是「索引库结构不完整」（可降级），还是别的失败（要翻译/重抛）。"""
     return "no such table" in msg or "no such column" in msg
@@ -91,11 +127,8 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
         raise SearchInputError("检索串不能包含 NUL 字符")
     check_ts("after_ts", after_ts)
     check_ts("before_ts", before_ts)
-    where: list[str] = ["m.account = ?"]
+    where: list[str] = ["m.account = ?", not_tombstoned()]
     args: list[object] = [account]
-    if chat_id:
-        where.append("m.chat_id = ?")
-        args.append(chat_id)
     if after_ts is not None:
         where.append("m.ts >= ?")
         args.append(int(after_ts))
@@ -105,19 +138,28 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
     if exclude_chats:
         where.append(f"m.chat_md5 NOT IN ({','.join('?' * len(exclude_chats))})")
         args.extend(messages.chat_md5(c) for c in exclude_chats)
-    w = " AND ".join(where)
 
     notes: list[dict] = []
     with store.open() as con:
+        if chat_id:
+            # 参数顺序要与片段在 WHERE 里的位置一致：会话片段紧跟 account 之后
+            chat_sql, chat_args = chat_filter(con, account, chat_id)
+            where.insert(1, chat_sql)
+            args[1:1] = chat_args
+        w = " AND ".join(where)
         mode = "fts"
         try:
+            # MATCH 限定到 content 列：messages_fts 还有 chat_id 列，不限定时恰好是会话 id
+            # 子串的查询（某个 username 的前缀、`chatroom`）会命中该会话的全部消息——正文里
+            # 并没有这个词，且与只查 content 的 LIKE 路答案不同。
             sql = (f"SELECT {_HIT_COLUMNS}, "
                    f"snippet(messages_fts, 0, '【', '】', '…', 12) AS snip "
                    f"FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid "
                    f"{store._SENDER_JOIN} "
                    f"WHERE messages_fts MATCH ? AND {w} "
                    f"ORDER BY m.ts DESC LIMIT ?")
-            rows = con.execute(sql, [fts_phrase(query.strip()), *args, limit]).fetchall()
+            rows = con.execute(sql, ["{content} : " + fts_phrase(query.strip()),
+                                     *args, limit]).fetchall()
         except sqlite3.OperationalError as exc:
             # EA-013：只吞「**确认可降级**」的那一种，且把降级说出来（mode 不再是 fts）。
             # 此前吞掉**全部** OperationalError：索引损坏与将来的 SQL 拼装错误都静默成
@@ -195,8 +237,8 @@ def messages_in_range(chat_id: str, *, account: str,
     此时 `truncated` 仍按 `len(rows) == limit` 算，会是 `False` —— 那是「真的都进来了」而不是错，
     但调用方不该依赖这个巧合。
     """
-    where: list[str] = ["m.account = ?", "m.chat_id = ?"]
-    args: list[object] = [account, chat_id]
+    where: list[str] = ["m.account = ?"]
+    args: list[object] = [account]
     if after_ts is not None:
         where.append("m.ts >= ?")
         args.append(after_ts)
@@ -204,6 +246,9 @@ def messages_in_range(chat_id: str, *, account: str,
         where.append("m.ts < ?")
         args.append(before_ts)
     with store.open() as con:
+        chat_sql, chat_args = chat_filter(con, account, chat_id)
+        where.insert(1, chat_sql)
+        args[1:1] = chat_args
         rows = con.execute(
             f"SELECT {_RECENT_COLUMNS} FROM messages m {store._SENDER_JOIN} "
             f"WHERE {' AND '.join(where)} "

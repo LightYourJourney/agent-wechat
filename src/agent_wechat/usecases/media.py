@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .. import appmsg, errors, media, messages, msgextra, paths, retrieval, store, tasks
-from ._core import (MEDIA_KINDS, MONTH_RE, ChatContext, Degradation,
-                    NeedConfirm, pkg_call, pkg_clamp_limit, pkg_context)
+from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, pkg_call,
+                    pkg_clamp_limit, pkg_context, validate_months)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -67,11 +67,8 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     bad = [k for k in kinds if k not in MEDIA_KINDS]
     if bad:
         raise errors.SearchInputError(f"未知的媒体类型: {bad}（可用: {', '.join(MEDIA_KINDS)}）")
-    # months 与磁盘目录名逐字符比对：格式错的串永远比不中，不拦就是静默 0 命中、exit 0
-    # （用户看到的是「这个月没有媒体」而不是「月份写错了」）。
-    bad_months = [m for m in (months or []) if not MONTH_RE.fullmatch(m)]
-    if bad_months:
-        raise errors.SearchInputError(f"月份格式应为 YYYY-MM：{', '.join(bad_months)}")
+    # months 与磁盘目录名逐字符比对：格式错的串永远比不中（理由见 validate_months）
+    validate_months(months)
     index_note = None
     kinds_to_export = list(kinds)
     with contextlib.ExitStack() as stack:
@@ -245,9 +242,11 @@ def _resolve_out(out_dir: str | None) -> pathlib.Path:
     """
     try:
         root = (pathlib.Path(out_dir) if out_dir else media.export_root()).resolve()
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
+        # ValueError：路径含 NUL（`UnicodeEncodeError` 是它的子类）。不接的话 MCP 上成了
+        # 不可操作的「内部错误」。
         raise errors.MediaOutputError(
-            f"输出路径解析不了（符号链接环？）：{out_dir}",
+            f"输出路径解析不了（符号链接环？含 NUL？）：{out_dir}",
             hint="换一个正常的目录重试（CLI 的 --out / MCP 的 out_dir）") from exc
     except OSError as exc:
         # 只用 `strerror`（"File name too long" / "Permission denied"），不回显路径——
@@ -263,6 +262,10 @@ def _resolve_out(out_dir: str | None) -> pathlib.Path:
         root.stat()
     except FileNotFoundError:
         pass
+    except ValueError as exc:      # `resolve()` 不一定先拒绝 NUL，这里 `lstat` 才抛
+        raise errors.MediaOutputError(
+            f"输出路径不可用：{type(exc).__name__}",
+            hint="换一个正常的目录重试（CLI 的 --out / MCP 的 out_dir）") from exc
     except OSError as exc:
         # 只用 `strerror`（"File name too long" / "Permission denied"），不回显路径——
         # 超长路径经 `errors.redact` 会被打成一片 `<已脱敏>`，反而读不出原因。
@@ -291,11 +294,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny)      # 读取范围（MCP 入口传入，CLI 不传）
-    # 与 media_export / moments_export 同一口径：格式错的月份串永远比不中，不拦就是
-    # 静默 0 命中、exit 0（用户看到「这个月没有媒体」而不是「月份写错了」）。
-    bad_months = [m for m in (months or []) if not MONTH_RE.fullmatch(m)]
-    if bad_months:
-        raise errors.SearchInputError(f"月份格式应为 YYYY-MM：{', '.join(bad_months)}")
+    validate_months(months)         # 与 media_export / moments_export 同一口径
     cm = messages.chat_md5(chat_id)
     # 绝对化：`--out 相对路径` 会让 states[].path 变成 MCP 客户端用不了的相对路径。
     # `.resolve()` 是纯路径运算，不碰微信数据（红线不受影响）。

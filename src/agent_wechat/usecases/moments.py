@@ -8,7 +8,7 @@ import re
 from typing import TYPE_CHECKING
 
 from .. import errors, media, paths
-from ._core import MONTH_RE, NeedConfirm, pkg_clamp_limit, pkg_context
+from ._core import NeedConfirm, in_flight, pkg_clamp_limit, pkg_context, validate_months
 from .media import _resolve_out
 
 if TYPE_CHECKING:
@@ -23,6 +23,7 @@ class MomentsExportResult:
     report: "moments.MomentsReport"
 
 
+@in_flight("moments_export")
 def moments_export(contact: str | None = None, *, months: list[str] | None = None,
                    with_media: bool = False, limit: int = 500, out_dir: str | None = None,
                    account: str | None = None,
@@ -49,9 +50,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         return author
     retrieval.ensure_allowed(author, deny)
     denied_md5 = {messages.chat_md5(c) for c in deny}
-    bad_months = [m for m in (months or []) if not MONTH_RE.fullmatch(m)]
-    if bad_months:
-        raise errors.SearchInputError(f"月份格式应为 YYYY-MM：{', '.join(bad_months)}")
+    validate_months(months)
     cap = pkg_clamp_limit(limit)          # 不再硬卡 2000
     do_fetch = fetch if fetch is not None else sns_media.fetch
 
@@ -131,22 +130,27 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
             out.append(m)
             continue
         try:
-            data = do_fetch(m)
-            ext = _sniff_ext(data)
-            if ext is None:
-                report.media_failed += 1
-                report.media_garbage += 1          # 降级说明在收尾处统一写一条
-                out.append(m)
-                continue
             raw = m.md5 or ""
             stem = (raw if _HEX32.match(raw)
                     else hashlib.md5((m.url or "").encode()).hexdigest())
-            saved = media.save_artifact(out_root, "media", m.kind,
-                                media.month_of(p.create_time), stem, ext, data)
+            mon = media.month_of(p.create_time)
+            # 先按最终落盘名探测上次导出的产物，在就直接用、不发请求：此前无条件重下，CDN 已清理或
+            # 离线时磁盘上明明有上次下好的文件，新的 index.html 却全降级成「远程，未下载」占位。
+            # 下载失败时的「回填」同理：没有产物才会走到下载，所以探测放在下载**之前**一处就够。
+            saved = _existing_artifact(out_root, m.kind, mon, stem)
             if saved is None:
-                report.media_failed += 1
-                out.append(m)
-                continue
+                data = do_fetch(m)
+                ext = _sniff_ext(data)
+                if ext is None:
+                    report.media_failed += 1
+                    report.media_garbage += 1          # 降级说明在收尾处统一写一条
+                    out.append(m)
+                    continue
+                saved = media.save_artifact(out_root, "media", m.kind, mon, stem, ext, data)
+                if saved is None:
+                    report.media_failed += 1
+                    out.append(m)
+                    continue
             report.media_downloaded += 1
 
             # 封面。只在 KIND_VIDEO 且 AUTH_READY 时下——实测 181 条视频媒体全是 AUTH_READY。
@@ -159,7 +163,10 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
                 # 同一个 media 元素的 `enc@key`（真机实测 d1a867dd → ffd8ffe0）。
                 # 清掉它们会把能拿到的封面全变成乱码。临时对象让 fetch 的职责不变。
                 tcover = dataclasses.replace(m, url=m.thumb)
-                if sns_media.build_url(tcover) is not None:
+                cover = _existing_artifact(out_root, m.kind, mon, f"{stem}_thumb", ("jpg",))
+                if cover is not None:
+                    thumb_local = str(cover.relative_to(out_root))
+                elif sns_media.build_url(tcover) is not None:
                     try:
                         cdata = do_fetch(tcover)
                         cext = _sniff_ext(cdata)
@@ -170,8 +177,7 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
                             if cext is None:
                                 report.media_garbage += 1
                         else:
-                            csaved = media.save_artifact(out_root, "media", m.kind,
-                                                 media.month_of(p.create_time),
+                            csaved = media.save_artifact(out_root, "media", m.kind, mon,
                                                  f"{stem}_thumb", cext, cdata)
                             if csaved is None:
                                 report.media_failed += 1
@@ -185,6 +191,23 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
             report.media_failed += 1
             out.append(m)
     return dataclasses.replace(p, media=tuple(out))
+
+
+def _existing_artifact(out_root: pathlib.Path, kind: str, mon: str, stem: str,
+                       exts: tuple[str, ...] = ("jpg", "png", "gif", "webp", "mp4")
+                       ) -> pathlib.Path | None:
+    """上次导出落下的产物（扩展名由当时下到的内容决定，故逐个探测 `_sniff_ext` 的全部取值）。
+
+    路径经 `media._out_path` 拼（与 `save_artifact` 同源）；空文件不算已有。
+    """
+    for ext in exts:
+        p = media._out_path(out_root, "media", kind, mon, stem, ext)
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                return p
+        except OSError:
+            continue
+    return None
 
 
 def _sniff_ext(data: bytes) -> str | None:

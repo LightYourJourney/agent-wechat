@@ -7,7 +7,7 @@ import zlib
 from typing import TYPE_CHECKING
 
 from .. import appmsg, errors, exclusions, messages, store
-from ._core import NeedConfirm, pkg_context
+from ._core import NeedConfirm, in_flight, pkg_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -82,6 +82,7 @@ def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] |
     return [{"account": r[0], "chat_id": chat_id} for r in rows]
 
 
+@in_flight("rebuild")
 def media_rebuild_refs(account: str | None = None,
                        progress: Callable[[int], None] | None = None,
                        on_skipped: Callable[[int], None] | None = None) -> int:
@@ -108,6 +109,7 @@ def media_rebuild_refs(account: str | None = None,
     return n
 
 
+@in_flight("rebuild")
 def msgextra_rebuild(account: str | None = None,
                      progress: Callable[[int], None] | None = None,
                      on_skipped: Callable[[int], None] | None = None) -> dict:
@@ -172,6 +174,7 @@ def msgextra_rebuild(account: str | None = None,
     return {"extras": stored - skipped, "empty": empty, "skipped": skipped}
 
 
+@in_flight("rebuild")
 def appmsg_rebuild_parts(account: str | None = None,
                          progress: Callable[[int], None] | None = None,
                          on_skipped: Callable[[int], None] | None = None) -> dict:

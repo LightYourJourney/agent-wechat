@@ -155,6 +155,10 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
         "DONE\n"
         "process continue\n"
     )
+    # 校验放在建临时文件**之前**：放在后面的话，抛错时刚写好的 lldb 脚本没人清理
+    timeout = int(timeout)
+    if timeout <= 0:
+        raise CaptureError(f"timeout 必须为正整数（收到 {timeout}）")
     fd, sp = tempfile.mkstemp(suffix=".lldb", prefix=TMP_PREFIX)
     try:
         with os.fdopen(fd, "w") as f:
@@ -174,9 +178,6 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
     # lldb 提前退出（attach 失败）就看不出来；进程替换下 lldb 一退 bash 就退（`_read_capture` 盯它）。
     # EA-004：起**独立进程组**（start_new_session）——收尾靠 killpg 精确命中本次的
     # bash→lldb 进程树，而不是按名字杀（见 _terminate_capture）。
-    timeout = int(timeout)
-    if timeout <= 0:
-        raise CaptureError(f"timeout 必须为正整数（收到 {timeout}）")
     try:
         proc = subprocess.Popen(
             # 路径要 shell 转义：`TMPDIR` 含空格或 `;` 时，不转义的 cat 读不到脚本。

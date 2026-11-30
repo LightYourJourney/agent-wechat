@@ -162,8 +162,11 @@ _empty_lock = threading.Lock()
 
 # 上面那张表只活在进程里：CLI 每条命令都是新进程，于是「第一次大幅往前翻」每次都要把比目标
 # 新的分片逐个打开一遍（真机 6 片 × 约 28 ms）。把条目按**分片签名**落到 HOME 下的小文件，
-# 下次启动读回来；签名不符（微信写过这个分片）的条目直接丢。只存时间戳与会话 md5，不存正文；
-# 读写失败一律忽略——它只是缓存，不能影响读消息。
+# 下次启动读回来；签名不符（微信写过这个分片）的条目直接丢。每条存的是**分片的绝对路径**
+# （读回来要靠它重算签名）、会话 md5、签名摘要与时间界，不存正文；文件 0600。会话 md5 与
+# `media/<md5>/` 的目录名同级敏感，所以 `purge --chat` 会把该会话的条目剔掉（`forget_hints`），
+# 整个文件也登记在 `purge.known_artifacts()` 里。读写失败、内容畸形一律忽略——它只是缓存，
+# 不能影响读消息。
 _HINTS_NAME = "shard_hints.json"
 _HINTS_MAX = 512                 # 落盘条数（内存里仍是 _EMPTY_BEFORE_MAX）
 _HINTS_SAVE_SECONDS = 30.0       # 首次立即写（CLI 跑完一条命令就退出），之后限流
@@ -172,48 +175,77 @@ _hints_lock = threading.Lock()
 _hints_saved_at: float | None = None      # None = 本进程还没写过；首次**立即**写
 
 
-def _hints_path() -> pathlib.Path:
-    """调用时求值：测试把 HOME_DIR 指到临时目录后要跟着走。"""
+def hints_path() -> pathlib.Path:
+    """提示缓存文件。调用时求值：测试把 HOME_DIR 指到临时目录后要跟着走；`purge` 的产物清单
+    也从这里取路径。"""
     return paths.HOME_DIR / _HINTS_NAME
 
 
 def _sig_digest(sig: tuple) -> str:
-    """分片签名的摘要：落盘用（绝对路径不进文件），比较时重算同一份。"""
+    """分片签名（路径 + 库与 -wal 的 inode/大小/mtime）的摘要：落盘用，读回时重算同一份来比。"""
     return hashlib.sha1(repr(sig).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _load_hints() -> None:
-    """把上次进程记下的「这片里没有更早的消息」读回来；签名不符的条目直接丢。"""
+    """把上次进程记下的「这片里没有更早的消息」读回来；签名不符的条目直接丢。
+
+    **整段不许抛**：文件是别的进程写的、也可能被手工改过。`{"entries": null}`、条目里的路径
+    带 NUL（`stat` 抛 `ValueError`）这类合法 JSON 此前会从 `recent()` 裸穿出去——缓存坏了
+    就当没有缓存。"""
     global _hints_loaded
     with _hints_lock:
         if _hints_loaded:
             return
         _hints_loaded = True
     try:
-        data = json.loads(_hints_path().read_text(encoding="utf-8"))
-        entries = data["entries"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return
-    sigs: dict[str, tuple] = {}
-    for e in entries:
-        try:
+        data = json.loads(hints_path().read_text(encoding="utf-8"))
+        entries = data["entries"] if data.get("version") == 1 else []
+        if not isinstance(entries, list):
+            return
+        sigs: dict[str, tuple] = {}
+        for e in entries:
+            if not isinstance(e, list) or len(e) != 4:
+                continue
             shard, md5, digest, below = e
-        except (TypeError, ValueError):
-            continue
-        if (not isinstance(shard, str) or not isinstance(md5, str)
-                or not (below is None or isinstance(below, int))):
-            continue
-        below = float("inf") if below is None else below     # null = 分片里根本没有这个会话
-        sig = sigs.get(shard)
-        if sig is None:
-            sig = sigs[shard] = _file_sig(pathlib.Path(shard))
-        if sig[1] is None or _sig_digest(sig) != digest:
-            continue                 # 分片被微信写过 / 删了：这条不再可信
-        with _empty_lock:
-            if len(_empty_before) >= _EMPTY_BEFORE_MAX:
-                return
-            key = (sig, md5)
-            _empty_before[key] = max(_empty_before.get(key, float("-inf")), below)
+            if (not isinstance(shard, str) or not isinstance(md5, str)
+                    or isinstance(below, bool)
+                    or not (below is None or isinstance(below, int))):
+                continue
+            below = float("inf") if below is None else below  # null = 分片里根本没有这个会话
+            sig = sigs.get(shard)
+            if sig is None:
+                sig = sigs[shard] = _file_sig(pathlib.Path(shard))
+            if sig[1] is None or _sig_digest(sig) != digest:
+                continue                 # 分片被微信写过 / 删了：这条不再可信
+            with _empty_lock:
+                if len(_empty_before) >= _EMPTY_BEFORE_MAX:
+                    return
+                key = (sig, md5)
+                _empty_before[key] = max(_empty_before.get(key, float("-inf")), below)
+    except Exception:                    # noqa: BLE001 —— 缓存读不出来 ≡ 没有缓存
+        return
+
+
+def forget_hints(chat_md5s: Iterable[str]) -> None:
+    """把这些会话的条目从内存表与落盘文件里剔掉（`purge --chat` 用）。失败不抛：文件读不出来
+    时整个删掉——它只是缓存，宁可丢掉全部提示也不留下被销毁会话的 md5。"""
+    gone = set(chat_md5s)
+    with _empty_lock:
+        for key in [k for k in _empty_before if k[1] in gone]:
+            del _empty_before[key]
+    path = hints_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        kept = [e for e in data["entries"]
+                if isinstance(e, list) and len(e) == 4 and e[1] not in gone]
+        if len(kept) != len(data["entries"]):
+            paths.atomic_write(path, json.dumps(
+                {"version": 1, "entries": kept}, ensure_ascii=False).encode("utf-8"))
+    except FileNotFoundError:
+        return
+    except Exception:                    # noqa: BLE001 —— 读不出来 / 写不回去：整个删掉
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
 
 
 def _save_hints() -> None:
@@ -229,7 +261,7 @@ def _save_hints() -> None:
     with _empty_lock:
         items = list(_empty_before.items())[-_HINTS_MAX:]
     try:
-        data = json.loads(_hints_path().read_text(encoding="utf-8"))
+        data = json.loads(hints_path().read_text(encoding="utf-8"))
         old = [e for e in data["entries"] if isinstance(e, list) and len(e) == 4]
     except (OSError, ValueError, KeyError, TypeError):
         old = []
@@ -249,7 +281,7 @@ def _save_hints() -> None:
         merged[key] = e
     try:
         paths.ensure_home_dirs()
-        paths.atomic_write(_hints_path(), json.dumps(
+        paths.atomic_write(hints_path(), json.dumps(
             {"version": 1, "entries": list(merged.values())[-_HINTS_MAX:]},
             ensure_ascii=False).encode("utf-8"))
     except (OSError, errors.AgentWeChatError):
@@ -673,6 +705,10 @@ class MessageReader:
                     sticker_names: Mapping[str, str] | None = None,
                     shard: str = "") -> Message:
         """单行解码：压缩、类型掩码、群前缀、媒体提示。所有读取路径共用此函数。"""
+        # 源表的 `create_time` 可空。`row_key` 把 NULL 记成 0，这里用同一口径：留着 None 的话
+        # `messages.ts NOT NULL` 会让这一行每轮导出都失败（水位线推不过去），`recent` 的排序
+        # 也会在 None 与 int 之间抛 TypeError。
+        ts = int(ts) if ts is not None else 0
         chat_id = chat_map.get(md5hex) or messages.degraded_chat_id(md5hex)
         try:
             content = _decode_content(mc, ct)
@@ -740,16 +776,17 @@ class MessageReader:
                f"message_content, WCDB_CT_message_content FROM '{table}'")
         params: tuple = ()
         desc = " DESC" if order_desc else ""
+        # 一律按**时间**取（次键 local_id）。此前只有带 before_ts 的翻页按时间，首页按 local_id
+        # （主键，只读 N 行）：local_id 与时间顺序不一致（历史迁移、补同步）时，首页会混进
+        # 「编号新、时间旧」的行，续读位置被它拉到很早，时间夹在中间的消息从此翻不到——与
+        # 「页与页不重复不漏」的承诺相反（合成复现：local_id 1–5 对应 ts 100–500、local_id 6 的
+        # ts=50，limit=3 的首页是 6/4/5，下一页为空，1–3 永远读不到）。create_time 上没有索引，
+        # 代价是每次扫该会话在这一分片里的整张表（合成加密库实测：2 万行约 +40 ms，10 万行约
+        # +250 ms）；`sort_seq` 有索引但只是「约等于」时间，拿它排序同样可能漏。
         if before_ts is not None:
-            # 带 before_ts 时按**时间**取：local_id 与时间顺序不一致（历史迁移、补同步）时，按
-            # local_id 取前 N 条会漏掉更新的消息、翻页跳段。create_time 上没有索引，但 WHERE 本就
-            # 要扫整表，多出来的只是取前 N 的排序。不带 before_ts 的默认路径仍按 local_id（主键）
-            # 倒取，只读 N 行——改成按时间就成了每次整表扫描。
             sql += " WHERE create_time < ?"
             params = (int(before_ts),)
-            sql += f" ORDER BY create_time{desc}, local_id{desc}"
-        else:
-            sql += " ORDER BY local_id" + desc
+        sql += f" ORDER BY create_time{desc}, local_id{desc}"
         if limit:
             sql += f" LIMIT {int(limit)}"
         out = []
