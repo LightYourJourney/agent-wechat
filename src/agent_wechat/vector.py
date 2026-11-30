@@ -5,12 +5,15 @@ pre-v1，存在已知崩溃/内存泄漏 bug），便于回归测试与将来整
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import importlib.util
 import os
+import pathlib
 import sqlite3
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from typing import Any, Callable, Mapping, Sequence
 
 from . import errors, exclusions, messages, migrations, paths, store
@@ -227,7 +230,7 @@ class FastEmbedEmbedder:
                     # 运行期不得发起任何网络请求）。只有首次（缓存缺失）才允许下载。
                     self._model = TextEmbedding(local_files_only=True, **kwargs)
                     return self._model
-                except (ValueError, FileNotFoundError) as exc:
+                except Exception as exc:                # noqa: BLE001 — 第三方异常统一翻译
                     # EA-060（复审 F1 定稿）：**异常类型分辨不出「缺失」与「损坏」**——
                     # 真 fastembed 在 `model_management.download_model` 里两级
                     # `except Exception` 把「缺缓存 / 权限错 / 半份快照 / 坏文件」**统一压成
@@ -238,6 +241,14 @@ class FastEmbedEmbedder:
                             f"模型缓存目录读不了：{MODEL_CACHE_DIR}",
                             hint="这不是「缓存缺失」——先修权限/挂载，再重跑；"
                                  "回退下载会在同一个不可读目录上以更晦涩的错误失败",
+                        ) from exc
+                    if not isinstance(exc, (ValueError, FileNotFoundError)):
+                        # 缺缓存在 fastembed 里只会是这两类；别的（onnx 文件截断时 onnxruntime 抛
+                        # InvalidProtobuf，不是 ValueError）是**缓存在、但坏了**：回退下载不会覆盖
+                        # 坏文件，此前原样穿出、CLI 打 traceback。
+                        raise VectorError(
+                            f"嵌入模型加载失败（模型缓存可能已损坏）：{redact(str(exc))}",
+                            hint=f"删除 {MODEL_CACHE_DIR} 后重跑一次 vector-build（联网）重新下载模型",
                         ) from exc
                     pass                       # 目录不存在或读得了 → 按「缓存缺失」回退下载
             # 显式 local_files_only=True 的调用方要求「失败即报错」，不做下载回退。
@@ -413,7 +424,8 @@ def _alive_ids(con: sqlite3.Connection, pairs: list[tuple[int, str]]) -> set[int
 
 def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedder,
                    progress: Callable[[int], None] | None, *,
-                   batch: int, commit_rows: int) -> tuple[int, int]:
+                   batch: int, commit_rows: int,
+                   scanned_texts: dict[str, str | None] | None = None) -> tuple[int, int]:
     """单账号增量嵌入。返回 (embedded, skipped)。
 
     **嵌入在任何事务之外**：每批向量先攒在内存里（`commit_rows` 行约 10 MB），攒够了再开
@@ -422,6 +434,7 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
     「68 万行 2.5–3 小时」折算每段约 70s）全程持写锁，并发的导出 / sync 等满 5s 就报
     `database is locked`。
     batch 同时是分页步长与单次嵌入的行数上限（默认取模块常量，由 build_index 注入）。
+    `scanned_texts`：已含的键（重嵌队列快照）被嵌入时，把嵌入用的 `doc_text` 填进去。
     """
     last_id = _vector_watermark(con, acct)
     # 续跑（水位线 > 0）时，每个会话本轮第一条的上文在水位线之下、不在内存里：回查一次，
@@ -520,6 +533,8 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
             prev = prev_by_chat.get(chat_key)
             if should_embed(row):
                 buf_texts.append(doc_text(row, prev))
+                if scanned_texts is not None and row["msg_key"] in scanned_texts:
+                    scanned_texts[row["msg_key"]] = buf_texts[-1]
                 buf_rows.append((row["id"], chat_key, row["ts"], (prev or "")[:80],
                                  row["msg_key"]))
                 # 只有「有意义的消息」才作为后一条的上文：否则媒体占位（[image] 之类）
@@ -552,14 +567,101 @@ def build_index(accounts: Sequence[str] | None = None, rebuild: bool = False,
 
     `rebuild=True` 会清空索引**并重置本模型的水位线**（EA-043：重置是显式的一步，
     不靠 `VECTOR_DROP` 顺手做）——中断后重跑同一条 rebuild 命令要从头；续跑走不带 rebuild 的那条。
+    显式给了 `accounts` 时只清**这些账号**的向量、水位线与重嵌队列，别的账号的索引原样保留。
+
+    同一数据目录上**同一时刻只许一条构建**（`_build_lock`，跨进程）：已有一条在跑就立刻抛
+    `VectorError`，不等待。
     """
     embedder = embedder or default_embedder()
     if isinstance(embedder, FastEmbedEmbedder) and not semantic_installed():
         # 先于 rebuild 的清表：没装组件时 `--rebuild` 会先把现有索引删光、再在第一次嵌入时失败
         raise VectorError(SEMANTIC_MISSING, hint=SEMANTIC_HINT)
+    with _build_lock():
+        return _build_index_locked(accounts, rebuild, embedder, progress,
+                                   batch=batch, commit_rows=commit_rows)
+
+
+def lock_file() -> pathlib.Path:
+    """向量构建的跨进程互斥锁文件。**调用时求值**（测试会重定向 HOME_DIR）。"""
+    return paths.HOME_DIR / "vector_build.lock"
+
+
+@contextlib.contextmanager
+def _build_lock() -> Iterator[None]:
+    """向量构建互斥：MCP `build_vector_index`（任务 kind `vector`，不同目标可并发）、CLI
+    `vector-build`（`cli_vector`）与 sync 的向量阶段（`sync`）在任务注册表里互不检查，三条入口
+    都经 `build_index`，所以闸门在这里。
+
+    不互斥的后果（实测路径）：两条增量读同一水位线、嵌同一批行，后提交方撞 `vec_messages` 主键；
+    增量与 rebuild 并发时，rebuild 清表后增量把水位线推高（`_set_vector_watermark` 取 max），
+    rebuild 撞键回滚——低段行永久缺向量，重跑也补不上。
+
+    `flock` 打在独立锁文件上（同 `tasks._file_lock` 的理由），非阻塞：构建一跑几小时，排队等
+    不如当场说清楚。flock 按打开的文件描述归属，同一进程里的两个线程也互斥。
+    """
+    paths.ensure_home_dirs()             # 闸门先于 mkdir（同 `_ensure` 对模型目录的做法）
+    lock = lock_file()
+    try:
+        f = open(lock, "a")
+    except OSError as exc:
+        raise VectorError(f"向量构建锁不可用：{lock}",
+                          hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写") from exc
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:           # BlockingIOError：别人持锁
+            raise VectorError(
+                "向量索引正被另一条构建写入，本次未执行",
+                hint="另一个向量构建正在进行（MCP build_vector_index / CLI vector-build / sync 的"
+                     "向量阶段）：等它结束后再跑（不带 rebuild 会从水位线续跑）") from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _reset_accounts(con: sqlite3.Connection, accounts: Sequence[str]) -> None:
+    """按账号重建的清理：只删这些账号的向量（`vec_messages.account` 元数据列）、本模型水位线与
+    重嵌队列/失败账本，一笔事务。此前一律整库 DROP，之后只重嵌指定账号——别的账号的语义检索
+    静默返回 0 条。
+
+    索引里有别的模型的 meta 行时拒绝：换模型只能整库重建（维度可能都不同），按账号清会让
+    别的账号留着旧模型的向量。
+    """
+    foreign = _foreign_model(con)
+    if foreign:
+        raise VectorError(
+            f"索引由 {foreign} 构建，与当前模型 {MODEL_ID} 不一致：换模型只能整库重建",
+            hint="不指定账号重跑：vector-build --rebuild 或 build_vector_index(rebuild=True)")
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        for acct in accounts:
+            p = f"{acct}|"
+            con.execute("DELETE FROM vec_messages WHERE account=?", (acct,))
+            con.execute("DELETE FROM vector_watermark WHERE model_id=? AND account=?",
+                        (MODEL_ID, acct))
+            con.execute("DELETE FROM pending_reembed WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
+            con.execute("DELETE FROM reembed_failures WHERE substr(msg_key, 1, ?) = ?",
+                        (len(p), p))
+        con.commit()
+    except (sqlite3.Error, OSError) as exc:
+        if con.in_transaction:
+            con.rollback()
+        raise VectorError(
+            f"重建向量索引失败：{redact(str(exc))}",
+            hint="确认数据目录可写、磁盘有空间，且没有别的向量构建在跑") from exc
+
+
+def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
+                        embedder: FastEmbedEmbedder,
+                        progress: Callable[[int], None] | None, *,
+                        batch: int, commit_rows: int) -> dict:
+    """`build_index` 的本体（已持构建锁）。"""
     con = connect()
     try:
-        if rebuild:
+        if rebuild and accounts is not None:
+            _reset_accounts(con, accounts)
+        elif rebuild:
             # EA-043：进度指针由这里**显式**重置（`VECTOR_DROP` 不再顺手删它，见那里的注释）；
             # 只重置**本模型**的（水位线按 `(model_id, account)` 查，别的模型的留着无害）。
             # 复审 F2：清表与重置进度**必须同一笔事务**——否则「数据表已空、指针还停在旧
@@ -604,9 +706,12 @@ def build_index(accounts: Sequence[str] | None = None, rebuild: bool = False,
                    [r[0] for r in con.execute("SELECT DISTINCT account FROM messages")])
         # 前向扫描之前的水位线：drain 用它判断「这一轮刚被前向嵌过」，避免重复嵌入。
         wm_before = {acct: _vector_watermark(con, acct) for acct in targets}
-        # 同一时刻的队列快照：前向扫描**之后**才进队列（或又被改了一次）的行，扫描读到的可能是
-        # 改动之前的正文——它们不算「本轮已按当前正文嵌过」（见 apply_dirty 的 `queued_before`）。
-        queued_before = dict(con.execute("SELECT msg_key, changed_at FROM pending_reembed"))
+        # 同一时刻的队列快照：前向扫描把这些行**实际嵌入的 `doc_text`** 记下来（见 apply_dirty 的
+        # `scanned_texts`），drain 据此判「本轮已按当前正文嵌过」。此前比的是 `changed_at`——它只到秒，
+        # 扫描期间同一秒内的第二次改写 `changed_at` 不变，被误判成已嵌过，向量停在旧正文上。
+        # 只记快照里的键（内存有界）；扫描开始之后才进队列的行不记，照常重嵌。
+        scanned_texts: dict[str, str | None] = dict.fromkeys(
+            k for (k,) in con.execute("SELECT msg_key FROM pending_reembed"))
         embedded = skipped = 0
         for acct in targets:
             # 进度带偏移：_build_account 的计数是每账号局部的（各自从 0 起），直接
@@ -615,7 +720,8 @@ def build_index(accounts: Sequence[str] | None = None, rebuild: bool = False,
             base = embedded
             e, s = _build_account(con, acct, embedder,
                                   (lambda n: progress(base + n)) if progress else None,
-                                  batch=batch, commit_rows=commit_rows)
+                                  batch=batch, commit_rows=commit_rows,
+                                  scanned_texts=scanned_texts)
             embedded += e
             skipped += s
         # 消费 Phase 02 投递的脏队列：历史改写只重嵌**改动的那几条**（外加后继一条
@@ -623,7 +729,7 @@ def build_index(accounts: Sequence[str] | None = None, rebuild: bool = False,
         if targets:
             for _ in range(4):
                 dirty = apply_dirty(con, accounts=targets, embedder=embedder,
-                                    covered_above=wm_before, queued_before=queued_before)
+                                    covered_above=wm_before, scanned_texts=scanned_texts)
                 embedded += dirty["embedded"]
                 if dirty["embedded"] == 0 and dirty["dropped"] == 0 \
                         and dirty["deferred"] == 0:
@@ -706,11 +812,13 @@ def _next_embed_key(con: sqlite3.Connection, row: Mapping) -> str | None:
     它的 `doc_text` 前缀来自这一条——所以本条被改写时，下一条的向量也过时了。
     级联只在消费时做一次（由下一条自己的队列行继续推进），不做递归。
     """
+    # 按 chat_id 查走 `idx_msg_chat_ts`，与 `_prev_text` 同口径（退化名 `md5:` 与真名并存时只看本行
+    # 那一种）：按 chat_md5 查是整账号扫描 + 临时排序，而本函数在写事务里调用，一轮几十次就长时间持锁。
     cand = con.execute(
         "SELECT msg_key, msg_type, content, ts, local_id FROM messages "
-        "WHERE account=? AND chat_md5=? AND (ts > ? OR (ts = ? AND local_id > ?)) "
+        "WHERE account=? AND chat_id=? AND (ts > ? OR (ts = ? AND local_id > ?)) "
         "ORDER BY ts, local_id LIMIT ?",
-        (row["account"], row["chat_md5"], row["ts"], row["ts"], row["local_id"],
+        (row["account"], row["chat_id"], row["ts"], row["ts"], row["local_id"],
          DIRTY_PREV_SCAN)).fetchall()
     for r in cand:
         if should_embed(r):
@@ -762,7 +870,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                 limit: int | None = None,
                 embedder: FastEmbedEmbedder | None = None,
                 covered_above: Mapping[str, int] | None = None,
-                queued_before: Mapping[str, int] | None = None) -> dict:
+                scanned_texts: Mapping[str, str | None] | None = None) -> dict:
     """消费最多 `limit` 条重嵌队列，返回 `{embedded, dropped, deferred, failed, changed}`。
 
     判定顺序（每一支都决定「这条队列行还要不要」）：
@@ -779,9 +887,10 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
 
     `covered_above`：调用方（`build_index`）在**前向扫描之前**记下的水位线。给了它时，
     `id` 高于该值的行算「本轮前向扫描已经按当前正文嵌过」——只作废队列行、不再嵌一次。
-    不给则按当前水位线判（独立调用/测试的语义）。`queued_before`：同一时刻的队列快照
-    `{msg_key: changed_at}`；给了它时，扫描开始之后才进队列（或 `changed_at` 变了）的行
-    不算嵌过，照常重嵌。
+    不给则按当前水位线判（独立调用/测试的语义）。`scanned_texts`：同一时刻的队列快照
+    `{msg_key: 前向扫描实际嵌入的 doc_text 或 None}`；给了它时，只有扫描嵌入的文本与**当前**
+    `doc_text` 相同的行才算嵌过——扫描开始之后才进队列、或扫描读到之后又被改过（哪怕同一秒）
+    的行照常重嵌。
 
     **嵌入期间又被改**（`changed`）：嵌入在锁外要几秒，写之前在写锁下按当前数据重算一遍
     `doc_text`，与嵌入时的快照不一致就**不写、不出队**——此前只按 (id, msg_key) 复查存活，
@@ -813,14 +922,17 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                 continue
             # 「这一行的向量是否已经按当前正文写过」：
             # ① 高于**当前**水位线 = 还没嵌过，下一次前向扫描按当前正文嵌；
-            # ② 高于**前向之前**的水位线 = 本轮前向扫描刚嵌过——但只有改动早于扫描开始时才是
-            #    当前正文：扫描途中进队列（或又被改了一次）的行，扫描读到的可能是旧正文，此前在这里
-            #    被一并作废，那个向量就永远停在旧正文上（并发导出 + 向量构建即可触发）。
+            # ② 高于**前向之前**的水位线 = 本轮前向扫描刚嵌过——但只有扫描嵌入的文本就是当前
+            #    `doc_text` 时才算：扫描途中进队列（或又被改了一次）的行，扫描读到的可能是旧正文，此前
+            #    在这里被一并作废，那个向量就永远停在旧正文上（并发导出 + 向量构建即可触发）。比文本
+            #    而不比 `changed_at`：后者只到秒，同一秒内的第二次改写看不出来。
             cur_wm = _vector_watermark(con, row["account"])
-            queued_at, reasons[key] = _queued(con, key)
+            _, reasons[key] = _queued(con, key)
             fresh = (covered_above is not None and row["account"] in covered_above
                      and row["id"] > covered_above[row["account"]]
-                     and (queued_before is None or queued_before.get(key) == queued_at))
+                     and (scanned_texts is None
+                          or (scanned_texts.get(key) is not None and should_embed(row)
+                              and scanned_texts[key] == doc_text(row, _prev_text(con, row)))))
             if row["id"] > cur_wm or fresh:
                 store.dequeue_reembed(con, key)
                 stats["deferred"] += 1

@@ -476,7 +476,8 @@ def test_a_cache_dir_that_cannot_be_read_does_not_fall_back_to_download(tmp_path
 
 @_needs_fastembed
 def test_a_non_missing_exception_is_raised_as_is(monkeypatch):
-    """另一支：**不在**「缓存缺失」两类里的异常（如 `PermissionError`）原样抛出。
+    """另一支：**不在**「缓存缺失」两类里的异常（如 `PermissionError`）不回退下载，翻成
+    VectorError（第七轮审查：此前原样抛出，onnx 截断的 InvalidProtobuf 让 CLI 打 traceback）。
     这一条桩的是 `TextEmbedding` 的**抛错面**，不是缓存形态——真组件不会这么抛（见上一条），
     所以它守的是「别把 except 放得太宽」这一半，不能替代上一条。"""
     calls = []
@@ -489,8 +490,9 @@ def test_a_non_missing_exception_is_raised_as_is(monkeypatch):
             raise AssertionError("原样抛出的异常不该走到下载")
     monkeypatch.setattr("fastembed.TextEmbedding", FakeTE)
 
-    with pytest.raises(PermissionError):
+    with pytest.raises(errors.VectorError) as ei:
         vector.FastEmbedEmbedder().embed(["x"])
+    assert isinstance(ei.value.__cause__, PermissionError)
     assert len(calls) == 1
 
 

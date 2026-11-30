@@ -131,13 +131,22 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
             continue
         try:
             raw = m.md5 or ""
-            stem = (raw if _HEX32.match(raw)
-                    else hashlib.md5((m.url or "").encode()).hexdigest())
+            legacy = (raw if _HEX32.match(raw)
+                      else hashlib.md5((m.url or "").encode()).hexdigest())
+            # 落盘名再混入动态的 tid：`url@md5` 是好友可控的属性，单用它时两条同 kind 同月同 md5
+            # 的媒体共用一个文件，后处理的那条命中「已有产物」、`local` 指向别人的图（下载侧对
+            # md5 不做内容校验——它的语义未经实测，且多数媒体是加密下发的）。tid 来自 SnsTimeLine
+            # 主键、不在 XML 里，好友改不了；仍是 32 位 hex，路径白名单的立场不变。
+            stem = hashlib.md5(f"{p.tid}\0{legacy}".encode()).hexdigest()
             mon = media.month_of(p.create_time)
             # 先按最终落盘名探测上次导出的产物，在就直接用、不发请求：此前无条件重下，CDN 已清理或
             # 离线时磁盘上明明有上次下好的文件，新的 index.html 却全降级成「远程，未下载」占位。
             # 下载失败时的「回填」同理：没有产物才会走到下载，所以探测放在下载**之前**一处就够。
-            saved = _existing_artifact(out_root, m.kind, mon, stem)
+            # 新名探不到再探旧名（`legacy`，本次修复前的命名）：不认旧名的话升级后全部历史媒体
+            # 要重下，CDN 已清理的那些更会丢掉引用。代价是**升级前**已撞名的旧产物仍按旧口径复用；
+            # 新下载只写新名，不再产生新的撞名文件。
+            saved = (_existing_artifact(out_root, m.kind, mon, stem)
+                     or _existing_artifact(out_root, m.kind, mon, legacy))
             if saved is None:
                 data = do_fetch(m)
                 ext = _sniff_ext(data)
@@ -163,7 +172,8 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
                 # 同一个 media 元素的 `enc@key`（真机实测 d1a867dd → ffd8ffe0）。
                 # 清掉它们会把能拿到的封面全变成乱码。临时对象让 fetch 的职责不变。
                 tcover = dataclasses.replace(m, url=m.thumb)
-                cover = _existing_artifact(out_root, m.kind, mon, f"{stem}_thumb", ("jpg",))
+                cover = (_existing_artifact(out_root, m.kind, mon, f"{stem}_thumb", ("jpg",))
+                         or _existing_artifact(out_root, m.kind, mon, f"{legacy}_thumb", ("jpg",)))
                 if cover is not None:
                     thumb_local = str(cover.relative_to(out_root))
                 elif sns_media.build_url(tcover) is not None:

@@ -105,7 +105,7 @@ def test_four_states_are_all_reachable(tmp_path, monkeypatch, idx):
     (img / ("b" * 32 + ".dat")).write_bytes(b"x")
     # 语音：5 号有本体
     monkeypatch.setattr(usecases, "_voice_keys_for",
-                        lambda acct: frozenset({(CM, 5)}), raising=False)
+                        lambda acct: frozenset({(CM, 5, TS)}), raising=False)
 
     res = usecases.message_media(
         "wxid_x", keys=[r["msg_key"] for r in rows],
@@ -141,7 +141,7 @@ def test_by_kind_breakdown_excludes_none_state(tmp_path, monkeypatch, idx):
     img.mkdir(parents=True)
     (img / ("b" * 32 + ".dat")).write_bytes(b"x")         # 3 号：本体在，未导出
     monkeypatch.setattr(usecases, "_voice_keys_for",
-                        lambda acct: frozenset({(CM, 5)}))   # 5 号语音有本体
+                        lambda acct: frozenset({(CM, 5, TS)}))   # 5 号语音有本体
 
     res = usecases.message_media(
         "wxid_x", keys=[r["msg_key"] for r in rows],

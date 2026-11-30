@@ -19,6 +19,8 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
+from . import messages
+
 # 群前缀：首行是不含 `<`/`>` 的短文本 + ":" + 换行，且**紧跟的必须是 `<?xml` 或 `<msg`**。
 # 第三个条件是安全阀，**不能放宽成裸 `(?=<)`**：那样 `http://x:\n<msg/>` 这类载荷会被误剥。
 # 收紧到这两种形态是实测许可的——244 种真实前缀全部落在它们之后，零漏剥。
@@ -187,6 +189,12 @@ _SECRET_NAMES_EXACT = frozenset({"bypassinfostring"})
 # 参数名也允许出现在**值开头**（`^`）：整个值就是一条裸查询串（`aeskey=…` / `token=…&x=1`）时
 # 前面没有任何分隔符（审查合成复现，修前原样放行）。
 _SECRET_PARAM = re.compile(r"(?:^|[?&;,#])([A-Za-z0-9_.\-]+)=")
+# 同一判据的 **JSON 形态**：`"access_token":"…"` 没有 `=`，上面那条看不见（真机有 `recall_sign`
+# 漏网）。只认字符串值：`"has_key": true` 这类布尔/数字不是凭据。引号前可带反斜杠——JSON 再被
+# 包进 JSON 字符串时是 `\"token\":\"…\"`。参数名照旧交给 `_SECRET_SEG` / `_SECRET_PARAM_EXACT` 判。
+_SECRET_JSON_KEY = re.compile(r'\\?"([A-Za-z0-9_.\-]+)\\?"\s*:\s*\\?"')
+# 百分号解码的最多轮数：`%253F` 这类双重（及三重）编码要解几轮才露出 `?token=`。
+_UNQUOTE_ROUNDS = 3
 # URL userinfo（`https://user:pw@host/…`）：口令直接写在 URL 里。`?` / `#` 也排除在外——
 # 否则 `https://h:8080?email=a@b.com` 里查询串中的 `@` 会被当成 userinfo 的结尾（误伤）。
 _URL_USERINFO = re.compile(r"://[^/@\s?#]+:[^/@\s?#]*@")
@@ -195,15 +203,22 @@ _URL_USERINFO = re.compile(r"://[^/@\s?#]+:[^/@\s?#]*@")
 def _has_credential_param(value: str) -> bool:
     """值里是否带着凭据：查询参数（`?filekey=…` / `;token=…` / 值开头的 `key=…`）或 URL userinfo。
 
-    原值与**百分号解码一次**后的值任一命中即算：嵌套 URL 常被编码进另一个 URL 的参数里
-    （`?u=https%3A%2F%2Fb.com%2F%3Ftoken%3D…`），不解码就看不见内层的 `token=`。
+    原值与**逐轮百分号解码**后的值任一命中即算：嵌套 URL 常被编码进另一个 URL 的参数里
+    （`?u=https%3A%2F%2Fb.com%2F%3Ftoken%3D…`），不解码就看不见内层的 `token=`；只解一轮时
+    双重编码的 `%253Ftoken%253D` 照样漏，所以解到不再变化为止，最多 `_UNQUOTE_ROUNDS` 轮。
+    查询参数之外也认 JSON 形态的键（`"access_token":"…"`），名字判据同一份。
     """
-    for v in (value, urllib.parse.unquote(value)):
+    v = value
+    for _ in range(_UNQUOTE_ROUNDS + 1):        # 原值 + 最多 3 轮解码，每轮都判
         if _URL_USERINFO.search(v):
             return True
         if any(_SECRET_SEG.search(m.group(1)) or m.group(1).lower() in _SECRET_PARAM_EXACT
-               for m in _SECRET_PARAM.finditer(v)):
+               for pat in (_SECRET_PARAM, _SECRET_JSON_KEY) for m in pat.finditer(v)):
             return True
+        decoded = urllib.parse.unquote(v)
+        if decoded == v:
+            break
+        v = decoded
     return False
 
 
@@ -403,12 +418,53 @@ def _leaf_fields(appmsg_el: ET.Element, kind: int) -> list[tuple[str, str]]:
     return out
 
 
+def _xml_like(s: str) -> bool:
+    """引用原文是不是一段（可能带群前缀、可能被再转义过的）XML，而不是人写的字。"""
+    s = _GROUP_PREFIX.sub("", s.lstrip())
+    return s.startswith(("<", "&lt;", "&amp;lt;"))
+
+
+def _quote_content(ref: ET.Element | None) -> str | None:
+    """被引用消息的原文。**只有文本才原样给**，其余给类型占位。
+
+    非文本消息的 `<content>` 是**一整段内层 XML**：图片带 `aeskey` / `cdnthumburl`，文件带
+    `fileuploadtoken` / `?filekey=`（真机 47,972 条引用里 12k 条含 `aeskey`），而 `Quote`
+    原样进 `get_message_parts` 的信封与 HTML / Markdown 引用块。占位与该消息自身的正文同形
+    （`reader._media_hint`）：媒体给 `[image]` / `[voice]` …（`messages.TYPE_NAMES`），
+    appmsg 给 `[类型名] 标题`（本模块 `kind_name`；内层 XML 走 `_parse_root`，危险载荷
+    守卫照旧，解不开就是 `[appmsg]`）。
+
+    文本（type 1）**一律原样**：`<1000…` 这种以 `<` 开头的也是人写的（真机实测），用户正文
+    不做值过滤（见 `_link` 的 docstring）。系统提示（10000，如「引用内容已撤回」）与缺
+    `<type>` 的旧形态按**形状**判：不像 XML 才原样给。
+    """
+    content = _text(ref, "content")
+    t = _int(ref, "type")
+    if t == messages.TYPE_TEXT:
+        return content
+    if t in (None, messages.TYPE_SYSTEM) and not _xml_like(content or ""):
+        return content
+    if t in (None, messages.TYPE_APPMSG):
+        root = _parse_root(content or "")[0]
+        inner = root.find("appmsg") if root is not None else None
+        if inner is not None:
+            kind = _to_int(inner.findtext("type"))
+            title = inner.findtext("title")
+            head = f"[{kind_name(-1 if kind is None else kind)}]"
+            return f"{head} {title}" if title else head
+        if t == messages.TYPE_APPMSG:
+            return messages.APPMSG_NO_TITLE
+    if t is None:
+        return "[unknown]"
+    return f"[{messages.TYPE_NAMES.get(t, f'type{t}')}]"     # 同 `reader._type_name` 的兜底
+
+
 def _quote(appmsg_el: ET.Element) -> Quote:
     ref = appmsg_el.find("refermsg")
     return Quote(
         svrid=_int(ref, "svrid"),
         displayname=_text(ref, "displayname"),
-        content=_text(ref, "content"),
+        content=_quote_content(ref),
         create_time=_int(ref, "createtime"),
         from_usr=_text(ref, "fromusr"),
     )
@@ -419,7 +475,9 @@ def _link(appmsg_el: ET.Element) -> Link:
 
     `url` 要过**值**过滤：同一个凭据走 `fields` 被丢掉、走 `Link` 却进信封（spec §4.5 的信封
     含 `link`），这种不一致本身就是缺陷。**只有 `url` 需要这道过滤**——`Quote` 的
-    `content`/`displayname`/`from_usr` 是被引用的**用户正文**，对它做值过滤会连用户内容一起丢；
+    `displayname`/`from_usr` 与**文本**引用的 `content` 是被引用的**用户正文**，对它做值过滤会连
+    用户内容一起丢（非文本引用的 `content` 是内层 XML、带凭据，由 `_quote_content` 换成类型占位，
+    不是值过滤）；
     `FileRef.md5` 是内容指纹不是凭据；`Transfer` 没有凭据字段。**不要顺手扩大。**
 
     `des` / `title` **按设计免过滤**（EA-103 的显式豁免名单，此前只是「没被过滤」）：
@@ -465,22 +523,23 @@ def _transfer(appmsg_el: ET.Element) -> Transfer:
     )
 
 
-def parse(raw: str) -> ParseResult:
-    """把一条 appmsg 载荷解析成结构化数据。**对任意 `str` 全定义、不抛。**
+def _parse_root(raw: str) -> tuple[ET.Element | None, str | None, str | None]:
+    """规范化 + 危险载荷守卫 + `ET.fromstring`：`(root, reason, normalized)`，**不抛**。
 
+    `parse` 与引用占位（`_quote_content` 解内层 XML 取标题）共用这一份，守卫不各写一遍。
     `is_dangerous` 判两次：原文一次，**交给解析器的那个串**再一次。只判原文是不够的——
     `normalize` 会删掉 `<?xml…?>` 与非法数值引用（`&#1;`），`<!DOC&#1;TYPE` 删完就是一个真的
     `<!DOCTYPE`：600 字节的一条消息实测展开成 500 万字符。
     """
     if is_dangerous(raw):
-        return ParseResult(None, "rejected")
+        return None, "rejected", None
     try:
         # `normalize` **必须在 try 之内**：它自己会抛 `ValueError`（见下面 `except` 的注释）。
         # 把它挪到 try 外，这个分支就失去它**唯一真正接住的东西**，裸 `ValueError` 直接逃出
         # core 层——`appmsg_rebuild_parts` 对每条载荷调 `parse` 且无外层 try，整次回填会崩。
         norm = normalize(raw)
         if is_dangerous(norm):
-            return ParseResult(None, "rejected")
+            return None, "rejected", None
         root = ET.fromstring(norm)
     except (ET.ParseError, ValueError):
         # `ValueError` 这一支**不是纯防御性的**：它接住的主要是 **`normalize` 自己的
@@ -493,7 +552,15 @@ def parse(raw: str) -> ParseResult:
         # 解析（实测 3.12/expat 对 `encoding="utf-8"` / `"gbk"` / `"nonsense-99"` 都不抛）；
         # 抛 `ValueError` 是 lxml 的行为，不是这里用的 `xml.etree`。多兜这个类型是失败方向上
         # 的取舍——「裸异常逃出 core 层」本仓库明令禁止。
-        return ParseResult(None, "malformed")
+        return None, "malformed", None
+    return root, None, norm
+
+
+def parse(raw: str) -> ParseResult:
+    """把一条 appmsg 载荷解析成结构化数据。**对任意 `str` 全定义、不抛。**"""
+    root, reason, norm = _parse_root(raw)
+    if root is None:
+        return ParseResult(None, reason)
     appmsg_el = root.find("appmsg")
     if appmsg_el is None:
         return ParseResult(None, "malformed")

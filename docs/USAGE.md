@@ -602,7 +602,8 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 **`--moments`（朋友圈导出）**、`--tmp`（解密临时目录）。
 
 `--keys` 除了密钥缓存 `passphrase.json`，还会删 `passphrase.json.corrupt`（缓存损坏时留的底副本，
-**含密钥**，与缓存同级敏感）与 `passphrase.json.lock`（空锁文件）。翻页提示缓存 `shard_hints.json`
+**含密钥**，与缓存同级敏感）与 `passphrase.json.lock`（空锁文件），以及写缓存时进程被杀留下的临时文件 `passphrase.json.*.tmp` /
+`passphrase.json.corrupt.*.tmp`（**同样含密钥**，只在存在时列出）。翻页提示缓存 `shard_hints.json`
 （存分片路径与会话 md5）没有具名范围，随 `--all` 删（`purge --chat` 只剔该会话的条目，见下）。
 
 **默认 dry-run**，不加 `--yes` 一个字节都不删。`--all` 与具名范围互斥。
@@ -634,7 +635,9 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
   **这个互斥是双向的**：有销毁（`purge` 任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 /
   `chat index` / 派生识别**拒绝开始**，报「正在销毁数据（purge…），本次操作没有开始」（MCP 返回 error + hint；
   `sync` 记为 `concurrent` 且不写终态——终态写在索引库里，正是 `purge --all` / `--index` 在删的东西）。
-  只做 purge 查任务表这一半的话，purge 通过检查、开始删除之后才登记的导出照样会把产物写回去；
+  只做 purge 查任务表这一半的话，purge 通过检查、开始删除之后才登记的导出照样会把产物写回去。
+  `--all` 把任务注册表 `tasks.json` 与它的锁文件**留到最后删**，删除期间那条 purge 记录一直在；被拒的 `sync`
+  不在数据目录里留 `sync.lock`。数据目录是符号链接时，具名范围同样登记（只有 `--all` 本就拒绝链接目录）；
 - 待删路径是符号链接。**文件型产物（`--keys`/`--index` 的目标）本身是链接时无条件拒绝**
   ——unlink 只删链接、目标必留存，核查会报「已清空」；**目录型产物（`--media`/`--moments`/
   `--tmp` 的目标）以及 `purge --chat` 的 `media/<会话md5>/` 走 rmtree，还会扫各自那棵树，
@@ -657,7 +660,8 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
   销毁数据的命令报「已删除 0 项」并退 0 是最坏的一种假象；
 - `AGENT_WECHAT_HOME` 指向不像数据目录的位置：相对路径（它按当前工作目录解析）、`/`、用户主目录及其祖先、
   系统或共享目录（`/tmp`、`/var`、`/etc`、`/Library`、`/System`、`/Applications`、`/usr`、`/bin`、`/sbin` 与
-  `$TMPDIR` 根，按精确相等判，其下的独立子目录不受影响）、微信容器及其上级；**判不出来的同样拒绝**
+  `$TMPDIR` 根，其下的独立子目录不受影响）、微信容器及其上级。主目录、其祖先与系统目录按**目录身份**比
+  （`samefile`），大小写变体（`/users/<你>`）与 `/System/Volumes/Data/...` 这类拼写同样拦住；**判不出来的同样拒绝**
   （fail-closed）：符号链接环、找不到用户主目录、父路径不可读而无从确认是否落在微信容器内——
   dry-run 与 `--yes` 两处都拦，绝不在这种路径上执行销毁。设了但为空时回落默认目录
   `~/.agent-wechat`（EA-003），不在此列；
@@ -693,7 +697,8 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
 - **索引库不在、导出物还在时 `--yes` 什么都不删、退出码 1**：删除路线要开索引，会把刚删掉的 `index.db`
   建回来，所以这时明确失败（导出物在不在判不出来时同样如此；默认导出根的总目录页 `media/index.html` 还列着
   该会话也算导出物还在），提示先重跑 `export` 把索引建回来再 `purge --chat`，
-  或手工删除那个目录。预览照常印。
+  或手工删除那个目录。预览照常印。索引库与导出物都不在时 `--yes` 退 0，仍会清掉任务注册表与翻页提示缓存里
+  该会话的条目。
 - **朋友圈不在范围内**（spec §3.1 / §9）：`moments/` 是一份 HTML 装所有人，不按会话分目录，
   那个人的动态与互动**仍可能留在其中**——计划表会把这句原样印出来。
 - **只清当时已有的**（spec §4.1②）：墓碑逐条记在那批 `msg_key` 上，删除之后新来的消息
@@ -778,10 +783,11 @@ agent-wechat logs clean --yes       # 清理 sync.log 与 launchd out/err（默�
 ```
 
 - `sync` **不会**自动 bootstrap、不会下载模型、不会联网：向量阶段只用本地模型缓存，
-  缓存缺失就报 `vector_unavailable`（消息仍已同步）。
+  缓存缺失就报 `vector_unavailable`（消息仍已同步）；另一个向量构建正在进行时同样记为 `vector_unavailable`。
 - 调度只写 `~/Library/LaunchAgents/com.agent-wechat.sync.plist`，启用/停用命令打印给你自己执行。
   数据目录不是默认的 `~/.agent-wechat`（设了 `AGENT_WECHAT_HOME`）时，生成的 plist 会带
   `EnvironmentVariables: AGENT_WECHAT_HOME`，定时任务才会同步进同一个目录；默认目录时 plist 不带这一项。
+  `AGENT_WECHAT_HOME` 是相对路径时 `schedule print` / `install` 报错退 1（launchd 下相对路径永远找不到数据目录）。
 - 完整状态码与排障见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。
 
 

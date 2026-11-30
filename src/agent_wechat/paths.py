@@ -184,9 +184,17 @@ def refuse_container_out(p: str | pathlib.Path) -> None:
     `--out ""` 且 CWD 恰在容器内时会误拒（fail-closed、无实害，但两边惯例不一致）。
     message 里带**被拒范围本身**（`container_bundle()`）：换一种大小写拼写
     命中的时候，用户看到的那串 `--out` 并不长成容器的样子，不印出来就无从理解为什么被拒。
+
+    判的是 **`expanduser()` 之后**的路径：写侧 `_resolve_out` 会展开 `~`，这里不展开的话
+    `~/Library/Containers/…` 被当成 CWD 下的相对路径放行、实际却写进容器。`~nouser` 展不开
+    （RuntimeError）不在这里拒，交给写侧报它自己的错（同符号链接环的处理）。
     """
     _require_guard_resolvable()
 
+    try:
+        p = pathlib.Path(p).expanduser()
+    except RuntimeError:
+        return
     if _write_gate_refuses(p):
         raise ContainerWriteRefused(
             f"拒绝把输出写进微信容器目录（{container_bundle()} 及其所有上级目录）：{p}",
@@ -230,7 +238,8 @@ def refuse_mcp_out(out_dir: str | None, default_root: pathlib.Path | None = None
     ~/Library/Mobile Documents/…」的消息，就足以让明文落进 iCloud / Dropbox / 某个 git
     仓库这类会同步出本机的地方。默认只放行数据目录，别处要用户在环境变量里显式放行。
 
-    判据按 `resolve()` 之后的真实路径（符号链接指出去的照样拒）。空值 = 默认根，放行；
+    判据按 `expanduser().resolve()` 之后的真实路径（符号链接指出去的照样拒），与写侧
+    `_resolve_out` 同一解析（它也展开 `~`）。空值 = 默认根，放行；
     解析本身失败（链接环、超长）交给写侧 `_resolve_out` 报它自己的错。
     """
     if not out_dir:

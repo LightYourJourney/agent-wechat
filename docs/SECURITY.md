@@ -11,7 +11,7 @@
 | 每个库的派生密钥（PBKDF2 结果，32 字节） | **本项目进程内存**：按 (passphrase, 库 salt) 缓存，最多 64 条，进程退出即失（MCP 常驻进程里存活整个进程期）；不落盘、不进日志与错误信息 | 极高（与 passphrase 同级：拿到进程内存就等于拿到 passphrase） |
 | 联系人与群名册明文（username / 备注 / 昵称 / 群名片） | **本项目进程内存**：contact.db 的读取结果按库文件签名缓存，最多 64 条，微信一写库即作废；MCP 常驻进程里随进程存活；不落盘 | 高 |
 | 聊天数据库（加密） | 微信容器目录 | 高（常规流程只做只读快照、不落盘存储；**唯一例外**是 `decrypt --out`，见下表） |
-| 解密后的消息明文 | `~/.agent-wechat/tmp/`（临时；默认后端只放**密文**快照，只有 CLI 回退后端才有明文，见 §4）→ `index.db`（持久） | 极高 |
+| 解密后的消息明文 | `~/.agent-wechat/tmp/`（临时；默认后端只放**密文**快照，只有 CLI 回退后端与语音导出的转码中间文件才有明文，见 §4）→ `index.db`（持久） | 极高 |
 | 解密后的媒体明文（图片/语音 WAV/视频）与**会话时间线产物**（HTML / Markdown 明文，含引用 / 链接 / 转账内容） | `~/.agent-wechat/media/`（持久） | 极高 |
 | 朋友圈正文 / 评论 / 点赞 / 媒体明文（`moments export` 产物） | `~/.agent-wechat/moments/`（持久；目录 0700、文件 0600） | 极高 |
 | **例外**：`moments export --out DIR` 会把同一份朋友圈明文（含已下载的媒体）写到**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；代码尽力 chmod 0700，但不在 `~/.agent-wechat/` 之下） | 极高（用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖） |
@@ -195,10 +195,10 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 | 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读） |
 | 全盘加密 | 索引明文依赖 **FileVault**（**建议开启**，见 INSTALL.md）；未开 FileVault 的机器不建议使用本项目的导出功能。⚠️ **代码不校验也不阻断**，建议自行用 `fdesetup status` 确认 |
 | 备份排除 | 代码先用 `tmutil isexcluded` 查询，未排除时自动执行 `tmutil addexclusion ~/.agent-wechat`（每个进程查一次；已排除不再重复执行）；失败时请手动执行，防止明文档案绕过 FileVault 进入备份盘 |
-| 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；唯一例外是 `decrypt --out` 显式导出的明文库（见上表） |
+| 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表） |
 | 传输 | MCP 走 stdio；无网络监听、无云同步路径 |
 | 销毁 | `agent-wechat purge --all --yes` 清除**整个 `~/.agent-wechat/` 超集**——不只是「密钥 + 索引」，还包括 `media/`、`moments/`、`models/`、`tasks.json`、`tmp/` 等全部产物；不加 `--yes` 只预览，删完给出残留核查。手工 `rm -rf ~/.agent-wechat` 仍是等价后备 |
-| 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、`media/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录——核查同样覆盖它），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）与空锁文件 `passphrase.json.lock`。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。默认导出根的 `chat index` 总目录页（`media/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
+| 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、`media/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录与翻页提示缓存里该会话的条目——核查同样覆盖任务记录），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）与空锁文件 `passphrase.json.lock`。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。默认导出根的 `chat index` 总目录页（`media/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
 | 会话转录 | `~/.claude/projects/`、`~/.claude/file-history/` 等承载内容的位置**已移出 Time Machine 备份范围**（`tmutil addexclusion`），配置与插件照常备份。**注意：这是"移出备份"，不是"清除"——转录本身仍在盘上** |
 
 > **按消息查媒体归属**（`media locate` / MCP `get_message_media`）**不新增任何例外**：不联网、
@@ -267,10 +267,11 @@ Time Machine 的排除是绑在 **inode** 上的扩展属性，文件一旦被�
   2. 仅本地使用：数据、导出产物与 MCP 信封都不对外提供。仓库内的文档只面向**本项目使用者**，
      不作为公开宣传，也不构成部署支持承诺
   3. 导出数据不对外提供，不接入任何外部服务
-  4. 从本项目取数的仓库**应装同一套提交拦截**：把 `security/scan.py` 与 `security/hooks/`
-     两份钩子拷过去，跑一次 `git config core.hooksPath security/hooks`（本仓已公开，
-     可直接拷贝或拉取这两份文件）。拷过去的那两份不带本仓的 git 历史，执行位要自己
-     `chmod +x`。
+  4. 从本项目取数的仓库**应装同一套提交拦截**：把 `security/scan.py` 与 `security/hooks/commit-msg`
+     拷过去，再自写一枚只跑 `python3 security/scan.py --staged` 的 `pre-commit`，然后
+     `git config core.hooksPath security/hooks`。本仓的 `pre-commit` / `pre-push` 调用的是本仓的
+     `scripts/check.sh`（含写死 `src/agent_wechat` 的 import 环检查），原样拷过去会让每次提交失败。
+     拷过去的文件不带本仓的 git 历史，执行位要自己 `chmod +x`。
 
 ## 6. 出口清单
 

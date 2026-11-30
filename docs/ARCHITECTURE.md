@@ -111,13 +111,13 @@ blob，66,752 次 raw-key + 1,402 次 passphrase 候选全部未通过 HMAC 验�
 ```
 reader.recent(chat_id, limit)
   → md5(chat_id) 定位 Msg_<md5> 表
-  → 分片按时间分区：从最新分片起，快照→进程内打开加密快照→读表尾 N 条，够数即停
+  → 分片按时间分区：从最新分片起，快照→进程内打开加密快照→按 create_time 倒取 N 条（次键 local_id），够数即停
     （只解密查询触及的页：237 MB 分片取 20 条约 12 ms，见 §3.10）
   → 解码（zstd / 类型掩码 / 群前缀）→ 时间正序返回
     （群文本的 `<发送者>:\n` 前缀只在发送者不是自己、且前缀等于 Name2Id 解出的发送者时剥，
      解不出发送者时才按前缀认；
      单条 zstd 坏帧以 `[解压失败]` 占位并记 `message_content` 降级，不让整页失败；
-     带 before_ts 时按 create_time 取前 N 条，不带时按 local_id 倒取）
+     带不带 before_ts 都按 create_time 取，首页也一样，编号与时间不一致时不漏）
 ```
 
 ### 3.4 全量导出（离线路径，长任务）
@@ -151,10 +151,11 @@ search.search(query)
 
 ```
 vector.build_index(accounts, rebuild)       # 长任务，读的是已导出的本地 messages 表
+  → 先拿数据目录下 vector_build.lock 的非阻塞 flock（MCP / CLI / sync 三个入口互斥；拿不到即报错）
   → 按账号水位线（vector_watermark.last_rowid）续扫 messages
   → 逐条构造嵌入文本：`[日期 发送者] 上文: <上一条入索引消息的前 30 字>… | 正文`（确定性前缀）
   → fastembed（ONNX，CPU）批量嵌入 → vec0 虚表 vec_messages（cosine，512 维）
-  → 每 COMMIT_ROWS 行提交（数据+水位线同事务）；rebuild 时先 DROP 再重建
+  → 每 COMMIT_ROWS 行提交（数据+水位线同事务）；rebuild 时先 DROP 再重建（指定账号时只删该账号的行）
   → 前向扫描之后消费 `pending_reembed` 脏队列（Phase 03）：每条只重嵌改动的那条，
     外加因「上文前缀」依赖而过时的**后继**；向量写与队列删同一事务，失败记账重试
 
@@ -277,7 +278,7 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
   该公式经合成加密库对照实验做了真/假双向验证
 - **缓存**：passphrase 文件 0600；目录 0700；不写日志、不进错误信息
 - **临时文件**：默认后端只在 0700 目录放**密文**快照（明文不落盘）；CLI 回退与 `decrypt --out`
-  才产生单分片明文，用后即焚；`~/.agent-wechat/` 由代码在首次使用时
+  才产生单分片明文，用后即焚；语音导出与默认后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；`~/.agent-wechat/` 由代码在首次使用时
   自动加入 Time Machine 排除（先 `tmutil isexcluded` 查询，未排除才 `addexclusion`；失败需手动执行）；索引明文依赖
   FileVault
 - **MCP 传输**：stdio，无网络端口

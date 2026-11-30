@@ -166,7 +166,7 @@ trigram 分词无法匹配 <3 字符，自动降级为 LIKE 全表扫描。**带
 
 ### 5.3 MCP 工具在 Agent 中不可见
 
-- Claude Code：确认 `.mcp.json` 中 `--directory` 指向实际仓库路径；重启会话
+- Claude Code：确认 `.mcp.json` 中 `command` 的路径（直调形态，见 `.mcp.json.example`）或 `--directory`（`uv run` 形态）指向实际仓库；重启会话
 - Codex：确认 `~/.codex/config.toml` 的 `[mcp_servers.agent-wechat]` 段无重复
 - 手动验证 Server 本身：见 TOOLS.md 底部的 stdio 测试方法
 
@@ -209,6 +209,8 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | 检索结果仍是旧语义 | 队列还没被消费 | 跑 `vector-build`（增量即可），再看 `pending` 归零 |
 | `semantic_search` 报「与当前模型不一致」 | 索引由别的模型建的 | `vector-build --rebuild`（会清空队列，全量重嵌） |
 | 模型缓存缺失时构建报错 | 首次使用需要本地模型 | `vector-build` 首次会下载约 95MB；离线环境请先准备好缓存 |
+| 构建报「嵌入模型加载失败（模型缓存可能已损坏）」 | 模型文件损坏（下载中断、磁盘问题） | 删除 `~/.agent-wechat/models/` 后重跑 `vector-build` 重新下载 |
+| 构建报「向量索引正被另一条构建写入，本次未执行」 | MCP、CLI `vector-build` 与 `sync` 的向量阶段同一时刻只允许一个 | 等正在跑的那个结束再重试 |
 
 ## 9. 同步与健康诊断（`sync` / `doctor`）
 

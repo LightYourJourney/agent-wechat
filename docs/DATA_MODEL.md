@@ -8,7 +8,7 @@
 ```
 ~/.agent-wechat/            # 目录 0700（AGENT_WECHAT_HOME 可覆盖）
 ├── passphrase.json         # 密钥缓存（0600），按账号分键
-├── passphrase.json.lock    # 缓存读-改-写的跨进程锁（空文件）；缓存损坏时另会留一份 passphrase.json.corrupt（同样装着密钥）；`purge --keys` 把缓存、`.corrupt` 与这把锁一起删
+├── passphrase.json.lock    # 缓存读-改-写的跨进程锁（空文件）；缓存损坏时另会留一份 passphrase.json.corrupt（同样装着密钥）；`purge --keys` 把缓存、`.corrupt`、这把锁与写缓存时被杀留下的 `passphrase.json*.tmp` 一起删
 ├── index.db                # 本地检索库（SQLite, WAL 模式，明文 + FileVault）
 ├── index.db-wal / -shm     # WAL 伴生文件
 ├── exclusions.db           # 排除清单：被销毁会话的墓碑；**唯一不可重建的产物**（见 §3、§9）
@@ -303,7 +303,7 @@ CREATE TABLE watermark (
 | 表 md5 无法反查会话名 | `chat_id = "md5:<hash>"`（数据不丢，展示降级） |
 | 图片 dat（V2：15B 头 + AES-128-ECB 段 + XOR 尾段） | `media export` 解密为明文图片，扩展名按解密后魔数判定（jpg/png/gif/webp/wxgf），落 `media/<会话md5>/image/<月份>/`（按 `msg/attach/<md5(会话)>/<月份>/Img/` 目录枚举定位） |
 | 语音 `VoiceInfo.voice_data`（明文 SILK，`\x02#!SILK_V3` 开头） | pilk 解码 + 自封 44B RIFF 头 → 24kHz 单声道 WAV；pilk 缺失时回退存原始 `.slk`（`\x02` 前缀保留） |
-| 视频（`msg/video/{YYYY-MM}/{file_key}.mp4`，本身是明文，微信按需下载） | 按 `media_refs` 的 `file_key` 定位后复制为 `.mp4`；本体不在时回退缩略图 `{file_key}_thumb.jpg`（视频树是账号级的，没有索引连接时退回账号级枚举——那条路只有单会话可归属） |
+| 视频（`msg/video/{YYYY-MM}/{file_key}.mp4`，本身是明文，微信按需下载） | 按 `media_refs` 的 `file_key` 定位后复制为 `.mp4`；本体不在时回退缩略图 `{file_key}_thumb.jpg`（视频树是账号级的，只能靠引用归属到会话；索引打不开时本次不导视频，并在 `degraded` 里说明） |
 
 ## 6. 朋友圈数据源（sns.db）
 
@@ -398,7 +398,7 @@ SELECT md5_, caption_ FROM kStoreEmoticonCaptionsTable WHERE language_ = 'defaul
 两种取用方式：
 
 **MCP/CLI 即取即用**：`get_recent_messages`（近期上下文）、`search_history`
-（按相关性召回，带 snippet 高亮）。`shard`/`local_id` 是索引库里的上下文定位列；
+（按时间从新到旧召回，带 snippet 高亮）。`shard`/`local_id` 是索引库里的上下文定位列；
 MCP 返回短键 `msg_key`、去掉 `id`/`shard`/`local_id`（见 TOOLS.md「通用约定」与 §6）。
 
 **批量转 JSONL**（按对话分块喂给 LLM）：
@@ -511,9 +511,10 @@ CREATE TABLE IF NOT EXISTS reembed_failures (
 上一条的正文变了，上文前缀过时）与 `reused`（向量构建扫过之后被删、`id` 又被新消息复用的行——
 前向扫描不会再看见它）。消费时只有 `prefix` 不再级联到后继；已在队列里的行不会被级联降级成
 `prefix`。前向扫描**开始之后**才进队列的行，即使 `id` 落在本轮刚嵌过的区间里也照常重嵌
-（扫描读到的可能是改动之前的正文）。
+（扫描读到的可能是改动之前的正文）；扫描前已在队列里的行，只有扫描嵌入的正文与当前正文一致才算本轮已嵌过
+（比正文而非秒级 `changed_at`，同一秒内的第二次改写也会重嵌）。
 `purge --chat` 会在删除事务里连这两张表一起清（它们是工作清单，不是用户数据）。
-`vector.build_index` 每轮消费最多 4 批（每批 64 条），`rebuild=True` 清空队列。
+`vector.build_index` 每轮消费最多 4 批（每批 64 条），`rebuild=True` 清空队列（指定账号时只清该账号的向量、水位线与队列行）。
 
 
 ## 12. 同步终态（Phase 04）

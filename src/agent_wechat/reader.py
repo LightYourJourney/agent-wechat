@@ -173,6 +173,10 @@ _HINTS_SAVE_SECONDS = 30.0       # 首次立即写（CLI 跑完一条命令就�
 _hints_loaded = False
 _hints_lock = threading.Lock()
 _hints_saved_at: float | None = None      # None = 本进程还没写过；首次**立即**写
+# 已经在文件里的条目（读回来的、本进程写过的；键同 `_empty_before`，受 `_empty_lock` 保护）。
+# `_save_hints` 只写**不在这里**的——也就是上次保存以来新学到的：常驻 MCP 进程的内存表里还留着
+# 别的进程 `purge --chat`（`forget_hints`）刚从文件剔掉的会话，整张表并回去会让痕迹复活。
+_hints_persisted: set[tuple] = set()
 
 
 def hints_path() -> pathlib.Path:
@@ -221,7 +225,10 @@ def _load_hints() -> None:
                 if len(_empty_before) >= _EMPTY_BEFORE_MAX:
                     return
                 key = (sig, md5)
-                _empty_before[key] = max(_empty_before.get(key, float("-inf")), below)
+                prev = _empty_before.get(key, float("-inf"))
+                _empty_before[key] = max(prev, below)
+                if below >= prev:            # 内存里的就是文件里那条：不必再写
+                    _hints_persisted.add(key)
     except Exception:                    # noqa: BLE001 —— 缓存读不出来 ≡ 没有缓存
         return
 
@@ -233,6 +240,7 @@ def forget_hints(chat_md5s: Iterable[str]) -> None:
     with _empty_lock:
         for key in [k for k in _empty_before if k[1] in gone]:
             del _empty_before[key]
+            _hints_persisted.discard(key)
     path = hints_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -249,7 +257,10 @@ def forget_hints(chat_md5s: Iterable[str]) -> None:
 
 
 def _save_hints() -> None:
-    """把内存里的条目并回文件（限流；失败不影响读消息）。"""
+    """把内存里**上次保存以来新学到的**条目并回文件（限流；失败不影响读消息）。
+
+    只写新条目、不写整张内存表：文件里已有的那些由文件自己说了算——别的进程剔掉的条目
+    （`forget_hints`）不许被本进程的旧内存表写回来（见 `_hints_persisted`）。"""
     global _hints_saved_at
     now = time.monotonic()
     with _hints_lock:
@@ -259,7 +270,10 @@ def _save_hints() -> None:
             return
         _hints_saved_at = now
     with _empty_lock:
-        items = list(_empty_before.items())[-_HINTS_MAX:]
+        items = [(k, v) for k, v in _empty_before.items()
+                 if k not in _hints_persisted][-_HINTS_MAX:]
+    if not items:
+        return
     try:
         data = json.loads(hints_path().read_text(encoding="utf-8"))
         old = [e for e in data["entries"] if isinstance(e, list) and len(e) == 4]
@@ -285,7 +299,10 @@ def _save_hints() -> None:
             {"version": 1, "entries": list(merged.values())[-_HINTS_MAX:]},
             ensure_ascii=False).encode("utf-8"))
     except (OSError, errors.AgentWeChatError):
-        pass
+        return
+    with _empty_lock:
+        # 写入期间又被加强过的（值变了）留着下次写
+        _hints_persisted.update(k for k, v in items if _empty_before.get(k) == v)
 
 
 # 按 username 精确取行时 TEXT 与 BLOB 两种存储类别都认：SQLite 里 TEXT 参数与 BLOB 值永不
@@ -838,9 +855,11 @@ class MessageReader:
                 with _empty_lock:
                     if len(_empty_before) >= _EMPTY_BEFORE_MAX:
                         _empty_before.clear()
+                        _hints_persisted.clear()
                     # pop 再插：落盘时只留最后 _HINTS_MAX 条，最近用到的排到最后才不被截掉
                     below0 = _empty_before.pop(sig, float("-inf"))
                     _empty_before[sig] = max(below0, empty_below)
+                    _hints_persisted.discard(sig)        # 新学到的（或加强了）：下次保存要写
                 learned = True
             pieces += got
             if len(pieces) >= limit:

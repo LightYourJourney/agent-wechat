@@ -148,8 +148,8 @@ get_recent_messages` 变成 `get_recent_messages` 一步；「找提到报销的
 ## 6. 回归护栏
 
 `test_descriptions_are_dedented_and_within_budget` 把「描述 + inputSchema」的总字符数限定在 10,500
-以内（现在约 9.6k）。给工具补内容是允许的，但请有意识地调高这个预算，并在本文记一笔，
-不要悄悄把每个会话的固定开销涨回去。第四轮与全量审查修复之后实测为 9,864（2026-11-26）。
+以内（现在约 9.9k）。给工具补内容是允许的，但请有意识地调高这个预算，并在本文记一笔，
+不要悄悄把每个会话的固定开销涨回去。第四轮与全量审查修复之后实测为 9,864（2026-11-26），2026-12-01 复测为 9,923。
 
 ## 7. 第二轮：短 msg_key、可读时间、翻页与按需加载
 
@@ -279,7 +279,7 @@ Agent 端到端：见 §7.2。
 
 | 改动 | 位置 | 兼容性 |
 |---|---|---|
-| 工具注解：10 个只读工具 `readOnlyHint`，其余 5 个写本地文件的工具带 `idempotentHint` 等写类注解——联网 / 写盘的导出类另带 `open_world_hint=True`；其中 `build_vector_index` 单独标 `destructiveHint: true`、`idempotentHint: false`（`rebuild=true` 会清空向量索引） | `mcp_server.py` 的注解常量（`_READ_ONLY` / `_IDEMPOTENT` / `_IDEMPOTENT_NET` / `_DESTRUCTIVE_NET`） | 只加 `annotations` 字段（给客户端的元数据；`/context` 的增量与新参数说明的增量相符） |
+| 工具注解：10 个只读工具 `readOnlyHint`，其余 5 个写本地文件的工具带 `idempotentHint` 等写类注解——可能联网的（`export_chat_media`、`export_moments`、`build_vector_index`）另带 `open_world_hint=True`；其中 `build_vector_index` 单独标 `destructiveHint: true`、`idempotentHint: false`（`rebuild=true` 会清空向量索引） | `mcp_server.py` 的注解常量（`_READ_ONLY` / `_IDEMPOTENT` / `_IDEMPOTENT_NET` / `_DESTRUCTIVE_NET`） | 只加 `annotations` 字段（给客户端的元数据；`/context` 的增量与新参数说明的增量相符） |
 | `get_task_status(task_id, wait=0)`：任务还在跑时最多等 `wait` 秒（上限 60），一结束立即返回 | `mcp_server.get_task_status` | 新参数默认 0 = 旧行为；同步工具跑在 SDK 线程池里，等待不挡别的调用（有测试） |
 | 完整正文类工具共用一个体积预算：18k token（按字符类别估算，见 §9.4）且 ≤4 万字符，同时低于 25k token 与 5 万字符两道上限 | `mcp_server._fit_budget` / `_est_tokens` / `_whole_second` | 中文会话的截断位置与旧的「13k 粗估」基本相同；英文、链接、emoji 多的会话会更早截断（以前会被低估） |
 | `search_history` 超预算时丢掉较旧的命中，返回 `truncated: true` 与 `next_before_ts`；新增 `before_ts` 参数续搜（核心的 `search.search` 本来就支持） | `mcp_server.search_history`、`usecases.search_history` | 新增 `truncated`（总是有）、`before_ts`；`total` 仍等于本次返回条数 |

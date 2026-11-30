@@ -114,7 +114,7 @@ def test_wechat_pid_uses_module_run_and_returns_first(monkeypatch):
 
     monkeypatch.setattr(account, "_run", fake_run)
     assert account.wechat_pid() == 1234
-    assert seen["argv"] == ["pgrep", "-x", "WeChat"]
+    assert seen["argv"] == ["pgrep", "-x", "-u", str(account._owner_uid()), "WeChat"]
 
 
 def test_wechat_pid_none_when_not_running(monkeypatch):

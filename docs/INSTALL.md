@@ -174,7 +174,7 @@ AGENT_WECHAT_HOME = "/Users/you/.agent-wechat"
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `AGENT_WECHAT_HOME` | `~/.agent-wechat` | 密钥缓存、索引库、临时文件的根目录（自动 0700） |
+| `AGENT_WECHAT_HOME` | `~/.agent-wechat` | 密钥缓存、索引库、临时文件的根目录（自动 0700）。sudo 默认不保留环境变量：自定义了它就要写成 `sudo AGENT_WECHAT_HOME=… agent-wechat bootstrap`，否则密钥写进默认目录、之后的命令找不到 |
 | `AGENT_WECHAT_DENY` | 空 | 逗号分隔的 chat_id（按会话 md5 判）。MCP 侧约束**所有读会话内容的工具**（点名读取报错、检索里排除；`export_full_history` 不受约束，见 TOOLS.md「通用约定」）；CLI 只约束 `retrieve` / `context`，本地工作台（`ui`）也按它过滤 |
 | `AGENT_WECHAT_MCP_OUT_ROOTS` | 空 | `:` 分隔的**绝对**路径；MCP 导出类工具的 `out_dir` 除数据目录外还允许落在这些目录之下（CLI 的 `--out` 不受它约束） |
 | `AGENT_WECHAT_WHISPER_MODEL` | 自动探测本地模型 | Phase 06 的 ASR 模型路径；**只读本地文件，绝不下载** |

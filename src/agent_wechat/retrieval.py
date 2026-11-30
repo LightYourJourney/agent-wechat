@@ -37,6 +37,9 @@ TOTAL_CHARS = 8000
 # 预算约束以字符数为准，token 只是给调用方一个量级。
 CHARS_PER_TOKEN = 1.5
 MASK = "<已遮盖>"
+_SNIP_LEAD = 40                # 证据片段在命中处之前保留的字数
+_HIT_RE = re.compile(r"【(.+?)】")            # FTS `snippet()` 的命中标记（search.search 里定的）
+_TOKEN_CHAR_RE = re.compile(r"[A-Za-z0-9._%+@-]")   # 遮盖正则会匹配的全部字符
 
 # 明确支持的三种模式；其它值按入参错误拒绝（不静默回退）。
 MODES = ("keyword", "semantic", "hybrid")
@@ -135,6 +138,26 @@ def mask_snippet(text: str | None, custom_ids: re.Pattern[str] | None) -> str:
     return out
 
 
+def _hit_snippet(content: str, snip: str, custom_ids: re.Pattern[str] | None) -> str:
+    """有 FTS 命中处（`snip`）时的证据片段：从命中前 `_SNIP_LEAD` 字起取正文，先遮盖、再由
+    调用方截断（片段形态不变：不加 `【】` 标记，§14 没有这项契约）。
+
+    **不直接遮盖 FTS 的 snip**：它只有十几个字的窗口，窗口边界与 `【】` 标记会把号码 / 微信号
+    切成短于遮盖门槛的半截（实测 `…id_【abcdefgh】…`：微信号主体原样漏出）。所以窗口取自正文，
+    左边界外扩到不切断字母数字串（遮盖正则认的字符全在 `_TOKEN_CHAR_RE` 里），右边不截、整段遮。
+    定位不到命中（不该发生）时回退正文开头。
+    """
+    m = _HIT_RE.search(snip)
+    idx = content.find(m.group(1)) if m else -1
+    if idx < 0:
+        return mask_snippet(content, custom_ids)
+    start = max(0, idx - _SNIP_LEAD)
+    while (start > 0 and _TOKEN_CHAR_RE.match(content[start - 1])
+           and _TOKEN_CHAR_RE.match(content[start])):
+        start -= 1
+    return ("…" if start else "") + mask_snippet(content[start:], custom_ids)
+
+
 def _clip(flat: str, limit: int) -> tuple[str, bool]:
     """按预算截断；返回 (片段, 是否被截)。省略号也算进预算。"""
     if len(flat) <= limit:
@@ -151,6 +174,8 @@ def _normalize(hit: dict, source: str) -> dict:
             "ts": int(hit.get("ts") or 0), "sender": _sender(hit),
             "is_self": bool(hit.get("is_self")),
             "content": hit.get("content"), "media_hint": hit.get("media_hint"),
+            # FTS 路算好的命中处片段（`【】` 标出命中）；LIKE / 语义 / 派生路没有
+            "snip": hit.get("snip") if source == "keyword" else None,
             "distance": hit.get("distance") if source == "semantic" else None}
 
 
@@ -208,6 +233,11 @@ def _semantic(query: str, *, account: str, chat_id: str | None, limit: int,
         # ImportError 覆盖「fastembed 没装」——它不经过我们的 VectorError 包装。
         return [], [{"capability": "semantic",
                      "effect": f"语义检索不可用（{exc}）；结果只来自关键词"}]
+    except (errors.SchemaMigrationError, errors.IndexUnavailable) as exc:
+        # `vector.connect()` 的开库失败（库版本太新 / 锁 / 损坏）：语义路是可选的一路，
+        # 同派生路一样降级成只有其余几路，不让整次检索失败（模块 docstring 的边界）。
+        return [], [{"capability": "semantic",
+                     "effect": f"语义检索不可用（{exc}）；结果只来自其余检索路"}]
 
 
 def search_messages(query: str, *, account: str, chat_id: str | None = None,
@@ -289,7 +319,10 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         if remaining <= 0:
             break
         hit = entry["hit"]
-        flat = mask_snippet(hit.get("content") or hit.get("media_hint"), custom_ids)
+        if hit.get("snip") and hit.get("content"):
+            flat = _hit_snippet(hit["content"], hit["snip"], custom_ids)
+        else:
+            flat = mask_snippet(hit.get("content") or hit.get("media_hint"), custom_ids)
         flat = flat.replace("\n", " ").strip()
         snip, was_clipped = _clip(flat, min(SNIPPET_CHARS, remaining))
         clipped = clipped or was_clipped

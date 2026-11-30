@@ -74,6 +74,9 @@ _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 # Markdown 的**链接目的地**（`](…)`）在源码层面装不下的字符：ASCII 控制字符与空格
 # （0x00..0x20）、DEL、反斜杠（会转义闭合括号）、引号以及 `(` `)` `<` `>`。
 _MD_DEST_UNSAFE = frozenset(map(chr, range(0x21))) | frozenset("\x7f()<>\\\"'")
+# 目的地里的 HTML 实体（`&sol;` / `&#47;` / `&#x2F;`）：CommonMark 渲染时会**解码**它们，
+# 判据看到的却是未解码原串。取实体形态的超集（不查实体名表），宁可多退几条成纯文本。
+_MD_DEST_ENTITY = re.compile(r"&#?[A-Za-z0-9]+;")
 
 
 def _esc_md_inline(text: str | None) -> str:
@@ -95,13 +98,17 @@ def _md_dest_ok(url: str) -> bool:
         pandoc 的 gfm 与 commonmark **都**渲染出 `<img src="http://evil/x" />`（实测）；
       · `)` 直接终止目的地、空格亦然，其后的 `![](...)` 就落回正文（同上，两种 reader 都实测出图）；
       · 载具是真的：appmsg 的 `<url>` 值经 `appmsg.parse` 原样带出（凭据过滤不拦它）。
+      · CommonMark 会**解码**目的地里的 HTML 实体：`https://evil.example&sol;@mp.weixin.qq.com/s/abc`
+        在 `url_is_safe` / `link_host` 眼里主机是 mp.weixin.qq.com，渲染后却是
+        `https://evil.example/@…`（pandoc gfm / commonmark 实测）——含实体形态的一律判否。
+        不用 `\\&` 转义：那依赖渲染器支持目的地里的反斜杠转义，且会改写所有带 `&` 的正常链接。
 
     **判据不进 `chat_text.url_is_safe`**：那边问的是 scheme/host 会不会骗人，而 `()` 在 URL 里
     合法且常见（`…/wiki/Foo_(bar)`），加进共用判据会让 HTML 侧也拒掉正常的维基链接。
     这里只决定「要不要把它做成**可点**链接」：判否就退成纯文本 `[链接：…]`——URL 仍看得见，
     只是不可点，与 HTML 侧不安全的那些同一个处置。
     """
-    return not any(ch in _MD_DEST_UNSAFE for ch in url)
+    return not any(ch in _MD_DEST_UNSAFE for ch in url) and not _MD_DEST_ENTITY.search(url)
 
 
 def _indent_width(line: str) -> int:

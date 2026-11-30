@@ -124,8 +124,9 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 11 → 14（第三轮审查）：密钥缓存的留底副本与锁文件（`keys.corrupt_copy()` / `keys.lock_file()`，
     # 跟随被 patch 的 CACHE_FILE）、翻页提示缓存（`reader.hints_path()`，跟随被 patch 的 HOME_DIR）。
     # 三条都逐个核对过落点在 tmp 内（下面的循环也会再查一遍）。
-    assert len(arts) == 14, \
-        f"红线：清单条目数由 14 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
+    # 14 → 15（第七轮审查）：向量构建互斥锁 `vector.lock_file()`，跟随被 patch 的 HOME_DIR。
+    assert len(arts) == 15, \
+        f"红线：清单条目数由 15 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
     for a in arts:
         assert a.path != REAL_HOME and REAL_HOME not in a.path.parents, \
             f"红线：{a.path} 指向真实数据目录"
@@ -2291,17 +2292,21 @@ def test_execute_refuses_hardlink_inside_a_named_dir(tmp_path):
 
 
 def test_execute_all_records_an_rmtree_that_cannot_start(tmp_path, monkeypatch):
-    """`--all` 的整树 rmtree 自身起不来（ENOSPC/EACCES/EIO）时要记成失败项，
-    与 `onexc` 收集的部分失败同一语义：命令照常给出汇总，而不是裸 traceback。"""
+    """`--all` 的整树删除自身起不来（ENOSPC/EACCES/EIO）时要记成失败项，
+    与 `onexc` 收集的部分失败同一语义：命令照常给出汇总，而不是裸 traceback。
+    （第七轮：整树删除改为「先删其它、最后删任务表」逐条进行，起不来的那一步是列目录。）"""
     home = tmp_path / "home"
     home.mkdir(parents=True)
     (home / "index.db").write_bytes(b"x" * 10)
     p = purge.plan(frozenset(), all_=True)
+    real_iterdir = pathlib.Path.iterdir
 
-    def boom(*a, **k):
-        raise OSError(28, "No space left（桩）")
+    def boom(self):
+        if self == home:
+            raise OSError(28, "No space left（桩）")
+        return real_iterdir(self)
 
-    monkeypatch.setattr(purge.shutil, "rmtree", boom)
+    monkeypatch.setattr(pathlib.Path, "iterdir", boom)
     r = purge.execute(p)
     assert any(x == home and "No space" in s for x, s in r.failed), r.failed
 

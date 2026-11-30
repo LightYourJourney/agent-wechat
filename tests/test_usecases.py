@@ -629,6 +629,7 @@ def test_build_vector_index_translates_account_to_accounts(monkeypatch):
     seen: list[tuple] = []
     monkeypatch.setattr(usecases, "start_vector_build",
                         lambda accounts, rebuild: seen.append((accounts, rebuild)) or "tid")
+    monkeypatch.setattr(paths, "account_dirs", lambda: ["acct"])   # 显式账号要先过存在性校验
 
     assert usecases.build_vector_index(account=None) == {"task_id": "tid", "status": "running"}
     assert usecases.build_vector_index(account="acct") == {"task_id": "tid", "status": "running"}

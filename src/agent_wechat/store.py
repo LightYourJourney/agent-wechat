@@ -1236,7 +1236,11 @@ def chat_md5_in_index(con: sqlite3.Connection, account: str) -> set[str]:
 
 def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
                    limit: int = 50) -> list[dict]:
-    """索引里出现过的会话（有界），供工作台的会话选择器使用。**不读微信库、不要密钥。**"""
+    """索引里出现过的会话（有界），供工作台的会话选择器使用。**不读微信库、不要密钥。**
+
+    计数只算未立碑的消息（`purge --chat` 两段式的中间态里行还在），全部立碑的会话不出现。
+    """
+    from . import search      # 惰性：search 顶层依赖本模块（判据只在 search 一处）
     limit = max(1, min(int(limit), 100))
     needle = (query.strip().replace("\\", "\\\\")
               .replace("%", "\\%").replace("_", "\\_"))
@@ -1247,7 +1251,8 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
         " FROM messages m LEFT JOIN display_names dn"
         "   ON dn.account = m.account AND dn.chat_id = m.chat_id"
         "  AND dn.member_key = m.chat_id"
-        " WHERE m.account = ? AND (m.chat_id LIKE ? ESCAPE '\\'"
+        " WHERE m.account = ? AND " + search.not_tombstoned() +
+        " AND (m.chat_id LIKE ? ESCAPE '\\'"
         "   OR COALESCE(dn.display_name, '') LIKE ? ESCAPE '\\')"
         " GROUP BY m.chat_id ORDER BY last_ts DESC LIMIT ?",
         (account, f"%{needle}%", f"%{needle}%", limit)).fetchall()
@@ -1260,9 +1265,11 @@ def message_page(con: sqlite3.Connection, account: str, chat_id: str, *,
     """按 `(ts, local_id)` 倒序的**有界分页**；`next_cursor` 为 None 表示到底了。
 
     不读微信库：工作台时间线只回索引里的行（purge 过的会话这里自然为空）。
+    已立碑的消息不返回（删行事务未提交的窗口里行还在），口径同三路检索。
     """
+    from . import search      # 惰性：理由见 `chats_in_index`
     limit = max(1, min(int(limit), 100))
-    where = ["m.account = ?", "m.chat_id = ?"]
+    where = ["m.account = ?", "m.chat_id = ?", search.not_tombstoned()]
     args: list[object] = [account, chat_id]
     if before_ts is not None and before_local_id is not None:
         where.append("(m.ts < ? OR (m.ts = ? AND m.local_id < ?))")
@@ -1360,24 +1367,24 @@ def media_refs_by_chat(con: sqlite3.Connection, account: str,
     **join 出来的「空」不等于「没有引用」**：`media rebuild-refs` 只写 refs、不写 messages，
     所以「有 refs 但消息没进索引」的索引同样在这里返回空。要分清这两种空，用不 join 的
     `count_media_refs`（它按 msg_key 前缀计数）。
+
+    「这个会话」按 `search.chat_filter` 判：真名与退化 `md5:<hex>` 两种 `chat_id` 都算（与按
+    md5 计数的 `count_media_refs` 同口径）；结果按**调用方传入的 id** 归组。此前只字面匹配
+    `chat_id IN (…)`，退化形态的那批行静默少导。
     """
-    if not chat_ids:
-        return {}
+    from . import search      # 惰性：理由见 `chats_in_index`
     out: dict[str, list[tuple[str, int, str]]] = {}
-    # 与 media_refs_by_keys 同款分批（批大小见 KEYS_BATCH 的注释）。按**会话**分批不会
-    # 打乱每条会话内部的顺序：一个会话只落在一批里，各批的 ORDER BY 结果可以直接拼接。
-    batch = KEYS_BATCH
-    for i in range(0, len(chat_ids), batch):
-        chunk = chat_ids[i:i + batch]
-        sql = ("SELECT m.chat_id, m.msg_key, m.ts, r.file_key FROM media_refs r "
+    # 逐会话一条查询：`chat_filter` 的片段是按会话生成的，真名入参时走 `idx_msg_chat_ts`。
+    for chat_id in dict.fromkeys(chat_ids):
+        chat_sql, chat_args = search.chat_filter(con, account, chat_id)
+        sql = ("SELECT m.msg_key, m.ts, r.file_key FROM media_refs r "
                "JOIN messages m ON m.msg_key = r.msg_key "
-               f"WHERE m.account = ? AND m.chat_id IN ({','.join('?' * len(chunk))}) "
-               "AND r.file_key IS NOT NULL")
-        args: list[str] = [account, *chunk]
+               f"WHERE m.account = ? AND {chat_sql} AND r.file_key IS NOT NULL")
+        args: list[str] = [account, *chat_args]
         if kind is not None:
             sql += " AND r.media_kind = ?"
             args.append(kind)
-        for chat_id, msg_key, ts, file_key in con.execute(sql + " ORDER BY m.ts, m.local_id", args):
+        for msg_key, ts, file_key in con.execute(sql + " ORDER BY m.ts, m.local_id", args):
             out.setdefault(chat_id, []).append((msg_key, ts, file_key))
     return out
 

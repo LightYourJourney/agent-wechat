@@ -86,7 +86,10 @@ def _xor1(data: bytes, key: int) -> bytes:
 
 def decrypt_dat(data: bytes, keys: MediaKeys) -> bytes:
     """dat 解密：V2 = 15B 头 + aligned(aesSize) AES-128-ECB 段 + 中段直通 + 末 xorSize XOR；
-    V1 = 剥 6B 明文魔数后余下单字节 XOR；V0 = 全文件单字节 XOR。布局与恒等式见 spec §2.1。"""
+    V1 = 剥 6B 明文魔数后余下单字节 XOR；V0 = 全文件单字节 XOR。布局与恒等式见 spec §2.1。
+
+    V2 的长度校验只覆盖 AES 段与 XOR 尾：中段直通部分没有长度字段，文件在中段被截断时这里
+    **不会**抛（完整性由调用方 `_image_complete` 验）。"""
     if data[:6] != V2_SIG:
         if data[:6] == V1_SIG:
             data = data[6:]        # V1 魔数明文存储：剥掉再 XOR，输出才是图片本体（乱前缀过不了 detect_ext）
@@ -1138,10 +1141,11 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                     if ext is None:
                         st.report.image.failed += 1
                         continue
-                    if dat_bytes[:6] != V2_SIG and not _image_complete(buf, ext):
-                        # V0/V1（纯 XOR）没有长度字段可校验，微信还在下载的半截图魔数照样对：
-                        # 当成功导出会被 `already()` 永久跳过。算 failed、不落盘，下次重试。
-                        # V2 自带长度字段，截断在 `decrypt_dat` 里就抛了。
+                    if not _image_complete(buf, ext):
+                        # 微信还在下载的半截图魔数照样对：当成功导出会被 `already()` 永久跳过。
+                        # 算 failed、不落盘，下次重试。V0/V1（纯 XOR）没有长度字段可校验；
+                        # V2 的头也只记 AES 段与 XOR 尾的长度，**中段直通部分被截断时
+                        # `decrypt_dat` 不报错**（末 xorSize 字节被当成尾巴解出乱码），故同样要验。
                         st.report.image.failed += 1
                         continue
                     if ext == "wxgf":
@@ -1352,15 +1356,20 @@ def _voice_db_paths(account: str) -> list[pathlib.Path]:
     return _safe_iter(paths.db_storage(account) / "message", "media_*.db")
 
 
-def voice_body_keys(account: str) -> frozenset[tuple[str, int]] | None:
-    """本机**有本体**的语音消息集合：{(chat_md5, local_id)}。
+def voice_body_keys(account: str) -> frozenset[tuple[str, int, int]] | None:
+    """本机**有本体**的语音消息集合：{(chat_md5, local_id, create_time)}。
+
+    键里带 `create_time`：local_id 只在**一个消息分片内**唯一（msg_key 因此带分片与时间），
+    只按 `(chat_md5, local_id)` 判，另一分片里同 local_id 而本机没有音频的语音也会被报
+    exportable。`VoiceInfo.create_time` 与消息的 ts 同源（导出产物名 `{ts}_{local_id}` 与
+    `exported_path` 的探测就靠这一点对上），调用方按 `row["ts"]` 比。
 
     判定依据是 VoiceInfo 行的存在 + voice_data 非空（实测 7,390 行 voice_data 全部非空）。
     本函数**不解码 SILK**，只读索引列，所以很轻。
 
     三个返回值的语义必须分清：
     - `frozenset()`：确定没有语音本体
-    - 非空集合：这些 (chat, local_id) 有本体
+    - 非空集合：这些 (chat, local_id, create_time) 有本体
     - `None`：**语音库读不到**（分片损坏/密钥缺失/HOME 建不出来）——调用方必须降级，
       不能把 None 当成空集合，否则「读不到」会被谎报成「本机没有」。
 
@@ -1370,7 +1379,7 @@ def voice_body_keys(account: str) -> frozenset[tuple[str, int]] | None:
         passphrase = keys_mod.get_passphrase(account)
     except errors.AgentWeChatError:
         return None
-    out: set[tuple[str, int]] = set()
+    out: set[tuple[str, int, int]] = set()
     for db in _voice_db_paths(account):
         try:
             with decrypt.open_db(db, passphrase) as con:
@@ -1378,12 +1387,12 @@ def voice_body_keys(account: str) -> frozenset[tuple[str, int]] | None:
                 n2i = {rid: (u.decode("utf-8", "replace")
                              if isinstance(u, bytes) else u)
                        for rid, u in con.execute("SELECT rowid, user_name FROM Name2Id")}
-                for cid, lid in con.execute(
-                        "SELECT chat_name_id, local_id FROM VoiceInfo "
+                for cid, lid, ts in con.execute(
+                        "SELECT chat_name_id, local_id, create_time FROM VoiceInfo "
                         "WHERE voice_data IS NOT NULL"):
                     u = n2i.get(cid)
                     if u:
-                        out.add((messages.md5_of(u), lid))
+                        out.add((messages.md5_of(u), lid, ts))
         except (errors.AgentWeChatError, sqlite3.Error, OSError):
             # 与 _export_voices 同一口径：任一分片打不开 → 整体判为「读不到」，
             # 不做部分可信（半个集合会被上层当成完整事实）。

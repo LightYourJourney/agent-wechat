@@ -1,6 +1,7 @@
 """检索与长任务用例：关键词/统一检索、上下文、向量构建与任务查询。"""
 from __future__ import annotations
 
+from .. import account as acc_mod
 from .. import errors, messages, retrieval, search, store, tasks, vector
 from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm, _display_or_id,
                     _refresh_roster, pkg_clamp_limit, pkg_context, to_accounts)
@@ -161,6 +162,10 @@ def build_vector_index(account: str | None = None, rebuild: bool = False) -> dic
     替换对这里无效——拆包前两者是同一个名字，拆包后不是了。
     """
     from . import start_vector_build  # 包级查名，见 docstring
+    if account:
+        # 显式账号先校验（与其它工具一致：不存在就报错）——否则 `account="typo"` 会登记一条
+        # 什么都不嵌的任务正常结束，调用方以为建好了。
+        acc_mod.resolve_account(account)
     return {"task_id": start_vector_build(to_accounts(account), rebuild),
             "status": "running"}
 

@@ -143,11 +143,15 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
     with store.open() as con:
         if chat_id:
             # 参数顺序要与片段在 WHERE 里的位置一致：会话片段紧跟 account 之后
-            chat_sql, chat_args = chat_filter(con, account, chat_id)
+            try:
+                chat_sql, chat_args = chat_filter(con, account, chat_id)
+            except sqlite3.DatabaseError as exc:      # 它也查一次 messages：同样可能撞上损坏
+                raise _runtime_failure(str(exc)) from exc
             where.insert(1, chat_sql)
             args[1:1] = chat_args
         w = " AND ".join(where)
         mode = "fts"
+        bulk = False
         try:
             # MATCH 限定到 content 列：messages_fts 还有 chat_id 列，不限定时恰好是会话 id
             # 子串的查询（某个 username 的前缀、`chatroom`）会命中该会话的全部消息——正文里
@@ -160,10 +164,17 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
                    f"ORDER BY m.ts DESC LIMIT ?")
             rows = con.execute(sql, ["{content} : " + fts_phrase(query.strip()),
                                      *args, limit]).fetchall()
-        except sqlite3.OperationalError as exc:
+            # 首次导出的 FTS 批量路径进行中：全文索引要到导出结束才一次建好，此前 MATCH 恒空。
+            # 改走 LIKE，并说出来——此前（逐行触发器）导出中途就搜得到已入库的部分。
+            bulk = (not rows and con.execute(
+                "SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone() is not None)
+        except sqlite3.DatabaseError as exc:
             # EA-013：只吞「**确认可降级**」的那一种，且把降级说出来（mode 不再是 fts）。
             # 此前吞掉**全部** OperationalError：索引损坏与将来的 SQL 拼装错误都静默成
             # 「0 命中，mode=fts」——真故障看起来和「没搜到」一模一样。
+            # 接 `DatabaseError` 而不是 `OperationalError`：库损坏（`database disk image is
+            # malformed` / `file is not a database`）报的是前者且不是后者的子类，只接后者时
+            # 损坏到不了 `_runtime_failure`，裸 sqlite3 异常穿出 core 层。
             msg = str(exc)
             if _is_structural(msg):
                 rows = []
@@ -172,10 +183,6 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
             else:
                 raise _runtime_failure(msg) from exc
 
-        # 首次导出的 FTS 批量路径进行中：全文索引要到导出结束才一次建好，此前 MATCH 恒空。
-        # 改走 LIKE，并说出来——此前（逐行触发器）导出中途就搜得到已入库的部分。
-        bulk = (not rows and mode == "fts"
-                and con.execute("SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone() is not None)
         if bulk:
             notes.append({"capability": "search_fts",
                           "effect": "首次导出进行中：全文索引在导出结束时一次建好，"
@@ -192,7 +199,7 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
             args2 = [like, *args, limit]
             try:
                 rows = con.execute(sql, args2).fetchall()
-            except sqlite3.OperationalError as exc:
+            except sqlite3.DatabaseError as exc:      # 损坏也要分类，理由同 FTS 支路
                 # F2（T6 复审）：这条 execute 此前在守卫**之外**——裸 sqlite3 穿出 core 层。
                 # 两条 SQL 共用同一组列清单（_HIT_COLUMNS）：FTS 结构不完整时这里必然也撞
                 # 同一堵墙，按同一套降级收口（空结果 + 说明），非结构类仍翻成项目异常。
@@ -208,8 +215,16 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
             # messages_fts 静默重建为**空索引**（不回填）——此后 MATCH 恒 0 行，与「真的没搜到」
             # 逐字节相同。两个 O(1) 探针把这两种「空」分开：影子表 `messages_fts_docsize` 有行
             # ⟺ 索引里有行（直接扫 messages_fts 不行——外部内容表会去读内容表，空索引照样"有"行）。
-            if (con.execute("SELECT 1 FROM messages_fts_docsize LIMIT 1").fetchone() is None
-                    and con.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None):
+            try:
+                desynced = (
+                    con.execute("SELECT 1 FROM messages_fts_docsize LIMIT 1").fetchone() is None
+                    and con.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None)
+            except sqlite3.DatabaseError as exc:      # 探针与主查询同一守卫
+                if not _is_structural(str(exc)):
+                    raise _runtime_failure(str(exc)) from exc
+                _structural_degrade(notes, str(exc))
+                desynced = False
+            if desynced:
                 notes.append({"capability": "search_fts",
                               # 措辞**中立**：这条 effect 随 MCP 信封出门，写死 CLI 的命令名就是
                               # 让 agent 读到一个它敲不了的东西（EA-096 的裁定：core 中立 +
@@ -231,13 +246,15 @@ def messages_in_range(chat_id: str, *, account: str,
     取的是最近的一端，不是最早的一端，
     取向写反会让产物看起来「从很久以前开始」，而用户以为自己拿到了最近的消息（spec §4.4）。
     `after_ts` 含下界、`before_ts` 不含上界（与 `search` / `media.month_bounds` 的 [lo, hi) 一致）。
+    已立碑的消息不返回（同三路检索）：读进来的话，`chat_export` 写完后按这批 key 查墓碑，
+    会把旧墓碑误判成「导出期间被 purge」而作废产物——该会话永远导不出。
 
     本函数**不做区间校验**：调用方负责限幅（`usecases.clamp_limit`）。
     `limit` 直通 SQLite 的 `LIMIT`，所以 `limit=-1` 的语义是**不限量**（不是「一条都不要」），
     此时 `truncated` 仍按 `len(rows) == limit` 算，会是 `False` —— 那是「真的都进来了」而不是错，
     但调用方不该依赖这个巧合。
     """
-    where: list[str] = ["m.account = ?"]
+    where: list[str] = ["m.account = ?", not_tombstoned()]
     args: list[object] = [account]
     if after_ts is not None:
         where.append("m.ts >= ?")

@@ -1,13 +1,15 @@
 """登录态检测与账号识别。只读，绝不修改微信任何状态。
 
 识别原理（本机已实测复现）：
-1. 主进程：pgrep -x WeChat（精确进程名，天然排除 WeChatAppEx Helper 等子进程）
+1. 主进程：pgrep -x -u <uid> WeChat（精确进程名，天然排除 WeChatAppEx Helper 等子进程；
+   限定当前用户——多用户 Mac 上别人的微信不算）
 2. 当前登录账号：lsof -p <pid> 打开的 xwechat_files/<微信号>_<hex4> 目录——
    实测只出现当前登录账号（230 个 fd），未登录的历史账号不出现。
 """
 from __future__ import annotations
 
 import dataclasses
+import os
 import subprocess
 import time
 from collections.abc import Collection
@@ -39,14 +41,23 @@ def _parse_pids(out: str) -> list[int]:
     return [int(x) for x in out.split() if x.strip().isdigit()]
 
 
+def _owner_uid() -> int:
+    """微信该属于谁：sudo 下是发起者（`SUDO_UID`，形状不对就不认），否则是当前用户。"""
+    sudo_uid = os.environ.get("SUDO_UID", "")
+    return int(sudo_uid) if sudo_uid.isdigit() else os.getuid()
+
+
 def wechat_pid() -> int | None:
     """微信主进程 PID；未运行返回 None。
 
     EA-052：pgrep 也要有超时——此前它没有 `timeout=`（系统卡顿时会一直挂住），
     与同文件的 lsof 调用（15s）不成体系。超时与「pgrep 报错」同义：判不出来就是 None。
+
+    `-u` 限定用户：不限时多用户 Mac 上可能取到别的用户的微信（其 lsof 也看不到本用户的账号目录）。
     """
     try:
-        r = _run(["pgrep", "-x", "WeChat"], capture_output=True, text=True, timeout=15)
+        r = _run(["pgrep", "-x", "-u", str(_owner_uid()), "WeChat"],
+                 capture_output=True, text=True, timeout=15)
     except (subprocess.TimeoutExpired, OSError):
         # A 矩阵：起不了子进程（ENOSPC/EACCES）与超时同义——判不出来就是 None，
         # 这是只读探测，不该让「微信在不在跑」这个问题把命令打挂。

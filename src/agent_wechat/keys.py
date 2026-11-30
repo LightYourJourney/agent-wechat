@@ -103,6 +103,13 @@ def corrupt_copy() -> pathlib.Path:
     return CACHE_FILE.with_name(CACHE_FILE.name + ".corrupt")
 
 
+def leftover_tmp_files() -> list[pathlib.Path]:
+    """`atomic_write` 写缓存或 `.corrupt` 副本时被 SIGKILL 留下的半成品（`passphrase.json.<pid>.<tid>.tmp`
+    / `passphrase.json.corrupt.<pid>.<tid>.tmp`）。**装着全部账号的密钥**，`purge --keys` 要一并删。
+    调用时求值（同 `lock_file`）；目录读不了按「没有」答，删不删得掉由 purge 的核查去报。"""
+    return sorted(CACHE_FILE.parent.glob(CACHE_FILE.name + ".*.tmp"))
+
+
 @contextlib.contextmanager
 def _cache_lock(lock_path: pathlib.Path) -> Iterator[None]:
     """缓存读-改-写的跨进程互斥：`flock` 打在单独的锁文件上（缓存本身每次被 `os.replace`
@@ -163,8 +170,10 @@ def save_cached_hex(bare: str, passphrase_hex: str) -> str | None:
             # 现在走 `paths.atomic_write`（与任务注册表、媒体产物共用）：任何一步失败，盘上那份
             # 既有缓存都原样不动；临时文件以 0600 建出，任何中断都把它抹掉——它装着全部账号的
             # 密钥，sudo 下属主还是 root，留在盘上就没人清。崩溃（SIGKILL）留下的
-            # `passphrase.json.<pid>.tmp` 同理，写之前顺手收掉。
+            # `passphrase.json.<pid>.tmp` 同理，写之前顺手收掉。`.corrupt` 副本的残骸
+            # （`passphrase.json.corrupt.<pid>.<tid>.tmp`）按缓存的名字认不出来，按副本的名字再扫一遍。
             paths.sweep_stale_tmp(CACHE_FILE)
+            paths.sweep_stale_tmp(corrupt_copy())
             paths.atomic_write(CACHE_FILE, json.dumps(cache, indent=2))
     except OSError as exc:
         raise HomeUnavailable(

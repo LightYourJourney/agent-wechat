@@ -3,6 +3,46 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 第七轮全量审查修复（2026-12-01）
+
+**安全**
+
+- 引用（kind=57）的 `quote.content` 在被引用的是图片 / 语音 / 链接 / 文件等非文本消息时不再原样给出内层 XML（真机 1.2 万条引用里带 `aeskey`、CDN 地址、上传凭据），改为占位：appmsg 取内层标题（`[链接] 标题`），媒体给 `[image]` 等；`get_message_parts` 与会话导出页同此。
+- appmsg 值过滤补上 JSON 形态的凭据（`"access_token":"…"`）与多重百分号编码的嵌套 URL（最多解 3 轮）。
+- Markdown 导出里目标地址含 HTML 实体（`&sol;` 等）的链接降级为纯文本：CommonMark 会先解码实体，徽章上的主机与实际跳转可能不一致。
+- MCP 导出类工具的 `out_dir` 写 `~/…` 时，放行检查与实际写入按同一方式展开 `~`（此前检查放行、却写进 server 当前目录下名为 `~` 的子目录）；容器判据也展开 `~`。
+- `purge` 判「用户主目录 / 其祖先 / 系统目录」改为比目录身份：大小写变体与 `/System/Volumes/Data/...` 拼写不再绕过。
+- `purge --keys` 同时删写缓存时被杀留下的 `passphrase.json*.tmp`（含密钥）。
+- 已立墓碑的消息不再出现在工作台时间线、会话导出与会话列表里。
+- `wechat_pid` 只找当前用户（sudo 下按 `SUDO_UID`）的微信进程。
+
+**并发与数据完整性**
+
+- `purge --all` 最后才删任务注册表，删除期间写入者一直被拒；被拒的 `sync` 不再在数据目录里留 `sync.lock`；数据目录是符号链接时具名范围同样登记。
+- 向量构建加跨进程互斥（`vector_build.lock`）：MCP、CLI 与 sync 不再并发写向量表（此前会撞主键失败，与 rebuild 并发时还会永久漏嵌）。
+- `build_vector_index(account=…, rebuild=true)` 只清该账号，不再清空所有账号的向量；指定的账号不存在时报错。
+- 同一秒内第二次改写的消息会重嵌（此前被当成本轮已嵌过）。
+- 任务终态写盘失败时，进程内保留终态并在下次成功写入时补写，不再卡在 running 最长 24 小时。
+- `purge --chat` 剔掉的翻页提示条目不再被常驻 MCP 进程写回；无索引、无导出物时 `--yes` 也清任务记录与翻页提示。
+- V2 图片中段被截断时不再当成功导出（此前之后每次都被跳过）。
+- 朋友圈媒体文件名加入帖子主键，不同帖子带同一个 `md5` 属性时不再共用一个文件；旧文件名照常复用。
+- 语音「本地有没有本体」的判定加入 `create_time`，跨分片同 `local_id` 不再误报可导。
+- `media_refs_by_chat` 同时匹配会话的真名与退化 id，视频 / 贴纸不再静默少导。
+
+**错误处理与正确性**
+
+- 索引库损坏（`sqlite3.DatabaseError`）在检索里按损坏归类并给出重建提示，不再穿出裸异常。
+- `hybrid` 检索的向量路遇到 schema 版本或索引不可用时降级为关键词，不再整次失败。
+- 模型缓存文件损坏时报项目错误并提示删除缓存重下，不再打 traceback。
+- 向量脏队列找后继改走 `idx_msg_chat_ts`，不再在写事务里扫整个账号。
+- `get_recent_messages` 整秒补齐在取尽时不再多返回更早的消息。
+- `search_messages` 的证据片段取自命中位置附近（先遮盖再截断），不再一律取正文开头。
+- `schedule print` / `install` 在 `AGENT_WECHAT_HOME` 是相对路径时报错退 1。
+
+**文档**
+
+- TOOLS / DATA_MODEL / MCP_EFFICIENCY / ARCHITECTURE / SECURITY / USAGE / INSTALL / TROUBLESHOOTING 与 `security/README.md` 中与代码不符处对齐（注解范围、近期消息取序、语音转码明文例外、外部仓库装钩子的方法等）。
+
 ### 从头审查修复（2026-11-30）
 
 **回归修复（上一节那次提交引入）**

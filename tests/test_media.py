@@ -1746,7 +1746,8 @@ def test_voice_body_keys_reads_the_query_body(tmp_path, monkeypatch):
                              (1, 1700000001, 8, b"silky")])
     _passthrough_open_db(monkeypatch)
     want = hashlib.md5(b"chatA@chatroom").hexdigest()
-    assert media.voice_body_keys(account) == frozenset({(want, 7), (want, 8)})
+    assert media.voice_body_keys(account) == frozenset({(want, 7, 1700000000),
+                                                       (want, 8, 1700000001)})
 
 
 def test_voice_body_keys_skips_rows_without_voice_data(tmp_path, monkeypatch):
@@ -1757,7 +1758,7 @@ def test_voice_body_keys_skips_rows_without_voice_data(tmp_path, monkeypatch):
                              (1, 1700000001, 8, None)])
     _passthrough_open_db(monkeypatch)
     want = hashlib.md5(b"chatA@chatroom").hexdigest()
-    assert media.voice_body_keys(account) == frozenset({(want, 7)})
+    assert media.voice_body_keys(account) == frozenset({(want, 7, 1700000000)})
 
 
 # ---------- 续跑：已导出即跳过 ----------

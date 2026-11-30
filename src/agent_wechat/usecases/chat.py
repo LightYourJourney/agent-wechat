@@ -169,8 +169,9 @@ def _whole_second_page(ctx, chat_id: str, before_ts: int | None,
     while True:                       # 边界切在同一秒：加倍再取，直到这一秒取全
         n *= 2
         msgs = ctx.reader.recent(chat_id, limit=n, before_ts=before_ts)
-        if len(msgs) < n:             # 取尽了：这一秒就是最早的
-            return False, msgs
+        if len(msgs) < n:             # 取尽了：只留这一秒，更早的秒留给下一页
+            page = [m for m in msgs if m.ts >= sec]
+            return len(page) < len(msgs), page
         if msgs[0].ts != sec:
             return True, [m for m in msgs if m.ts >= sec]
 

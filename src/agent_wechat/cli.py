@@ -1188,6 +1188,10 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
             raise errors.PurgeRefused(
                 "未删除任何文件：该会话的导出物还在盘上（或判不出来，见上）",
                 hint="先重跑 export 把索引建回来再 purge --chat，或手工删除那个目录")
+        if args.yes:
+            # 索引与导出物都不在，任务注册表与翻页提示缓存里指名该会话的条目照样要清
+            # （USAGE「按会话销毁」承诺的两处痕迹）；这两步都不开索引。
+            purge.forget_chat_traces(t["chat_id"] for t in targets)
         return 0
     plan = purge.plan_chat(targets)
     _render_chat_plan(plan, args.chat)

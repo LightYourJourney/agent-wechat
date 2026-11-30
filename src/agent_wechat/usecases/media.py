@@ -116,7 +116,7 @@ _MEDIA_TYPES = (messages.TYPE_IMAGE, messages.TYPE_VIDEO, messages.TYPE_VOICE,
                 messages.TYPE_STICKER)
 
 
-def _voice_keys_for(account: str) -> frozenset[tuple[str, int]] | None:
+def _voice_keys_for(account: str) -> frozenset[tuple[str, int, int]] | None:
     """语音本体存在集合。**测试接缝**：替换它以免测试真去开 media_*.db。
 
     写成函数而不是 `_voice_keys_for = media.voice_body_keys`：模块级取属性会把**测试接缝**
@@ -180,8 +180,10 @@ def _state_of(row: dict, ref: tuple[str, str | None] | None, *,
         # 缩略图命中时按「本体不在」继续往下判（`exportable` / `gone`）。
         return MediaRefState(row["msg_key"], row["ts"], kind, "exported", str(p))
     if kind == "voice":
-        # 语音库读不到（None）时不能当成空集合：那会把「读不到」谎报成「本机没有」
-        present = voice_keys is not None and (row["chat_md5"], local_id) in voice_keys
+        # 语音库读不到（None）时不能当成空集合：那会把「读不到」谎报成「本机没有」。
+        # 键带 ts：local_id 只在单个分片内唯一，跨分片同 local_id 的另一条不得借用本体
+        present = (voice_keys is not None
+                   and (row["chat_md5"], local_id, row["ts"]) in voice_keys)
     elif kind == "image":
         present = file_key is not None and media.resolve_image(
             account, row["chat_md5"], row["ts"], file_key) is not None
@@ -239,9 +241,14 @@ def _resolve_out(out_dir: str | None) -> pathlib.Path:
     两种都会一路穿到 CLI，印一整屏 traceback，破坏「项目错误 → 单行中文 + 退出码 1」；
     MCP 那边则落到 `generic_payload`，agent 只拿到「内部错误」。`paths` 对 `HOME_DIR` 侧
     早就有这条翻译（`HomeUnavailable`），`--out` 侧此前一个都没有。
+
+    **先 `expanduser()`**：MCP 闸门 `paths.refuse_mcp_out` 按展开后的路径判范围，写侧不展开的话
+    `out_dir="~/.agent-wechat/x"` 被放行、却写进 `<server CWD>/~/.agent-wechat/x`。两侧必须同一
+    解析（容器闸门 `paths.refuse_container_out` 同样展开）。`~nouser` 展不开抛 RuntimeError，
+    走下面同一条翻译。
     """
     try:
-        root = (pathlib.Path(out_dir) if out_dir else media.export_root()).resolve()
+        root = (pathlib.Path(out_dir).expanduser() if out_dir else media.export_root()).resolve()
     except (RuntimeError, ValueError) as exc:
         # ValueError：路径含 NUL（`UnicodeEncodeError` 是它的子类）。不接的话 MCP 上成了
         # 不可操作的「内部错误」。

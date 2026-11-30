@@ -398,7 +398,10 @@ def run_sync(account: str | None = None, *, full: bool = False,
                          str(exc), "用 --account 指定本机已有账号，或先登录微信") from exc
         res.account = acct
 
-        with _sync_lock(), tasks.claim("sync", account=acct):
+        # 先登记、后拿同步锁：`_sync_lock()` 会在数据目录里建 sync.lock，放在前面的话 purge 期间
+        # 被 `tasks.claim` 拒绝的 sync 也会在正被删的目录里留下这个文件。反过来的代价只是：撞上
+        # 另一个同步时，本次在注册表里短暂占一条 running（拿锁失败即随 claim 退出删掉）。
+        with tasks.claim("sync", account=acct), _sync_lock():
             free = _free_bytes()
             if free and free < MIN_FREE_BYTES:
                 raise _Abort(DISK_LOW,
@@ -556,6 +559,12 @@ def launchd_plist(*, account: str | None = None,
         raise errors.SyncInputError(
             f"interval_minutes 至少 5 分钟（收到 {interval_minutes}）",
             hint="用 --interval-minutes 给一个 ≥5 的值（默认 360）")
+    # 相对的数据目录会原样写进 plist（含两个日志路径）：launchd 起的进程没有当前工作目录可依，
+    # 每次都失败、日志也落不下来，静默永不工作。与 `paths.ensure_home_dirs` 同一条规则与文案。
+    if not paths.HOME_DIR.is_absolute():
+        raise errors.HomeUnavailable(
+            f"AGENT_WECHAT_HOME 必须是绝对路径：{paths.HOME_DIR}",
+            hint="设为绝对路径，或删掉该变量用默认 ~/.agent-wechat")
     args = [_program(), "sync", "--json"]
     if account:
         args += ["--account", account]

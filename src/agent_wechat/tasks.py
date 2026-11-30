@@ -52,6 +52,8 @@ _IDENTITY_KEYS = ("account", "chat_id", "full", "rebuild")
 TASKS_FILE = paths.HOME_DIR / "tasks.json"
 _tasks: dict[str, dict] = {}       # 本操作开头从磁盘重读的视图（见 _load_locked）
 _lock = threading.Lock()
+# 收尾两次都没落盘的终态（task_id → 要盖上去的字段，见 `_run`）：载入时盖回、落盘成功后清掉
+_unsaved: dict[str, dict] = {}
 
 
 def lock_file() -> pathlib.Path:
@@ -152,6 +154,14 @@ def _load_locked() -> None:
     disk = snapshot()
     if disk is not None:
         _tasks = disk
+    _apply_unsaved(_tasks)
+
+
+def _apply_unsaved(recs: dict[str, dict]) -> None:
+    """把本进程没能落盘的终态（见 `_run`）盖到 `recs` 上（调用方必须已持 `_lock`）。"""
+    for tid, fields in _unsaved.items():
+        if tid in recs:
+            recs[tid] = {**recs[tid], **fields}
 
 
 def _prune(recs: dict[str, dict], now: int) -> dict[str, dict]:
@@ -182,12 +192,15 @@ def _persist_locked(changed: dict[str, dict], drop: frozenset[str] = frozenset()
     disk = snapshot()
     merged = disk if disk is not None else dict(_tasks)
     merged.update(changed)
+    _apply_unsaved(merged)
     for tid in drop:
         merged.pop(tid, None)
     merged = _prune(merged, int(time.time()))
     try:
         # 读者要么看到旧全量、要么看到新全量；失败不留 tmp 残骸（见 `paths.atomic_write`）
         paths.atomic_write(TASKS_FILE, json.dumps(merged, ensure_ascii=False, indent=1))
+        for tid in [t for t in _unsaved if t in merged or t in drop]:
+            del _unsaved[tid]           # 已经写回（或本次删掉）了
     except OSError as exc:
         # 不变量 4 / core 契约：落盘失败此前裸穿（R2-A-002/003）。既有注册表内容**原样
         # 留在盘上**（tmp+replace 的语义保证），这里只把它变成项目异常。
@@ -371,9 +384,13 @@ def _run(task_id: str, runner: Callable[[str], int | None]) -> None:
             _finish(task_id, status="failed", error=_error_text(e))
         except Exception:
             # F-C（T7 复验）：收尾期注册表写不动（磁盘满/权限）时，失败的**记账**不该再让
-            # runner 线程带 traceback 死亡——任务本身已经结束；内存视图里的终态保留着，
-            # 磁盘要等环境恢复后的下一次写（或进程退出后的收割）。
-            pass
+            # runner 线程带 traceback 死亡——任务本身已经结束。盘上那条还是 running、pid 是本进程
+            # （活的），`_harvest` 不会收它：终态记进 `_unsaved`，每次 `_load_locked()` 盖回内存视图，
+            # 下一次落盘一并写回（否则它卡 running 到 24 小时兜底，同参数导出复用死 id、purge 被拒）。
+            now = int(time.time())
+            with _lock:
+                _unsaved[task_id] = {"status": "failed", "error": _error_text(e),
+                                     "finished_at": now, "updated_at": now}
 
 
 def update(task_id: str, **fields: object) -> None:
