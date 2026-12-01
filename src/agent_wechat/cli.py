@@ -536,6 +536,9 @@ def cmd_semantic(args: argparse.Namespace) -> int:
         print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
               f"  distance={h['distance']:.4f}")
     _render_degradations(res["degraded"])
+    if res.get("hint"):          # 限定会话却一个向量都没有：与「确实没有命中」分开说
+        print(f"下一步：{res['hint']}（CLI：`agent-wechat export --contact …` 后"
+              "`agent-wechat vector-build`）", file=sys.stderr)
     return 0
 
 
@@ -686,6 +689,8 @@ def cmd_moments_export(args: argparse.Namespace) -> int:
         print(f"覆盖：{lo} ~ {hi}（微信本地缓存窗口，非完整历史）")
     print(f"媒体：已下载 {r.media_downloaded} / 未下载 {r.media_not_downloaded}"
           f" / 失败 {r.media_failed}")
+    print(f"评论表情/图片：已下载 {r.comment_media_downloaded}"
+          f" / 未下载 {r.comment_media_not_downloaded} / 失败 {r.comment_media_failed}")
     if r.truncated:
         print(f"注意：触及 --limit，还有 {r.remaining} 条更早的动态没进来", file=sys.stderr)
     _render_degradations(r.degraded)
@@ -908,7 +913,7 @@ def cmd_purge(args: argparse.Namespace) -> int:
     # 就会把一次什么都没删的销毁读成完成（spec §6 那张表要求「部分失败 → 1」）。
     res = purge.verify(plan)
     _render_residue(res)
-    return 1 if (report.failed or res.not_removed) else 0
+    return 1 if (report.failed or res.not_removed or res.rows_left) else 0
 
 
 def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
@@ -925,6 +930,9 @@ def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
         # 目录现在也有整树体积（_item 走 _tree_size），不再印「—」——那张表是用户据以说
         # --yes 的唯一依据，而「—」让最大的一项（media/，10 GB）看起来无事发生。
         size = _human_size(i.size) if i.exists else "—"
+        if i.artifact.kind == "table" and i.exists:
+            # 表产物（`--parts`）按行删、库文件留着：字节数说不清删掉多少，印行数
+            size = f"{i.rows or 0:,} 行"
         mark = "" if i.exists else "（不存在）"
         # scope 为 None = 有拥有者但没有 CLI 开关（models/、tasks.json），只随 --all 一起删。
         # 印「all」与下面 loose 行第一列同形：那一列的含义本来就是「按哪个范围删得掉它」。
@@ -993,6 +1001,8 @@ def _render_residue(rep: purge.ResidueReport) -> None:
     print("\n残留核查：")
     for p in rep.not_removed:
         print(f"  ❌ 计划内仍未删除：{p}")
+    for desc in rep.rows_left:
+        print(f"  ❌ 计划内仍未删除：{desc}")
     for p in rep.kept:
         print(f"  · 按范围保留 / 散落：{p}")
     for name, pids in rep.held.items():
@@ -1002,7 +1012,7 @@ def _render_residue(rep: purge.ResidueReport) -> None:
         print(f"  ⚠️ $TMPDIR 遗留：{x}")
     print(f"  Time Machine 排除：{_tm_excluded_line(rep.tm_excluded)}")
     print(f"  本地快照：{_snapshots_line(rep.snapshots)}")
-    if not (rep.not_removed or rep.kept or rep.held or rep.tmp_leaks):
+    if not (rep.not_removed or rep.rows_left or rep.kept or rep.held or rep.tmp_leaks):
         print("  ✅ 计划内路径已清空，未发现残留")
 
 
@@ -1466,6 +1476,10 @@ def main(argv: list[str] | None = None) -> None:
     sp = sub.add_parser("purge", help="销毁本地产物（默认 dry-run，加 --yes 才真删）")
     sp.add_argument("--keys", action="store_true", help="密钥缓存 passphrase.json")
     sp.add_argument("--index", action="store_true", help="本地检索库 index.db（含向量索引）")
+    sp.add_argument("--parts", action="store_true",
+                    help="index.db 里的 appmsg 原始 XML（msg_parts 表，按行删；`appmsg rebuild` 可重建）")
+    sp.add_argument("--extras", action="store_true",
+                    help="index.db 里的位置 / 名片载荷（msg_extras 表，按行删；`extras rebuild` 可重建）")
     sp.add_argument("--media", action="store_true",
                     help="媒体与聊天导出（HOME_DIR/media：解密后的图片/视频/语音，及 HTML/MD）")
     sp.add_argument("--moments", action="store_true", help="朋友圈导出（HOME_DIR/moments）")

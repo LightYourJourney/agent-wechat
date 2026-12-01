@@ -431,28 +431,48 @@ def run_sync(account: str | None = None, *, full: bool = False,
                 # 口径是「真正新插入的行」，`full` 重试清水位线重扫时这些行已在库里、不会再数一遍。
                 # 跳过数在 `full` 下不累加：重扫会把被排除的行再挡一遍、再报一次。
                 base = len(res.degraded)
+                # 单个分片解不开时导出**跳过该库**照常返回（`reader.iter_all`，第十轮）；只有全部
+                # 分片都失败才抛。于是「源侧瞬时失败本轮内再试一次」要看两处：整体抛出的
+                # `SourceUnreadable`（下面的 except），以及成功返回、但有分片因 `SourceUnreadable`
+                # 被跳过（`reader.skipped_shards`）。后者重试用**增量**：`full` 那一趟已把整段历史
+                # 读完、被跳过的库水位线已清零，再全量重扫一遍只会白读其余分片、重复计跳过数。
+                # 被跳过的库若是「解不开」（`DecryptError` 本体）不重试——再试一次也一样。
+                run_full = full
 
                 def _partial(rows: int, skipped: int) -> None:
                     res.exported += rows
-                    if not full:
+                    if not run_full:
                         skipped_rows["n"] += skipped
 
                 for attempt in range(1 + SOURCE_RETRIES):
+                    readers: list[export.reader.MessageReader] = []
+
+                    def _on_reader(r: export.reader.MessageReader) -> None:
+                        readers.append(r)
+                        res.degraded.extend(
+                            d.envelope() for d in usecases.collect_degradations(r))
                     try:
                         res.exported += export.run_export(
-                            acct, full=full,
-                            on_reader=lambda r: res.degraded.extend(
-                                d.envelope() for d in usecases.collect_degradations(r)),
+                            acct, full=run_full,
+                            on_reader=_on_reader,
                             on_skipped=lambda n: skipped_rows.__setitem__(
                                 "n", skipped_rows["n"] + n),
                             on_partial=_partial)
-                        break
                     except errors.SourceUnreadable:
                         if attempt == SOURCE_RETRIES:
                             res.skipped = skipped_rows["n"]
                             raise
                         del res.degraded[base:]
                         time.sleep(SOURCE_RETRY_DELAY)
+                        continue
+                    # `getattr`：测试里的 reader 桩只建模各自用到的状态（同 `collect_degradations`）
+                    torn = any(isinstance(exc, errors.SourceUnreadable)
+                               for r in readers for _rel, exc in getattr(r, "skipped_shards", ()))
+                    if not torn or attempt == SOURCE_RETRIES:
+                        break
+                    del res.degraded[base:]
+                    run_full = False
+                    time.sleep(SOURCE_RETRY_DELAY)
                 res.skipped = skipped_rows["n"]
                 stats.update(exported=res.exported, skipped=res.skipped)
             except errors.KeyNotFound as exc:

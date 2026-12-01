@@ -13,7 +13,7 @@ from .. import chat_index as index_html
 from ._core import (LIMIT_RECENT, Degradation, ExportPlan,
                     NeedConfirm, RecentMessages, _display_or_id, pkg_call,
                     pkg_clamp_limit, pkg_context, validate_months)
-from .media import _decode_extra, _decode_part, _resolve_out
+from .media import LIMIT_MEDIA, MediaRefState, _decode_extra, _decode_part, _resolve_out
 
 # ---------- 工具用例（每个工具一个函数） ----------
 
@@ -340,12 +340,21 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
 
         # 媒体：直接复用丙的 message_media，`states` 就是 `MediaRefState`。`_ctx=ctx` 复用刚解析
         # 好的会话（省一次 contact.db 解密），`contact` 仍按原样传（入口签名不变）。
-        # `limit` 跟着 keys 走（message_media 自己封顶 500，所以 keys 超过 500 条时它会只答
-        # 最近的那 500 个 key）——没答到的 key 在产物里与「本来就没有媒体」一模一样，
-        # 故下面按**答回的条数**公告（判据见 degraded 那一段，`truncated` 在 keys 路径上不适用）。
-        mm = pkg_call("message_media", contact, keys=keys, out_dir=str(out_root),
-                      limit=len(keys) or 1, _ctx=ctx)
-        states = {s.msg_key: s for s in mm.states}
+        # message_media 的 limit 封顶 500（`LIMIT_MEDIA`，MCP 工具的契约），一次只答得了 500 个
+        # key：按 500 一批把范围内的 key 全问一遍。此前只问一次，`--limit` 超过 500 时更早的
+        # 那些消息在产物里没有媒体块，与「本来就没有媒体」一模一样（只靠一条降级说明兜）。
+        # `limit` 跟着每批的 key 数走——keys 路径没有 SQL LIMIT，批内不会截断。
+        states: dict[str, MediaRefState] = {}
+        # 媒体侧的降级（如语音库读不到）要转述进产物：否则语音块整片缺失，与「本来就没有语音」
+        # 一模一样。每批都可能带同一条，按值去重保序。
+        media_degraded: dict[Degradation, None] = {}
+        batch = LIMIT_MEDIA[1]
+        for i in range(0, len(keys), batch):
+            chunk = keys[i:i + batch]
+            mm = pkg_call("message_media", contact, keys=chunk, out_dir=str(out_root),
+                          limit=len(chunk), _ctx=ctx)
+            states.update((s.msg_key, s) for s in mm.states)
+            media_degraded.update(dict.fromkeys(mm.degraded))
 
         # 会话根：chat_md5 取**行里那个**（`messages.chat_md5` 列就是 Msg_<md5> 表的 md5 部分，
         # 也是 msg_key 的第二段）；范围内没有消息时回落到 `messages.chat_md5(chat_id)`。
@@ -391,18 +400,6 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
                 effect="msg_parts 未回填，appmsg 会显示成 `[appmsg: 标题]`；"
                        "运行 `agent-wechat appmsg rebuild` 补齐",
                 drift=False))
-        if len(states) < len(keys):
-            # 判据是**答回的条数**，不是 `mm.truncated`：keys 路径下 message_media 是「一个 key
-            # 一行」（非媒体消息也在里面、状态为 `none`），于是 `truncated`（= `len(rows) >= lim`）
-            # 在「limit 恰好等于 key 数」时恒为真 —— 照它公告就是每次导出都报一次假警
-            # （真机实测：`--limit 200` 时 states 与 keys 等长，却报「可能被截断」）。
-            # 而「答回得比 keys 少」正是产物里会**静默少一块**的那个条件。
-            degraded.append(Degradation(
-                capability="msg_media", db="index.db", table="messages", missing_columns=(),
-                drift=False,
-                effect=f"媒体状态只覆盖了 {len(states)}/{len(keys)} 条消息"
-                       "（message_media 的 limit 上限 500）：没覆盖到的消息在产物里不会出现"
-                       "媒体块"))
 
         view = chatview.build(
             chat_id, title=_display_or_id(ctx, chat_id), rows=rows, parts=parts, media=states,
@@ -411,7 +408,8 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
             # 富化（取展示名）**先**做，降级**后**收：`_display_or_id` 回落 chat_id 的那次
             # SchemaDrift 记在 `ctx.reader._drift` 上，这个顺序才让它随 degraded 出去
             # （`_display_or_id` 的注释把这条顺序写成约定）。
-            degraded=tuple(degraded) + pkg_call("collect_degradations", ctx.reader),
+            degraded=tuple(dict.fromkeys(
+                (*degraded, *media_degraded, *pkg_call("collect_degradations", ctx.reader)))),
             refs=refs,
             extras=extras)
         files = chatview.write(view, formats=formats)
@@ -504,9 +502,13 @@ class MessagePartsResult:
     #: 位置/名片」在库里分不开，故不设对应的降级位（与 `chat_export` 那边同一决定）。
     extras: tuple["ExtraPart", ...] = ()
     #: 调用方给的 key 里**没有任何答案**的那些（原样、去重保序）：不属于该会话、不是 appmsg /
-    #: 位置 / 名片、或回填之后才到。三种情形在库里不可分，但「哪些没答」要说出来，不能让调用方
-    #: 自己拿输入去比对才发现少了。计入 unparsed / rejected 的不算没答。
+    #: 位置 / 名片、或回填之后才到。「哪些没答」要说出来，不能让调用方自己拿输入去比对才发现
+    #: 少了。计入 unparsed / rejected 的不算没答。
     unanswered: tuple[str, ...] = ()
+    #: `unanswered` 里**索引说它是 appmsg**、msg_parts 却没有的那些（原样、保序）：回填跑在它
+    #: 到达微信之前（或载荷本身为空），重跑 `appmsg rebuild` 可补。其余没答的就是「不是 appmsg /
+    #: 不属于该会话 / 没导出」——此前这几种在信封里逐字节相同（`backfilled` 是账号级的）。
+    not_backfilled: tuple[str, ...] = ()
 
 
 def message_parts(contact: str, *, keys: Sequence[str], account: str | None = None,
@@ -550,6 +552,17 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
             # 存成**布尔**（不是条数）：入口要的是「回填过没有」这一个判断，条数没人用，
             # 而一个叫 `backfilled` 的 int 字段读起来像布尔、用起来像计数（两边都骗）。
             backfilled = store.count_msg_parts(con, ctx.account) > 0
+            # 「回填之后才到」与「本来就不是 appmsg」按**这条消息在索引里的类型**分：是 appmsg
+            # 却不在 msg_parts 里，就是回填跑在它到达微信之前（或载荷为空），重跑回填可补。
+            # 只问 `wanted` 里没答出的那些——它已按会话前缀与墓碑滤过，DENY 在入口就拒了，
+            # 不会借这个信号泄露别的会话或已销毁消息的类型。
+            missing = [k for k in wanted if k not in got]
+            late: set[str] = set()
+            for i in range(0, len(missing), store.KEYS_BATCH):
+                chunk = missing[i:i + store.KEYS_BATCH]
+                late.update(k for (k,) in con.execute(
+                    f"SELECT msg_key FROM messages WHERE msg_key IN ({','.join('?' * len(chunk))}) "
+                    "AND msg_type = ?", (*chunk, messages.TYPE_APPMSG)))
     except (sqlite3.Error, OSError) as exc:
         raise errors.IndexUnavailable(
             f"本地检索库不可用：{errors.redact(str(exc))}",
@@ -560,7 +573,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     answered: set[str] = set()
     for key in wanted:
         row = got.get(key)
-        if row is None:               # 不是 appmsg / 没导出：两种情形在这里不可分
+        if row is None:               # 是 appmsg 的已记进 `late`；其余是非 appmsg 或没导出
             continue
         answered.add(key)
         parsed, outcome, blobs = _decode_part(row[3])
@@ -582,7 +595,8 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     return MessagePartsResult(parts=tuple(out), unparsed=unparsed, rejected=rejected,
                               dropped_blobs=dropped_blobs, backfilled=backfilled,
                               extras=extras,
-                              unanswered=tuple(k for k in given if full_of[k] not in answered))
+                              unanswered=tuple(k for k in given if full_of[k] not in answered),
+                              not_backfilled=tuple(k for k in given if full_of[k] in late))
 
 
 @dataclass(frozen=True)

@@ -5,6 +5,7 @@ import dataclasses
 import hashlib
 import pathlib
 import re
+import time
 from typing import TYPE_CHECKING
 
 from .. import errors, media, paths
@@ -72,7 +73,9 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         hi = p.create_time if hi is None else max(hi, p.create_time)
         report.comments += sum(1 for c in p.comments if c.kind == moments.CMT_COMMENT)
         report.likes += sum(1 for c in p.comments if c.kind == moments.CMT_LIKE)
-        kept.append(_resolve_media(p, out_root, report, with_media, do_fetch))
+        kept.append(_resolve_comment_media(
+            _resolve_media(p, out_root, report, with_media, do_fetch),
+            out_root, report, with_media, do_fetch))
     # 解析失败此前是**无声**的：`parse_post` 返回 None、`iter_posts` 直接 continue，既没有
     # 计数也没有说明。最坏情况下微信改了 XML 形状 → 每条动态都被丢掉 → 退出码 0、信封
     # `{"posts": 0, "degraded": []}`、HTML 写着「没有匹配的动态」，与「这个账号没有朋友圈」
@@ -83,6 +86,9 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     if report.media_garbage:
         report.degraded.append(
             f"{report.media_garbage} 条媒体解密后不是已知图片格式（未落盘）")
+    if report.comment_media_garbage:
+        report.degraded.append(
+            f"{report.comment_media_garbage} 件评论表情/图片下载后不是已知图片格式（未落盘）")
     report.posts = len(kept)
     report.window = (lo, hi) if lo is not None and hi is not None else None
     report.out_dir = str(out_root)
@@ -213,6 +219,130 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
             report.media_failed += 1
             out.append(m)
     return dataclasses.replace(p, media=tuple(out))
+
+
+# 评论媒体的落盘目录：`media/` 下与正文的 `image`/`video` 并列，各自一棵月份树。
+_CMT_EMOJI, _CMT_IMAGE = "comment_emoji", "comment_image"
+_IMG_EXTS = ("jpg", "png", "gif", "webp")        # `_sniff_ext` 去掉 mp4：评论里只认图
+
+
+def _resolve_comment_media(p: "moments.SnsPost", out_root: pathlib.Path,
+                           report: "moments.MomentsReport", with_media: bool,
+                           do_fetch: Callable[[moments.SnsMedia], bytes]) -> "moments.SnsPost":
+    """评论里的表情与图片：逐件「下载并落盘」或「标注未下载」，计进 `comment_media_*` 三桶
+    （口径同正文媒体）。单件失败只计数、不外抛；没下到的由渲染层回落成占位。
+
+    落盘名 = md5(帖子 tid + 种类 + 内容标识)：tid 来自 SnsTimeLine 主键、好友改不了，混进去
+    防止两条动态的同名附件互相认领（理由同 `_resolve_media`）。月份取**动态**的发布时间——
+    评论时间可能缺省成 0，而它只决定目录、不影响内容。
+    """
+    if not any(c.emojis or c.images for c in p.comments):
+        return p
+    mon = media.month_of(p.create_time)
+    out = []
+    for c in p.comments:
+        if c.emojis or c.images:
+            c = dataclasses.replace(
+                c,
+                emojis=tuple(_comment_emoji(e, p.tid, out_root, mon, report, with_media)
+                             for e in c.emojis),
+                images=tuple(_comment_image(m, p.tid, out_root, mon, report, with_media,
+                                            do_fetch) for m in c.images))
+        out.append(c)
+    return dataclasses.replace(p, comments=tuple(out))
+
+
+def _comment_emoji(e: "moments.SnsCommentEmoji", tid: str, out_root: pathlib.Path, mon: str,
+                   report: "moments.MomentsReport",
+                   with_media: bool) -> "moments.SnsCommentEmoji":
+    """表情：走贴纸 CDN 同一个取件函数（`media._fetch_cdn_bytes`：同一白名单、直连、跨跳复查、
+    200 MB 上限、按 md5 校验明文后才返回）。`url` 是明文图地址，不需要也不发送 `aes_key`。"""
+    if not with_media:
+        report.comment_media_not_downloaded += 1
+        return e
+    if not e.url or not e.md5:
+        # 没有明文地址（只剩要解密的 `encrypt_url`，解法未实测）或没有 md5（无从校验，
+        # `_fetch_cdn_bytes` 也必然判不符）：表情确实在，只是取不到——算失败，不猜。
+        report.comment_media_failed += 1
+        return e
+    stem = hashlib.md5(f"{tid}\0emoji\0{e.md5}".encode()).hexdigest()
+    saved = _existing_artifact(out_root, _CMT_EMOJI, mon, stem, _IMG_EXTS)
+    if saved is None:
+        data, why = _fetch_emoji(e.url, e.md5)
+        if data is None:
+            if why == "refused":          # 白名单外 / 畸形：一次请求都没发，「不去取」
+                report.comment_media_not_downloaded += 1
+            else:
+                report.comment_media_failed += 1
+            return e
+        ext = _sniff_ext(data)
+        if ext not in _IMG_EXTS:
+            # md5 对上了但不是图（如 wxgf 封装）：浏览器显示不了，不落盘
+            report.comment_media_failed += 1
+            report.comment_media_garbage += 1     # 降级说明在收尾处统一写一条
+            return e
+        saved = media.save_artifact(out_root, "media", _CMT_EMOJI, mon, stem, ext, data)
+        if saved is None:
+            report.comment_media_failed += 1
+            return e
+    report.comment_media_downloaded += 1
+    return dataclasses.replace(e, local=str(saved.relative_to(out_root)))
+
+
+# 表情取件的重试口径对齐 `sns_media.fetch` 的默认值（3 次、间隔 2 秒、单次超时 20 秒），
+# 两种评论媒体的失败率才可比。`_fetch_cdn_bytes` 本身只取一次。
+_EMOJI_ATTEMPTS, _EMOJI_SLEEP, _EMOJI_TIMEOUT = 3, 2.0, 20.0
+
+
+def _fetch_emoji(url: str, md5: str) -> tuple[bytes | None, str]:
+    """`media._fetch_cdn_bytes` 加一层重试。只重试 `failed`（网络 / 状态码 / md5 不符，重下
+    可能有用）；`refused`（白名单外，发请求前就拒）与 `too_large`（同一件重下还是这么大）是
+    确定性结果，原样返回、不再外发请求。"""
+    why = "failed"
+    for i in range(_EMOJI_ATTEMPTS):
+        data, why = media._fetch_cdn_bytes(url, md5, timeout=_EMOJI_TIMEOUT)
+        if data is not None or why != "failed":
+            return data, why
+        if i < _EMOJI_ATTEMPTS - 1:
+            time.sleep(_EMOJI_SLEEP)
+    return None, why
+
+
+def _comment_image(m: "moments.SnsMedia", tid: str, out_root: pathlib.Path, mon: str,
+                   report: "moments.MomentsReport", with_media: bool,
+                   do_fetch: Callable[[moments.SnsMedia], bytes]) -> "moments.SnsMedia":
+    """图片评论：与正文图片同一路径与校验（`build_url` 判「不去取」→ `fetch` 下载解密 →
+    魔数 + 收尾校验 → 原子落盘），只是落在 `comment_image` 目录。"""
+    from .. import sns_media
+    if not with_media or sns_media.build_url(m) is None:
+        report.comment_media_not_downloaded += 1
+        return m
+    raw = m.md5 or ""
+    # `md5` 同正文的 `url@md5`：好友可控、语义未实测（真机与明文 md5 对不上），只作标识、
+    # 不作校验；不是 32 位 hex 就退回 URL 的 md5。
+    ident = raw.lower() if _HEX32.match(raw) else hashlib.md5((m.url or "").encode()).hexdigest()
+    stem = hashlib.md5(f"{tid}\0image\0{ident}".encode()).hexdigest()
+    try:
+        saved = _existing_artifact(out_root, _CMT_IMAGE, mon, stem, _IMG_EXTS)
+        if saved is None:
+            data = do_fetch(m)
+            ext = _sniff_ext(data)
+            if ext not in _IMG_EXTS:
+                report.comment_media_failed += 1
+                report.comment_media_garbage += 1
+                return m
+            if not media._image_complete(data, ext):
+                report.comment_media_failed += 1      # 半截图：算失败、不落盘，下次重下
+                return m
+            saved = media.save_artifact(out_root, "media", _CMT_IMAGE, mon, stem, ext, data)
+            if saved is None:
+                report.comment_media_failed += 1
+                return m
+    except sns_media.SnsMediaError:
+        report.comment_media_failed += 1
+        return m
+    report.comment_media_downloaded += 1
+    return dataclasses.replace(m, local=str(saved.relative_to(out_root)))
 
 
 def _existing_artifact(out_root: pathlib.Path, kind: str, mon: str, stem: str,

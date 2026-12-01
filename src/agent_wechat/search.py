@@ -270,8 +270,9 @@ def messages_in_range(chat_id: str, *, account: str,
                       limit: int = 500) -> tuple[list[dict], bool]:
     """范围内**最近的** limit 条（时间正序返回），以及 truncated。
 
-    `truncated` 是「**可能**还有更早的没进来」——`len(rows) == limit` 只在一个方向成立：
-    范围内**恰好** `limit` 条时它同样是 `True`（**假阳性**，其实一条都没被丢）。
+    `truncated` = 范围内**确实**还有更早的没进来：SQL 多取一条，取回超过 `limit` 才算。
+    此前按 `len(rows) == limit` 判，范围内**恰好** `limit` 条时也报截断（假阳性，一条都没丢），
+    产物顶部于是印「被 limit 截断」，用户去调大 limit 重跑却什么也没多出来。
     取的是最近的一端，不是最早的一端，
     取向写反会让产物看起来「从很久以前开始」，而用户以为自己拿到了最近的消息（spec §4.4）。
     `after_ts` 含下界、`before_ts` 不含上界（与 `search` / `media.month_bounds` 的 [lo, hi) 一致）。
@@ -279,9 +280,8 @@ def messages_in_range(chat_id: str, *, account: str,
     会把旧墓碑误判成「导出期间被 purge」而作废产物——该会话永远导不出。
 
     本函数**不做区间校验**：调用方负责限幅（`usecases.clamp_limit`）。
-    `limit` 直通 SQLite 的 `LIMIT`，所以 `limit=-1` 的语义是**不限量**（不是「一条都不要」），
-    此时 `truncated` 仍按 `len(rows) == limit` 算，会是 `False` —— 那是「真的都进来了」而不是错，
-    但调用方不该依赖这个巧合。
+    负的 `limit` 沿用 SQLite `LIMIT` 的语义：**不限量**（不是「一条都不要」），`truncated` 恒为
+    `False`——那是「真的都进来了」；调用方仍该先限幅，不该依赖这一点。
     """
     where: list[str] = ["m.account = ?"]
     args: list[object] = [account]
@@ -300,5 +300,6 @@ def messages_in_range(chat_id: str, *, account: str,
             f"SELECT {_RECENT_COLUMNS} FROM messages m {store._SENDER_JOIN} "
             f"WHERE {' AND '.join(where)} "
             "ORDER BY m.ts DESC, m.local_id DESC LIMIT ?",
-            (*args, limit)).fetchall()
-    return [dict(r) for r in reversed(rows)], len(rows) == limit  # 时间正序
+            (*args, limit + 1 if limit >= 0 else -1)).fetchall()   # 多取一条，只为判截断
+    truncated = 0 <= limit < len(rows)
+    return [dict(r) for r in reversed(rows[:limit] if truncated else rows)], truncated  # 时间正序

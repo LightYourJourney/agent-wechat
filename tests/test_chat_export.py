@@ -528,25 +528,29 @@ def test_chat_export_rejects_an_unknown_format(con, chat_env):
                              account="acct")
 
 
-def test_chat_export_announces_dropped_media_states(con, chat_env, monkeypatch):
-    """媒体状态没覆盖到的消息必须**转述到产物顶部**：它们在产物里与「这条消息本来
-    没有媒体」印得一模一样（丙 R23 同形）。
-
-    **判据是「答回的条数 < keys 的条数」，不是 `MessageMediaResult.truncated`**：keys 路径下
-    `message_media` 是「一个 key 一行」（非媒体消息也在里面、状态为 `none`），于是
-    `truncated`（= `len(rows) >= lim`）在「limit 恰好等于 key 数」时**恒为真** —— 照它公告
-    就是每次导出都报一次假警（真机实测：`--limit 200` 时 `states` 与 `keys` 等长，终端却印
-    「媒体状态可能被截断」）。故夹具把 `truncated` 钉成 False、`states` 钉成空表：
-    换回 `mm.truncated` 判据 → 这条红；删掉这段公告 → 也红。
+def test_chat_export_asks_media_state_for_every_key_in_batches(con, chat_env, monkeypatch):
+    """范围内的 key **全部**要问到媒体状态：`message_media` 一次最多答 500 个（`LIMIT_MEDIA`），
+    此前 chat_export 只问一次，`--limit` 超过 500 时更早的消息在产物里没有媒体块，只靠一条
+    「媒体状态只覆盖了 N/M 条」的降级兜着。现在按批问全，那条降级不再可能出现（已删）。
+    把批大小缩成 2、种 5 条：批次必须是 2/2/1、并起来等于全部 key，每批 `limit` 跟着批走。
     """
-    monkeypatch.setattr(
-        usecases, "message_media",
-        lambda *a, **k: usecases.MessageMediaResult(
-            chat_id="wxid_testacct02", out_dir="", states=[], counts={}, truncated=False))
-    _seed(con, n=3)
+    from agent_wechat.usecases import chat as chat_uc
+    monkeypatch.setattr(chat_uc, "LIMIT_MEDIA", (1, 2))
+    calls = []
+
+    def spy(contact, *, keys=None, limit=None, **kw):
+        calls.append((list(keys), limit))
+        return usecases.MessageMediaResult(chat_id="wxid_testacct02", out_dir="",
+                                           states=[], counts={})
+
+    monkeypatch.setattr(usecases, "message_media", spy)
+    _seed(con, n=5)
     res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
-    assert any("媒体状态" in d.effect for d in res.degraded), res.degraded
-    assert "媒体状态" in _html(res)          # 顶部也印（与 truncated/unparsed 同一位置）
+    assert [len(k) for k, _ in calls] == [2, 2, 1]
+    assert [lim for _, lim in calls] == [2, 2, 1]
+    assert sorted(k for ks, _ in calls for k in ks) == sorted(
+        f"acct|aaaa|message_0.db|{i}" for i in range(1, 6))
+    assert not any(d.capability == "msg_media" for d in res.degraded)
 
 
 def test_chat_export_title_is_the_display_name(con, chat_env):
@@ -971,3 +975,23 @@ def test_an_unreadable_exclusion_list_after_writing_discards_the_artifact(con, c
         usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
     chat_dir = chat_env / "aaaa" / "chat"
     assert not chat_dir.exists() or not any(chat_dir.iterdir())
+
+
+def test_chat_export_relays_media_degradations_once(con, chat_env, monkeypatch):
+    """第十轮：`message_media` 的降级（如语音库读不到）此前不进产物——语音块整片缺失与
+    「本来就没有语音」一模一样。分批调用时同一条降级每批都会带，只转述一次。"""
+    from agent_wechat.usecases._core import Degradation
+    voice = Degradation(capability="voice", db="message/media_0.db", table="", missing_columns=(),
+                        effect="语音读不出来（桩）", drift=False)
+    from agent_wechat.usecases import chat as chat_mod
+    monkeypatch.setattr(chat_mod, "LIMIT_MEDIA", (1, 2))     # 3 条 → 两批，同一条降级带两次
+    calls = []
+    monkeypatch.setattr(
+        usecases, "message_media",
+        lambda *a, **k: calls.append(1) or usecases.MessageMediaResult(
+            chat_id="wxid_testacct02", out_dir=str(chat_env), states=[], counts={},
+            degraded=(voice,)))
+    _seed(con, n=3)
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    assert len(calls) == 2
+    assert [d for d in res.degraded if d.capability == "voice"] == [voice]

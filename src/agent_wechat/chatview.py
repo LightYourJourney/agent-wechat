@@ -92,10 +92,8 @@ class ChatView:
     unparsed: int
     rejected: int
     degraded: tuple[Degradation, ...]
-    # `search.messages_in_range` 的 `len(rows) == limit` 直通。**写作「可能还有更早的没进来」**：
-    # 该公式在「范围内**恰好** limit 条」时是**假阳性**（一条都没被丢却报截断）。公式由 T5 的
-    # brief 硬性规定，本模块不重算。**前向风险**：模板若按这个 True 印「还有更早的没进来」，
-    # 文案会在这一个边界上说错——要印就印成「可能还有」（或由调用方另行判定）。
+    # `search.messages_in_range` 的截断判定直通（第十轮起多取一条判，范围内恰好 limit 条时
+    # 不再报截断）：True 即「范围内确有更早的消息没进来」，本模块不重算。
     truncated: bool
 
 

@@ -174,10 +174,9 @@ STICKER_GONE = "微信把它存成加密格式，解密方案未破"
 # 顶部提示的三句措辞，形如 `(加粗的前半句, 后半句)`。**措辞共享、标记不共享**：
 # HTML 用 `<b>…</b>`、Markdown 用 `**…**`，由各模板自己套（见各自的 `_b`）。
 
-# 「**可能**还有」而不是「还有」：`truncated` 是 `len(rows) == limit` 的直通，
-# 在「范围内恰好 limit 条」时是假阳性（`chatview` 的注释已钉这条，模板不重算）。
+# `truncated` 由 `search.messages_in_range` 多取一条判出（第十轮起无假阳性）：为真即确有更早的没进来。
 TRUNCATED_NOTE = ("本次导出被 limit 截断",
-                  "：范围内可能还有更早的消息没进来，可调大 limit 重跑。")
+                  "：范围内还有更早的消息没进来，可调大 limit 重跑。")
 
 
 def unparsed_note(n: int) -> tuple[str, str]:

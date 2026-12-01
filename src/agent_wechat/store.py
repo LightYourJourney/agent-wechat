@@ -35,6 +35,11 @@ def db_paths() -> tuple[pathlib.Path, ...]:
 
 BATCH = 2000
 
+# 两张旁路载荷表的表名（`purge --parts` / `--extras` 按行删它们，表名只在本模块定义一处）。
+# 下面的 SCHEMA 与各条 SQL 仍写字面量：它们是同一个名字的建表/读写处，改名时一并改。
+PARTS_TABLE = "msg_parts"       # appmsg 原始 XML（`appmsg rebuild` 回填）
+EXTRAS_TABLE = "msg_extras"     # 位置 / 名片载荷（`extras rebuild` 回填）
+
 # `IN (?,…)` 的分批大小。**批大小与 SQLite 的变量上限无关**：旧注释写的「上限 999」
 # 早已过时（`SQLITE_MAX_VARIABLE_NUMBER` 自 3.32（2020）起默认 32766）。留着的理由
 # 是别的：单条语句的参数个数与 SQL 文本长度都有实际代价，而这类列表是调用方给的
@@ -231,7 +236,7 @@ CREATE TABLE IF NOT EXISTS msg_extras (
 
 -- Phase 02：历史消息**审计游标**。导出水位线只向前扫（local_id > max），看不见旧行被改写；
 -- 这张表记录「每个 (账号,分片,会话) 已经回看到哪」。每轮导出只回看一小段，游标到头绕回 0，
--- 于是整段历史会在若干轮内被完整重读一遍。恒定内存：一轮只取 AUDIT_ROWS 行。
+-- 于是整段历史会在若干轮内被完整重读一遍。恒定内存：一轮只取 audit_rows() 行。
 {AUDIT_CURSOR_DDL};
 
 -- Phase 02：内容被改写、等待重嵌的消息。由 `msg_reembed_au` 触发器维护——**与更新同一
@@ -1679,7 +1684,29 @@ def clear_export_watermarks(con: sqlite3.Connection, account: str) -> None:
 # 每个 (分片, 会话) 每轮回看的行数上限。它与 `BATCH` 分工不同：BATCH 是「一次 yield 多少
 # 行」，这里是「一轮总共回看多少行」——后者决定增量导出的额外成本上限。
 # 772 个会话 × 100 行 ≈ 7.7 万行/轮（全量 84 万行的 9%），完整覆盖一轮约 11 次导出。
-AUDIT_ROWS = 100
+# 可用环境变量调：想更快覆盖整段历史就调大（每轮更慢），机器吃紧就调小。上限 10000：再大
+# 一轮的回看就超过全量重扫（772 × 10000 ≫ 84 万），该用 `export --full`。
+AUDIT_ROWS_DEFAULT = 100
+AUDIT_ROWS_MAX = 10_000
+AUDIT_ROWS_ENV = "AGENT_WECHAT_AUDIT_ROWS"
+
+
+def audit_rows() -> int:
+    """每轮回看行数：**在取用时**读环境变量。
+
+    为什么不在 import 时读成常量：非法值得响亮报错（同 `AGENT_WECHAT_MCP_OUT_ROOTS` 的
+    相对路径条目），而 import 期抛会让与回看无关的命令（`--help`、检索）一起起不来；静默回落
+    默认值则让用户以为设置生效了。
+    """
+    raw = os.environ.get(AUDIT_ROWS_ENV, "").strip()
+    if not raw:
+        return AUDIT_ROWS_DEFAULT
+    # 只认 ASCII 十进制：`int()` 接受全角数字与下划线（`１００`、`1_000`），文档写不出这种口径
+    if not (raw.isascii() and raw.isdigit()) or not 1 <= int(raw) <= AUDIT_ROWS_MAX:
+        raise errors.SyncInputError(
+            f"{AUDIT_ROWS_ENV} 必须是 1–{AUDIT_ROWS_MAX} 的整数：{raw}",
+            hint=f"改成正整数（默认 {AUDIT_ROWS_DEFAULT}），或删掉这个环境变量")
+    return int(raw)
 
 
 def load_audit_cursors(con: sqlite3.Connection, account: str) -> dict[tuple[str, str], int]:
@@ -1891,8 +1918,12 @@ def roster_skip_chat_md5(con: sqlite3.Connection, account: str) -> set[str]:
 
 
 def replace_roster(con: sqlite3.Connection, account: str,
-                   rows: list[tuple[str, str, str]]) -> None:
+                   rows: list[tuple[str, str, str]], *, stamp: bool = True) -> None:
     """整体替换该账号的名册，并更新 refreshed_at。
+
+    `stamp=False`：名册照写、**不**更新 refreshed_at。给「这次读到的名册不完整」用
+    （刷新撞上 `contact.db` 的结构漂移）：盖了时间戳，此后整个 TTL 内的查询都走早退分支，
+    降级说明随之消失，而显示名确实已降级；不盖则下一次查询重刷、再报一次。
 
     **一个事务内 DELETE + INSERT**：中途失败若留下半份名册，那半份之外的人会突然
     显示成 wxid——比不刷新更糟（一半有名一半没名，用户无从判断哪个可信）。
@@ -1915,6 +1946,8 @@ def replace_roster(con: sqlite3.Connection, account: str,
         "INSERT OR REPLACE INTO display_names (account, chat_id, member_key, display_name) "
         "VALUES (?,?,?,?)",
         [(account, chat_id, key, display) for chat_id, key, display in rows])
+    if not stamp:
+        return
     con.execute(
         "INSERT INTO roster_meta (account, refreshed_at) VALUES (?,?) "
         "ON CONFLICT(account) DO UPDATE SET refreshed_at=excluded.refreshed_at",

@@ -914,7 +914,8 @@ def test_username_pool_degrades_when_a_name_only_source_is_undecryptable(env, tm
                                                                         monkeypatch):
     """EA-079：降级面要覆盖「文件在、**解不开**」（`DecryptError`）——`session` / `contact`
     是**纯名字源**，坏了应跳过（池里仍有其余源的名字，解析不出的会话走既有的 `md5:<hex>`
-    回落）；**分片源**坏掉仍必须抛：跳过会让时间线静默出现空洞（两条方向都要钉住）。
+    回落）。**分片源**坏掉第十轮起同样跳过并记降级：读消息的路径（`iter_all` 记 `messages`
+    降级、全部分片都坏时照抛；`recent` 照常抛）各自会再碰到它，空洞不会是静默的。
 
     把 `username_pool` 里纯名字源的 except 去掉 `DecryptError`，第一条断言必红。
     """
@@ -935,8 +936,11 @@ def test_username_pool_degrades_when_a_name_only_source_is_undecryptable(env, tm
     assert "session/session.db" in dets[0].effect, dets[0].effect
 
     (root / ACCT / "db_storage" / "message" / "message_0.db").write_bytes(b"\x00" * 8192)
+    r2 = reader.MessageReader(ACCT)
+    r2.username_pool()                                     # 分片源：跳过（第十轮），但要留降级
+    assert ("username_pool", "message/message_0.db") in r2._source_notes, r2._source_notes
     with pytest.raises(errors.DecryptError):
-        reader.MessageReader(ACCT).username_pool()         # 分片源：必须响亮地抛
+        r2.recent(FRIEND)                                  # 读消息的路径照常响亮地抛
 
 
 def test_iter_all_chat_id_set_is_unchanged(env):

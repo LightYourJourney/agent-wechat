@@ -178,6 +178,7 @@ AGENT_WECHAT_HOME = "/Users/you/.agent-wechat"
 | `AGENT_WECHAT_DENY` | 空 | 逗号分隔的 chat_id（按会话 md5 判）。MCP 侧约束**所有读会话内容的工具**（点名读取报错、检索里排除；`export_full_history` 不受约束，见 TOOLS.md「通用约定」）；CLI 只约束 `retrieve` / `context`，本地工作台（`ui`）也按它过滤 |
 | `AGENT_WECHAT_MCP_OUT_ROOTS` | 空 | `:` 分隔的**绝对**路径；MCP 导出类工具的 `out_dir` 除数据目录外还允许落在这些目录之下（CLI 的 `--out` 不受它约束） |
 | `AGENT_WECHAT_WHISPER_MODEL` | 自动探测本地模型 | Phase 06 的 ASR 模型路径；**只读本地文件，绝不下载** |
+| `AGENT_WECHAT_AUDIT_ROWS` | `100` | 增量导出每轮在每个 `(分片, 会话)` 上**历史回看**的行数（1–10000 的整数）。调大则整段历史更快被覆盖一遍、每轮更慢；非法值（非整数、≤0、超上限）让增量导出直接报错，不静默回落默认（见 USAGE.md §3） |
 | `AGENT_WECHAT_DECRYPT` | 空（进程内 sqlcipher3） | 设为 `cli` 时强制回退 sqlcipher 命令行后端（整库导出明文副本再只读打开；排障用，见 ARCHITECTURE.md §3.10） |
 
 ### 6.4 本地工作台（可选）

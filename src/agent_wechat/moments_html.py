@@ -21,6 +21,8 @@ padding:12px;margin-bottom:16px;font-size:13px}
 .ph{background:#eee;border-radius:6px;padding:8px;color:#666;font-size:12px;margin:4px 0}
 .likes,.cmts{margin-top:8px;padding-top:8px;border-top:1px solid #eee;font-size:13px}
 .likes{color:#576b95}.empty{color:#999}
+.cmts img{vertical-align:middle;border-radius:4px;margin:2px}
+.cmts img.emo{max-height:64px}.cmts img.cimg{max-height:160px;max-width:100%}
 .link{margin:8px 0;padding:8px;background:#f2f6ff;border-radius:6px;font-size:14px}
 .link a{color:#576b95;text-decoration:none}
 .link .host{color:#999;font-size:12px;margin-left:8px}
@@ -90,6 +92,12 @@ def _finder_block(f: moments.SnsFinder) -> str:
     return "".join(out)
 
 
+def _cmt_img(local: str | None, cls: str, placeholder: str) -> str:
+    if local:
+        return f'<img class="{cls}" src="{_esc(local)}" loading="lazy" alt="{placeholder}">'
+    return placeholder
+
+
 def _comments_block(cs: tuple[moments.SnsComment, ...]) -> str:
     likes = [c for c in cs if c.kind == moments.CMT_LIKE]
     cmts = [c for c in cs if c.kind != moments.CMT_LIKE]
@@ -100,7 +108,13 @@ def _comments_block(cs: tuple[moments.SnsComment, ...]) -> str:
     if cmts:
         rows = []
         for c in cmts:
-            body = _esc(c.content) if c.content else "[表情评论]"
+            # 正文之后接附件：下到了的渲染成图，没下到的（未开联网 / 失败 / 不去取）回落占位。
+            # 只引用产物内的相对路径——表情 url（带 filekey）与图片 token/key 一律不进 HTML。
+            atts = ([_cmt_img(e.local, "emo", "[表情评论]") for e in c.emojis]
+                    + [_cmt_img(m.local, "cimg", "[图片评论]") for m in c.images])
+            body = (_esc(c.content) if c.content else "") + "".join(atts)
+            if not body:
+                body = "[表情评论]"        # 无正文也无附件列表（旧版 XML）：沿用既有占位
             who = _esc(c.nickname)
             if c.ref_nickname:
                 rows.append(f"<div>{who} 回复 {_esc(c.ref_nickname)}：{body}</div>")
@@ -128,6 +142,11 @@ def _notice(report: moments.MomentsReport, n: int) -> str:
          f"未下载 {report.media_not_downloaded} · 失败 {report.media_failed}。"),
         f"互动：评论 {report.comments} · 点赞 {report.likes}。",
     ]
+    if (report.comment_media_downloaded or report.comment_media_not_downloaded
+            or report.comment_media_failed):
+        rows.append(f"评论里的表情/图片：已下载 {report.comment_media_downloaded} · "
+                    f"未下载 {report.comment_media_not_downloaded} · "
+                    f"失败 {report.comment_media_failed}。")
     if report.failed:
         # 「0 条动态」与「这个账号没有朋友圈」必须能分辨：解析失败是不出声的那一类，
         # 不写在这里，整页看起来就是一次成功的空导出。

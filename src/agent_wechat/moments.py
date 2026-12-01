@@ -86,6 +86,24 @@ class SnsMedia:
 
 
 @dataclass(frozen=True)
+class SnsCommentEmoji:
+    """评论里的一个表情（`emojilist/emojiinfo`）。只留下载与渲染要的两项。
+
+    `url` 取 `sns_emoji_data/url`：真机抽样 12/12 返回**明文图**、md5 与 `emojiinfo/md5` 相符
+    （同贴纸 `cdnurl` 的经验）。同级另外三个地址刻意不取：`encrypt_url`（密文，要配
+    `aes_key`，解法未实测——不猜）、`extern_url`（返回的不是明文图，md5 与 `extern_md5`
+    也对不上）、`thumb_url`（只有约两成有）。`url` 的查询串带 `filekey`，按凭据对待：
+    repr 恒隐藏，不进 HTML / 信封 / 日志，只在下载那一刻用。
+    """
+    url: str | None
+    md5: str | None                       # 明文对象的 md5（小写），下载后校验用
+    local: str | None = None              # 产物内的相对路径（由导出编排赋值；解析层恒 None）
+
+    def __repr__(self) -> str:            # pragma: no cover - 简单表达式
+        return f"SnsCommentEmoji(local={self.local!r})"
+
+
+@dataclass(frozen=True)
 class SnsComment:
     kind: str                             # 'comment' | 'like'
     nickname: str
@@ -93,6 +111,10 @@ class SnsComment:
     ref_nickname: str | None
     create_time: int
     is_rich: bool
+    emojis: tuple[SnsCommentEmoji, ...] = ()
+    # 图片评论：与正文图片同一套 CDN 与取法（url + token + key），故直接复用 `SnsMedia`
+    # （repr 已隐藏 token/key），下载走 `sns_media.fetch` 同一路径。
+    images: tuple[SnsMedia, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -295,7 +317,33 @@ def _comments_of(root: ET.Element) -> tuple[SnsComment, ...]:
             ref_nickname=nick_of.get(_text(c, "ref_username") or ""),
             create_time=_ts(_text(c, "create_time")),
             is_rich=(_text(c, "is_rich_text") or "0") == "1",
+            emojis=_comment_emojis(c),
+            images=_comment_images(c),
         ))
+    return tuple(out)
+
+
+def _comment_emojis(c: ET.Element) -> tuple[SnsCommentEmoji, ...]:
+    """`emojilist/emojiinfo` → 表情。不看 `comment_emojiinfo_count`：计数与列表不一致时以
+    列表为准（真机两者一致；列表才是能下载的东西）。有正文的评论也可能带表情（真机 208 条）。"""
+    return tuple(
+        SnsCommentEmoji(url=_text(e, "sns_emoji_data/url"),
+                        md5=(_text(e, "md5") or "").lower() or None)
+        for e in c.findall("emojilist/emojiinfo"))
+
+
+def _comment_images(c: ET.Element) -> tuple[SnsMedia, ...]:
+    """`imagelist/imageinfo` → 图片。与正文 `<media>` 不同，这里的 `token`/`key`/`enc_idx`
+    是**子元素**不是属性（真机 173/173）；`url` 路径尾段本就是 `/0`。无 `<enc>`，是否加密
+    由响应头 `x-enc` 决定（`sns_media.fetch` 既有判据）。`thumb_*` 不取：只下原图。"""
+    out = []
+    for i in c.findall("imagelist/imageinfo"):
+        tok = _text(i, "token")
+        out.append(SnsMedia(
+            kind=KIND_IMAGE,
+            auth=AUTH_SNS if tok else AUTH_READY,
+            url=_text(i, "url"), token=tok, key=_nz(_text(i, "key")),
+            enc_idx=_text(i, "enc_idx"), md5=_text(i, "md5")))
     return tuple(out)
 
 
@@ -410,6 +458,13 @@ class MomentsReport:
     # `p.media` 的成员，不进任何桶；**视频号封面**由 `_finder_media` 产成一条 `p.media`
     # 成员，照常进桶。
     media_not_downloaded: int = 0
+    # 评论里的表情与图片，三桶口径同上（按件计：一条评论带两个表情算两件）。`not_downloaded`
+    # = 未开启联网，或「不去取」（宿主不在白名单 / 图片无 url）；表情只有需解密的地址
+    # （无明文 `url`）或缺 md5 无从校验时算 `failed`。
+    comment_media_downloaded: int = 0
+    comment_media_failed: int = 0
+    comment_media_not_downloaded: int = 0
+    comment_media_garbage: int = 0    # 其中「下载后不是已知图片格式」的件数（降级行带它）
     window: tuple[int, int] | None = None      # (最早, 最新) 时间戳
     degraded: list[str] = dataclasses.field(default_factory=list)
     remaining: int = 0                # 撞上 limit 后本会导出、但没进来的动态条数

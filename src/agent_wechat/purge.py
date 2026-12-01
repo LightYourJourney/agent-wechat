@@ -47,10 +47,13 @@ class Artifact:
     """
     scope: str | None   # 具名范围的开关名；None = 有拥有者但没有开关，只随 --all 一起删
     path: pathlib.Path
-    kind: str           # "file" | "dir"：决定 unlink 还是 rmtree，不靠调用方猜
+    kind: str           # "file" | "dir" | "table"：决定 unlink / rmtree / 按行删，不靠调用方猜
     sensitive: bool
     rebuild: str        # 重建代价，写进计划表（**只负责展示**；判据见 unrebuildable）
     unrebuildable: bool = False   # 删了就回不来的产物；计划表据它单列一句（spec §4.1③）
+    # kind == "table" 时：`path` 是表所在的库文件，这里是表名。删的是**行**，库文件留着
+    # （它是 `--index` 的产物）；`--all` 删整个文件，不为它单列（见 `plan`）。
+    table: str | None = None
 
 
 def _holders(path: pathlib.Path) -> list[int]:
@@ -104,6 +107,15 @@ def known_artifacts() -> tuple[Artifact, ...]:
     out += [Artifact("keys", p, "file", True, "无") for p in keys.leftover_tmp_files()]
     out += [Artifact("index", p, "file", True, "重建 ≈2.5–3 小时（68 万向量）")
             for p in store.db_paths()]
+    # 两张旁路载荷表：住在 index.db 里，此前没有具名范围，只能 `--index`（连 68 万向量一起重建）
+    # 或 `--all` 连带删。按行删，库文件不动；`export` 不写它们，删掉之后只有各自的回填命令会
+    # 写回来。表名的唯一出处是 store 的常量。
+    # · parts：appmsg 的原始 XML（引用 / 链接 / 文件 / 转账的完整载荷）
+    # · extras：位置（48）/ 名片（42）的规范化 XML（坐标、地址、名片里的微信号）
+    out += [Artifact("parts", store.DB_PATH, "table", True,
+                     "重跑 `appmsg rebuild`（重扫微信库）", table=store.PARTS_TABLE),
+            Artifact("extras", store.DB_PATH, "table", True,
+                     "重跑 `extras rebuild`（重扫微信库）", table=store.EXTRAS_TABLE)]
     # 本表的顺序即计划表的行序，也即 CLI 那句「必须指定至少一个范围：…」里的开关序
     # （cli.py 从这张表演绎名单），三处同源，改这一处就够。
     out += [
@@ -132,8 +144,8 @@ def known_artifacts() -> tuple[Artifact, ...]:
 
 
 def artifacts() -> tuple[Artifact, ...]:
-    """**具名范围**的清单：有 CLI 开关、能被单独选中的那些（`--keys` / `--index` /
-    `--media` / `--moments` / `--tmp`）。名单与顺序都由 known_artifacts() 决定，
+    """**具名范围**的清单：有 CLI 开关、能被单独选中的那些（`--keys` / `--index` / `--parts` /
+    `--extras` / `--media` / `--moments` / `--tmp`）。名单与顺序都由 known_artifacts() 决定，
     CLI 的那句「必须指定至少一个范围：…」也从这里演绎，不另写一份。"""
     return tuple(a for a in known_artifacts() if a.scope is not None)
 
@@ -144,6 +156,7 @@ class PlanItem:
     exists: bool
     size: int          # 字节；不存在时为 0
     is_symlink: bool
+    rows: int | None = None   # 仅 kind == "table"：当前行数（库文件不在时为 0）
 
 
 @dataclass(frozen=True)
@@ -164,7 +177,50 @@ class PurgePlan:
     leftovers: tuple[pathlib.Path, ...] = ()
 
 
+def _table_rows(a: Artifact) -> int | None:
+    """表产物当前的行数；库文件不在 → None。**只读打开**（`mode=ro`）：plan / verify 都不许
+    把库建出来，也不许跑迁移（`store.open()` 两样都做）。表还没建（旧库）算 0 行。
+    读不了（损坏 / 权限 / 被锁）原样抛 `sqlite3.Error` / `OSError`，由调用方翻成 PurgeRefused。"""
+    if not name_there(a.path):
+        return None
+    con = sqlite3.connect(paths.sqlite_ro_uri(a.path), uri=True)
+    try:
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                       (a.table,)).fetchone() is None:
+            return 0
+        return int(con.execute(f'SELECT count(*) FROM "{a.table}"').fetchone()[0])
+    finally:
+        con.close()
+
+
+def _purge_table(a: Artifact) -> bool:
+    """按行删一个表产物，返回是否删掉了行。库文件不在就什么都不做——**不许**经 `store.open()`
+    把刚被 `--index` 删掉（或从没建过）的库连 schema 建回来。
+
+    `secure_delete` 与随后的 checkpoint 同 `purge --chat`（`_execute_chat_locked`）：被删行所在的
+    页当场清零、`-wal` 里的旧帧尽力截断；另一个进程持着库时 checkpoint 会失败，忽略。"""
+    if not name_there(a.path):
+        return False
+    with store.open() as con:
+        con.execute("PRAGMA secure_delete=ON")       # 必须在 DELETE 之前
+        con.execute("BEGIN IMMEDIATE")
+        n = con.execute(f'DELETE FROM "{a.table}"').rowcount
+        con.commit()
+        with contextlib.suppress(sqlite3.Error):
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return n > 0
+
+
 def _item(a: Artifact) -> PlanItem:
+    if a.kind == "table":
+        try:
+            n = _table_rows(a)
+        except (sqlite3.Error, OSError) as exc:
+            raise errors.PurgeRefused(
+                f"读取索引失败，未生成销毁计划：{a.path}（{exc}）",
+                hint="确认 index.db 可读、未损坏；库损坏时用 purge --index 整个删掉再重跑 export"
+            ) from exc
+        return PlanItem(a, n is not None, 0, False, rows=n or 0)
     try:
         st = a.path.lstat()            # lstat 而非 stat：符号链接本身也要能看出来
     except (FileNotFoundError, NotADirectoryError):
@@ -432,6 +488,8 @@ def _looks_like_ours(d: pathlib.Path) -> bool:
         return True
     known: dict[pathlib.Path, str] = {}
     for a in known_artifacts():
+        if a.kind == "table":
+            continue        # 表产物与 index 共用库文件路径：不跳过会把 index.db 的 "file" 覆盖掉
         try:
             known[d / a.path.relative_to(paths.HOME_DIR)] = a.kind
         except ValueError:
@@ -503,8 +561,11 @@ def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
     if unreadable:
         raise errors.PurgeRefused(f"目录不可读，拒绝生成销毁计划：{home}",
                                   hint="请先修正权限（需要读 + 进入权限），再重试")
-    # --all 时 items 仍全部列出：计划表要显示 index/keys 的重建代价（spec §3 的 --all 表样）
-    selected = [a for a in known_artifacts() if all_ or a.scope in scopes]
+    # --all 时 items 仍全部列出：计划表要显示 index/keys 的重建代价（spec §3 的 --all 表样）。
+    # 表产物（kind == "table"）除外：`--all` 删的是整个库文件，它随 index 行一起没；单列一行
+    # 还得打开库数行——库坏了 `--all` 恰恰是修法，不能因为读不了它就连计划都出不来。
+    selected = [a for a in known_artifacts()
+                if (all_ and a.kind != "table") or a.scope in scopes]
     # 每个待删路径本身也不许是系统目录 / 主目录（及其祖先）：dry-run 与 --yes 都经过这里
     homes = _user_homes()
     for a in selected:
@@ -673,18 +734,22 @@ def execute(plan: PurgePlan) -> PurgeReport:
 
 def _execute_locked(plan: PurgePlan, own_task: str | None, *,
                     pre_size: int | None = None) -> PurgeReport:
+    # 表产物（`--parts`）不删任何名字：符号链接 / 硬链接 / 持有者三道闸都是为「删名字」设的，
+    # 对它不适用（index.db 被 MCP server 开着是常态，按行删由 SQLite 的锁处理）。
+    tables = [i for i in plan.items if i.artifact.kind == "table"]
+    files = [i for i in plan.items if i.artifact.kind != "table"]
     # 符号链接检查在 **execute 时刻**重算，不用 plan 时刻的 i.is_symlink：CLI 是
     # 「先 plan（dry-run）→ 用户确认 → 再 execute」，这个窗口内路径被换成链接就漏掉了。
     try:
-        dir_roots = tuple(i.artifact.path for i in plan.items if i.artifact.kind == "dir")
-        links = [i.artifact.path for i in plan.items
+        dir_roots = tuple(i.artifact.path for i in files if i.artifact.kind == "dir")
+        links = [i.artifact.path for i in files
                  if i.artifact.path.is_symlink()
                  and (_escapes_home(i.artifact.path, paths.HOME_DIR)
                       if plan.all_
                       else (i.artifact.kind == "file"
                             or _escapes_roots(i.artifact.path, dir_roots)))]
         hard: list[pathlib.Path] = [
-            i.artifact.path for i in plan.items
+            i.artifact.path for i in files
             if not plan.all_ and i.artifact.kind == "file"
             and _has_another_name(i.artifact.path)]
         if plan.all_:
@@ -698,7 +763,7 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
             if paths.HOME_DIR.is_symlink():
                 links.append(paths.HOME_DIR)
         else:
-            for i in plan.items:
+            for i in files:
                 if i.artifact.kind != "dir" or i.artifact.path.is_symlink():
                     continue
                 for p in _tree_entries(i.artifact.path):
@@ -738,7 +803,7 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
             "它可能在本次删除期间或之后写回数据",
             hint="等任务结束后重试（进度可用 MCP 的 `get_task_status` 查）")
 
-    watched = [i.artifact.path for i in plan.items if i.exists]
+    watched = [i.artifact.path for i in files if i.exists]
     if plan.all_:
         watched += [e.path for e in plan.loose]
     held = {p: pids for p in watched if (pids := _holders(p))}
@@ -753,7 +818,7 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
     freed = 0
 
     if not plan.all_:
-        for item in plan.items:
+        for item in files:
             try:
                 if not item.exists and not name_there(item.artifact.path):
                     continue
@@ -769,6 +834,14 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
                 freed += size
             except OSError as exc:
                 failed.append((item.artifact.path, str(exc)))
+        # 表产物排在文件之后：同时给了 `--index` 时库文件已经没了，`_purge_table` 什么都不做。
+        # 释放量不计：删行不缩小库文件（要缩只能 VACUUM 或 `--index` 重建）。
+        for item in tables:
+            try:
+                if _purge_table(item.artifact):
+                    removed.append(item.artifact.path)
+            except (sqlite3.Error, OSError, errors.AgentWeChatError) as exc:
+                failed.append((item.artifact.path, f"{item.artifact.table} 表：{exc}"))
 
     home_removed = False
     if plan.all_:
@@ -928,6 +1001,7 @@ class ResidueReport:
     tmp_leaks: tuple[str, ...]              # $TMPDIR 下的 awcap_*
     tm_excluded: str
     snapshots: str
+    rows_left: tuple[str, ...] = ()         # 表产物（`--parts`）核查后仍有的行：「<库> 的 <表>：N 行」
 
 
 def _tmutil(args: list[str]) -> str:
@@ -953,7 +1027,9 @@ def verify(plan: PurgePlan) -> ResidueReport:
     # 只查 items 而把 loose 仅用于从 kept 里排除的话，一个在部分失败中活下来的 loose 条目
     # （models/、tasks.json、散落明文）**两个桶都不进**，报告会说「计划内路径已清空」——
     # 正是本字段存在的意义所在的那种假象（spec §5.2 第 1 项）。
-    planned = [i.artifact.path for i in plan.items] + [e.path for e in plan.loose]
+    # 表产物不按路径核查：库文件本来就该留着（它是 `--index` 的产物），残留看的是行（rows_left）
+    planned = ([i.artifact.path for i in plan.items if i.artifact.kind != "table"]
+               + [e.path for e in plan.loose])
     if plan.all_:
         # 改名后没删完的树（本次的或更早的）：都算计划内仍未删除
         planned += [p for p in _purging_leftovers(paths.HOME_DIR) if p not in planned]
@@ -976,8 +1052,22 @@ def verify(plan: PurgePlan) -> ResidueReport:
         top = []
     kept = tuple(p for p in top if p not in planned_set)
 
+    rows_left = []
+    for i in plan.items:
+        if i.artifact.kind != "table":
+            continue
+        try:
+            n = _table_rows(i.artifact)
+        except (sqlite3.Error, OSError) as exc:
+            raise errors.PurgeRefused(
+                f"核查失败，本次结果不可信：{i.artifact.path} 读不出来（{exc}）",
+                hint="确认 index.db 可读、且没有别的进程正长时间持有写锁后重跑核查") from exc
+        if n:
+            rows_left.append(f"{i.artifact.path} 的 {i.artifact.table} 表：{n} 行")
+
     held = {i.artifact.path.name: pids
-            for i in plan.items if i.exists and (pids := _holders(i.artifact.path))}
+            for i in plan.items
+            if i.artifact.kind != "table" and i.exists and (pids := _holders(i.artifact.path))}
 
     # 目录用 tempfile 的口径（mkstemp 落在那儿；**不要**在这里复刻回落链——EA-101）
     tmp_leaks = tuple(sorted(glob.glob(os.path.join(
@@ -987,6 +1077,7 @@ def verify(plan: PurgePlan) -> ResidueReport:
         not_removed=not_removed, kept=kept, held=held, tmp_leaks=tmp_leaks,
         tm_excluded=_tmutil(["isexcluded", str(paths.HOME_DIR)]),
         snapshots=_tmutil(["listlocalsnapshots", "/"]),
+        rows_left=tuple(rows_left),
     )
 
 

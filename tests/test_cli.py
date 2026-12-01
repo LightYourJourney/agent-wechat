@@ -312,9 +312,10 @@ def test_purge_named_scopes_can_combine(tmp_path, monkeypatch):
     assert (home / "index.db").exists()                     # 一个字节没删
 
 
-@pytest.mark.parametrize("scope", ["keys", "index", "media", "moments", "tmp"])
+@pytest.mark.parametrize("scope", ["keys", "index", "parts", "extras", "media", "moments",
+                                   "tmp"])
 def test_every_named_scope_has_a_working_flag(scope, tmp_path, monkeypatch, capsys):
-    """五个具名范围各要有一个**真的能用**的开关。两半缺一不可：argparse 必须接受
+    """七个具名范围各要有一个**真的能用**的开关。两半缺一不可：argparse 必须接受
     `--<scope>`（开关存在），且 plan() 里必须有产物认领它（否则是静默空操作——报成功、
     一个字节没删）。
 

@@ -223,6 +223,9 @@ DEGRADE_EFFECT: dict[str, str] = {
     "stickers": "贴纸名称少一部分，取不到名字的会回落短 ID",
     # reader 逐条兜住 zstd 坏帧（`reader._decode_row`）：只坏那几条，其余照常。
     "message_content": f"部分消息正文解压失败，以 {reader.UNDECODABLE} 占位",
+    # 导出时某个消息分片解不开（`reader.iter_all` 跳过它）：说清「跳过了、其余照常、会重试」，
+    # 不说「消息读取不可用」——那读起来像整个功能没了。库名由下面拼在句首。
+    "message_shard": "已跳过该库，本轮其余库照常导出；下轮会重试",
 }
 
 
@@ -265,7 +268,9 @@ def collect_degradations(rdr: reader.MessageReader) -> tuple[Degradation, ...]:
         key = (capability, db)
         if key not in seen:
             effect = DEGRADE_EFFECT.get(capability, "部分功能降级")
-            if db:
+            if db and capability == "message_shard":
+                effect = f"{db} 读不出来，{effect}"
+            elif db:
                 # `message_content` 的库读得出来、坏的只是其中几条正文：只点出是哪个库，
                 # 不说「读不出来」（那会把用户支去查一个好好的库）。
                 effect += f"（{db}）" if capability == "message_content" else f"（{db} 读不出来）"
@@ -281,7 +286,8 @@ ROSTER_TTL = 900
 
 
 def _refresh_roster(ctx: ChatContext) -> None:
-    """名册过期就重读一次 contact.db。**尽力而为，绝不抛。**
+    """名册过期就重读一次 contact.db。**尽力而为，绝不抛。** 读的时候撞上结构漂移则名册
+    照写、不记刷新时间（下次查询再刷，降级说明不会在 TTL 内静默）。
 
     `contact.db` 读不到（没 bootstrap、权限坏了）不该让检索也查不了——那是两条独立的
     能力（spec §7）。这里吞掉 `AgentWeChatError` 与裸 `sqlite3.Error`：名册旧总比查不了好。
@@ -303,7 +309,13 @@ def _refresh_roster(ctx: ChatContext) -> None:
             # 下次查询再试。罕见代价（没有群/联系人的账号每次查询重读 contact.db）
             # 由 Ruling 13 接受——正确性无损，性能损失只在罕见账号上。
             if rows:
-                store.replace_roster(con, ctx.account, rows)
+                # 撞上漂移的名册是**不完整**的：照写（有总比没有好），但不盖时间戳——盖了，
+                # 此后整个 TTL 内的查询都走上面的早退分支、降级说明随之消失，而显示名确实已
+                # 降级成 wxid。不盖则下一次查询重刷、再报一次。判据看 `_drift` 里**有没有**
+                # roster 那条，不看条数涨没涨：同一 reader 上第二次撞同一漂移时 `_check` 重抛、
+                # `_record_drift` 去重不再追加，条数不变。
+                drifted = any(d.capability == "roster" for d in ctx.reader._drift)
+                store.replace_roster(con, ctx.account, rows, stamp=not drifted)
     except (errors.AgentWeChatError, sqlite3.Error):
         pass
 

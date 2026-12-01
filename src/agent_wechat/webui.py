@@ -92,7 +92,8 @@ const $ = (id) => document.getElementById(id);
 // 随即从地址栏抹掉，不留在历史里。此后每个接口请求以 X-AW-Token 头带上。
 // 浏览器禁止站点存储时读写 sessionStorage 会抛 SecurityError：退回本页内存，别让整个脚本中止。
 let token = null;
-try { token = sessionStorage.getItem('aw_token'); } catch (e) { /* 存储不可用 */ }
+let storageOk = true;       // 存储被禁时刷新会丢令牌：提示里要说清，否则用户以为链接失效了
+try { token = sessionStorage.getItem('aw_token'); } catch (e) { storageOk = false; }
 function takeTokenFromHash() {
   if (!location.hash.startsWith('#token=')) return false;
   // 只取合法字符前缀：终端可能把紧跟链接的标点也圈进来；不管取没取到都抹掉地址栏
@@ -100,10 +101,17 @@ function takeTokenFromHash() {
   history.replaceState(null, '', location.pathname + location.search);
   if (!m) return false;
   token = m[1];
-  try { sessionStorage.setItem('aw_token', token); } catch (e) { /* 只留在本页内存 */ }
+  try { sessionStorage.setItem('aw_token', token); } catch (e) { storageOk = false; /* 只留在本页内存 */ }
   return true;
 }
-function needLink() { $('noauth').hidden = false; }
+function needLink() {
+  $('noauth').hidden = false;
+  const n = $('noauth');
+  if (storageOk || n.dataset.storage) return;      // 每个 401 都会调到这里：只追加一次
+  n.dataset.storage = '1';
+  n.textContent += '浏览器禁止了本站存储，令牌只保存在当前页面里：' +
+    '刷新或新开标签页后需要重新用终端里的链接打开。';
+}
 let cursor = null;
 const fmt = (ts) => new Date(ts * 1000).toLocaleString();
 function el(tag, text, cls) {

@@ -129,10 +129,12 @@
     "all": false,
     "chat": null,
     "excluded": false,
+    "extras": false,
     "index": false,
     "keys": false,
     "media": false,
     "moments": false,
+    "parts": false,
     "tmp": false,
     "undo": false,
     "yes": false

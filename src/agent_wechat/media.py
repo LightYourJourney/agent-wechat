@@ -1061,6 +1061,7 @@ def export_media(account: str, chat_ids: list[str], *, kinds: list[str],
     # 计数收进 `_ExportState`，这里的顺序与条件与拆分前逐字对应。
     if "image" in kinds:
         _export_images(st, chat_ids)
+        _count_missing_images(st, chat_ids, con)
     if "video" in kinds:
         _export_videos(st, chat_ids, con)
     if "voice" in kinds:
@@ -1337,6 +1338,43 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                             continue
                     st.report.image.ok += 1
                     st.bump()
+
+
+def _count_missing_images(st: _ExportState, chat_ids: list[str],
+                          con: sqlite3.Connection | None) -> None:
+    """`image.missing`：消息引用了图片（`media_refs`）、本机却没有那个 dat。口径同视频。
+
+    图片导出按**目录枚举**（`_export_images`）：它只看得见盘上有的文件，「微信已清理掉的那些」
+    从来不进任何一个桶，于是 `image.missing` 恒为 0——用户看到「ok=12」读不出还有几百张已不在
+    本机。这一趟只补这个数，不碰导出：本机有的（`resolve_image` 找得到，含相邻月）已由枚举
+    那一趟计过 ok / failed / skipped；本机没有、但上一轮的产物还在的算 skipped（同视频）；
+    其余计 missing。同一张图被多条消息引用只计一次（产物按文件名落盘，同视频的 `seen`）。
+    月份过滤同枚举。没有索引（`con=None`）就数不出来，保持 0——那时视频也无从归属。
+    """
+    if con is None:
+        return
+    try:
+        refs = store.media_refs_by_chat(con, st.account, chat_ids, kind="image")
+    except (sqlite3.Error, OSError) as exc:
+        st.report.degraded.append(f"图片引用读不了（{errors.redact(str(exc))}），"
+                                  "本机已不在的图片未计入 image.missing")
+        return
+    seen: set[tuple[str, str, str]] = set()
+    for chat in chat_ids:
+        cm = messages.chat_md5(chat)
+        for _msg_key, ts, file_key in refs.get(chat, ()):
+            mon = month_of(ts)
+            if st.want is not None and mon not in st.want:
+                continue
+            if (cm, mon, file_key) in seen:
+                continue
+            seen.add((cm, mon, file_key))
+            if resolve_image(st.account, cm, ts, file_key) is not None:
+                continue
+            if st.already(cm, "image", mon, file_key):
+                st.report.image.skipped += 1
+            else:
+                st.report.image.missing += 1
 
 
 def _export_videos(st: _ExportState, chat_ids: list[str],
@@ -1622,16 +1660,26 @@ class _AllowlistedRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _cdn_url_allowed(url: str) -> bool:
-    """首跳与每一跳重定向共用的判据：scheme 只许 http/https、host 在白名单后缀内。
+    """首跳与每一跳重定向共用的判据：scheme 只许 http/https、host 在白名单后缀内、
+    端口只许缺省或 80/443。
 
     只判 host 时，发送方写的 `ftp://x.tc.qq.com/…` / `file://x.tc.qq.com/…` 也能走到
     opener（默认 opener 带着 `FTPHandler` / `FileHandler`）——零网络例外只放行了 HTTP 取件。
     畸形 URL 走 `moments.split_url`（全项目那一份容错解析，返回 None）同样判「不放行」。
+
+    端口（第十轮）：`cdnurl` 由发送方客户端写入，不约束端口时一条构造的 XML 就能让本机向
+    白名单主机的任意端口发连接（端口探测）。实测 CDN 只用缺省端口，所以只放行缺省与 80/443。
+    `parts.port` 对越界 / 非数字端口抛 `ValueError`（`urlsplit` 本身不抛）：判不出来一律不放行。
     """
     from . import moments           # 函数内导入：moments 在模块级依赖本模块
     parts = moments.split_url(url)
-    return (parts is not None and parts.scheme in ("http", "https")
-            and (parts.hostname or "").endswith(_CDN_ALLOWED))
+    if parts is None or parts.scheme not in ("http", "https"):
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    return port in (None, 80, 443) and (parts.hostname or "").endswith(_CDN_ALLOWED)
 
 
 def _cdn_opener() -> urllib.request.OpenerDirector:
@@ -1884,7 +1932,12 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
             st.report.truncated = True
             st.report.sticker.remaining += 1
             continue
-        got = next((urls[loc] for loc in _locs(cands[(cm, mon, md5)]) if loc in urls), None)
+        # 候选行 XML 里的 md5 必须**就是本贴纸**（第十轮）：回源按 `(会话, 分片, local_id)` 定位，
+        # 而表重建后旧 msg_key 的 local_id 指向的是另一代的另一条消息——那一行若是别的贴纸，
+        # 它的 cdnurl 取回来按它自己的 md5 校验照样通过，再以本贴纸的 md5 为名落盘（张冠李戴）。
+        # 对不上就换下一个候选；全对不上按「没有可用凭据」计 missing（一次请求都不发）。
+        got = next((urls[loc] for loc in _locs(cands[(cm, mon, md5)])
+                    if loc in urls and urls[loc][1] == md5), None)
         if got is None:
             # EA-022：并进 `missing` 而不是 `failed`——**一次请求都没发**。两种成因（行不在
             # 分片里 / XML 无凭据）与「联网了但没取到」的用户动作完全不同，后者重试可能有用，

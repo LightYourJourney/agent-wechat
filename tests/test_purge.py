@@ -127,8 +127,11 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 14 → 15（第七轮审查）：向量构建互斥锁 `vector.lock_file()`，跟随被 patch 的 HOME_DIR。
     # 15 → 16（第八轮审查）：翻页提示缓存的读-改-写锁 `reader.hints_lock_file()`，跟随被 patch
     # 的 HOME_DIR，落点在 tmp 内。
-    assert len(arts) == 16, \
-        f"红线：清单条目数由 16 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
+    # 16 → 17（第十轮审查）：`--parts`（index.db 里的 msg_parts 表），路径即被 patch 的
+    # `store.DB_PATH`，落点在 tmp 内。
+    # 17 → 18（同轮）：`--extras`（msg_extras 表），路径同上。
+    assert len(arts) == 18, \
+        f"红线：清单条目数由 18 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
     for a in arts:
         assert a.path != REAL_HOME and REAL_HOME not in a.path.parents, \
             f"红线：{a.path} 指向真实数据目录"
@@ -187,11 +190,12 @@ def test_plan_refuses_unknown_scope():
     assert "mediia" in str(ei.value)
 
 
-def test_named_scopes_are_exactly_the_documented_five():
+def test_named_scopes_are_exactly_the_documented_seven():
     """具名范围的名单是一份**要成对演进**的契约：新增一个就要同时加 CLI 开关、文档行与
-    test_cli 里的 parametrize 用例。这条钉住名单本身，test_cli 那条钉住开关真的能用。"""
+    test_cli 里的 parametrize 用例。这条钉住名单本身，test_cli 那条钉住开关真的能用。
+    （第十轮加了 `parts` / `extras`：index.db 里的 msg_parts / msg_extras 表。）"""
     assert {a.scope for a in purge.artifacts()} == \
-        {"keys", "index", "media", "moments", "tmp"}
+        {"keys", "index", "parts", "extras", "media", "moments", "tmp"}
 
 
 def test_plan_all_enumerates_home_including_strays(tmp_path):
@@ -1977,7 +1981,7 @@ def test_known_artifacts_keeps_the_sensitivity_and_rebuild_flags():
     """产物表的 `sensitive` / `rebuildable` 两列直接决定计划表印什么、`--all` 删什么。"""
     import dataclasses as dc
     rows = {a.scope: a for a in purge.known_artifacts() if a.scope}
-    for scope in ("keys", "index", "media", "moments", "tmp"):
+    for scope in ("keys", "index", "parts", "extras", "media", "moments", "tmp"):
         # 锁文件是空的、不敏感；同一开关下其余条目（含装着密钥的留底副本）都敏感
         assert all(a.sensitive is True for a in purge.known_artifacts()
                    if a.scope == scope and a.path.suffix != ".lock"), scope

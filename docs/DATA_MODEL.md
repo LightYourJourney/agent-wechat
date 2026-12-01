@@ -347,7 +347,9 @@ SnsTimeLine(tid, user_name, content, pack_info_buf)
 | `LocalExtraInfo/like_user_list/user_comment` | 点赞（`type=1`，只有昵称、无正文） |
 | `LocalExtraInfo/with_user_list/user_comment` | `type=4`，与评论同归一类 |
 | `user_comment/username` | 互动者 wxid——评论与点赞都读它；回复的 `ref_username` 也靠它在**同一条动态**里反查昵称 |
-| `user_comment/content` | 评论正文（点赞没有；**为空时渲染成 `[表情评论]` 占位**，判据是「空」而不是「是不是表情」） |
+| `user_comment/content` | 评论正文（点赞没有；正文与下面两种附件**都没有**时渲染成 `[表情评论]` 占位——旧版 XML 没有附件列表） |
+| `user_comment/emojilist/emojiinfo` | 评论表情：取 `md5`（明文 md5）与 `sns_emoji_data/url`（明文图地址，带 `filekey`）；`encrypt_url` / `aes_key` / `extern_url` 不取。有正文的评论也可能带表情 |
+| `user_comment/imagelist/imageinfo` | 图片评论：`url` / `token` / `key` / `enc_idx` / `md5` 是**子元素**（正文 `<media>` 里是属性），取法同正文图片；`thumb_*` 不取 |
 | `user_comment/create_time` | 互动时间（解析了，但当前无渲染消费点） |
 | `user_comment/is_rich_text` | 是否富文本（同上，解析了但无消费点） |
 | `SnsDataItem`（根） | 解析入口。⚠️ `<user_comment>` 挂在这个根下的 `LocalExtraInfo` 里，**不在** `TimelineObject` 内——取错根节点**不报错**，只会静默得 0 条互动 |
@@ -477,7 +479,7 @@ CREATE TABLE IF NOT EXISTS audit_cursor (
 ```
 
 它与导出水位线 `watermark` **分表分键、互不推进**：水位线问「新消息扫到哪」，游标问
-「旧消息回看到哪」。每轮导出在每个会话上回看 `store.AUDIT_ROWS`（默认 100）行，游标
+「旧消息回看到哪」。每轮导出在每个会话上回看 `store.audit_rows()`（默认 100，环境变量 `AGENT_WECHAT_AUDIT_ROWS` 可调）行，游标
 走到表尾绕回 0——`ceil(行数 / 100)` 轮覆盖整段历史。游标**只在数据提交之后**才落盘
 （先游标后数据会丢历史；反过来最坏只是重看一遍，upsert 幂等）。
 

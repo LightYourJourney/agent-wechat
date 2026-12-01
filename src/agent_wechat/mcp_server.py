@@ -643,7 +643,10 @@ def export_moments(contact: str | None = None, months: str | None = None,
     *.video.qq.com / wxapp.tc.qq.com）下载并解密，量可达数百 MB、耗时随媒体数增长。
     counts.media_failed 计的是**失败次数**（服务端清理老媒体，约一成失败是常态；一条视频本体成功、
     封面失败会同时计入 media_downloaded 与 media_failed）；白名单外的媒体计 media_not_downloaded，
-    不算失败。counts.failed 是**动态解析失败**数：接近 posts 总数多半是微信改了 XML 结构，
+    不算失败。comment_media_* 是评论里的表情/图片，同一开关、同一口径：图片评论与正文图片同一白名单
+    与取法；表情走贴纸 CDN 那份白名单（*.tc.qq.com / *.qpic.cn / *.wechat.com），明文 HTTP、URL 带
+    filekey，按 XML 的 md5 校验后才落盘。
+    counts.failed 是**动态解析失败**数：接近 posts 总数多半是微信改了 XML 结构，
     不代表没有朋友圈。window 是微信本地缓存覆盖的时间跨度，不是完整历史。truncated=true 时
     保留**最新**的动态，counts.remaining 是没进来的更早动态数。
     """
@@ -664,7 +667,10 @@ def export_moments(contact: str | None = None, months: str | None = None,
                        "failed": r.failed,
                        "media_downloaded": r.media_downloaded,
                        "media_not_downloaded": r.media_not_downloaded,
-                       "media_failed": r.media_failed},
+                       "media_failed": r.media_failed,
+                       "comment_media_downloaded": r.comment_media_downloaded,
+                       "comment_media_not_downloaded": r.comment_media_not_downloaded,
+                       "comment_media_failed": r.comment_media_failed},
             "window": ({"earliest": r.window[0], "latest": r.window[1]}
                        if r.window else None),
             "degraded": r.degraded, "truncated": r.truncated}
@@ -718,8 +724,8 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
     需先在 CLI 跑 `agent-wechat appmsg rebuild`（未回填时信封带 hint 与 degraded）；位置/名片在
     平行的 extras 键里，需另跑 `agent-wechat extras rebuild`（没跑时 extras 为空，**没有**降级提示）。
     keys 逗号分隔 msg_key，只答属于 contact 那个会话的；没有答案的 key 列在 unanswered（不属于该会话、
-    不是 appmsg，或回填之后才到——重跑 appmsg rebuild，幂等；要分辨看 get_recent_messages 的
-    type / content，appmsg 的 content 是 [appmsg: 标题]）。
+    不是 appmsg，或回填之后才到）。其中有 appmsg 是回填之后才到的时，信封另带 degraded 与 hint
+    （重跑 appmsg rebuild，幂等）；没有这条提示时，没答的不是 appmsg（或不在本会话的索引里）。
     parts 每条：kind（数字 type）与 kind_name（含义未确认时为 appmsg:<type>）、title、
     fields（[[点分路径, 值], …]，凭据已剔除）、quote / link / file / transfer（按 kind 择一非空，其余 null）、
     ref_msg_key（引用目标，回填时的快照，可能为 null）。
@@ -764,6 +770,14 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
         # 与 get_message_media 的「索引为空」同一个道理（文案是 MCP 专属渲染，故留在这里）：
         # `not res.parts` 是**便宜的前置条件**——非空答案不必再去问一次回填状态。
         payload["hint"] = "请先运行 CLI：agent-wechat appmsg rebuild"
+    elif res.backfilled and res.not_backfilled:
+        # 回填过、但这几条 appmsg 不在 msg_parts 里（回填跑在它们到达之前）：与「不是 appmsg」
+        # 分开说。未回填时上面那条已覆盖全部 appmsg，不再叠一条。
+        payload["degraded"].append({
+            "capability": "msg_parts",
+            "effect": f"unanswered 里有 {len(res.not_backfilled)} 条 appmsg 在回填之后才到"
+                      "（或载荷为空），取不到内容；其余没答的不是 appmsg、不属于该会话或还没导出"})
+        payload["hint"] = "请重跑 CLI：agent-wechat appmsg rebuild（幂等）；重跑后仍没有的是载荷为空的 appmsg"
     return payload
 
 

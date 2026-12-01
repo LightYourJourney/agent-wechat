@@ -253,13 +253,12 @@ def test_missing_shard_is_eviction_not_deletion(tmp_path, monkeypatch):
             "扫描不到不等于删除"
 
 
-def test_unreadable_shard_fails_loudly_and_writes_nothing(tmp_path, monkeypatch):
-    """源**在但读不了**：导出整体报错，游标与索引都不动。
+def test_unreadable_shard_is_skipped_and_leaves_its_cursor_alone(tmp_path, monkeypatch):
+    """源**在但读不了**（单个分片）：第十轮起跳过该库、其余分片照常导出与回看。
 
-    这类失败发生在 `iter_all` 的**开头**（`md5_map()` 要把所有分片都解一次来反查会话名），
-    任何批次都还没写——所以「什么都不变」是真的。**不要**把它读成「导出是原子的」：
-    如果是跑到一半才失败（磁盘错、锁），前面的批次已经提交、不会回滚，只有游标被扣住
-    （见 `test_a_locked_index_leaves_cursors_unadvanced` 与游标顺序用例）。
+    此前这里钉的是「整体报错、什么都不写」——一个坏库让其余分片的改写也永远进不来。现在：
+    好分片里的改写照常经回看写回；坏分片的游标与它已有的行都不动（下一轮恢复后照常重读）；
+    全部分片都坏时照旧整体报错（见 tests/test_review10_p1b.py）。
     """
     wx, _ = _base(tmp_path, monkeypatch, [(1, 1, 1, T0 + 1, "分片零", 0)])
     build_shard(wx, ACCT, "message_1.db",
@@ -268,7 +267,6 @@ def test_unreadable_shard_fails_loudly_and_writes_nothing(tmp_path, monkeypatch)
     with store.open() as con:
         before_cursors = _cursors(con)
 
-    # 分片零里有一条改写——但坏分片会让 md5_map 先失败，它不会被提交
     build_shard(wx, ACCT, SHARD,
                 {FRIEND: [(1, 1, 1, T0 + 1, "分片零改后", 0)]}, [FRIEND])
     bad = wx / ACCT / "db_storage" / "message" / "message_1.db"
@@ -276,11 +274,14 @@ def test_unreadable_shard_fails_loudly_and_writes_nothing(tmp_path, monkeypatch)
         pathlib.Path(str(bad) + suf).unlink(missing_ok=True)
     bad.write_bytes(b"not a database")
 
-    with pytest.raises(errors.DecryptError):
-        export.run_export(ACCT, audit_rows=10)
+    seen = []
+    assert export.run_export(ACCT, audit_rows=10, on_reader=seen.append) == 0
+    assert [rel for rel, _ in seen[0].skipped_shards] == ["message/message_1.db"]
     with store.open() as con:
-        assert _cursors(con) == before_cursors
-        assert _content(con) == "分片零", "失败发生在任何写入之前"
+        after = _cursors(con)
+        assert {k: v for k, v in after.items() if k[0] == "message_1.db"} == \
+            {k: v for k, v in before_cursors.items() if k[0] == "message_1.db"}
+        assert _content(con) == "分片零改后", "好分片的改写照常写回"
         assert con.execute(
             "SELECT count(*) FROM messages WHERE shard='message_1.db'").fetchone()[0] == 1
 

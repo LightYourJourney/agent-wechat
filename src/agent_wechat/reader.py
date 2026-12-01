@@ -460,6 +460,8 @@ class MessageReader:
         # 提交后落盘；在这里初始化，是为了让「fake reader 忘了它」变成响亮的
         # AttributeError，而不是静默地永远不推进游标。
         self.audit_marks: dict[tuple[str, str], int] = {}
+        # 上一次 `iter_all` 跳过的分片：[(rel, 异常)]。`sync` 据异常类型判断要不要本轮内重试。
+        self.skipped_shards: list[tuple[str, errors.DecryptError]] = []
 
     def _contacts_all_cached(self) -> list[dict]:
         """**全量**联系人（不带 `LIMIT`）。同一 reader 生命周期内只解密一次 contact.db
@@ -608,7 +610,6 @@ class MessageReader:
                 # EA-079 + F2（T8 复审）：纯名字源「文件在、**解不开**」（换钥/半截文件/
                 # 损坏）→ 跳过（池子仍有其余源，解析不出的会话走既有的 `md5:<hex>` 回落），
                 # 但**留一条降级记录**（非漂移成因）——否则这次降级对用户完全不可见。
-                # 下面**分片源不加**这一条：跳过会让时间线静默出现空洞。
                 self._record_source_degrade("username_pool", rel)
                 continue
         for shard in paths.message_shards(self.acct):
@@ -620,6 +621,13 @@ class MessageReader:
                              for (u,) in con.execute("SELECT user_name FROM Name2Id")
                              if isinstance(u, bytes)}
             except (DataNotFound, errors.SchemaDrift):
+                continue
+            except errors.DecryptError:
+                # 分片源解不开也跳过并记降级（第十轮）：此前这里照抛，理由是「跳过会让时间线静默
+                # 出现空洞」——而读消息的路径各自还会打开这个分片：`iter_all` 跳过它并记一条
+                # `messages` 降级（全部分片都坏时照抛），`recent` 等照常抛。在这里抛只会让
+                # 「一个分片坏了」连带其余分片的导出一起中止。
+                self._record_source_degrade("username_pool", rel)
                 continue
         return pool
 
@@ -1080,53 +1088,69 @@ class MessageReader:
         chat_map = self.md5_map()
         sticker_names = self.sticker_captions()   # **循环外取一次**（同 recent）
         want_md5 = messages.chat_md5(chat_id) if chat_id else None
-        for shard in paths.message_shards(self.acct):
-            with self._open(f"message/{shard.name}") as con:
-                tables = self._shard_tables(con, want_md5)
-                if tables:          # 空 = 该分片里没有匹配的表，**不是**漂移（spec §4）
-                    self._check("messages", f"message/{shard.name}", con, table=tables[0])
-                    n2i = self._name2id(con)      # EA-017：只在有表可读时才碰它
-                for table in tables:
-                    md5hex = table[4:]
-                    # EA-112：不再逐表比对 want_md5——`_shard_tables(con, want_md5)` 已早退到
-                    # 唯一那张表，这里再判一次是恒真分支（同一判据两处维护）。
-                    start = resume.get((shard.name, md5hex), 0)
-                    anchor = (anchors or {}).get((shard.name, md5hex))
-                    rebuilt = bool(start and anchor is not None
-                                   and self._table_rebuilt(con, table, start, anchor))
-                    if rebuilt:
-                        start = 0
-                        if on_rebuilt is not None:
-                            on_rebuilt(shard.name, md5hex)
-                    cur = con.execute(
-                        f"SELECT {_EXPORT_COLUMNS} FROM '{table}' "
-                        f"WHERE local_id > ? ORDER BY local_id", (start,))
-                    yield from self._batched(
-                        cur, batch=batch, shard=shard.name, md5hex=md5hex,
-                        chat_map=chat_map, n2i=n2i, sticker_names=sticker_names)
-
-                    if audit_sink is not None and audit_rows > 0:
-                        # 回看与导出**共用同一次分片解密**：另开一趟会让每轮增量多付
-                        # 一次分片快照与扫描（CLI 回退后端下是 500MB 量级的整库导出）。游标走到表尾
-                        # （本段不足 audit_rows）就绕回 0，下一轮从头再走。
-                        #
-                        # 回看的行走 `audit_sink` 而**不**混进 yield：调用方要把「本轮
-                        # 新写入的行」与「回看过的行」分开计数（`rows` 是已发布契约），
-                        # 混在一起会让每次增量都报出几万行。
-                        # 表重建过：旧游标是上一代的编号，回看也从头走
-                        a_start = 0 if rebuilt else (audit_cursors or {}).get(
-                            (shard.name, md5hex), 0)
-                        got = con.execute(
+        # 单个分片解不开 / 读到一半页校验失败（`DecryptError`，含 `SourceUnreadable`）：**跳过该库**，
+        # 其余分片照常导出。此前一个坏库中止整轮，而它排在哪里、后面的库就永远进不来（重跑从水位线
+        # 继续，却在同一个库上再失败一次）。跳过的库水位线不推进（失败前已提交的整批除外——那些批次
+        # 的水位线本来就对），下一轮照常重读；`skipped_shards` 交给调用方（`sync` 据此决定本轮内要不要
+        # 再试一次），同时记一条源级降级，CLI / MCP / sync 都看得到是哪个库。
+        # **全部**分片都失败（典型是密钥失效）时按第一个错误原样抛：那不是「少了一个库」，
+        # 而是什么都读不了——吞掉就成了「成功导出 0 条」。
+        self.skipped_shards = []
+        shards = paths.message_shards(self.acct)
+        for shard in shards:
+            rel = f"message/{shard.name}"
+            try:
+                with self._open(rel) as con:
+                    tables = self._shard_tables(con, want_md5)
+                    if tables:          # 空 = 该分片里没有匹配的表，**不是**漂移（spec §4）
+                        self._check("messages", f"message/{shard.name}", con, table=tables[0])
+                        n2i = self._name2id(con)      # EA-017：只在有表可读时才碰它
+                    for table in tables:
+                        md5hex = table[4:]
+                        # EA-112：不再逐表比对 want_md5——`_shard_tables(con, want_md5)` 已早退到
+                        # 唯一那张表，这里再判一次是恒真分支（同一判据两处维护）。
+                        start = resume.get((shard.name, md5hex), 0)
+                        anchor = (anchors or {}).get((shard.name, md5hex))
+                        rebuilt = bool(start and anchor is not None
+                                       and self._table_rebuilt(con, table, start, anchor))
+                        if rebuilt:
+                            start = 0
+                            if on_rebuilt is not None:
+                                on_rebuilt(shard.name, md5hex)
+                        cur = con.execute(
                             f"SELECT {_EXPORT_COLUMNS} FROM '{table}' "
-                            f"WHERE local_id > ? ORDER BY local_id LIMIT ?",
-                            (a_start, int(audit_rows))).fetchall()
-                        for a_rows, a_refs in self._batched(
-                                got, batch=batch, shard=shard.name, md5hex=md5hex,
-                                chat_map=chat_map, n2i=n2i, sticker_names=sticker_names):
-                            audit_sink(a_rows, a_refs)
-                        # 仅在 audit_sink 全部提交成功后推进游标，防止中途异常跳过未提交段
-                        self.audit_marks[(shard.name, md5hex)] = (
-                            0 if len(got) < audit_rows else int(got[-1][0]))
+                            f"WHERE local_id > ? ORDER BY local_id", (start,))
+                        yield from self._batched(
+                            cur, batch=batch, shard=shard.name, md5hex=md5hex,
+                            chat_map=chat_map, n2i=n2i, sticker_names=sticker_names)
+
+                        if audit_sink is not None and audit_rows > 0:
+                            # 回看与导出**共用同一次分片解密**：另开一趟会让每轮增量多付
+                            # 一次分片快照与扫描（CLI 回退后端下是 500MB 量级的整库导出）。游标走到表尾
+                            # （本段不足 audit_rows）就绕回 0，下一轮从头再走。
+                            #
+                            # 回看的行走 `audit_sink` 而**不**混进 yield：调用方要把「本轮
+                            # 新写入的行」与「回看过的行」分开计数（`rows` 是已发布契约），
+                            # 混在一起会让每次增量都报出几万行。
+                            # 表重建过：旧游标是上一代的编号，回看也从头走
+                            a_start = 0 if rebuilt else (audit_cursors or {}).get(
+                                (shard.name, md5hex), 0)
+                            got = con.execute(
+                                f"SELECT {_EXPORT_COLUMNS} FROM '{table}' "
+                                f"WHERE local_id > ? ORDER BY local_id LIMIT ?",
+                                (a_start, int(audit_rows))).fetchall()
+                            for a_rows, a_refs in self._batched(
+                                    got, batch=batch, shard=shard.name, md5hex=md5hex,
+                                    chat_map=chat_map, n2i=n2i, sticker_names=sticker_names):
+                                audit_sink(a_rows, a_refs)
+                            # 仅在 audit_sink 全部提交成功后推进游标，防止中途异常跳过未提交段
+                            self.audit_marks[(shard.name, md5hex)] = (
+                                0 if len(got) < audit_rows else int(got[-1][0]))
+            except errors.DecryptError as exc:
+                self.skipped_shards.append((rel, exc))
+                self._record_source_degrade("message_shard", rel)
+        if shards and len(self.skipped_shards) == len(shards):
+            raise self.skipped_shards[0][1]
 
     @staticmethod
     def _table_rebuilt(con: decrypt.ReadConnection, table: str, local_id: int,

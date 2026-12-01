@@ -44,7 +44,7 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
     `_reader_factory`：测试用的桩入口（省略即 `reader.MessageReader`）。
 
     `audit_rows`（Phase 02）：每个 `(分片, 会话)` 本轮**回看**的行数上限，默认
-    `store.AUDIT_ROWS`；`0` 关闭回看。回看是「旧消息被改写」的唯一发现途径——前向扫描
+    `store.audit_rows()`；`0` 关闭回看。回看是「旧消息被改写」的唯一发现途径——前向扫描
     只读 `local_id > 水位线`，改写在已扫过的区间里，永远不会被它看见。回看**不计入**返回
     的行数（那条契约是「本轮实际写入的新行」），它的效果是「把改动写回 messages + FTS，
     并在 `pending_reembed` 里投递重嵌标记」。
@@ -72,7 +72,7 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                 anchors = store.load_export_anchors(con, acct)
             # `full` = 前向扫描已经读完整段历史，回看是纯重复（而游标刚被清零，不回看的话
             # 下一轮会从 0 重新走）。全量时不回看，也别读游标。
-            audit_window = 0 if full else (store.AUDIT_ROWS if audit_rows is None else audit_rows)
+            audit_window = 0 if full else (store.audit_rows() if audit_rows is None else audit_rows)
             audit_cursors = store.load_audit_cursors(con, acct) if audit_window > 0 else {}
             def _audit_sink(rows: list, refs: list) -> None:
                 """回看批次：写法与前向一致，但**不计入** `total`（见 run_export 的契约）。"""

@@ -40,7 +40,6 @@ EMBED_BATCH = 8
 COMMIT_ROWS = 5120                           # 每 ~20 批一个事务：频繁 commit 会让插入掉 ~43%
 K_MAX = 4096                                 # sqlite-vec 硬上限
 DIRTY_BATCH = 64                             # 一轮最多消费多少条脏行
-DIRTY_PREV_SCAN = 500                        # 回查「上一条可嵌入消息」的扫描上限
 # 哪些类型值得嵌入是**本模块的策略**（不是行的事实），故常量留在这里；
 # 类型本身仍从 messages 的词汇表取，不出现裸数字。
 EMBED_TYPES = (messages.TYPE_TEXT, messages.TYPE_APPMSG)   # appmsg 提示形如 "[appmsg: 标题]"
@@ -186,6 +185,11 @@ def cache_dir_blocks_loading() -> bool:
 SEMANTIC_MISSING = "未安装语义检索组件（fastembed）"
 SEMANTIC_HINT = ("语义检索是可选安装项：在项目目录跑 `uv sync --extra semantic`"
                  "（或 `pip install 'agent-wechat[semantic]'`）；不装时关键词检索照常可用")
+# 限定会话的语义检索 0 命中、且该会话一个向量都没有时的提示。只给中立动作（EA-096）：
+# CLI 与 MCP 的命令名不同，由读者按所在入口对应。
+SEMANTIC_CHAT_EMPTY_HINT = ("该会话还没有任何已嵌入向量的消息（还没导出到本地索引、导出后还没"
+                            "构建向量索引，或消息里没有可嵌入的文本）：先导出该会话，再构建"
+                            "向量索引；找原话可改用关键词检索")
 
 
 def semantic_installed() -> bool:
@@ -851,17 +855,19 @@ def _write_vec(con: sqlite3.Connection, row: Mapping, vec: Sequence[float], *,
 def _prev_text(con: sqlite3.Connection, row: Mapping) -> str | None:
     """当前数据里，该消息之前最近一条**可嵌入**消息的正文（`doc_text` 的上文来源）。
 
-    全量构建在内存里累积 prev；队列消费只有零散几条，必须回查。上限 `DIRTY_PREV_SCAN`：
-    只有连续 500 条不可嵌入（媒体/系统）的会话才会取到 None——那时前缀本来也是空的。
+    全量构建在内存里累积 prev；队列消费只有零散几条，必须回查。**不设条数上限**：此前只回扫
+    500 条，一个会话里连着几百张图片/系统消息之后的第一条文本就拿不到上文——前缀因此与全量
+    构建不一致。类型在 SQL 里先筛（`EMBED_TYPES`），游标逐行取，代价只落在真正很长的不可嵌入
+    段上；`should_embed` 仍在这里判（过短正文、无标题的 appmsg 是内容条件，SQL 判不了）。
     """
     # 按 chat_id 查走 `idx_msg_chat_ts`（chat_md5 上没有索引，按它查是整账号扫描——前向扫描续跑时
     # 每个会话都要查一次）。同一会话的退化名 `md5:` 与真名并存时只看本行那一种：取不到就是没前缀。
     cand = con.execute(
         "SELECT msg_type, content, ts, local_id FROM messages "
         "WHERE account=? AND chat_id=? AND (ts < ? OR (ts = ? AND local_id < ?)) "
-        "ORDER BY ts DESC, local_id DESC LIMIT ?",
-        (row["account"], row["chat_id"], row["ts"], row["ts"], row["local_id"],
-         DIRTY_PREV_SCAN))
+        f"AND msg_type IN ({','.join('?' * len(EMBED_TYPES))}) "
+        "ORDER BY ts DESC, local_id DESC",
+        (row["account"], row["chat_id"], row["ts"], row["ts"], row["local_id"], *EMBED_TYPES))
     for r in cand:                       # 逐行取：通常第一行就是答案，不必整段 fetchall
         if should_embed(r):
             return display_text(r)
@@ -897,12 +903,13 @@ def _next_embed_row(con: sqlite3.Connection,
     """`_next_embed_key` 的行版本（带 `id`：前向扫描要据此判后继是否已嵌过）。"""
     # 按 chat_id 查走 `idx_msg_chat_ts`，与 `_prev_text` 同口径（退化名 `md5:` 与真名并存时只看本行
     # 那一种）：按 chat_md5 查是整账号扫描 + 临时排序，而本函数在写事务里调用，一轮几十次就长时间持锁。
+    # 不设条数上限、类型先在 SQL 里筛，理由同 `_prev_text`（漏判后继 = 它的旧前缀向量永不重嵌）。
     cand = con.execute(
         "SELECT id, msg_key, msg_type, content, ts, local_id FROM messages "
         "WHERE account=? AND chat_id=? AND (ts > ? OR (ts = ? AND local_id > ?)) "
-        "ORDER BY ts, local_id LIMIT ?",
-        (row["account"], row["chat_id"], row["ts"], row["ts"], row["local_id"],
-         DIRTY_PREV_SCAN))
+        f"AND msg_type IN ({','.join('?' * len(EMBED_TYPES))}) "
+        "ORDER BY ts, local_id",
+        (row["account"], row["chat_id"], row["ts"], row["ts"], row["local_id"], *EMBED_TYPES))
     for r in cand:                       # 逐行取（同 `_prev_text`）：通常第一行就是答案
         if should_embed(r):
             return r
@@ -1208,7 +1215,13 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             args.append(messages.acct_chat(account, messages.chat_md5(denied)))
         rows = con.execute(sql, args).fetchall()
         if not rows:
-            return {"mode": "semantic", "model": MODEL_ID, "total": 0, "hits": []}
+            out: dict = {"mode": "semantic", "model": MODEL_ID, "total": 0, "hits": []}
+            if chat_id:
+                # 限定了会话而 KNN 一行都没取回 ⇒ 该会话的分区里**一个向量都没有**（分区非空时
+                # KNN 恒返回最近的那些）。不说的话这与「确实没有命中」长得一样，用户会以为
+                # 那个会话里没聊过这件事。时间窗 / 墓碑把候选全滤掉不走这里（rows 非空）。
+                out["hint"] = SEMANTIC_CHAT_EMPTY_HINT
+            return out
         ids = [r["msg_rowid"] for r in rows]
         msgs = {m["id"]: m for m in con.execute(
             _SELECT_MSGS.format(ph=",".join("?" * len(ids))), ids)}

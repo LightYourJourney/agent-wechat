@@ -196,7 +196,16 @@ def https_allowed(url: str) -> bool:
     而这条请求带着 token。
     """
     s = moments.split_url(url)
-    return s is not None and s.scheme == "https" and host_allowed(url)
+    if s is None or s.scheme != "https":
+        return False
+    # 端口（第十轮）：URL 来自好友可控的 XML，不约束端口就能让本机向白名单主机的任意端口发连接
+    # （端口探测）。只放行缺省与 80/443；`s.port` 对越界 / 非数字端口抛 ValueError：判不出来不放行。
+    # 与贴纸那条（`media._cdn_url_allowed`）同一判据。
+    try:
+        port = s.port
+    except ValueError:
+        return False
+    return port in (None, 80, 443) and host_allowed(url)
 
 
 def decrypt_stream(data: bytes, key: str, *, video: bool = False) -> bytes:

@@ -31,7 +31,9 @@ def test_envelope_shape(env):
     d = mcp_server.export_moments(account=ACCT)
     assert set(d) == {"out_dir", "counts", "window", "degraded", "truncated"}
     assert set(d["counts"]) == {"posts", "comments", "likes", "remaining", "failed",
-                                "media_downloaded", "media_not_downloaded", "media_failed"}
+                                "media_downloaded", "media_not_downloaded", "media_failed",
+                                "comment_media_downloaded", "comment_media_not_downloaded",
+                                "comment_media_failed"}
     assert d["counts"]["remaining"] == 0                # 未触顶时恒为 0，不是缺席
     assert d["counts"]["posts"] == 1
     assert d["counts"]["failed"] == 0                   # 解析失败与媒体失败各算各的
