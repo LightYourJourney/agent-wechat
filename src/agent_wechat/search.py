@@ -16,10 +16,12 @@ _HIT_COLUMNS = (
     messages.column_list("id", "msg_key", "chat_id", "shard", "local_id", "ts",
                          "msg_type", "sender_id", prefix="m.")
     + f", {store._SENDER_EXPR} AS sender_name, "
-    + messages.column_list("is_self", "content", "media_hint", prefix="m."))
+    + messages.column_list("is_self", "content", "media_hint", prefix="m.")
+    + f", m.{messages.SOURCE_GONE_COLUMN}")      # 出口前换成 `source_deleted`（只在为真时）
 
 _RECENT_COLUMNS = (messages.column_list(*messages.ROW_COLUMNS, prefix="m.")
-                   .replace("m.sender_name", store._SENDER_EXPR + " AS sender_name"))
+                   .replace("m.sender_name", store._SENDER_EXPR + " AS sender_name")
+                   + f", m.{messages.SOURCE_GONE_COLUMN}")
 
 
 def fts_phrase(q: str) -> str:
@@ -261,7 +263,7 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
                               "effect": "FTS 索引失同步：索引里一行都没有而消息表非空"
                                         "（搜索会漏掉全部结果）——重跑一次全量导出即可重建"})
 
-    hits = [dict(r) for r in rows]
+    hits = [messages.take_source_deleted(dict(r)) for r in rows]
     return {"hits": hits, "mode": mode, "total": len(hits), "degraded": notes}
 
 
@@ -302,4 +304,5 @@ def messages_in_range(chat_id: str, *, account: str,
             "ORDER BY m.ts DESC, m.local_id DESC LIMIT ?",
             (*args, limit + 1 if limit >= 0 else -1)).fetchall()   # 多取一条，只为判截断
     truncated = 0 <= limit < len(rows)
-    return [dict(r) for r in reversed(rows[:limit] if truncated else rows)], truncated  # 时间正序
+    return [messages.take_source_deleted(dict(r))
+            for r in reversed(rows[:limit] if truncated else rows)], truncated  # 时间正序

@@ -1149,7 +1149,8 @@ _SELECT_MSGS = ("SELECT " + (
     messages.column_list("id", "msg_key", "chat_id", "shard", "local_id", "ts",
                          "msg_type", "sender_id", prefix="m.")
     + f", {store._SENDER_EXPR} AS sender_name, "
-    + messages.column_list("is_self", "content", "media_hint", prefix="m."))
+    + messages.column_list("is_self", "content", "media_hint", prefix="m.")
+    + f", m.{messages.SOURCE_GONE_COLUMN}")
     + f" FROM messages m {store._SENDER_JOIN} WHERE m.id IN ({{ph}})")
 
 
@@ -1234,11 +1235,13 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             m = msgs.get(r["msg_rowid"])
             if m is None or m["msg_key"] in tombstoned:
                 continue
-            hits.append({"chat_id": m["chat_id"], "ts": m["ts"],
-                         "sender": m["sender_name"] or m["sender_id"] or "?",
-                         "is_self": bool(m["is_self"]), "content": m["content"],
-                         "media_hint": m["media_hint"], "msg_key": m["msg_key"],
-                         "distance": r["distance"]})
+            hits.append(messages.take_source_deleted({
+                "chat_id": m["chat_id"], "ts": m["ts"],
+                "sender": m["sender_name"] or m["sender_id"] or "?",
+                "is_self": bool(m["is_self"]), "content": m["content"],
+                "media_hint": m["media_hint"], "msg_key": m["msg_key"],
+                "distance": r["distance"],
+                messages.SOURCE_GONE_COLUMN: m[messages.SOURCE_GONE_COLUMN]}))
         if after_ts is not None:
             hits = [h for h in hits if h["ts"] >= after_ts]
         if before_ts is not None:

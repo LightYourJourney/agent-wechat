@@ -175,7 +175,9 @@ def _normalize(hit: dict, source: str) -> dict:
             "content": hit.get("content"), "media_hint": hit.get("media_hint"),
             # FTS 路算好的命中处片段（`【】` 标出命中）；LIKE / 语义 / 派生路没有
             "snip": hit.get("snip") if source == "keyword" else None,
-            "distance": hit.get("distance") if source == "semantic" else None}
+            "distance": hit.get("distance") if source == "semantic" else None,
+            # 三路取自同一条 messages 行，谁先到都一样；只在为真时有这个键（`take_source_deleted`）
+            messages.SOURCE_DELETED: hit.get(messages.SOURCE_DELETED)}
 
 
 def fuse(keyword_hits: list[dict], semantic_hits: list[dict],
@@ -326,12 +328,16 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         snip, was_clipped = _clip(flat, min(SNIPPET_CHARS, remaining))
         clipped = clipped or was_clipped
         used += len(snip)
-        hits.append({
+        out = {
             "msg_key": hit["msg_key"], "chat_id": hit["chat_id"], "ts": hit["ts"],
             "sender": hit["sender"], "is_self": hit["is_self"], "snippet": snip,
             "sources": entry["sources"], "ranks": entry["ranks"],
             "distance": hit.get("distance"), "untrusted": True,
-        })
+        }
+        if hit.get(messages.SOURCE_DELETED):
+            # 只在为真时出键：CLI `retrieve` 原样打印 JSON，写成 null 也会占一行
+            out[messages.SOURCE_DELETED] = True
+        hits.append(out)
 
     return {
         "mode": mode, "total": len(hits), "candidates": deduped_total,
@@ -364,7 +370,7 @@ def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) 
     # 列与发送者显示名的口径由 store 的常量持有：`_SENDER_EXPR` / `_SENDER_JOIN`
     # **必须成对使用**（别名 dn），否则显示名会静默回落成 wxid。
     select = ("SELECT m.msg_key, m.chat_id, m.ts, m.local_id, m.is_self, m.msg_type, m.content,"
-              " m.media_hint, " + store._SENDER_EXPR + " AS sender"
+              f" m.media_hint, m.{messages.SOURCE_GONE_COLUMN}, " + store._SENDER_EXPR + " AS sender"
               " FROM messages m " + store._SENDER_JOIN)
     try:
         with store.open() as con:
@@ -402,13 +408,15 @@ def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) 
         raise store.index_unavailable(exc) from exc
 
     def _out(r: Mapping) -> dict:
-        return {"msg_key": r["msg_key"], "time": r["ts"],
-                "sender": r["sender"] or "?",
-                "is_self": bool(r["is_self"]),
-                # 与 get_recent_messages 同一套类型名（reader._type_name）；MCP 入口省略 text
-                "type": messages.TYPE_NAMES.get(r["msg_type"], f"type{r['msg_type']}"),
-                "content": r["content"] if r["content"] is not None else r["media_hint"],
-                "untrusted": True}
+        return messages.take_source_deleted({
+            "msg_key": r["msg_key"], "time": r["ts"],
+            "sender": r["sender"] or "?",
+            "is_self": bool(r["is_self"]),
+            # 与 get_recent_messages 同一套类型名（reader._type_name）；MCP 入口省略 text
+            "type": messages.TYPE_NAMES.get(r["msg_type"], f"type{r['msg_type']}"),
+            "content": r["content"] if r["content"] is not None else r["media_hint"],
+            "untrusted": True,
+            messages.SOURCE_GONE_COLUMN: r[messages.SOURCE_GONE_COLUMN]})
 
     return {
         "chat_id": row["chat_id"],

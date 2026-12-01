@@ -41,6 +41,11 @@
   `md5:<hex>`，不再只搜到与入参同形态的那一半。检索（关键词、语义、派生文本三路）与 `get_message_context` 的前后文
   都**不返回已立墓碑的消息**（`purge --chat` 先落墓碑再删行，两步之间或第二步失败时行还在；同一会话里墓碑之外的
   新消息照常可检索）。
+- **`source_deleted: true`**（schema v12）：读**本地索引**的工具（`search_history`、`semantic_search`、
+  `search_messages`、`get_message_context`，以及 `export_chat` 的产物）在消息条目 / 命中上带它，表示这条消息
+  **索引里还在、微信里已经没有了**（删了或被缓存淘汰）。**只在为真时出现**，没有这个键 = 未发现缺失（不等于
+  确认还在：发现靠导出的回看逐段核对，有延迟，分片读不到时也不标，判据见 ARCHITECTURE.md §7）。它不改变检索
+  的排序与是否返回。`get_recent_messages` 读的是微信本身（实时），返回的消息都在源里，不带这个键。
 - **`msg_key`**：MCP 返回的是短形态 `<chat_md5 前 8 位>:<local_id>:<create_time>`（如
   `0123abcd:22415:1789045400`），`ref_msg_key` 同。完整形态 `account|chat_md5|shard|local_id|create_time`
   只用于存储、墓碑、CLI 输出与导出产物（见 DATA_MODEL.md）。凡是接收 msg_key 的工具，短形态、完整
@@ -169,7 +174,8 @@
 每条消息的字段：`msg_key`、`when`、`sender`、`content`，非文本消息另有 `type`（`image` / `voice` /
 `video` / `sticker` / `location` / `system` / `revoke` 等；文本消息省略）。没有名字的类型给 `type<数字>`：
 appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标题]`。**自己发的 `sender` 是「我」**，所以不再单给 `is_self`；
-对方的展示名恰好也叫「我」时，那几条会带 `"is_self": false` 以免认错。
+对方的展示名恰好也叫「我」时，那几条会带 `"is_self": false` 以免认错。本工具直接读微信（不读本地索引），
+返回的消息都还在微信里，所以**没有** `source_deleted`（那是读索引的工具才有的标注，见「通用约定」）。
 
 > `msg_key` 是消息的稳定标识（短形态，见「通用约定」），跨导出保持不变；后续 `get_message_media` /
 > `get_message_parts` / `get_message_context` 靠它指认消息。
@@ -232,8 +238,8 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 它复用同一次分片解密，不额外解密；改写会写回索引与 FTS，并投递重嵌标记供向量增量。
 **有界、非实时**：完整覆盖一轮约需 `ceil(行数/100)` 次导出；要立即核对历史用 `full=true`
 （`full=true` 时前向扫描已读全量，**不再回看**）。
-源库删除不会被传播（索引只增改）。分片暂时不可读时整次导出报错：**前面已处理完的分片
-水位线照常提交**（逐批与数据同一事务），只有失败的那个分片与回看游标不推进——重跑从那里续。
+源库删除**只标记、不删**（schema v12）：回看与前向扫描读完一段完整区间时，索引里有、源表里已找不到的行标上「微信里已删除」，检索与上下文里带 `source_deleted: true`（判据见「通用约定」与 ARCHITECTURE.md §7）；之后又读到同一条就清掉。单个分片解不开时**跳过该库**并在 `degraded` 里点名（第十轮起；此前整次导出报错），其余分片照常导出，
+被跳过的分片水位线与回看游标不推进、下一轮重试；**所有**分片都解不开（典型是密钥失效）时仍整次报错。
 
 **同一次工作的重复请求会复用既有任务**：目标字段（`contact` / `full` / `account`）全部
 相同的请求仍在跑时，返回**既有** `task_id`（不会叠加第二个同目标任务）；目标不同的请求
@@ -347,6 +353,8 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 - MCP 返回省掉了存储细节 `id`（DB rowid，随重建变化）、`shard`、`local_id`（指认消息用 `msg_key`），
   以及值为 null 的字段：文本消息没有 `media_hint`，`like` 模式没有 `snip`。CLI `search` 只打印时间、会话、
   发送者与正文前 120 字。
+- 微信里已经删掉（索引里还留着）的命中带 `source_deleted: true`，其余不带这个键（见「通用约定」）；
+  CLI `search` 在该行行尾加「（微信里已删除）」。
 - `degraded` 键（§3）非空有三类来源：显示名降级（那时 `sender_name` 会回落成 wxid，
   **不要**当成真实姓名呈现）、索引库问题（结构不完整 / FTS 失同步——按 `effect`
   里的说明处理，失同步时本次结果**不完整**，别把它当「真的没搜到」），以及**首次导出
@@ -440,6 +448,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 ```
 
 - `distance` 为 cosine 距离，越小越相近。命中里值为 null 的字段省略（文本消息没有 `media_hint`）。
+- 微信里已经删掉（索引里还留着）的命中带 `source_deleted: true`，其余不带（见「通用约定」）；CLI `semantic`
+  在该行行尾加「（微信里已删除）」。
 - `contact` 指向 `AGENT_WECHAT_DENY` 里的会话时返回 error；不限会话时这些会话在 KNN 里就被排除（见「通用约定」）。
 - `msg_key` 是消息的稳定标识（同 `search_history`），可用于 `get_message_media`。
 - `degraded` 键（§3）在显示名降级时非空——那时 `display` / `sender` 会回落成 wxid。
@@ -821,6 +831,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - `unparsed` 与 `rejected` 都是 appmsg 且**分开计数**：前者「解不开」，后者「主动拒绝」
   （含 DTD / 实体声明的载荷，防 billion laughs）。两者非零时部分 appmsg 会回落成
   `[appmsg: 标题]`，明细印在**产物顶部**。
+- 微信里已经删掉（索引里还留着）的消息照常导出，在该条上标「微信里已删除」（HTML 的元信息行、Markdown 的
+  小标题行尾；判据见「通用约定」）。信封里不另计数。
 - `truncated=true` 表示范围内的消息**多于** `limit`（确有更早的没导进来，只导了最近的这些；
   范围内恰好 `limit` 条时为 `false`）——它同时印在**产物顶部**，
   不只回终端：产物会离开这次会话，只回终端的话读产物的人看不到。
@@ -1013,7 +1025,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 **返回**：`mode / total / candidates / truncated / budget{…} / degraded / hits / untrusted`；
 每条 hit 有 `msg_key / chat_id / ts / when / sender / is_self / snippet`，`hybrid` 下另有
 `sources / ranks`（命中自哪几路、各路名次；单路模式下它们恒为那一路，MCP 不返回），语义命中另有
-`distance`。**没有 `content`**——完整正文用 §15。顶层 `untrusted: true` 标明整份结果是不可信数据
+`distance`；微信里已删除的命中另有 `source_deleted: true`（只在为真时出现）。**没有 `content`**——完整正文用 §15。顶层 `untrusted: true` 标明整份结果是不可信数据
 （CLI `retrieve` 每条 hit 上也各有一个，MCP 省掉了这份重复）。
 
 - 片段取自命中处（命中前约 40 字起），**先遮盖整条正文再截取**，截断边界不会切出漏网的半截号码；
@@ -1040,7 +1052,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `after` | int | 否 | 2 | 向后取几条（0–10） |
 | `account` | string | 否 | null | 同通用约定 |
 
-**返回**：`chat_id / msg_key / messages[{msg_key,when,sender,type?,content}] / untrusted / notice`。
+**返回**：`chat_id / msg_key / messages[{msg_key,when,sender,type?,content,source_deleted?}] / untrusted / notice`。
+`source_deleted: true` 只出现在微信里已删除（索引里还留着）的那几条上（见「通用约定」）。
 消息条目的形态同 §3：非文本消息带 `type`（取值口径同 §3，文本省略）；自己发的 `sender` 是「我」；秒级时间在
 `msg_key` 末段；顶层 `untrusted: true` 覆盖全部消息（CLI `context` 的每条消息仍带 `time / is_self / type / untrusted`）。
 只返回**同账号同会话**；被 `purge --chat` 销毁的消息**拒绝返回**（`{"error": "该消息已被销毁…"}`），

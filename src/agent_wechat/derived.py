@@ -580,7 +580,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     limit = max(1, min(int(limit), 100))
     # 投影与 JOIN 两路（FTS / LIKE）共用：此前各写一份，改一处就得记得改另一处。
     cols = ("SELECT d.derivation_id, d.msg_key, d.chat_id, d.kind, d.text, d.engine, m.ts,"
-            f" {store._SENDER_EXPR} AS sender, m.is_self")
+            f" {store._SENDER_EXPR} AS sender, m.is_self, m.{messages.SOURCE_GONE_COLUMN}")
     joins = f" JOIN messages m ON m.msg_key = d.msg_key {store._SENDER_JOIN}"
     filt = " AND d.status != 'deleted'"
     args: list[object] = [account]
@@ -642,11 +642,13 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                 raise errors.IndexUnavailable(
                     f"派生文本检索失败：{exc}",
                     hint="检查索引库完整性；必要时重跑一次导出") from exc
-    return {"total": len(rows), "hits": [
+    # 原消息在微信里已删除时带 `source_deleted`：hybrid 的命中可能只来自这一路
+    return {"total": len(rows), "hits": [messages.take_source_deleted(
         {"derivation_id": r["derivation_id"], "msg_key": r["msg_key"],
          "chat_id": r["chat_id"], "ts": r["ts"], "sender": r["sender"] or "?",
          "kind": r["kind"], "text": r["text"], "engine": r["engine"],
-         "content": r["text"], "is_self": bool(r["is_self"]), "media_hint": None}
+         "content": r["text"], "is_self": bool(r["is_self"]), "media_hint": None,
+         messages.SOURCE_GONE_COLUMN: r[messages.SOURCE_GONE_COLUMN]})
         for r in rows]}
 
 

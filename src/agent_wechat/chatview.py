@@ -77,6 +77,8 @@ class ViewMsg:
                                     # **与 `appmsg` 分开一个字段**（EA-041 的修复建议明写）：
                                     # 塞进 `AppMsg` 会让两个模板里 `a.quote`/`a.link` 那几处
                                     # 变成依赖运行时类型的分支
+    source_deleted: bool = False    # 微信里已删除（索引里 `source_gone_at` 非空，schema v12）；
+                                    # 有默认值：只有导出这一条路会置真，其余构造处不必跟着改
 
 
 @dataclass(frozen=True)
@@ -144,6 +146,7 @@ def build(chat_id: str, *, title: str, rows: Sequence[dict], parts: Mapping[str,
             extra=extras.get(key),
             anchor=anchor_of(key),
             ref_anchor=anchor_of(target) if target is not None and target in in_range else None,
+            source_deleted=bool(row.get(messages.SOURCE_DELETED)),
         ))
     msgs = tuple(out)
     return ChatView(

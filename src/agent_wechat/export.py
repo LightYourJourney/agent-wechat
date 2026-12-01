@@ -48,6 +48,10 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
     只读 `local_id > 水位线`，改写在已扫过的区间里，永远不会被它看见。回看**不计入**返回
     的行数（那条契约是「本轮实际写入的新行」），它的效果是「把改动写回 messages + FTS，
     并在 `pending_reembed` 里投递重嵌标记」。
+
+    源库删除（schema v12）：前向扫描与回看每读完一段完整区间，就把索引里这段区间内、源表里已经
+    找不到的行标上 `source_gone_at`（**标记，不删**；判据见 `reader.MessageReader.iter_all`）；
+    之后又在源里读到同一 msg_key 时由 `store.upsert_batch_counted` 清掉。
     """
     r = (_reader_factory or reader.MessageReader)(acct)
     total = 0
@@ -90,7 +94,11 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                                              audit_sink=_audit_sink if audit_window > 0 else None,
                                              anchors=anchors,
                                              on_rebuilt=lambda shard, md5: store.reset_export_watermark(
-                                                 con, acct, shard, md5)):
+                                                 con, acct, shard, md5),
+                                             indexed_in=lambda shard, md5, lo, hi:
+                                                 store.vanished_candidates(con, acct, shard, md5, lo, hi),
+                                             on_vanished=lambda shard, md5, gone: store.mark_source_gone(
+                                                 con, acct, shard, md5, gone)):
                     if refs:
                         # 先写 refs，再 upsert_batch。refs 自己 BEGIN IMMEDIATE（判据的读也因此落在
                         # 写事务里，Task 4 fix1）；upsert_batch 复用同一事务并在尾部 commit——

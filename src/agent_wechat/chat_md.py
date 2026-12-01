@@ -272,7 +272,8 @@ def _message_lines(m: ViewMsg, prefix: str, out_dir: str) -> list[str]:
     `self` / `other` 同一件事（Markdown 没有对齐，只能用标记）。"""
     who = chat_text.sender_label(m.is_self, m.sender)
     tag = "（自己）" if m.is_self else ""
-    out = [f"## {_esc_md_inline(who)}{tag} · {chat_text.when(m.ts)} · {_t(m.kind)}", ""]
+    gone = f" · {chat_text.SOURCE_DELETED_NOTE}" if m.source_deleted else ""
+    out = [f"## {_esc_md_inline(who)}{tag} · {chat_text.when(m.ts)} · {_t(m.kind)}{gone}", ""]
     # appmsg 的 `text` 是 `[appmsg: 标题]` 形态的提示，解析成功时与下面的结构化块逐字重复。
     # 位置/名片同理：`[location]` / `[type42]` 占位（`content` 契约不变）在结构化块出现时
     # 也是重复的一句，故一并收进同一个条件。

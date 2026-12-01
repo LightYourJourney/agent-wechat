@@ -121,7 +121,8 @@ def test_deleting_the_newest_message_rescans_without_duplicates(wx):
 # ---------- 迁移 ----------
 
 def _downgrade_to_v9(db) -> None:
-    """把一个 v10 库改回 v9 的样子：键去掉第五段、watermark 去掉锚点列、版本号写回 9。"""
+    """把一个新库改回 v9 的样子：键去掉第五段、watermark 去掉锚点列、去掉 v12 的列与索引、
+    版本号写回 9。"""
     con = sqlite3.connect(db)
     four = "substr({c}, 1, length({c}) - length(CAST(ts AS TEXT)) - 1)"
     con.execute(f"UPDATE msg_parts SET ref_msg_key = (SELECT {four.format(c='m.msg_key')} "
@@ -136,6 +137,9 @@ def _downgrade_to_v9(db) -> None:
                 + " FROM messages m WHERE m.msg_key = derived_text.msg_key) || '|' || kind")
     con.execute(f"UPDATE messages SET msg_key = {four.format(c='msg_key')}")
     con.execute("ALTER TABLE watermark DROP COLUMN anchor_ts")
+    # v12 的列与索引也一并去掉：v9 的库上没有它们，留着的话重放 v12 会撞「列已存在」
+    con.execute("DROP INDEX idx_msg_src")
+    con.execute("ALTER TABLE messages DROP COLUMN source_gone_at")
     con.execute("UPDATE schema_version SET version = 9 WHERE scope = 'main'")
     con.commit()
     con.close()
@@ -169,7 +173,7 @@ def test_v10_migration_rekeys_every_table_and_keeps_ids(tmp_path, monkeypatch):
     con = store.connect(db)                                   # 触发 v10
     try:
         assert con.execute("SELECT version FROM schema_version WHERE scope='main'"
-                           ).fetchone()[0] == store.SCHEMA_VERSION == 11
+                           ).fetchone()[0] == store.SCHEMA_VERSION == 12
         got = dict(con.execute("SELECT local_id, msg_key FROM messages").fetchall())
         assert got == {r["local_id"]: r["msg_key"] for r in rows}, "改写结果须与 row_key 同形"
         assert dict(con.execute("SELECT local_id, id FROM messages").fetchall()) == ids

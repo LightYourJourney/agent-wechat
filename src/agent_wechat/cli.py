@@ -307,6 +307,12 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _gone_suffix(hit: dict) -> str:
+    """命中行的行尾标注：索引里还留着、微信里已经删了（`source_deleted`，只在为真时有这个键）。"""
+    from . import chat_text, messages
+    return f"（{chat_text.SOURCE_DELETED_NOTE}）" if hit.get(messages.SOURCE_DELETED) else ""
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     from . import usecases
     res = usecases.search_history(args.query, contact=args.contact, limit=args.n,
@@ -316,7 +322,8 @@ def cmd_search(args: argparse.Namespace) -> int:
     print(f"mode={res['mode']} total={res['total']}")
     for h in res["hits"]:
         who = "我" if h["is_self"] else (h["sender_name"] or h["sender_id"] or "?")
-        print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}")
+        print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
+              f"{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
     return 0
 
@@ -534,7 +541,7 @@ def cmd_semantic(args: argparse.Namespace) -> int:
     for h in res["hits"]:
         who = "我" if h["is_self"] else h["sender"]
         print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
-              f"  distance={h['distance']:.4f}")
+              f"  distance={h['distance']:.4f}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
     if res.get("hint"):          # 限定会话却一个向量都没有：与「确实没有命中」分开说
         print(f"下一步：{res['hint']}（CLI：`agent-wechat export --contact …` 后"

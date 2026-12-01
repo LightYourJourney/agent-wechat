@@ -53,9 +53,23 @@ CREATE TABLE messages (
                                           -- 合法 md5 时回落 [sticker]（见 §5）
     media_hint  TEXT,                     -- 非文本类型的提示串；**贴纸恒为 [sticker]**
                                           -- （与上面那列分叉是刻意的，见 §5）
-    exported_at INTEGER NOT NULL          -- 入库时间
+    exported_at INTEGER NOT NULL,         -- 入库时间
+    source_gone_at INTEGER                -- v12：源库里已找不到这条的**首次发现**时间（unix 秒）；
+                                          -- NULL = 未发现缺失。由迁移 v12 加在表尾（基础 DDL 不写它）
 );
 ```
+
+**`source_gone_at`（源库删除：标记，不删）**：微信里删掉或被缓存淘汰的消息**留在索引里**，照样被检索，
+只是读路径据此标「微信里已删除」（MCP / JSON 里是 `source_deleted: true`，只在为真时出现）。
+- **谁写**：导出管道（`reader.MessageReader.iter_all` → `store.mark_source_gone`）。每读完一段**完整的**
+  local_id 区间——前向扫描的 `(水位线, 表尾)`（`--full`、表重建、首次时即整表）、回看的
+  `(游标, 本段最后一行]`（本段不足回看行数即读到表尾，开到表尾）——就取索引里这段区间内尚未标记的行
+  （`store.vanished_candidates`，走 `idx_msg_src`），按 `(local_id, create_time)` 回源表逐条查，查不到的标上。
+- **不标**：分片文件不在、该会话表在这个分片里不在（分不清删了还是搬走了）、分片解不开或读到一半
+  失败（那个分片本轮核对出的结果整批丢掉）。区间外的行不动。
+- **清**：之后任何一次写入（前向或回看）又在源里读到同一 `msg_key`，`upsert_batch_counted` 当场置回 NULL。
+- **只动这一列**：FTS 与重嵌触发器都不监听它，正文、向量、检索排序一概不变；已标记的行再被发现不刷新时间。
+- 表重建时旧一代的键确实不在源里了，标上；新一代是另一批键，不标（判据详见 ARCHITECTURE.md §7）。
 
 **msg_type 常见值**（微信原始类型，已按低 32 位掩码）：
 `1` 文本 · `3` 图片 · `34` 语音 · `43` 视频 ·
@@ -73,6 +87,7 @@ CREATE TABLE messages (
 CREATE INDEX idx_msg_chat_ts ON messages(account, chat_id, ts);  -- 会话内时间序（最常用）
 CREATE INDEX idx_msg_ts      ON messages(account, ts);           -- 全局时间线
 CREATE INDEX idx_msg_sender  ON messages(account, sender_id);    -- 预留、零消费者（照 server_id 先例）
+CREATE INDEX idx_msg_src     ON messages(account, chat_md5, shard, local_id);  -- v12：按源表区间取行核对删除
 ```
 
 **全文检索**（外部内容模式，不重复存正文）：
@@ -444,14 +459,14 @@ CREATE TABLE IF NOT EXISTS schema_version (
 ) WITHOUT ROWID;
 ```
 
-- **三个 scope**：`main`（`index.db` 主表，当前 **11**）、`vector`（vec0 三表，当前 **1**）、
+- **三个 scope**：`main`（`index.db` 主表，当前 **12**）、`vector`（vec0 三表，当前 **1**）、
   `exclusions`（在 `exclusions.db` 里，SQL 写作 `exclusions.schema_version`，当前 **1**）。
 - **ensure 与 migrate 分工**：`CREATE … IF NOT EXISTS` 每次连接照跑（缺对象就补建的自愈）；
   迁移只处理 `IF NOT EXISTS` **表达不了**的变更（改触发器体、加列、重建表），每条只跑一次。
   版本迁移：`main v2` 把 FTS 三条触发器重建为代码里的最新定义（EA-077 的旧体漂移）；
   `main v3`（Phase 02）建立历史回看游标与重嵌队列（`audit_cursor` / `pending_reembed`）
   并重建重嵌触发器；`main v4`（Phase 03）新增重嵌失败账本 `reembed_failures`；
-  `main v5`（Phase 03）给队列加 `reason` 列（表重建）；`main v6`（Phase 04）新增同步终态表 `sync_state`；`main v7`（Phase 06）新增派生文本（`derived_text` / `derived_tombstone` / `derived_fts`）与事实记忆（`fact_claim` / `fact_evidence`）；`main v8` 给 `messages_fts` / `derived_fts` 开 FTS5 `secure-delete`（删除时连倒排索引里的 trigram 一起抹掉；SQLite < 3.42 时为空迁移，只记版本）；`main v9` 换掉重嵌触发器，会话名（`chat_id`）变化不再入队（向量文本与向量行都不含它，此前自愈一次就整会话重嵌）。`main v10` 给 `msg_key` 追加第五段 `create_time` 并就地改写各表的键、`watermark` 加 `anchor_ts` 列（识别微信删表重建，见 §4）；`main v11` 删掉 v10 改不了的回填缓存孤儿（见 §4）。
+  `main v5`（Phase 03）给队列加 `reason` 列（表重建）；`main v6`（Phase 04）新增同步终态表 `sync_state`；`main v7`（Phase 06）新增派生文本（`derived_text` / `derived_tombstone` / `derived_fts`）与事实记忆（`fact_claim` / `fact_evidence`）；`main v8` 给 `messages_fts` / `derived_fts` 开 FTS5 `secure-delete`（删除时连倒排索引里的 trigram 一起抹掉；SQLite < 3.42 时为空迁移，只记版本）；`main v9` 换掉重嵌触发器，会话名（`chat_id`）变化不再入队（向量文本与向量行都不含它，此前自愈一次就整会话重嵌）。`main v10` 给 `msg_key` 追加第五段 `create_time` 并就地改写各表的键、`watermark` 加 `anchor_ts` 列（识别微信删表重建，见 §4）；`main v11` 删掉 v10 改不了的回填缓存孤儿（见 §4）；`main v12` 给 `messages` 加 `source_gone_at` 列（源库删除的标记，老行为 NULL，见 §2）并建 `idx_msg_src`。
 - **整次升级 = 一笔事务**：`BEGIN IMMEDIATE; <本次全部待执行迁移的 DDL>; <逐条写版本行>;
   COMMIT`。任一句失败整次回滚（版本停在升级前），抛 `SchemaMigrationError`；下次连接重做。
   已是最新的库走只读快路径，**不拿写锁**；重复执行是 no-op（`applied_at` 都不变）。
@@ -482,6 +497,8 @@ CREATE TABLE IF NOT EXISTS audit_cursor (
 「旧消息回看到哪」。每轮导出在每个会话上回看 `store.audit_rows()`（默认 100，环境变量 `AGENT_WECHAT_AUDIT_ROWS` 可调）行，游标
 走到表尾绕回 0——`ceil(行数 / 100)` 轮覆盖整段历史。游标**只在数据提交之后**才落盘
 （先游标后数据会丢历史；反过来最坏只是重看一遍，upsert 幂等）。
+回看读过的那段区间同时用来核对源库删除（`messages.source_gone_at`，见 §2）：区间是
+`(游标, 本段最后一行]`，本段不足回看行数时开到表尾。
 
 **`pending_reembed`**——内容/发送者/类型被改写、等待重嵌的消息：
 
@@ -573,4 +590,4 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 - `conflicts_with` 必须是**同账号**已有的另一条主张，不能指向自己。
 
 
-> Phase 07 没有 schema 变更（当时为 main v7，当前最新为 v11）；工作台只读索引库，唯一写操作是派生文本删除。
+> Phase 07 没有 schema 变更（当时为 main v7，当前最新为 v12）；工作台只读索引库，唯一写操作是派生文本删除。

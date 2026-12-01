@@ -46,6 +46,13 @@ EXTRAS_TABLE = "msg_extras"     # 位置 / 名片载荷（`extras rebuild` 回�
 # （`msg_key` 的规模可以到几千），不该让一次调用生成一条几千占位符的语句。
 KEYS_BATCH = 500
 
+# v12：源已删除的核对要按 `(分片, 会话)` 取一段 local_id 区间内的索引行。`msg_key` 的唯一索引
+# 前缀虽然也是 `account|chat_md5|shard|`，但 local_id 在键里是十进制串、不按数值排，区间取不出来；
+# 不建它的话每轮回看要把每个会话的全部行过一遍（整库一遍 / 轮）。DDL 只有这一份，`SCHEMA`（自愈）
+# 与迁移 v12（可审计的记录）都引用它。
+MSG_SRC_INDEX = ("CREATE INDEX IF NOT EXISTS idx_msg_src "
+                 "ON messages(account, chat_md5, shard, local_id)")
+
 # Phase 02 的两张表：DDL 只有这一份，`SCHEMA` 与迁移 v3 都引用它。
 AUDIT_CURSOR_DDL = (
     "CREATE TABLE IF NOT EXISTS audit_cursor ("
@@ -174,9 +181,12 @@ CREATE TABLE IF NOT EXISTS messages (
     content     TEXT,                      -- 展示用正文：文本是真文本，appmsg 是 "[appmsg: 标题]"（原始 XML 在 msg_parts.raw_xml）
     media_hint  TEXT,                      -- 非文本类型的简述
     exported_at INTEGER NOT NULL
+    -- 第 17 列 `source_gone_at`（源库里已不在的首次发现时间）只由迁移 v12 加，理由同 watermark.anchor_ts
 );
 CREATE INDEX IF NOT EXISTS idx_msg_chat_ts ON messages(account, chat_id, ts);
 CREATE INDEX IF NOT EXISTS idx_msg_ts      ON messages(account, ts);
+-- v12：按 (分片, 会话, local_id) 区间取索引里的行，与源表逐条核对「还在不在」（`vanished_candidates`）
+{MSG_SRC_INDEX};
 -- EA-076：**预留、零消费者**（照 `server_id` 的先例标注）。删除它需要动既有库（IF NOT EXISTS
 -- 只挡创建）；在「按发送者筛」真被实现前先留着，别让一处 DDL 与一处注释各说各话。
 CREATE INDEX IF NOT EXISTS idx_msg_sender  ON messages(account, sender_id);
@@ -319,7 +329,7 @@ SCHEMA = _SCHEMA_SANS_FTS_TRIGGERS + "\n" + "\n".join(FTS_TRIGGERS)
 
 # 本程序已知的 main scope 最新版本。迁移只列**IF NOT EXISTS 表达不了**的变更；
 # 基线（v1）由 `migrations.apply` 隐式 stamp——那代表「整套 DDL 已由 ensure 建好」。
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # FTS5 的 `secure-delete`（SQLite ≥ 3.42）：删除时把被删行的 token 从索引段里**当场**抹掉。
 # 不开的话 `purge --chat` 之后，被删正文的 trigram 仍留在 `*_fts_data` 的活跃页里（实测 8 个里
@@ -450,6 +460,14 @@ MIGRATIONS: tuple[migrations.Migration, ...] = (
         # 单独成一版而不是并进 v10：已经升到 v10 的库也要清一次。
         statements=tuple(f"DELETE FROM {t} WHERE {_IS_LEGACY_KEY.format(c='msg_key')}"
                          for t in ("msg_parts", "media_refs", "msg_extras")),
+    ),
+    migrations.Migration(
+        version=12,
+        name="消息记录「源库里已不在」（标记，不删）",
+        # 列只能由迁移加（`ensure` 在迁移之前跑，基础 DDL 里写了它新库上这条 ALTER 就撞
+        # 「列已存在」，同 v10 的 `anchor_ts`）。老行一律 NULL = 未发现缺失：标记只由之后的
+        # 回看 / 前向扫描逐条核对得出，迁移本身不猜。
+        statements=("ALTER TABLE messages ADD COLUMN source_gone_at INTEGER", MSG_SRC_INDEX),
     ),
 )
 
@@ -941,6 +959,14 @@ def upsert_batch_counted(con: sqlite3.Connection,
             con.executemany(_INSERT_SQL, [{**r, "exported_at": now} for r in keep])
             inserted = con.execute("SELECT count(*) FROM messages WHERE id > ?",
                                    (top,)).fetchone()[0]
+            # v12：这批行此刻就在源里读到——之前标过「源已删除」的（删了又回来、或上一轮误读）
+            # 当场清掉。单独一条 UPDATE 而不并进 `_INSERT_SQL` 的 DO UPDATE：那条带着「退化名
+            # 不覆盖真名」的守卫，守卫挡下整行时标记也会跟着留下；而且 SET 里一出现 content，
+            # FTS 的 au 触发器就会为一行没改的正文删一次插一次。
+            con.executemany(
+                "UPDATE messages SET source_gone_at = NULL"
+                " WHERE msg_key = ? AND source_gone_at IS NOT NULL",
+                [(r["msg_key"],) for r in keep])
             _heal_degraded_chat_ids(con, keep)
     except (sqlite3.Error, OSError) as exc:
         raise index_unavailable(exc) from exc
@@ -1304,7 +1330,7 @@ def message_page(con: sqlite3.Connection, account: str, chat_id: str, *,
     args.append(limit + 1)            # 多取一条判断是否还有下一页
     rows = con.execute(
         "SELECT m.msg_key, m.chat_id, m.ts, m.local_id, m.is_self, m.content,"
-        " m.media_hint, m.msg_type, " + _SENDER_EXPR + " AS sender"
+        " m.media_hint, m.msg_type, m.source_gone_at, " + _SENDER_EXPR + " AS sender"
         " FROM messages m " + _SENDER_JOIN +
         " WHERE " + " AND ".join(where) +
         " ORDER BY m.ts DESC, m.local_id DESC, m.msg_key DESC LIMIT ?", args).fetchall()
@@ -1313,7 +1339,8 @@ def message_page(con: sqlite3.Connection, account: str, chat_id: str, *,
     cursor = None
     if more and rows:
         cursor = {"ts": rows[-1]["ts"], "local_id": rows[-1]["local_id"]}
-    return {"messages": [dict(r) for r in rows], "next_cursor": cursor}
+    return {"messages": [messages.take_source_deleted(dict(r)) for r in rows],
+            "next_cursor": cursor}
 
 
 def upsert_media_refs(con: sqlite3.Connection,
@@ -1737,6 +1764,47 @@ def save_audit_cursors(con: sqlite3.Connection, account: str,
             "VALUES (?,?,?,?,?) ON CONFLICT(account, shard, chat_md5) DO UPDATE SET "
             "audited_local_id=excluded.audited_local_id, updated_at=excluded.updated_at",
             [(account, s, m, lid, now) for (s, m), lid in marks.items()])
+        con.commit()
+    except (sqlite3.Error, OSError) as exc:
+        con.rollback()
+        raise index_unavailable(exc) from exc
+
+
+# ---------- 源库删除的标记（v12） ----------
+
+def vanished_candidates(con: sqlite3.Connection, account: str, shard: str, chat_md5: str,
+                        lo: int, hi: int | None) -> Iterator[tuple[int, int]]:
+    """索引里该 `(分片, 会话)` 在 local_id 区间 `(lo, hi]`（`hi=None` = 到表尾）内、**尚未标记**的
+    行：`(local_id, ts)`。reader 拿它们去源表逐条核对（`reader.MessageReader._vanished`）。
+
+    生成器、按游标流式给出：`--full` 时区间是整张表，一次装进列表就是 O(会话行数) 的内存。
+    调用方必须**一口气取完**再写库（reader 在核对完、yield 下一批之前就取完了）。
+    """
+    sql = ("SELECT local_id, ts FROM messages WHERE account=? AND chat_md5=? AND shard=?"
+           " AND local_id > ? AND source_gone_at IS NULL")
+    args: list[object] = [account, chat_md5, shard, int(lo)]
+    if hi is not None:
+        sql += " AND local_id <= ?"
+        args.append(int(hi))
+    try:
+        for lid, ts in con.execute(sql, args):
+            yield int(lid), int(ts)
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
+
+
+def mark_source_gone(con: sqlite3.Connection, account: str, shard: str, chat_md5: str,
+                     gone: Iterable[tuple[int, int]]) -> None:
+    """把源表里已经找不到的 `(local_id, ts)` 标成「源已删除」并提交。**只标还没标过的**：
+    记的是首次发现的时间，之后的轮次再发现一遍不刷新它。
+
+    只动 `source_gone_at` 这一列：FTS 与重嵌触发器都不监听它，正文、向量、检索结果一概不变。
+    """
+    now = int(time.time())
+    try:
+        con.executemany(
+            "UPDATE messages SET source_gone_at = ? WHERE msg_key = ? AND source_gone_at IS NULL",
+            [(now, messages.row_key(account, chat_md5, shard, lid, ts)) for lid, ts in gone])
         con.commit()
     except (sqlite3.Error, OSError) as exc:
         con.rollback()

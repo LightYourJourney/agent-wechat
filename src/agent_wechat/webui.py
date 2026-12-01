@@ -114,6 +114,8 @@ function needLink() {
 }
 let cursor = null;
 const fmt = (ts) => new Date(ts * 1000).toLocaleString();
+// 索引里还留着、微信里已经删了的消息（接口只在为真时给 source_deleted）：元信息行尾标出来
+const deletedNote = (m) => (m.source_deleted ? ' · 微信里已删除' : '');
 function el(tag, text, cls) {
   const n = document.createElement(tag);
   if (text !== undefined && text !== null) n.textContent = text;
@@ -161,8 +163,8 @@ async function doSearch() {
   const items = res.hits.map((h) => {
     const li = el('li');
     li.append(el('div', h.snippet));
-    li.append(el('div', fmt(h.ts) + ' · ' + h.sender + ' · ' + h.sources.join('+'),
-                 'meta'));
+    li.append(el('div', fmt(h.ts) + ' · ' + h.sender + ' · ' + h.sources.join('+') +
+                 deletedNote(h), 'meta'));
     li.addEventListener('click', () => showEvidence(h.msg_key));
     return li;
   });
@@ -174,7 +176,7 @@ async function showEvidence(msgKey) {
   const box = $('evidence');
   box.replaceChildren(...res.messages.map((m) => {
     const d = el('div');
-    d.append(el('div', fmt(m.time) + ' · ' + m.sender + ' · ' + m.msg_key, 'meta'));
+    d.append(el('div', fmt(m.time) + ' · ' + m.sender + ' · ' + m.msg_key + deletedNote(m), 'meta'));
     d.append(el('div', m.content));
     return d;
   }));
@@ -194,7 +196,7 @@ async function loadTimeline(reset) {
   const res = await api('/api/timeline?' + params(q));
   const rows = res.messages.map((m) => {
     const d = el('div');
-    d.append(el('div', fmt(m.ts) + ' · ' + m.sender, 'meta'));
+    d.append(el('div', fmt(m.ts) + ' · ' + m.sender + deletedNote(m), 'meta'));
     d.append(el('div', m.content || m.media_hint || ''));
     d.addEventListener('click', () => showEvidence(m.msg_key));
     return d;

@@ -80,6 +80,21 @@ ROW_COLUMNS: tuple[str, ...] = (
 )
 
 
+# schema v12：「源库里已不在」的首次发现时间。**不在 COLUMNS 里**：它由迁移加在表尾，基础 DDL
+# 不写它（理由见 store 的迁移 v12），而 COLUMNS 钉的是基础 DDL。读路径要它时显式拼进 SELECT。
+SOURCE_GONE_COLUMN = "source_gone_at"
+# 对外的形态：只在为真时出现（「空字段不出现」），所以没有「False」这一态要写。
+SOURCE_DELETED = "source_deleted"
+
+
+def take_source_deleted(row: dict) -> dict:
+    """把查询行里的 `source_gone_at` 换成 `source_deleted: True`；为空就去掉，不出这个键。
+    内部列名与时间戳都不外露：调用方只需要知道「微信里已经删了」这一件事。"""
+    if row.pop(SOURCE_GONE_COLUMN, None) is not None:
+        row[SOURCE_DELETED] = True
+    return row
+
+
 def column_list(*names: str, prefix: str = "") -> str:
     """把列名渲染成 SELECT 清单。列名必须属于 COLUMNS——拼错即 import 期报错，
     而不是等到查询时才抛 OperationalError。"""

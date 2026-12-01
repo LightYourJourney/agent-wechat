@@ -63,7 +63,8 @@ margin:6px 0;font-size:13px}
 .app td{padding:1px 10px 1px 0;vertical-align:top}
 .q{border-left:3px solid #ddd;padding-left:8px;color:#555;margin:4px 0}
 .q .src{color:#999;font-size:12px}
-.empty{color:#999}"""
+.empty{color:#999}
+.gone{background:#fdecea;color:#b3261e;border-radius:4px;padding:0 4px;margin-left:6px}"""
 
 
 def _b(head: str, tail: str) -> str:
@@ -183,7 +184,10 @@ def _msg_block(m: ViewMsg, prefix: str, out_dir: str) -> str:
     cls = "self" if m.is_self else "other"
     inner = [f'<div class="meta"><span class="who">{_esc(who)}</span>'
              f'<span class="when">{chat_text.when(m.ts)}</span>'
-             f'<span class="kind">{_esc(m.kind)}</span></div>']
+             f'<span class="kind">{_esc(m.kind)}</span>'
+             + (f'<span class="gone">{_esc(chat_text.SOURCE_DELETED_NOTE)}</span>'
+                if m.source_deleted else "")
+             + "</div>"]
     # appmsg 的 `text` 是 `[appmsg: 标题]` 形态的提示（`content` 语义不变，见 spec §2.4），
     # 解析成功时它与下面的结构化块逐字重复，故只在没有结构化块时才印它。
     if m.text and m.appmsg is None and m.extra is None:
