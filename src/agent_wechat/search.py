@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Collection
 
@@ -71,13 +72,26 @@ def tombstone_filter(con: sqlite3.Connection, account: str, alias: str = "m") ->
 
     谓词要对每条候选行查一次排除清单：聚合/整会话这类读全行的查询会被它拖慢一个量级
     （60 万行合成库 `chats_in_index` 实测 0.95 s → 9 s），而绝大多数账号一条墓碑都没有。
-    先按 `idx_excluded_chat` 探一下，没有就不加。探针与主查询不在同一快照：其间新提交的
+    先按 `idx_excluded_chat` 探一下，没有就不加；有的话按会话预筛（见下）。探针与主查询不在同一快照：其间新提交的
     墓碑对应的行在删行事务提交前仍可能返回——等同于这次读早一步发生，不是新的不一致。
     """
-    if con.execute("SELECT 1 FROM exclusions.excluded WHERE account=? LIMIT 1",
-                   (account,)).fetchone() is None:
+    md5s = [r[0] for r in con.execute(
+        "SELECT DISTINCT chat_md5 FROM exclusions.excluded WHERE account=? LIMIT ?",
+        (account, _PREFILTER_MAX + 1))]
+    if not md5s:
         return []
-    return [not_tombstoned(alias)]
+    if len(md5s) > _PREFILTER_MAX or not all(isinstance(h, str) and _MD5_RE.fullmatch(h)
+                                              for h in md5s):
+        return [not_tombstoned(alias)]
+    # 墓碑是永久的（挡重新导出）：只要清过一个会话，逐行查就会一直拖着整个账号。先按会话
+    # 预筛——不在任何被清过的会话里的行直接放行，只有那几个会话的行才查排除清单。
+    # md5 已校验为 32 位小写十六进制，内联成字面量（谓词不带占位符，见上）。
+    listed = ", ".join(f"'{h}'" for h in md5s)
+    return [f"({alias}.chat_md5 NOT IN ({listed}) OR {not_tombstoned(alias)})"]
+
+
+_PREFILTER_MAX = 500                     # 被清过的会话再多就不内联了，退回逐行查
+_MD5_RE = re.compile(r"[0-9a-f]{32}")
 
 
 def _is_structural(msg: str) -> bool:

@@ -214,6 +214,17 @@ def _file_epoch(data: object) -> int:
     return e if isinstance(e, int) and not isinstance(e, bool) else 0
 
 
+def _hints_dir_writable() -> bool:
+    """能不能落提示文件：数据目录在（不建它：purge --all 之后不许建回来），且不在微信容器里
+    （`ensure_home_dirs` 的容器红线；读消息这条路径上没有别处会过那道闸）。"""
+    return paths.HOME_DIR.is_dir() and not paths._write_gate_refuses(paths.HOME_DIR)
+
+
+def _fresh_epoch() -> int:
+    """一个任何进程都不可能记着的计数：纳秒时间戳（远大于逐次 +1 的旧计数）。"""
+    return time.time_ns()
+
+
 def _known_epoch() -> int:
     path = str(hints_path())
     return _hints_epoch[1] if _hints_epoch is not None and _hints_epoch[0] == path else 0
@@ -282,12 +293,13 @@ def _load_hints() -> None:
 
 
 def forget_hints(chat_md5s: Iterable[str]) -> None:
-    """把这些会话的条目从内存表与落盘文件里剔掉（`purge --chat` 用）。失败不抛：文件读不出来
-    时整个删掉——它只是缓存，宁可丢掉全部提示也不留下被销毁会话的 md5。
+    """把这些会话的条目从内存表与落盘文件里剔掉（`purge --chat` 用）。失败不抛：写不回去时
+    整个删掉——它只是缓存，宁可丢掉全部提示也不留下被销毁会话的 md5。
 
     写回时 `epoch` 递增（即使没有条目可剔）：常驻进程内存里还没存盘的条目可能正是这些会话的，
     它们下次 `_save_hints` 见到计数变了就整批丢掉（见 `_hints_epoch`）。读-改-写持
-    `_hints_file_lock`，与别的进程的 `_save_hints` 互斥；文件不在就不写（数据目录不在更不建）。"""
+    `_hints_file_lock`，与别的进程的 `_save_hints` 互斥。文件不在或读不出来时写一个空表 +
+    新计数（`_fresh_epoch`）；数据目录不在就什么都不写（不建它）。"""
     global _hints_epoch
     gone = set(chat_md5s)
     with _empty_lock:
@@ -295,14 +307,23 @@ def forget_hints(chat_md5s: Iterable[str]) -> None:
             del _empty_before[key]
             _hints_persisted.discard(key)
     path = hints_path()
-    if not path.exists():
-        return
+    if not _hints_dir_writable():
+        return                            # 数据目录不在：没有文件可剔，也不建它
     try:
         with _hints_file_lock():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            kept = [e for e in data["entries"]
-                    if isinstance(e, list) and len(e) == 4 and e[1] not in gone]
-            epoch = _file_epoch(data) + 1
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                kept = [e for e in data["entries"]
+                        if isinstance(e, list) and len(e) == 4 and e[1] not in gone]
+                epoch = _file_epoch(data) + 1
+            except FileNotFoundError:
+                # 文件不在也要落一个新计数：否则别的进程存盘时读到「不在」= 计数 0，与它记着的
+                # 初始值 0 相等，未存盘的、恰属被删会话的条目就被写回来
+                kept, epoch = [], _fresh_epoch()
+            except Exception:            # noqa: BLE001 —— 读不出来 / 畸形
+                # 不删文件：删掉之后「文件不在」读作计数 0，记着 0 的常驻进程会把未存盘的、
+                # 恰属被删会话的条目写回来。改写成空表 + 谁都没见过的计数（纳秒时间戳）。
+                kept, epoch = [], _fresh_epoch()
             paths.atomic_write(path, json.dumps(
                 {"version": 1, "epoch": epoch, "entries": kept},
                 ensure_ascii=False).encode("utf-8"))
@@ -310,7 +331,7 @@ def forget_hints(chat_md5s: Iterable[str]) -> None:
         _hints_epoch = (str(path), epoch)
     except FileNotFoundError:
         return
-    except Exception:                    # noqa: BLE001 —— 读不出来 / 写不回去：整个删掉
+    except Exception:                    # noqa: BLE001 —— 写不回去：只剩整个删掉这一条路
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
 
@@ -335,7 +356,7 @@ def _save_hints() -> None:
     with _empty_lock:
         items = [(k, v) for k, v in _empty_before.items()
                  if k not in _hints_persisted][-_HINTS_MAX:]
-    if not items or not paths.HOME_DIR.is_dir():
+    if not items or not _hints_dir_writable():
         return
     path = hints_path()
     try:
@@ -343,8 +364,19 @@ def _save_hints() -> None:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 old = [e for e in data["entries"] if isinstance(e, list) and len(e) == 4]
-            except (OSError, ValueError, KeyError, TypeError):
+            except FileNotFoundError:
                 data, old = None, []
+            except (OSError, ValueError, KeyError, TypeError):
+                # 畸形：判不出期间有没有人 purge 过——未存盘的整批丢掉，文件改写成空表 +
+                # 新计数（同 `forget_hints`），别的进程的未存盘条目也随之作废
+                with _empty_lock:
+                    for key in [k for k in _empty_before if k not in _hints_persisted]:
+                        del _empty_before[key]
+                epoch = _fresh_epoch()
+                paths.atomic_write(path, json.dumps(
+                    {"version": 1, "epoch": epoch, "entries": []}).encode("utf-8"))
+                _hints_epoch = (str(path), epoch)
+                return
             epoch = _file_epoch(data)
             if epoch != _known_epoch():
                 # 期间别的进程 purge 过：未存盘的整批丢掉（已在文件里的以文件为准），跟上新计数

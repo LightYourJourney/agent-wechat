@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
+import pwd
 import sqlite3
 import sys
 from collections.abc import Iterable
@@ -90,10 +92,28 @@ def _render_bootstrap(ev: bootstrap.BootstrapProgress) -> None:
     elif ev.kind == "attach":
         print("正在 attach lldb… 请在微信内【退出登录 → 重新登录】以触发密钥派生。")
     elif ev.kind == "verified":
+        where = pathlib.Path(os.path.abspath(keys.CACHE_FILE))
         print(f"✅ HMAC 校验通过 {ev.ok_libs}/{ev.total_libs} 个库，"
-              f"passphrase 已缓存到 {keys.CACHE_FILE}")
+              f"passphrase 已缓存到 {where}")
+        caller_home = _sudo_caller_home()
+        if caller_home is not None and not where.is_relative_to(caller_home):
+            # sudo 默认重置环境：调用者 shell 里自定义的 AGENT_WECHAT_HOME 不会传进来
+            print(f"⚠️  缓存不在 {caller_home} 之下：sudo 不会传递你 shell 里的 "
+                  "AGENT_WECHAT_HOME。若数据目录是自定义的，请用 "
+                  "`sudo AGENT_WECHAT_HOME=<数据目录> agent-wechat bootstrap` 重跑。")
     elif ev.kind == "warn":
         print(f"⚠️  {ev.warning}")
+
+
+def _sudo_caller_home() -> pathlib.Path | None:
+    """经 sudo 以 root 运行时，调用者（SUDO_USER）的家目录；不是这种情形或查不到 → None。"""
+    user = os.environ.get("SUDO_USER")
+    if os.geteuid() != 0 or not user:
+        return None
+    try:
+        return pathlib.Path(pwd.getpwnam(user).pw_dir)
+    except KeyError:
+        return None
 
 
 def cmd_bootstrap(args: argparse.Namespace) -> int:
@@ -917,6 +937,8 @@ def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
         # 体积由 purge 侧算（目录走整树，见 _loose_entry）：CLI 不再自己量一遍，那是第二份来源。
         print(f"  {'all':<7} {e.path}  {_human_size(e.size):>10}  "
               f"{'未知':<4} 不属于任何已知产物")
+    for q in plan.leftovers:
+        print(f"  {'all':<7} {q}  {'—':>10}  {'敏感':<4} 上次 --all 中途被打断留下的改名目录")
     # 排除清单是**唯一一个删了就不可重建**的产物，spec §4.1③ 要求计划表为它单列一句。
     # 判据是 `Artifact.unrebuildable`——「不可重建」这条事实的结构化出处
     # （`purge.known_artifacts` 声明它），不是这里的文案、也不是按路径现推：文案是本函数
@@ -1192,8 +1214,9 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
                 hint="先重跑 export 把索引建回来再 purge --chat，或手工删除那个目录")
         if args.yes:
             # 索引与导出物都不在，任务注册表与翻页提示缓存里指名该会话的条目照样要清
-            # （USAGE「按会话销毁」承诺的两处痕迹）；这两步都不开索引。
-            purge.forget_chat_traces(t["chat_id"] for t in targets)
+            # （USAGE「按会话销毁」承诺的两处痕迹）；这两步都不开索引。与有索引时同一道
+            # 在飞任务闸门：导出/同步正在跑时拒绝（它们可能在清完之后把记录写回来）。
+            purge.forget_chat_traces_gated(t["chat_id"] for t in targets)
             # 清完按 `verify_chat` 的口径重读一遍：`forget_chat_traces` 失败不抛（注册表读不出来、
             # 在飞记录不删），不核查就退 0 等于对着残留报成功。
             residue = purge.chat_trace_residue(t["chat_id"] for t in targets)

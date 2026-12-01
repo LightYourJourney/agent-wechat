@@ -20,6 +20,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
@@ -159,6 +160,8 @@ class PurgePlan:
     all_: bool
     items: tuple[PlanItem, ...]        # 具名产物（--all 时亦为「已知产物」部分）
     loose: tuple[LooseEntry, ...]      # 仅 --all：HOME_DIR 顶层不属于任何具名产物的条目
+    # 仅 --all：上次 `--all` 中途被打断留下的同级改名目录（`<数据目录名>.purging-*`），一并删
+    leftovers: tuple[pathlib.Path, ...] = ()
 
 
 def _item(a: Artifact) -> PlanItem:
@@ -245,10 +248,14 @@ _ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG)
 
 
 def _same_dir(a: pathlib.Path, b: pathlib.Path) -> bool:
-    """两条路径是不是**同一个目录**（`samefile`：比 st_dev + st_ino）。任一方不存在 → False
-    （不存在的路径不可能是某个现存目录）；判不出来（权限 / IO）→ 原样抛 OSError，调用方拒绝。"""
+    """待判路径 `a` 是不是**就是**目录 `b`（比 st_dev + st_ino）。任一方不存在 → False
+    （不存在的路径不可能是某个现存目录）；判不出来（权限 / IO）→ 原样抛 OSError，调用方拒绝。
+
+    `a` 用 `lstat`（**不跟随末级**）：`HOME/tmp -> /tmp` 这种链接本身不是 /tmp，留给符号链接
+    闸门按「待删路径是符号链接」报；`samefile` 会跟随它、报成「拒绝销毁系统目录」。"""
     try:
-        return os.path.samefile(a, b)
+        sa, sb = os.lstat(a), os.stat(b)
+        return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
     except OSError as exc:
         if exc.errno in _ABSENT_ERRNOS:
             return False
@@ -403,24 +410,56 @@ def _check_home_looks_like_ours(home: pathlib.Path) -> None:
     都不满足＝一个装着别的东西、却没有任何本工具文件的目录：不删，让人自己确认。
     """
     try:
-        entries = list(home.iterdir()) if home.is_dir() else []
+        ours = _looks_like_ours(home)
     except OSError as exc:
         raise errors.PurgeRefused(
             f"读不了待销毁目录，拒绝执行 --all：{home}",
             hint=f"{exc}；请先修正权限后重试") from exc
-    if not entries:
-        return
-    known = {a.path: a.kind for a in known_artifacts()}
-    if any(kind == "file" and name_there(path) and path.parent == home
-           for path, kind in known.items()):
-        return
-    if all(e in known for e in entries):
+    if ours:
         return
     raise errors.PurgeRefused(
         f"拒绝 --all：{home} 里没有任何本工具的文件（索引库 / 密钥缓存 / 排除清单 / 任务表），"
         "却有别的内容——它看起来不是数据目录",
         hint="AGENT_WECHAT_HOME 指错了？确认无误的话请手工删除该目录；"
              "只想删某一类产物用具名范围（--media / --tmp 等）")
+
+
+def _looks_like_ours(d: pathlib.Path) -> bool:
+    """`_check_home_looks_like_ours` 的判据本身，对任意目录 `d` 判（已知产物按相对数据目录的
+    位置平移到 `d` 下）：上次 `--all` 中途被打断留下的改名目录也走这一套。读不了目录抛 OSError。"""
+    entries = list(d.iterdir()) if d.is_dir() else []
+    if not entries:
+        return True
+    known: dict[pathlib.Path, str] = {}
+    for a in known_artifacts():
+        try:
+            known[d / a.path.relative_to(paths.HOME_DIR)] = a.kind
+        except ValueError:
+            continue
+    if any(kind == "file" and name_there(path) and path.parent == d
+           for path, kind in known.items()):
+        return True
+    return all(e in known for e in entries)
+
+
+_PURGING_INFIX = ".purging-"
+
+
+def _purging_leftovers(home: pathlib.Path) -> tuple[pathlib.Path, ...]:
+    """上次 `--all` 中途被打断留下的同级改名目录（`<数据目录名>.purging-*`，见
+    `_remove_home_tree`）。只认真实目录（符号链接不认）；父目录读不了就当没有。"""
+    prefix = home.name + _PURGING_INFIX
+    try:
+        names = sorted(n for n in os.listdir(home.parent) if n.startswith(prefix))
+    except OSError:
+        return ()
+    out = []
+    for n in names:
+        q = home.parent / n
+        with contextlib.suppress(OSError):
+            if stat.S_ISDIR(q.lstat().st_mode):
+                out.append(q)
+    return tuple(out)
 
 
 def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
@@ -483,7 +522,8 @@ def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
             # 不是 T3 那两个（它们走 all_=False，根本不进这个分支）。
             top = []
         loose = tuple(_loose_entry(p) for p in top if p not in known)
-    return PurgePlan(all_=all_, items=items, loose=loose)
+    return PurgePlan(all_=all_, items=items, loose=loose,
+                     leftovers=_purging_leftovers(home) if all_ else ())
 
 
 @dataclass(frozen=True)
@@ -732,75 +772,152 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
 
     home_removed = False
     if plan.all_:
+        # 先取上次遗留的改名目录：本次改名出来的那个（删失败时）不在其中，留给核查去报
+        stale = _purging_leftovers(paths.HOME_DIR)
         if paths.HOME_DIR.exists():
             freed = pre_size if pre_size is not None else _tree_size(paths.HOME_DIR)
             shown = ([i.artifact.path for i in plan.items if i.exists]
                      + [e.path for e in plan.loose])
-            _remove_home_tree(paths.HOME_DIR, failed)
-            if paths.HOME_DIR.exists():
-                freed = max(0, freed - _tree_size(paths.HOME_DIR))
+            root = _remove_home_tree(paths.HOME_DIR, failed)
+
+            def moved(p: pathlib.Path) -> pathlib.Path:
+                # 计划里的路径是改名前的；改名成功后它们（若还在）在 root 之下
+                try:
+                    return root / p.relative_to(paths.HOME_DIR)
+                except ValueError:
+                    return p
+            if root.exists():
+                freed = max(0, freed - _tree_size(root))
             failed_paths = {p for p, _ in failed}
             removed = []
             for p in shown:
-                if p in failed_paths:
+                if moved(p) in failed_paths:
                     continue
                 try:
-                    if not name_there(p):
+                    if not name_there(moved(p)):
                         removed.append(p)
                 except OSError:
                     continue
             try:
-                home_removed = not name_there(paths.HOME_DIR)
+                # 改名成功时看的是改名后的那棵树：之后进场的写入者新建的数据目录不算没删掉
+                home_removed = not name_there(root)
             except OSError:
                 home_removed = False
+        for left in stale:
+            try:
+                if not _looks_like_ours(left):
+                    failed.append((left, "看起来不是本工具的数据目录，未删除（请手工确认）"))
+                    continue
+                size = _tree_size(left)
+            except OSError as exc:
+                failed.append((left, str(exc)))
+                continue
+            _remove_tree_by_fd(left, failed)
+            with contextlib.suppress(OSError):
+                if not name_there(left):
+                    removed.append(left)
+                    freed += size
     return PurgeReport(tuple(removed), tuple(failed), freed, home_removed)
 
 
-def _remove_home_tree(home: pathlib.Path, failed: list[tuple[pathlib.Path, str]]) -> None:
-    """`--all` 的整树删除：**任务注册表（tasks.json 与它的锁文件）最后删**，再 rmdir 数据目录。
+def _remove_home_tree(home: pathlib.Path,
+                      failed: list[tuple[pathlib.Path, str]]) -> pathlib.Path:
+    """`--all` 的整树删除：**先把数据目录原子改名为同级的 `<名>.purging-<pid>-<ns>`，再删**。
+    返回最后要删的那棵树的根（改名成功时是改名后的目录，否则是 `home`），供调用方核对。
 
-    别的写入者入场时（`tasks.claim` / `tasks.start`）只靠 tasks.json 里那条 purge 记录拒绝；
-    直接 `rmtree(home)` 按目录序删，tasks.json 早于 media/ 之类被删掉之后，它们读到空注册表就被
-    放行，往半删的目录里写。最后删它，删除期间那条记录一直在。删完注册表到 rmdir 之间才进场的
-    写入者会让 rmdir 失败（目录非空）——那时数据已经删完，失败照实进 `failed`。
-    部分失败不中止（同 `rmtree` 的 onexc 语义），逐条记进 `failed`。
+    改名之前，别的写入者入场时（`tasks.claim` / `tasks.start`）靠 tasks.json 里那条 purge 记录
+    拒绝；改名之后再进场的写入者看到数据目录不在，建的是一个全新的目录——那是 purge 之后的
+    正常数据，不会写进正在删的树，也不会让收尾的 rmdir 失败。改名失败（父目录不可写等）时退回
+    原地删：tasks.json 与它的锁文件**最后删**（删除期间那条记录一直在）。中途被打断留下的
+    改名目录由下次 `--all` 清掉（`_purging_leftovers`）。
 
     **按目录 fd 删，不按路径删**：安全检查到这里之间隔着 lsof（窗口可达 15 s），这期间数据目录
-    被换成符号链接时，`home.iterdir()` + 逐条路径删会跟随链接、清空链接目标（旧的整树 rmtree
-    会拒绝链接）。`O_NOFOLLOW` 打开拿到 fd 之后，列条目与删除都相对这个 fd（`dir_fd=`），
-    名字再被换也删不到别处；打开就遇到链接（ELOOP）时记进 `failed`，一个字节都不删。
+    被换成符号链接时，逐条路径删会跟随链接、清空链接目标。`O_NOFOLLOW` 打开拿到 fd 之后，改名
+    再核对改名出去的正是这个 fd 指的目录（不是就改回去、一个字节都不删），列条目与删除都相对
+    这个 fd（`dir_fd=`）；打开就遇到链接（ELOOP）时记进 `failed`，一个字节都不删。
+    部分失败不中止（同 `rmtree` 的 onexc 语义），逐条记进 `failed`。
     """
-    def onexc(_fn: object, p: str | os.PathLike, exc: BaseException) -> None:
-        q = pathlib.Path(p)
-        failed.append((q if q.is_absolute() else home / q, str(exc)))
-
-    last = [p.name for p in (tasks.TASKS_FILE, tasks.lock_file()) if p.parent == home]
     try:
         fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
         failed.append((home, str(exc)))
-        return
+        return home
     try:
-        try:
-            with os.scandir(fd) as it:
-                names = sorted(e.name for e in it)
-        except OSError as exc:
-            failed.append((home, str(exc)))
-            return
-        for name in [n for n in names if n not in last] + [n for n in last if n in names]:
-            try:
-                if stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
-                    shutil.rmtree(name, dir_fd=fd, onexc=onexc)
-                else:
-                    os.unlink(name, dir_fd=fd)       # 文件与符号链接：只删名字，不跟随
-            except OSError as exc:
-                onexc(None, name, exc)
+        root = _rename_aside(home, fd, failed)
+        if root is None:
+            return home
+        _clear_dir_fd(fd, root, failed)
     finally:
         os.close(fd)
     try:
-        home.rmdir()      # rmdir 不跟随末级链接（是链接时 ENOTDIR），照实进 failed
+        root.rmdir()      # rmdir 不跟随末级链接（是链接时 ENOTDIR），照实进 failed
     except OSError as exc:
-        failed.append((home, str(exc)))
+        failed.append((root, str(exc)))
+    return root
+
+
+def _rename_aside(home: pathlib.Path, fd: int,
+                  failed: list[tuple[pathlib.Path, str]]) -> pathlib.Path | None:
+    """把 `home` 改名到同级临时名并核对身份。返回要删的树根；身份不符 → 改回去并返回 None。"""
+    tmp = home.with_name(f"{home.name}{_PURGING_INFIX}{os.getpid()}-{time.time_ns()}")
+    try:
+        os.rename(home, tmp)
+    except OSError:
+        return home                       # 退回原地删
+    try:
+        st, fst = os.lstat(tmp), os.fstat(fd)
+        same = (st.st_dev, st.st_ino) == (fst.st_dev, fst.st_ino)
+    except OSError:
+        same = False
+    if same:
+        return tmp
+    # 改名改走的不是刚才打开并检查过的那个目录（期间被替换了）：改回去，一个字节都不删
+    with contextlib.suppress(OSError):
+        os.rename(tmp, home)
+    failed.append((home, "数据目录在检查与删除之间被替换，未删除"))
+    return None
+
+
+def _clear_dir_fd(fd: int, root: pathlib.Path,
+                  failed: list[tuple[pathlib.Path, str]]) -> None:
+    """删掉 fd 所指目录里的全部条目（相对 fd，不跟随链接）；任务注册表最后删。"""
+    def onexc(_fn: object, p: str | os.PathLike, exc: BaseException) -> None:
+        q = pathlib.Path(p)
+        failed.append((q if q.is_absolute() else root / q, str(exc)))
+
+    last = [p.name for p in (tasks.TASKS_FILE, tasks.lock_file())
+            if p.parent == paths.HOME_DIR]
+    try:
+        with os.scandir(fd) as it:
+            names = sorted(e.name for e in it)
+    except OSError as exc:
+        failed.append((root, str(exc)))
+        return
+    for name in [n for n in names if n not in last] + [n for n in last if n in names]:
+        try:
+            if stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
+                shutil.rmtree(name, dir_fd=fd, onexc=onexc)
+            else:
+                os.unlink(name, dir_fd=fd)       # 文件与符号链接：只删名字，不跟随
+        except OSError as exc:
+            onexc(None, name, exc)
+
+
+def _remove_tree_by_fd(root: pathlib.Path, failed: list[tuple[pathlib.Path, str]]) -> None:
+    """不改名的整树删除（清上次遗留的改名目录用）：O_NOFOLLOW 打开、按 fd 清空、再 rmdir。"""
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        failed.append((root, str(exc)))
+        return
+    try:
+        _clear_dir_fd(fd, root, failed)
+    finally:
+        os.close(fd)
+    try:
+        root.rmdir()
+    except OSError as exc:
+        failed.append((root, str(exc)))
 
 
 @dataclass(frozen=True)
@@ -837,6 +954,9 @@ def verify(plan: PurgePlan) -> ResidueReport:
     # （models/、tasks.json、散落明文）**两个桶都不进**，报告会说「计划内路径已清空」——
     # 正是本字段存在的意义所在的那种假象（spec §5.2 第 1 项）。
     planned = [i.artifact.path for i in plan.items] + [e.path for e in plan.loose]
+    if plan.all_:
+        # 改名后没删完的树（本次的或更早的）：都算计划内仍未删除
+        planned += [p for p in _purging_leftovers(paths.HOME_DIR) if p not in planned]
     # 判据收敛到 `name_there`（模块里只留一个存活判据）：它不跟随符号链接（断链也算残留
     # ——`exists()` 会把「链接还在」判成「已删除」，在这门专门用来抓假象的字段里制造假象），
     # 也不把 `OSError` 吞成 False（`os.path.lexists` 会：父目录不可搜索时它会对残留报
@@ -1148,6 +1268,32 @@ def execute_chat(plan: ChatPlan) -> tuple[ChatReport, ...]:
         return _execute_chat_locked(plan, own)
 
 
+def _refuse_if_running(own_task: str) -> None:
+    """按会话销毁的在飞任务闸门（排除本次 claim 自身）：有长任务在跑就拒绝。"""
+    try:
+        running = [t for t in tasks.running() if t.get("id") != own_task]
+    except Exception:                     # noqa: BLE001 —— 注册表读不出来不挡删除
+        running = []
+    if running:
+        kinds = sorted({t.get("kind") or "?" for t in running})
+        raise errors.PurgeRefused(
+            f"有长任务正在运行（{', '.join(kinds)}），拒绝按会话销毁："
+            f"它可能在本次删除之后把派生行写回来",
+            hint="等任务结束后重试（进度可用 MCP 的 `get_task_status` 查）")
+
+
+def forget_chat_traces_gated(chat_ids: Iterable[str]) -> None:
+    """索引库不在时的 `purge --chat --yes`：与 `execute_chat` 同一道 claim + 在飞任务闸门，
+    再清 `forget_chat_traces` 那两处痕迹。数据目录不在就没有痕迹可清，也不建它。"""
+    ids = list(chat_ids)
+    if not paths.HOME_DIR.is_dir():
+        return
+    _check_home_is_sane(paths.HOME_DIR)
+    with tasks.claim("purge_chat") as own:
+        _refuse_if_running(own)
+        forget_chat_traces(ids)
+
+
 def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...]:
     """执行：**墓碑先落，然后才删**，两段式（spec §5.4）。
 
@@ -1165,16 +1311,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
     """
     # **在飞的长任务闸门**排在最前（紧随 claim 之后）：避免 `chat index` 正在写总目录页或
     # 导出/向量任务正在往 `media/<md5>/` 落文件时与本函数交叉。
-    try:
-        running = [t for t in tasks.running() if t.get("id") != own_task]
-    except Exception:                     # noqa: BLE001 —— 注册表读不出来不挡删除
-        running = []
-    if running:
-        kinds = sorted({t.get("kind") or "?" for t in running})
-        raise errors.PurgeRefused(
-            f"有长任务正在运行（{', '.join(kinds)}），拒绝按会话销毁："
-            f"它可能在本次删除之后把派生行写回来",
-            hint="等任务结束后重试（进度可用 MCP 的 `get_task_status` 查）")
+    _refuse_if_running(own_task)
     # 在飞任务检查通过后再重算总目录页：plan 到 execute 之间别的进程可能刚 `chat index` 建出它。
     index_page = index_page_listing(e.chat_id for e in plan.entries)
     # 逃逸链接与硬链接闸门：**必须在任何删除/提交之前**。

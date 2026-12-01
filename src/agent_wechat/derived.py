@@ -599,15 +599,19 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     with store.open() as con:
         # 源消息已立碑（purge 两段式的中间态：墓碑已提交、删行未提交）也不返回，口径同 `search.search`；
         # 该账号没有墓碑时不加谓词（`search.tombstone_filter`：逐行查排除清单会拖慢常见词检索）。
-        # 谓词不带占位符，接在 filt 中间不影响参数顺序。
-        for cond in search.tombstone_filter(con, account):
-            filt += f" AND {cond}"
-        if chat_id:
-            # 按**消息行**的会话判（派生表没有 chat_md5 列，且它的 chat_id 可能停在另一种形态），
-            # 真名与退化 id 两种形态都算——同 `search.search`
-            chat_sql, chat_args = search.chat_filter(con, account, chat_id)
-            filt += f" AND {chat_sql}"
-            args.extend(chat_args)      # 片段接在 filt 末尾，参数也接在末尾（占位符顺序一致）
+        # 谓词不带占位符，接在 filt 中间不影响参数顺序。探针与会话片段都要查一次库（排除清单
+        # 被 purge 锁住 / 损坏）：同 `search.search` 翻成项目异常，不让裸 sqlite 错误穿出 core。
+        try:
+            for cond in search.tombstone_filter(con, account):
+                filt += f" AND {cond}"
+            if chat_id:
+                # 按**消息行**的会话判（派生表没有 chat_md5 列，且它的 chat_id 可能停在另一种
+                # 形态），真名与退化 id 两种形态都算——同 `search.search`
+                chat_sql, chat_args = search.chat_filter(con, account, chat_id)
+                filt += f" AND {chat_sql}"
+                args.extend(chat_args)  # 片段接在 filt 末尾，参数也接在末尾（占位符顺序一致）
+        except sqlite3.DatabaseError as exc:
+            raise search._runtime_failure(str(exc)) from exc
         base = cols + " FROM derived_text d" + joins + " WHERE d.account = ?" + filt
         rows: list[sqlite3.Row] = []
         fts_failed = False

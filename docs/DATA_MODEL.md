@@ -21,7 +21,7 @@
 ├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）
 ├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）
 ├── shard_hints.json.lock   # 翻页缓存读-改-写的跨进程锁（空文件；数据目录存在时才建）
-├── shard_hints.json        # 翻页缓存：「这个分片里没有早于 X 的消息」按分片签名；每条含分片绝对路径、会话 md5、签名摘要与时间界，不存正文（0600；签名一变即作废，不是数据源；purge --chat 剔掉该会话的条目并递增 `epoch`——常驻进程见到 epoch 变了就丢弃自己还没存盘的条目，被删会话不会被写回；数据目录不在时不保存、不重建目录；整个文件随 purge --all 删）
+├── shard_hints.json        # 翻页缓存：「这个分片里没有早于 X 的消息」按分片签名；每条含分片绝对路径、会话 md5、签名摘要与时间界，不存正文（0600；签名一变即作废，不是数据源；purge --chat 剔掉该会话的条目并递增 `epoch`——常驻进程见到 epoch 变了就丢弃自己还没存盘的条目，被删会话不会被写回；文件不在或读不出来时写空表 + 新 `epoch`（纳秒时间戳，任何进程都不可能记着）；数据目录不在或落在微信容器里时不保存、不重建目录；整个文件随 purge --all 删）
 ├── sync.log                # 同步日志（JSONL，只记计数：不写正文、密钥、媒体路径；见 sync.py）
 ├── sync.launchd.out.log    # launchd 定时同步的 stdout / stderr（schedule install 之后才会有）
 ├── sync.launchd.err.log

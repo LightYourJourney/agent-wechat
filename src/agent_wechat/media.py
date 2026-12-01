@@ -357,7 +357,11 @@ def resolve_image(account: str, chat_md5: str, ts: int, file_key: str) -> pathli
 def _mp4_incomplete(p: pathlib.Path) -> bool:
     """视频本体**能读、且**顶层 box 链不完整（D19d）：从头按 box 头（4 字节大端 size + 4 字节
     type；size==1 时其后 8 字节是 largesize；size==0 表示延伸到文件尾）逐个跳，必须**恰好**
-    走到文件长度，且见过 ftyp 与 moov，否则不完整。只 seek 读各 box 头，不整文件读入。
+    走到文件长度（末尾不足一个 box 头的 1–7 个零碎字节放行），且见过 moov，否则不完整。
+    只 seek 读各 box 头，不整文件读入。
+
+    不要求首个 box 是 ftyp：老 QuickTime 文件是 `wide`+`mdat`+`moov`，没有 ftyp 也能播；
+    尾部零碎字节同理——播放器都忽略它们，判成半截会让完整视频永远只导出缩略图。
 
     读不了返回 False（不在这里下结论）：「文件在但读不了」由复制那一步照旧计 missing（Ruling 9）。"""
     seen: set[bytes] = set()
@@ -366,6 +370,8 @@ def _mp4_incomplete(p: pathlib.Path) -> bool:
         with p.open("rb") as f:
             total = os.fstat(f.fileno()).st_size
             while pos < total:
+                if total - pos < 8:
+                    break                       # 放不下一个 box 头的零碎尾巴：不算残缺（见上）
                 f.seek(pos)
                 hdr = f.read(8)
                 if len(hdr) < 8:
@@ -386,7 +392,7 @@ def _mp4_incomplete(p: pathlib.Path) -> bool:
                 pos += size
     except OSError:
         return False
-    return not (pos == total and b"ftyp" in seen and b"moov" in seen)
+    return not (pos <= total and b"moov" in seen)      # pos < total 只可能来自上面的零碎尾巴
 
 
 def resolve_video(account: str, ts: int, file_key: str) -> tuple[pathlib.Path, bool] | None:
@@ -624,15 +630,30 @@ FFMPEG_CANDIDATES = ("ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpe
 _ffmpeg_cache: str | None | Literal[False] = False    # False = 未探测
 
 
+def _lacks_hevc(ff: str) -> bool:
+    """`ffmpeg -decoders` 里确认**没有** HEVC 解码器 → True。探测本身失败（起不来/超时/
+    退出码非 0）算「不知道」→ False：照旧去转码，不因一次探测失败就把转码能力整个关掉。"""
+    try:
+        r = subprocess.run([ff, "-hide_banner", "-decoders"], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    out = r.stdout if isinstance(r.stdout, bytes) else b""
+    return r.returncode == 0 and b"hevc" not in out.lower()
+
+
 def _find_ffmpeg() -> str | None:
-    """探测一次并缓存：wxgf 转码是**可选**能力，找不到就退回存原容器，不算错误。"""
+    """探测一次并缓存：wxgf 转码是**可选**能力，找不到就退回存原容器，不算错误。
+
+    没有 HEVC 解码器的 ffmpeg（精简编译）等同于没有：否则每个 wxgf 每轮都转码失败、计
+    failed、永远重试，却没有任何降级提示。按「无 ffmpeg」处理后走原有路径——存原容器、
+    报 degraded，`already()` 也把已存的 .wxgf 算作完成。"""
     global _ffmpeg_cache
     if _ffmpeg_cache is False:
         _ffmpeg_cache = None
         for c in FFMPEG_CANDIDATES:
             try:
                 r = subprocess.run([c, "-version"], capture_output=True, timeout=10)
-                if r.returncode == 0:
+                if r.returncode == 0 and not _lacks_hevc(c):
                     _ffmpeg_cache = c
                     break
             except (OSError, subprocess.TimeoutExpired):
@@ -649,7 +670,7 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool | None:
       ffmpeg 把它当图像序列模板，转码静默失败；
     - ffmpeg 直写的文件权限跟 umask，本进程被杀后还会留下一个权限没收紧的明文图。
     全过程一个中间文件都不落——**绝不能**把临时文件写到微信数据目录里（那是本次导出的
-    前置红线）。转不了（无 ffmpeg / 找不到 HEVC 起始码 / 超时 / 落盘失败）→ False，调用方退回存
+    前置红线）。转不了（无 ffmpeg 或其不含 HEVC 解码器 / 找不到 HEVC 起始码 / 超时 / 落盘失败）→ False，调用方退回存
     .wxgf 原容器。**ffmpeg 报了解码错误**（退出码非 0，或 `-loglevel error` 下 stderr 有输出）→ None：
     调用方计 failed、不落盘、下次重试——流可能是半截的，产出的首帧不可信。实测真机约 1 成 wxgf
     会带 `missing picture in access unit` 这类 error 级输出（第八轮用户选定照此处理）。
@@ -1141,9 +1162,19 @@ class _ExportState:
             self.progress(self.produced)
 
 
+# 熵编码数据里第一个「真」标记：FF 后跟的不是 00（字节填充）、D0–D7（RSTn）、FF（填充）。
+# 用正则在 C 层扫：逐个 FF 回到 Python 判断，构造的 10 MB 全 FF / FF00 图要十几秒。
+_JPEG_ENTROPY_END = re.compile(rb"\xff[^\x00\xd0-\xd7\xff]")
+_NOT_FF = re.compile(rb"[^\xff]")              # 标记前的填充 FF 同理，一次跳过整段
+
+
 def _jpeg_walk(buf: bytes) -> bool | None:
     """按标记段走 JPEG 找**主图** EOI：找到 → True；走到数据尾还没找到（截断）→ False；
-    结构认不出（该是标记处不是 FF、EOI 出现在任何 SOS 之前等）→ None，由调用方退回尾部判据。
+    结构认不出（该是标记处不是 FF、EOI 出现在任何 SOS 之前、SOS 之后的段长度越过文件尾等）
+    → None，由调用方退回尾部判据。SOS 之后的段长度越界不判截断：熵编码数据里的坏字节（如
+    `FF C4 7F FF`）会被当成带长度的段，改前的尾部判据认这种图，结构化判定不能比它更严。
+    首个 SOS 之前的段越界仍判截断：那是文件头，截在 EXIF 缩略图之后时末 64 字节里恰有
+    缩略图的 EOI，退回尾部判据会把半截图判完整。
 
     带长度的段整段跳过——EXIF 缩略图自带的 SOI/EOI 在 APP1 段内，不会被当成主图 EOI。
     SOS 之后是熵编码数据：FF00（字节填充）、FFD0–D7（RSTn）、FFFF（填充）都不是段边界，
@@ -1154,10 +1185,10 @@ def _jpeg_walk(buf: bytes) -> bool | None:
     while i < n:
         if buf[i] != 0xFF:
             return None
-        while i < n and buf[i] == 0xFF:          # 标记前允许填充 FF
-            i += 1
-        if i >= n:
+        m = _NOT_FF.search(buf, i)               # 标记前允许填充 FF
+        if m is None:
             return False
+        i = m.start()
         mk = buf[i]
         i += 1
         if mk == 0xD9:
@@ -1173,27 +1204,27 @@ def _jpeg_walk(buf: bytes) -> bool | None:
             return None
         i += seg
         if i > n:
-            return False
+            return None if seen_sos else False
         if mk == 0xDA:
             seen_sos = True
-            while True:
-                j = buf.find(b"\xff", i)
-                if j < 0 or j + 1 >= n:
-                    return False
-                nxt = buf[j + 1]
-                if nxt == 0x00 or 0xD0 <= nxt <= 0xD7:
-                    i = j + 2
-                elif nxt == 0xFF:
-                    i = j + 1
-                else:
-                    i = j
-                    break
+            m = _JPEG_ENTROPY_END.search(buf, i)
+            if m is None:
+                return False
+            i = m.start()
     return False
+
+
+# 完整的 IEND chunk：长度 0 + 类型 + 固定 CRC。任何合法 PNG 的结尾都是这 12 字节。
+_PNG_IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
 
 def _png_walk(buf: bytes) -> bool | None:
     """按 chunk（4 字节长度 + 4 字节类型 + 数据 + 4 字节 CRC）走到 IEND：到了 → True；
-    数据先耗尽（截断）→ False；长度越界或类型不是字母（结构认不出）→ None。"""
+    数据先耗尽（截断）→ False；长度超 2^31 或类型不是字母（结构认不出）→ None。
+
+    chunk 长度越过文件尾时看末 64 字节里有没有**完整的** IEND chunk：长度字段坏了、IEND 仍在
+    末尾的图改前的尾部判据认，不能更严；但只认 `IEND` 四个字节的话，截在 IDAT 里、数据恰含
+    `IEND` 字节的半截图会被判完整——带上长度与 CRC 的 12 字节，IDAT 里碰巧出现的概率可忽略。"""
     n = len(buf)
     i = 8
     while i + 8 <= n:
@@ -1204,6 +1235,8 @@ def _png_walk(buf: bytes) -> bool | None:
         if kind == b"IEND":
             return True
         i += 12 + length
+        if i > n:
+            return _PNG_IEND_CHUNK in buf[-64:]
     return False
 
 
@@ -1428,6 +1461,8 @@ def _export_videos_by_account_scan(st: _ExportState, chat_ids: list[str], *,
             # 同一视频的缩略图会再计一次，remaining 就比「真正还差的文件数」多报。
             # 缺失（读不到 / 写不出）**不记**：那时缩略图是唯一的退路，必须照写。
             mp4_stems = set()
+            incomplete_stems: set[str] = set()
+            thumb_stems: set[str] = set()
             for f in _safe_iter(month_dir, "*.mp4"):
                 # 只认本体：先前只拿到缩略图的视频，本体出现后要能升级（见 `already`）
                 if st.already(cm, "video", mon, f.stem, accept_thumb=False):
@@ -1437,6 +1472,8 @@ def _export_videos_by_account_scan(st: _ExportState, chat_ids: list[str], *,
                 if _mp4_incomplete(f):
                     # 本体不完整（微信还没下完）按「本体不在」处理：不记进 mp4_stems，
                     # 下面的缩略图照常补位；本体完整后下次再升级（同 `resolve_video`）。
+                    # 连缩略图也没有的，循环后计 missing——不能从报告里凭空消失。
+                    incomplete_stems.add(f.stem.removesuffix("_raw"))
                     continue
                 if st.full():
                     st.report.truncated = True
@@ -1450,6 +1487,7 @@ def _export_videos_by_account_scan(st: _ExportState, chat_ids: list[str], *,
                 st.report.video.ok += 1
                 st.bump()
             for f in _safe_iter(month_dir, "*_thumb.jpg"):
+                thumb_stems.add(f.stem.removesuffix("_thumb"))
                 if f.stem.removesuffix("_thumb") in mp4_stems:
                     continue               # 有本体的不再存缩略图
                 # 基准名必须是**裸 file_key**：`_out_candidates` 的候选集是围绕它
@@ -1471,6 +1509,13 @@ def _export_videos_by_account_scan(st: _ExportState, chat_ids: list[str], *,
                     continue
                 st.report.video.thumb += 1
                 st.bump()                # 缩略图同样占 limit、同样报进度
+            # 本体半截、也没有缩略图可补位：与按消息那条路（`resolve_video` → None）同口径——
+            # 上一轮落过的缩略图产物还在就算 skipped，否则计 missing。
+            for stem in incomplete_stems - mp4_stems - thumb_stems:
+                if st.already(cm, "video", mon, stem):
+                    st.report.video.skipped += 1
+                else:
+                    st.report.video.missing += 1
 
 
 def _wav_bytes(pcm: bytes, rate: int = 24000) -> bytes:

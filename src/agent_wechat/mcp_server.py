@@ -12,11 +12,13 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 from mcp.types import Tool as MCPTool
 from mcp.types import ToolAnnotations
+from pydantic import ValidationError
 
-from . import appmsg, errors, messages, msgextra, paths, retrieval, store, usecases
+from . import appmsg, errors, messages, msgextra, paths, retrieval, store, tasks, usecases
 
 if TYPE_CHECKING:
     # 仅类型检查期：reader 已由 usecases 间接载入，这里只为让注解可解析
@@ -194,6 +196,27 @@ def _whole_second(ts_newest_first: Sequence[int | None], keep: int) -> int:
     return keep
 
 
+# pydantic 校验错误类型 → 中文说明（其余类型用 pydantic 自己的 msg）
+_VALIDATION_MSG = {
+    "missing": "缺少必填参数",
+    "extra_forbidden": "不认识的参数",
+    "string_type": "应为字符串",
+    "int_type": "应为整数", "int_parsing": "应为整数", "int_from_float": "应为整数",
+    "float_type": "应为数字", "float_parsing": "应为数字",
+    "bool_type": "应为布尔值", "bool_parsing": "应为布尔值",
+    "list_type": "应为数组", "dict_type": "应为对象",
+}
+
+
+def _validation_text(exc: ValidationError) -> str:
+    """「参数不合法：<字段>：<原因>；…」——逐字段，字段名取 pydantic 的 loc。"""
+    parts = []
+    for e in exc.errors(include_url=False):
+        field = ".".join(str(x) for x in e.get("loc", ())) or "(参数)"
+        parts.append(f"{field}：{_VALIDATION_MSG.get(e.get('type', ''), e.get('msg', ''))}")
+    return "参数不合法：" + "；".join(parts)
+
+
 class _Server(MCPServer):
     """只改**传输形态**、不改内容的两处覆写（工具定义与返回值的 token 开销，见
     docs/MCP_EFFICIENCY.md）：
@@ -211,7 +234,20 @@ class _Server(MCPServer):
 
     async def call_tool(self, name: str, arguments: dict[str, Any],
                         context: Any = None) -> Any:
-        res = await super().call_tool(name, arguments, context)
+        # 本进程有没写成的任务终态就趁这次调用补写（失败静默、下次再试，见 tasks.flush_unsaved）
+        tasks.flush_unsaved()
+        try:
+            res = await super().call_tool(name, arguments, context)
+        except ToolError as exc:
+            # 参数校验发生在工具函数（与 `_guard`）之前：SDK 抛的是带 pydantic 原文的 ToolError。
+            # 翻成与工具自身错误同形的 {error, hint} 信封；别的 ToolError（未知工具等）照旧上抛。
+            if not isinstance(exc.__cause__, ValidationError):
+                raise
+            payload = {"error": _validation_text(exc.__cause__),
+                       "hint": "按工具 inputSchema 修正参数后重试"}
+            return CallToolResult(
+                content=[TextContent(type="text", text=_compact_text(json.dumps(payload)))],
+                structured_content={"result": payload})
         if isinstance(res, CallToolResult):
             res.content = [c.model_copy(update={"text": _compact_text(c.text)})
                            if isinstance(c, TextContent) else c for c in res.content]

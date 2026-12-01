@@ -165,8 +165,8 @@ _MP4 = _box(b"ftyp", b"isom\x00\x00\x00\x00") + _box(b"moov", bytes(40)) + _box(
      True),                                                                         # size==0：到文件尾
     (_MP4[:-30], False),                                                            # mdat 被截断
     (_box(b"ftyp", bytes(8)) + _box(b"mdat", bytes(100)), False),                   # 没有 moov
-    (_box(b"moov", bytes(8)) + _box(b"mdat", bytes(100)), False),                   # 没有 ftyp
-    (_MP4 + b"\x00\x00\x00", False),                                                # 尾部多出零碎字节
+    (_box(b"moov", bytes(8)) + _box(b"mdat", bytes(100)), True),                    # 没有 ftyp（第九轮放行）
+    (_MP4 + b"\x00\x00\x00", True),                                                 # 尾部零碎字节（第九轮放行）
     (_box(b"ftyp", bytes(8)) + b"\x00\x00\x00\x04moov" + bytes(8), False),          # size < 8
     (b"", False),
 ])

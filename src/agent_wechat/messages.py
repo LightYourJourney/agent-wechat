@@ -253,7 +253,13 @@ _INT64_MAX = 2 ** 63 - 1
 def _is_ascii_uint(s: str) -> bool:
     # 先按去前导零后的位数挡：超长数字串 `int()` 会撞 Python 的字符串转整数位数上限（ValueError）
     return (bool(s) and s.isascii() and s.isdecimal()
-            and len(s.lstrip("0")) <= 19 and int(s) <= _INT64_MAX)
+            and len(s.lstrip("0")) <= 19 and _uint(s) <= _INT64_MAX)
+
+
+def _uint(s: str) -> int:
+    """已过 `_is_ascii_uint` 的数字串转 int：先去前导零——`int()` 的位数上限按**整串**长度算，
+    `'0' * 5000` 照样 ValueError。"""
+    return int(s.lstrip("0") or "0")
 
 
 def split_key(msg_key: str) -> KeyParts | None:
@@ -269,10 +275,10 @@ def split_key(msg_key: str) -> KeyParts | None:
         raw_ct = parts[4][1:] if parts[4].startswith("-") else parts[4]
         if not _is_ascii_uint(raw_ct):
             return None
-        ct: int | None = int(parts[4])
+        ct: int | None = -_uint(raw_ct) if parts[4].startswith("-") else _uint(raw_ct)
     else:
         ct = None
-    return KeyParts(parts[0], parts[1], parts[2], int(parts[3]), ct)
+    return KeyParts(parts[0], parts[1], parts[2], _uint(parts[3]), ct)
 
 
 # MCP 输出用的短键 `<chat_md5 前 8 位>:<local_id>:<create_time>`（约 22 字符；完整键约 80）。
@@ -298,7 +304,7 @@ def split_short_key(key: str) -> tuple[str, int, int] | None:
             or any(c not in "0123456789abcdef" for c in parts[0])
             or not _is_ascii_uint(parts[1]) or not _is_ascii_uint(parts[2])):
         return None
-    return parts[0], int(parts[1]), int(parts[2])
+    return parts[0], _uint(parts[1]), _uint(parts[2])
 
 
 class MessageRow(TypedDict):

@@ -53,7 +53,7 @@ TASKS_FILE = paths.HOME_DIR / "tasks.json"
 _tasks: dict[str, dict] = {}       # 本操作开头从磁盘重读的视图（见 _load_locked）
 _lock = threading.Lock()
 # 收尾没能落盘的终态（task_id → 要盖上去的字段，见 `_run`）：载入时盖回、落盘成功后清掉；
-# 读接口（`status` / `running`）会补写一次（`_flush_unsaved`）
+# 读接口（`status` / `running`）会补写一次（`flush_unsaved`）
 _unsaved: dict[str, dict] = {}
 
 
@@ -101,7 +101,7 @@ def snapshot() -> dict[str, dict] | None:
 
 
 @contextlib.contextmanager
-def _file_lock() -> Iterator[None]:
+def _file_lock(create: bool = True) -> Iterator[None]:
     """跨进程的「读—改—写」互斥（F-A，T7 复验）。
 
     进程内的 `_lock` 管不住另一个进程：两个进程在**同一瞬间** start 时，两边的
@@ -115,7 +115,8 @@ def _file_lock() -> Iterator[None]:
     """
     lock = lock_file()
     try:
-        lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if create:      # `create=False`：目录不在就失败（补写不许把 purge 掉的数据目录建回来）
+            lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         f = open(lock, "a")
     except OSError as exc:
         # A 矩阵：建锁目录 / 开锁文件此前裸穿（R2-A-002/003 的同类；ENOSPC / EACCES / EINTR
@@ -405,15 +406,20 @@ def _run(task_id: str, runner: Callable[[str], int | None]) -> None:
             _unsaved[task_id] = fields
 
 
-def _flush_unsaved() -> None:
+def flush_unsaved() -> None:
     """本进程有没落盘的终态（`_unsaved`）时取 `_file_lock` 补写一次：否则终态只活在本进程内存，
     别的进程读盘仍是 running（pid 活着，`_harvest` 不收），一直卡到 24 小时兜底。读接口
     （`status` / `running`）调它。写不动照旧留在 `_unsaved`、不抛（读接口不能因此失败）；
-    注册表文件不在（`purge --all` 刚删完）不写——`_persist_locked` 会把数据目录建回来。"""
+    注册表文件不在（`purge --all` 刚删完）不写——`_persist_locked` 会把数据目录建回来。
+    常驻 MCP 进程在每次工具调用入口也调它（`mcp_server._Server.call_tool`）：没人查任务状态时
+    终态照样能尽快落盘。"""
     if not _unsaved or not TASKS_FILE.exists():
         return
     with contextlib.suppress(OSError, errors.AgentWeChatError):
-        with _lock, _file_lock():
+        with _lock, _file_lock(create=False):
+            # 锁外那次 exists() 与这里之间 purge --all 可能刚删完：进锁后再看一次
+            if not TASKS_FILE.exists():
+                return
             _load_locked()
             # 记录已不在注册表里（被修剪 / forget，或属于别的注册表文件）的终态无处可盖：清掉，
             # 免得此后每次读都整表重写一遍
@@ -472,7 +478,7 @@ def running() -> list[dict]:
     ——长任务被 10 条更新的任务挤出窗口后就查不到了，判据随之失明。`purge --chat` 的
     「在飞任务」闸门就是因此改成调本函数。
     """
-    _flush_unsaved()
+    flush_unsaved()
     with _lock:
         _load_locked()
         return [t for t in _tasks.values() if t.get("status") == "running"]
@@ -485,7 +491,7 @@ def status(task_id: str | None = None) -> dict | list:
     答得上来」是跨进程可靠性的最低要求。core 只抛项目异常，对外形状（MCP 的
     {"error": "未知任务 X"}、CLI 的 stderr + 退出码 1）由适配层翻译。
     """
-    _flush_unsaved()
+    flush_unsaved()
     with _lock:
         _load_locked()
         if task_id:

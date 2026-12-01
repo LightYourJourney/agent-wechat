@@ -90,12 +90,19 @@ _APP_JS = r"""'use strict';
 const $ = (id) => document.getElementById(id);
 // 访问令牌在终端链接的 fragment 里（不发给服务器）：读出存进 sessionStorage（按源隔离，含端口），
 // 随即从地址栏抹掉，不留在历史里。此后每个接口请求以 X-AW-Token 头带上。
-const tokenMatch = /^#token=([A-Za-z0-9_-]+)$/.exec(location.hash);
-if (tokenMatch) {
-  sessionStorage.setItem('aw_token', tokenMatch[1]);
+// 浏览器禁止站点存储时读写 sessionStorage 会抛 SecurityError：退回本页内存，别让整个脚本中止。
+let token = null;
+try { token = sessionStorage.getItem('aw_token'); } catch (e) { /* 存储不可用 */ }
+function takeTokenFromHash() {
+  if (!location.hash.startsWith('#token=')) return false;
+  // 只取合法字符前缀：终端可能把紧跟链接的标点也圈进来；不管取没取到都抹掉地址栏
+  const m = /^#token=([A-Za-z0-9_-]+)/.exec(location.hash);
   history.replaceState(null, '', location.pathname + location.search);
+  if (!m) return false;
+  token = m[1];
+  try { sessionStorage.setItem('aw_token', token); } catch (e) { /* 只留在本页内存 */ }
+  return true;
 }
-const token = sessionStorage.getItem('aw_token');
 function needLink() { $('noauth').hidden = false; }
 let cursor = null;
 const fmt = (ts) => new Date(ts * 1000).toLocaleString();
@@ -202,8 +209,16 @@ $('chat').addEventListener('change', () => loadTimeline(true));
 $('loadChats').addEventListener('click', loadChats);
 $('search').addEventListener('click', doSearch);
 $('older').addEventListener('click', () => loadTimeline(false));
-if (token) loadAccounts().catch((e) => { $('status').textContent = String(e); });
-else needLink();
+function start() {
+  if (token) {
+    $('noauth').hidden = true;
+    loadAccounts().catch((e) => { $('status').textContent = String(e); });
+  } else needLink();
+}
+takeTokenFromHash();
+start();
+// 服务重启后照提示把新链接粘进**同一个**标签页：只有 fragment 变了，浏览器不重新加载页面
+window.addEventListener('hashchange', () => { if (takeTokenFromHash()) start(); });
 """
 
 
@@ -543,7 +558,6 @@ def _status() -> dict:
         "wechat_running": st.running,
         "current": st.current,
         "index_exists": store.DB_PATH.exists(),
-        "csrf_required_for_post": True,
         "notice": "本页面只读且只监听本机；检索结果会进入你的浏览器，不要截图外传。",
     }
 

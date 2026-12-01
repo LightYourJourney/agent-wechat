@@ -843,12 +843,16 @@ def test_execute_all_partial_failure_reports_survivor(tmp_path):
         r = purge.execute(p)
         rep = purge.verify(p)
     finally:
-        os.chmod(stuck, 0o700)                # 不还原的话 pytest 自己清不掉这棵树
+        # `--all` 先把数据目录改名到同级 `home.purging-*` 再删：活下来的 stuck 在那棵树里
+        for q in [stuck, *tmp_path.glob("home.purging-*/stuck")]:
+            if q.exists():
+                os.chmod(q, 0o700)            # 不还原的话 pytest 自己清不掉这棵树
     assert any(x.name == "stuck" for x, _ in r.failed), f"失败未被记录：{r.failed}"
     assert not any(x.name == "stuck" for x in r.removed)
     assert r.freed == 100, f"freed 必须扣掉活下来的 500 B，实际 {r.freed}"
     assert r.home_removed is False
-    assert any(x.name == "stuck" for x in rep.not_removed), "残留核查必须点名它"
+    assert any(x.name.startswith("home.purging-") for x in rep.not_removed), \
+        "残留核查必须点名没删完的改名目录"
 
 
 def test_exclusions_is_a_known_artifact():
@@ -1798,11 +1802,16 @@ def test_execute_all_does_not_count_a_failed_path_as_removed(tmp_path, monkeypat
     try:
         r = purge.execute(purge.plan(frozenset(), all_=True))
     finally:
-        home.chmod(0o700)                              # 让 pytest 能清理 tmp_path
+        # `--all` 先把数据目录改名到同级 `home.purging-*` 再删：删不动的树在那里
+        for q in [home, *tmp_path.glob("home.purging-*")]:
+            if q.exists():
+                q.chmod(0o700)                         # 让 pytest 能清理 tmp_path
     failed_paths = {p for p, _ in r.failed}
     assert not (set(r.removed) & failed_paths), "同一路径既报「已删除」又报「未能删除」"
     assert all(not p.exists() for p in r.removed), "removed 里混进了仍在盘上的路径"
-    assert purge.name_there(home / "dangling.db"), "悬空链接必须算「还在」"
+    assert not any(p.name == "dangling.db" for p in r.removed)
+    moved = list(tmp_path.glob("home.purging-*"))
+    assert len(moved) == 1 and purge.name_there(moved[0] / "dangling.db"), "悬空链接必须算「还在」"
 
 
 def test_verify_reports_snapshots_from_tmutil(monkeypatch, tmp_path):
@@ -2312,7 +2321,9 @@ def test_execute_all_records_an_rmtree_that_cannot_start(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "scandir", boom)
     r = purge.execute(p)
-    assert any(x == home and "No space" in s for x, s in r.failed), r.failed
+    # 改名之后才列目录：失败记在改名后的树根上
+    assert any((x == home or x.name.startswith("home.purging-")) and "No space" in s
+               for x, s in r.failed), r.failed
 
 
 def test_execute_chat_reports_export_not_removed_when_rmtree_fails(tmp_path, monkeypatch):

@@ -92,11 +92,14 @@ def test_forget_hints_drops_only_that_chat(tmp_path):
     assert [e[1] for e in kept] == ["b" * 32]
 
 
-def test_forget_hints_removes_an_unreadable_file():
+def test_forget_hints_rewrites_an_unreadable_file_empty_with_a_fresh_epoch():
+    """第九轮：读不出来时不再删文件（删掉 = 计数归 0，记着 0 的常驻进程会把被删会话的
+    未存盘条目写回来），改写成空表 + 谁都没见过的计数。"""
     paths.HOME_DIR.mkdir(parents=True, exist_ok=True)
-    reader.hints_path().write_text("{ not json", encoding="utf-8")
-    reader.forget_hints(["a" * 32])            # 读不出来：整个删掉，不留被销毁会话的 md5
-    assert not reader.hints_path().exists()
+    reader.hints_path().write_text("{ not json " + "a" * 32, encoding="utf-8")
+    reader.forget_hints(["a" * 32])
+    data = json.loads(reader.hints_path().read_text())
+    assert data["entries"] == [] and data["epoch"] > 10**15
 
 
 def test_purge_chat_drops_the_chats_hint_entries(wx):

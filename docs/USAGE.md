@@ -477,7 +477,7 @@ agent-wechat media rebuild-refs
   （JPEG / PNG 按结构走到主图的结束标记 EOI / `IEND` 才算完整，之后跟的附加数据——如动态照片尾部——不影响；结构认不出时退回「结束标记落在末 64 字节内」；gif / webp 不校验。微信还在下载的半截图魔数照样对）——这类半截图不落盘、下次重试；
   wxgf 转码时 ffmpeg 报解码错误的也计入（不落盘、下次重试）；`raw_only` = pilk 缺失时导出的原始 `.slk` 数；
   `decode_failed` = pilk 在、但解码失败而存成 `.slk` 的数量（下次导出会重试转 WAV）；
-  `thumb` = 视频本体不在（或顶层 box 链不完整：没走到文件尾、缺 ftyp / moov——按「微信还没下完」处理，
+  `thumb` = 视频本体不在（或顶层 box 链不完整：没走到文件尾、缺 moov、或末尾残片 ≥8 字节——按「微信还没下完」处理，
   下次本体完整了再升级）、回退缩略图的数量；`skipped` = 本次因产物**已存在**、或**本轮内
   重复**（同一个贴纸 md5 只取一次件）而跳过的**文件**数（**按文件**计，不是消息条数）；`remaining` = 撞上 `--limit` 时还有多少个**未导出**
   （CLI 印的是四类之和）。`image.missing` 恒为 0（图片按目录枚举，不按消息清点）
@@ -641,7 +641,12 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
   `chat index` / 派生识别**拒绝开始**，报「正在销毁数据（purge…），本次操作没有开始」（MCP 返回 error + hint；
   `sync` 记为 `concurrent` 且不写终态——终态写在索引库里，正是 `purge --all` / `--index` 在删的东西）。
   只做 purge 查任务表这一半的话，purge 通过检查、开始删除之后才登记的导出照样会把产物写回去。
-  `--all` 把任务注册表 `tasks.json` 与它的锁文件**留到最后删**，删除期间那条 purge 记录一直在；被拒的 `sync`
+  `--all` 先把数据目录**原子改名**为同级的 `<数据目录名>.purging-<pid>-<时刻>` 再删：改名之前进场的写入者
+  被 purge 记录拒绝，改名之后进场的写入者看到数据目录不在、建的是全新目录（purge 之后的正常数据），不会写进
+  正在删的树、也不会让收尾失败。改名前后核对目录身份，期间数据目录被替换就改回去、一个字节都不删。中途被打断
+  留下的改名目录，下次 `--all` 在计划表里列出并一并删除（删前同样要求「像数据目录」，不像就报失败、留给你确认），
+  删后核查也把没删完的改名目录列为「计划内仍未删除」。改名失败（父目录不可写等）时退回原地删：任务注册表
+  `tasks.json` 与它的锁文件**留到最后删**，删除期间那条 purge 记录一直在；被拒的 `sync`
   不在数据目录里留 `sync.lock`。数据目录是符号链接时，具名范围同样登记（只有 `--all` 本就拒绝链接目录）；
 - 待删路径是符号链接。**文件型产物（`--keys`/`--index` 的目标）本身是链接时无条件拒绝**
   ——unlink 只删链接、目标必留存，核查会报「已清空」；**目录型产物（`--media`/`--moments`/
@@ -695,7 +700,8 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
   `media_refs` / `display_names` / `derived_text`（OCR/ASR 派生文本）/ `derived_tombstone` 里的行、该会话的事实主张
   `fact_claim` 与证据 `fact_evidence`（证据被销毁后不再有证据的其它主张转 `retracted`）、`media/<会话md5>/` 整份导出物，以及任务注册表 `tasks.json` 里指名该
   会话的**已结束**任务记录（会话导出把会话 id 写进记录，最长留 30 天；核查会把还在的记录列为残留），以及翻页提示缓存
-  `shard_hints.json` 里该会话的条目（其余条目保留；文件读不出来时整个删掉）；**不是微信里的记录**
+  `shard_hints.json` 里该会话的条目（其余条目保留；文件不在或读不出来时写一个空表并换一个新的
+  `epoch`，常驻进程见到计数变了就丢掉未存盘的条目）；**不是微信里的记录**
   （微信容器恒只读）。账号按**每一张**存副本的表找：回填命令（`appmsg rebuild` /
   `media rebuild-refs` / 名册刷新）扫的是整个微信库，没导出过消息的账号也可能有这个会话的
   `msg_parts` / `media_refs` / 显示名——它们一并删掉，其中按 `msg_key` 存的那几张也进排除清单，
@@ -752,7 +758,8 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
 **dry-run 不改索引内容，但别读成「磁盘零变化」**：要读索引的命令（`search` / `export` 等，
 以及**索引库存在时**的 `purge --chat` 与 `--undo`）都会经 `store.connect()` 把
 `exclusions.db` ATTACH 进来——本机还没有它的，会因此**建出一个空文件**。（`recent` 不在此列：
-它不读索引库，也就不会建出这个文件。）只有 `purge --excluded`（以及索引库不在时的 `purge --chat` /
+它不读索引库，也就不会建出这个文件。）索引库不在时的 `purge --chat --yes` 与有索引时一样先登记
+`purge_chat` 任务、有导出/同步等长任务在跑就拒绝。只有 `purge --excluded`（以及索引库不在时的 `purge --chat` /
 `--undo`）走独立连接（`exclusions.standalone()`，不经 `store.connect()`），**不会建出 `index.db`
 或 `exclusions.db`**——注意它**不是只读连接**：`--undo --yes` 正是经它把墓碑删掉的。但后两条
 仍要解析会话名（`reader` 要打开一份 `contact.db` 快照），快照会在 `tmp/` 下短暂出现（CLI 回退时是明文）、用后即焚——

@@ -426,10 +426,25 @@ def _leaf_fields(appmsg_el: ET.Element, kind: int) -> list[tuple[str, str]]:
     return out
 
 
+# 引用原文开头可能夹着的不可见字符（BOM / 零宽空格 / 零宽连接符 / 词连接符）
+_INVISIBLE = "\ufeff\u200b\u200c\u200d\u2060"
+# 内层 XML 里的凭据标记：原文任何位置出现就不原样给（媒体密钥、CDN 地址、上传凭据）
+_QUOTE_SECRET_MARKERS = ("aeskey", "cdnthumburl", "cdnmidimgurl", "cdnbigimgurl",
+                         "cdnattachurl", "cdnurl", "fileuploadtoken", "filekey")
+
+
 def _xml_like(s: str) -> bool:
-    """引用原文是不是一段（可能带群前缀、可能被再转义过的）XML，而不是人写的字。"""
-    s = _GROUP_PREFIX.sub("", s.lstrip())
-    return s.startswith(("<", "&lt;", "&amp;lt;"))
+    """引用原文是不是一段（可能带群前缀、可能被再转义过的）XML 或带着凭据，而不是人写的字。
+
+    形状：去掉开头空白与不可见字符、群前缀后，以 `<` / `&lt;` / `&amp;lt;` / 数字实体
+    `&#60;` / `&#x3c;` 开头。内容：任何位置出现凭据标记（`_QUOTE_SECRET_MARKERS`）——
+    「先堆几个字再接 XML」这类形状判不出的也挡住。"""
+    s = s.lstrip().lstrip(_INVISIBLE).lstrip()
+    s = _GROUP_PREFIX.sub("", s).lstrip().lstrip(_INVISIBLE)
+    low = s.lower()
+    if low.startswith(("<", "&lt;", "&amp;lt;", "&#60;", "&#x3c;", "&#060;")):
+        return True
+    return any(m in low for m in _QUOTE_SECRET_MARKERS)
 
 
 def _quote_content(ref: ET.Element | None) -> str | None:

@@ -52,10 +52,7 @@ def _probe_claims_while_deleting(monkeypatch) -> list[str]:
 
 # ---------- 1. purge --all：任务表最后删，删除期间的写入者一直被拒 ----------
 
-def test_purge_all_keeps_its_registration_until_everything_else_is_gone(tmp_path, monkeypatch):
-    """修前 `rmtree(HOME)` 按目录序删，tasks.json 早于其它条目被删掉之后，别的进程
-    `tasks.claim` 读到空注册表就被放行，往半删的目录里写。"""
-    home = _redirect(tmp_path / "home", monkeypatch)
+def _seed_payload_home(home: pathlib.Path) -> None:
     home.mkdir()
     (home / "index.db").write_bytes(b"x")
     for i in range(20):
@@ -63,6 +60,40 @@ def test_purge_all_keeps_its_registration_until_everything_else_is_gone(tmp_path
         d.mkdir()
         (d / "payload.bin").write_bytes(b"x")
         (home / f"f{i:02}.payload.bin").write_bytes(b"x")
+
+
+def test_purge_all_writers_after_the_rename_get_a_fresh_home(tmp_path, monkeypatch):
+    """第九轮：`--all` 先把数据目录原子改名到同级 `home.purging-*` 再删。改名之后进场的写入者
+    看到的是「数据目录不在」，建的是全新目录——不写进正在删的树，也不让收尾的 rmdir 失败
+    （修前：删完注册表到 rmdir 之间进场的写入者让整次 purge 报「删除失败」）。"""
+    home = _redirect(tmp_path / "home", monkeypatch)
+    _seed_payload_home(home)
+    verdicts = _probe_claims_while_deleting(monkeypatch)
+
+    rep = purge.execute(purge.plan(frozenset(), all_=True))
+
+    assert len(verdicts) == 40 and set(verdicts) == {"admitted"}
+    assert rep.home_removed and not rep.failed, rep
+    assert not list(tmp_path.glob("home.purging-*")), "改名出去的旧树必须删干净"
+    # 新目录里只有写入者自己的登记，没有任何旧数据
+    assert not (home / "index.db").exists()
+    assert not list(home.rglob("payload.bin"))
+
+
+def test_purge_all_in_place_fallback_keeps_its_registration_until_the_end(tmp_path, monkeypatch):
+    """改名失败（父目录不可写等）时退回原地删：tasks.json 最后删，删除期间的写入者一直被拒。
+    修前 `rmtree(HOME)` 按目录序删，tasks.json 早于其它条目被删掉之后，别的进程
+    `tasks.claim` 读到空注册表就被放行，往半删的目录里写。"""
+    home = _redirect(tmp_path / "home", monkeypatch)
+    _seed_payload_home(home)
+    real_rename = os.rename
+
+    def no_rename(src, dst, *a, **kw):
+        if pathlib.Path(src) == home:
+            raise PermissionError(13, "Permission denied（桩）")
+        return real_rename(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "rename", no_rename)
     verdicts = _probe_claims_while_deleting(monkeypatch)
 
     rep = purge.execute(purge.plan(frozenset(), all_=True))

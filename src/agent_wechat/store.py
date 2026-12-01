@@ -570,6 +570,11 @@ def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
             "仍失败则可删除 index.db 后重跑一次导出")
     if is_lock_error(exc):
         hint = "数据库被锁住——稍后重试，或确认没有其它导出 / 向量构建在跑"
+    elif "no such table: messages" in msg:
+        # index.db 在、但连主表都没有（空文件 / 还没导出过）：与「文件不在」同一种成因，
+        # 报 IndexMissing，好让适配层追加导出命令名（errors.IndexMissing 的「不存在或为空」）
+        return errors.IndexMissing(f"本地索引还没有建好：{errors.redact(msg)}",
+                                   hint="请先运行一次导出")
     return errors.IndexUnavailable(f"本地检索库不可用：{errors.redact(msg)}", hint=hint)
 
 

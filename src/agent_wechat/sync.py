@@ -598,11 +598,11 @@ def schedule_install(*, account: str | None = None,
                      interval_minutes: int = 360) -> pathlib.Path:
     """写 plist 到真实家目录的 `~/Library/LaunchAgents/`。**不加载**（默认不启用）。"""
     dest = paths.launch_agents_dir() / f"{LABEL}.plist"
+    # 先生成内容（相对路径等校验在这里报错），再建目录：拒绝时不留下空的 LaunchAgents 目录
+    body = launchd_plist(account=account, interval_minutes=interval_minutes)
     try:
         paths.launch_agents_dir().mkdir(parents=True, exist_ok=True)
-        paths.atomic_write(dest, launchd_plist(account=account,
-                                               interval_minutes=interval_minutes),
-                           mode=0o600)
+        paths.atomic_write(dest, body, mode=0o600)
     except OSError as exc:
         raise errors.HomeUnavailable(
             f"无法写入 LaunchAgent：{exc}",
