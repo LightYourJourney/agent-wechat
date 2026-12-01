@@ -1,4 +1,4 @@
-"""关键词检索：FTS5 trigram（≥3 字精确子串）+ LIKE 兜底（1-2 字）。
+"""关键词检索：FTS5 trigram（≥3 字精确子串）+ 短词索引（1-2 字，v14）+ LIKE 兜底。
 
 语义检索在 `vector.py`，三路融合（关键词 / 语义 / 派生文本）在 `retrieval.py`。
 """
@@ -136,7 +136,10 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
            account: str | None = None, *,
            after_ts: int | None = None, before_ts: int | None = None,
            exclude_chats: Collection[str] = ()) -> dict:
-    """返回 {"hits": [...], "mode": "fts"|"like", "total": n, "degraded": [...]}。
+    """返回 {"hits": [...], "mode": "fts"|"short"|"like", "total": n, "degraded": [...]}。
+
+    `short`（v14）：1–2 字查询走短词索引，命中集合与 `like` 逐条相同（见 `store.SHORT_FTS_DDL`）；
+    索引没补完、失同步或结构不完整时照旧 `like`，原因记进 `degraded`（`search_short`）。
 
     **两路关键词**（第十轮）：正文（`messages_fts` / LIKE）与辅助文本（`msg_aux_fts`：引用原文、
     合并转发的子消息正文，schema v13）。两路共用同一组 WHERE（账号、会话、时间窗、DENY、墓碑），
@@ -225,11 +228,17 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
             notes.append({"capability": "search_fts",
                           "effect": "首次导出进行中：全文索引在导出结束时一次建好，"
                                     "此前逐行扫描检索（结果只含已入库的部分，较慢）"})
-        if not rows and (mode == "like" or len(query.strip()) <= 2 or bulk):
+        short = None
+        if not rows and mode == "fts" and not bulk and len(query.strip()) <= 2:
+            # v14：1–2 字走短词索引（命中集合与下面的 LIKE 逐条相同）；没补完 / 失同步 / 结构不完整
+            # 时返回 None，照旧 LIKE（说明已记进 notes）
+            short = _short_rows(con, query.strip(), w, args, limit, notes)
+            if short is not None:
+                rows, mode = short, "short"
+        if short is None and not rows and (mode == "like" or len(query.strip()) <= 2 or bulk):
             # trigram 无法匹配 <3 字符 → LIKE 兜底（有 chat 过滤则快，无过滤为全表扫）
             mode = "like"
-            q = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            like = f"%{q}%"
+            like = _like_pattern(query.strip())
             sql = (f"SELECT {_HIT_COLUMNS}, "
                    f"NULL AS snip FROM messages m {store._SENDER_JOIN} "
                    f"WHERE m.content LIKE ? ESCAPE '\\' AND {w} "
@@ -282,18 +291,88 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
     return {"hits": hits, "mode": mode, "total": len(hits), "degraded": notes}
 
 
+# 短词索引的三种执行方式，按命中量挑（先数一遍命中，数到 `_SHORT_DENSE` 为止，2 万条约 2 ms）。
+# 20 万行合成库实测（不限会话，limit 20）：
+# - 少（< `_SHORT_FEW`）：索引驱动，逐条回表再按时间排。罕见字 / 不存在的词 0.2–5 ms。
+# - 中：时间索引驱动、索引命中做成 IN 集合。代价随命中量涨（6 万命中约 10 ms）。
+# - 多（≥ `_SHORT_DENSE`）：直接按时间从新到旧逐行 LIKE、凑够 limit 就停——这么常见的字前几十行里
+#   就有，约 0.1–1 ms；IN 集合要先把十几万命中全取一遍（11 万命中约 75 ms）。答案与索引逐条相同
+#   （索引本来就与 LIKE 等价），只是这时逐行判断比查索引便宜。最坏情形（命中全在很久以前）退回整表
+#   扫描，即 v14 之前的代价。
+_SHORT_FEW = 2000
+_SHORT_DENSE = 20000
+
+
+def _like_pattern(q: str) -> str:
+    """`%q%`，`\\` / `%` / `_` 按字面量（配 `ESCAPE '\\'`）。"""
+    return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _short_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit: int,
+                notes: list[dict]) -> list[sqlite3.Row] | None:
+    """1–2 字查询走短词索引（v14，`store.SHORT_FTS`）；用不了时返回 None 并把原因记进 `notes`。
+
+    WHERE 片段与 LIKE 路**是同一个**（`w` / `args`）：账号、会话、时间窗、DENY、墓碑一处判。
+    排序 `ts DESC, id DESC`：LIKE 路走 `(account, ts)` 索引倒序扫，同一秒里恰是 id 从大到小。
+    没有高亮片段（无内容表不存正文，`snippet()` 用不了），与 LIKE 路一样给 NULL。
+    """
+    f = store.SHORT_FTS
+    try:
+        if not store.short_index_ready(con):
+            p = store.short_index_progress(con)
+            notes.append({"capability": "search_short",
+                          "effect": f"短词索引补建中（已补 {p['indexed']}/{p['total']}）——"
+                                    "这次 1–2 字检索逐行扫描（结果完整，较慢）；"
+                                    "之后的导出 / 同步会接着补"})
+            return None
+        match = '"' + con.execute(store.SHORT_QUERY_TOKEN, (q,)).fetchone()[0] + '"'
+        n = con.execute(f"SELECT count(*) FROM (SELECT 1 FROM {f} WHERE {f} MATCH ? LIMIT ?)",
+                        (match, _SHORT_DENSE)).fetchone()[0]
+        if n < _SHORT_FEW:       # CROSS JOIN 钉住连接顺序：先取索引命中，再按 rowid 回表
+            src = (f"FROM {f} CROSS JOIN messages m ON m.id = {f}.rowid {store._SENDER_JOIN} "
+                   f"WHERE {f} MATCH ?")
+        elif n < _SHORT_DENSE:
+            src = (f"FROM messages m {store._SENDER_JOIN} "
+                   f"WHERE m.id IN (SELECT rowid FROM {f} WHERE {f} MATCH ?)")
+        else:
+            src = f"FROM messages m {store._SENDER_JOIN} WHERE m.content LIKE ? ESCAPE '\\'"
+            match = _like_pattern(q)
+        rows = con.execute(f"SELECT {_HIT_COLUMNS}, NULL AS snip {src} AND {w} "
+                           "ORDER BY m.ts DESC, m.id DESC LIMIT ?",
+                           [match, *args, limit]).fetchall()
+        if not rows and store.short_index_empty_but_messages_not(con):
+            notes.append({"capability": "search_short",
+                          "effect": "短词索引失同步：索引里一行都没有而消息表非空——这次 1–2 字"
+                                    "检索已退回逐行扫描；重跑一次导出即可重建"})
+            return None
+        return rows
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc)
+        if not _is_structural(msg):
+            raise _runtime_failure(msg) from exc
+        notes.append({"capability": "search_short",
+                      "effect": f"短词索引不完整（{msg}）——这次 1–2 字检索已退回逐行扫描；"
+                                "重跑一次导出即可重建"})
+        return None
+
+
 def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit: int,
               notes: list[dict]) -> list[sqlite3.Row]:
     """辅助文本那一路：引用原文 / 合并转发子消息正文（`msg_aux_text`，v13）。
 
     WHERE 片段与正文那一路**是同一个**（`w` / `args`，别名 `m` 指向 messages）：墓碑、DENY、
     会话、时间窗一处判、两路同口径——辅助文本只是「这条消息的另一段可检索文字」，命中的仍是
-    那条消息。≥3 字走 trigram FTS（与 `messages_fts` 同分词器），1–2 字走 LIKE（同正文的兜底）。
+    那条消息。≥3 字走 trigram FTS（与 `messages_fts` 同分词器），1–2 字走 LIKE：这张表只有引用 /
+    合并转发那一小部分消息（量级是正文的百分之几），整表扫一遍是毫秒级，不值得再建一份短词索引
+    （还要多一套触发器与补建）。
     结构不完整（极老的库、表被手工删）时降级、不报错；其余库侧失败与正文那一路同样翻成项目异常。
     """
+    # CROSS JOIN 钉住连接顺序：先过辅助文本、再按 msg_key 回表。写成普通 JOIN 时 1–2 字（LIKE）
+    # 那一支会被规划成「按时间索引扫整张 messages、逐行回查辅助表」（为了省掉排序），等于整表
+    # 扫描——20 万行合成库实测每次 150–200 ms，比正文那一路还慢。
     base = (f"SELECT {_HIT_COLUMNS}, {{snip}} AS snip, a.kind AS matched_in, "
             f"a.text AS matched_text FROM {{src}} "
-            f"JOIN messages m ON m.msg_key = a.msg_key {store._SENDER_JOIN} "
+            f"CROSS JOIN messages m ON m.msg_key = a.msg_key {store._SENDER_JOIN} "
             f"WHERE {{match}} AND {w} ORDER BY m.ts DESC LIMIT ?")
     if len(q) >= 3:
         sql = base.format(
@@ -302,7 +381,7 @@ def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit
             match="msg_aux_fts MATCH ?")
         params = [fts_phrase(q), *args, limit]
     else:
-        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        like = _like_pattern(q)
         sql = base.format(snip="NULL", src=f"{store.AUX_TABLE} a",
                           match="a.text LIKE ? ESCAPE '\\'")
         params = [like, *args, limit]

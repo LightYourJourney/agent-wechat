@@ -103,8 +103,53 @@ CREATE VIRTUAL TABLE messages_fts USING fts5(
 配三个触发器（AI/AD/AU）保持虚表与主表同步。**首次导出例外**：消息表为空时会先删掉触发器
 批量灌库，结束时整表 `rebuild` FTS 再装回触发器；进行中由 `fts_bulk_pending` 表标记，此期间
 关键词检索退化为 LIKE（结果只含已入库的部分）。**选 trigram 的理由**：无词典、
-天然支持中文子串与专名/人名匹配；代价是无法匹配 <3 字符的查询——由 `search.py`
-的 LIKE 路由兜底（1-2 字查询）。见 ARCHITECTURE.md §4。
+天然支持中文子串与专名/人名匹配；代价是无法匹配 <3 字符的查询——由下面的短词索引补上
+（schema v14；之前是 LIKE 全表扫描）。见 ARCHITECTURE.md §4。
+
+**短词索引**（schema v14，1–2 字查询用；无内容表，不存第二份正文）：
+
+```sql
+CREATE VIRTUAL TABLE msg_short_fts USING fts5(
+    tok, content='', detail=none, tokenize='ascii'
+);
+CREATE TABLE short_backfill (            -- 补建窗口：id ∈ (lo, hi] 的消息还没进索引
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    lo INTEGER NOT NULL DEFAULT 0,
+    hi INTEGER NOT NULL DEFAULT 0
+);
+```
+
+- **切分**：每条正文切成「每个单字 + 每对相邻双字」，词元写成那一两个字的 UTF-8 字节十六进制
+  （`hex(substr(lower(content), k, 1|2))`）；查询词同样 `hex(lower(q))`，按词元精确匹配。
+  **命中集合与 `content LIKE '%q%'` 逐条相同**：q 为 1–2 字时「是子串」⟺「是某个单字 / 相邻双字」；
+  大小写用 SQLite 自己的 `lower()`（只折 ASCII，与 LIKE 同规则）；`length()` 与 LIKE 都在内嵌 NUL
+  处停下，切分也只切到那里；十六进制让标点、空白、emoji 原样成为词元（直接用 unicode61 / ascii
+  切正文会把它们当分隔符丢掉），UTF-8 前缀无歧义，单字与双字的词元不会撞车。
+- **为什么切词写在 SQL 里**：无内容表删除时要交回与写入时一模一样的词元（FTS5 的 `'delete'` 命令），
+  而触发器里只能跑 SQL——写入、改写、删除三条触发器与补建、查询共用一份表达式（`store._short_tokens`，
+  按 64 字一块切，长正文也是线性的）。不用 `contentless_delete=1`：那种表的删除只记墓碑、不理
+  secure-delete，被删正文的词元会留在段数据里（实测）。
+- **维护**：三条触发器（`msg_short_ai` / `_ad` / `_au`，改写只认正文真的变了）跟随 `messages`，只管补建
+  窗口之外的行；窗口之内的由补建负责——两边不越界，一行不会被索引两次，也不会对没索引过的行发
+  `'delete'`。首次导出（FTS 批量路径）不拆这三条触发器，而是把窗口开成 `(0, ∞)`、收口时封顶到
+  `max(id)`，导出收尾当场分批切词（整批比逐行触发快约 1/3）。迁移 v14 开了 FTS5 `secure-delete`
+  （同 v8 / v13）：`purge --chat` 之后段数据里不留被删正文的单字 / 双字。
+- **体积实测**（合成库，中文为主、平均 26 字 / 条，含 ASCII 词、标点、emoji）：10 万条 trigram
+  `messages_fts` 27.6 MB、`msg_short_fts` 13.5 MB（含 docsize），约 **0.49 倍**；20 万条 54.6 MB 对
+  26.3 MB（0.48）。按此比例，本机 156 MB 的 trigram 对应短词索引约 75 MB。
+- **存量补建**：迁移 v14 只建表、开窗口 `(0, max(id)]`，**不在迁移里切词**（78 万条要一两分钟，会长时间
+  持写锁）；导出 / 同步开始时分批补（`export.backfill_short`，每页 2000 行一个短写事务，窗口在写锁下
+  重读；合成库实测约 13–15 秒 / 10 万条）。补完之前 1–2 字查询照旧 LIKE，`degraded` 里给「短词索引补建中
+  （已补 N/M）」；补完自动切换。窗口已关时每次导出核一次账（索引行数 = 消息行数），对不上（表被删后
+  由 ensure 建回、手工改库）就清空重补。进度见 `doctor` 的 `fts.short`（`ready` / `indexed` / `total`）。
+- **删除**：任何删 `messages` 的路径都由触发器连带（`purge --chat` 的 `delete_chat`；`purge --index` /
+  `--all` 删整个库文件）。全局不变量 `short_fts_orphans`（`_docsize` 里有、`messages` 里没有的行）进
+  `purge --chat` 的计划与核查，正常恒为 0。
+- **查询**：`search.search` 先数命中（数到 2 万为止），少于 2000 由索引驱动逐条回表，2000–2 万由时间索引
+  从新到旧扫、索引命中做 IN 集合，≥2 万直接从新到旧逐行 LIKE 凑够 `limit` 即停（这么常见的字前几十行里就有；
+  答案与索引逐条相同）。20 万行合成库不限会话：`search()` 全程 3–8 ms（v13 时 140–410 ms）。
+- **辅助文本不建短词索引**：引用原文 / 转发子消息（`msg_aux_text`）只占消息的百分之几，1–2 字查询在
+  它上面直接 LIKE（先扫辅助表、再按 `msg_key` 回表，毫秒级），不值得再多一套触发器与补建。
 
 引用原文与合并转发的子消息正文不在 `content` 里，另有一张独立的辅助全文表 `msg_aux_fts`（同一个 trigram
 分词器，schema v13，见下文 `msg_parts` 之后）；关键词检索两张表一起查。
@@ -511,7 +556,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
   版本迁移：`main v2` 把 FTS 三条触发器重建为代码里的最新定义（EA-077 的旧体漂移）；
   `main v3`（Phase 02）建立历史回看游标与重嵌队列（`audit_cursor` / `pending_reembed`）
   并重建重嵌触发器；`main v4`（Phase 03）新增重嵌失败账本 `reembed_failures`；
-  `main v5`（Phase 03）给队列加 `reason` 列（表重建）；`main v6`（Phase 04）新增同步终态表 `sync_state`；`main v7`（Phase 06）新增派生文本（`derived_text` / `derived_tombstone` / `derived_fts`）与事实记忆（`fact_claim` / `fact_evidence`）；`main v8` 给 `messages_fts` / `derived_fts` 开 FTS5 `secure-delete`（删除时连倒排索引里的 trigram 一起抹掉；SQLite < 3.42 时为空迁移，只记版本）；`main v9` 换掉重嵌触发器，会话名（`chat_id`）变化不再入队（向量文本与向量行都不含它，此前自愈一次就整会话重嵌）。`main v10` 给 `msg_key` 追加第五段 `create_time` 并就地改写各表的键、`watermark` 加 `anchor_ts` 列（识别微信删表重建，见 §4）；`main v11` 删掉 v10 改不了的回填缓存孤儿（见 §4）；`main v12` 给 `messages` 加 `source_gone_at` 列（源库删除的标记，老行为 NULL，见 §2）并建 `idx_msg_src`。`main v13` 新建引用原文 / 合并转发子消息的检索投影 `msg_aux_text` + `msg_aux_fts`（含触发器、`msg_parts` 删除连带、FTS5 `secure-delete`）与存量补建进度 `aux_backfill`——存量不在迁移里补，由之后的导出分批补（见 §3）。
+  `main v5`（Phase 03）给队列加 `reason` 列（表重建）；`main v6`（Phase 04）新增同步终态表 `sync_state`；`main v7`（Phase 06）新增派生文本（`derived_text` / `derived_tombstone` / `derived_fts`）与事实记忆（`fact_claim` / `fact_evidence`）；`main v8` 给 `messages_fts` / `derived_fts` 开 FTS5 `secure-delete`（删除时连倒排索引里的 trigram 一起抹掉；SQLite < 3.42 时为空迁移，只记版本）；`main v9` 换掉重嵌触发器，会话名（`chat_id`）变化不再入队（向量文本与向量行都不含它，此前自愈一次就整会话重嵌）。`main v10` 给 `msg_key` 追加第五段 `create_time` 并就地改写各表的键、`watermark` 加 `anchor_ts` 列（识别微信删表重建，见 §4）；`main v11` 删掉 v10 改不了的回填缓存孤儿（见 §4）；`main v12` 给 `messages` 加 `source_gone_at` 列（源库删除的标记，老行为 NULL，见 §2）并建 `idx_msg_src`。`main v13` 新建引用原文 / 合并转发子消息的检索投影 `msg_aux_text` + `msg_aux_fts`（含触发器、`msg_parts` 删除连带、FTS5 `secure-delete`）与存量补建进度 `aux_backfill`——存量不在迁移里补，由之后的导出分批补（见 §3）。`main v14` 新建 1–2 字查询的短词索引 `msg_short_fts`（无内容表，单字 + 相邻双字，含三条触发器与 FTS5 `secure-delete`）与补建窗口 `short_backfill`——存量同样不在迁移里切词，由导出 / 同步开始时分批补（见 §2「短词索引」）。
 - **整次升级 = 一笔事务**：`BEGIN IMMEDIATE; <本次全部待执行迁移的 DDL>; <逐条写版本行>;
   COMMIT`。任一句失败整次回滚（版本停在升级前），抛 `SchemaMigrationError`；下次连接重做。
   已是最新的库走只读快路径，**不拿写锁**；重复执行是 no-op（`applied_at` 都不变）。
@@ -635,4 +680,4 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 - `conflicts_with` 必须是**同账号**已有的另一条主张，不能指向自己。
 
 
-> Phase 07 没有 schema 变更（当时为 main v7，当前最新为 v13）；工作台只读索引库，唯一写操作是派生文本删除。
+> Phase 07 没有 schema 变更（当时为 main v7，当前最新为 v14）；工作台只读索引库，唯一写操作是派生文本删除。

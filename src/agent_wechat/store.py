@@ -195,6 +195,87 @@ AUX_BACKFILL_DDL = (
     " last_key TEXT NOT NULL DEFAULT '',"
     " done INTEGER NOT NULL DEFAULT 0)")
 
+# v14：短词（1–2 字）索引。trigram 对 <3 字的查询无能为力，此前 1–2 字一律退回 LIKE，不限会话时
+# 是整表扫描（本机 78 万条，秒级）。这张表把每条正文切成「每个单字 + 每对相邻双字」，词元写成
+# 那一两个字的 **UTF-8 字节十六进制**（`hex(substr(…))`）：
+# - 等价于 LIKE：`content LIKE '%q%'`（q 为 1–2 字）⟺ q 是正文的某个单字 / 相邻双字。大小写口径
+#   取自 SQLite 自己的 `lower()`（只折 ASCII，与 LIKE 同一套规则）；`length()` 与 LIKE 都在内嵌
+#   NUL 处停下，切分也只切到那里。UTF-8 前缀无歧义，单字与双字的十六进制串不会撞车。
+# - 十六进制只含 [0-9a-f]：`ascii` 分词器按空白切开即得原样词元，标点、空白、emoji 都不会被当成
+#   分隔符吞掉（unicode61 / ascii 直接切正文会丢它们）。
+# - `content=''`（无内容表，不存第二份正文）+ `detail=none`（只记「哪些行含这个词元」，不记位置）：
+#   合成 10 万条中文为主的数据上体积约为 trigram（`messages_fts`）的 0.56 倍（见 DATA_MODEL）。
+# - 切分只用 SQL 写（`_short_tokens`）：触发器里只能跑 SQL，而无内容表删除时必须交回**与写入时
+#   一模一样**的词元（FTS5 的 'delete' 命令），写入、删除、补建、查询四处共用这一份表达式。
+#   不用 `contentless_delete=1`：那种表的删除只记墓碑、不理 secure-delete，被删正文的词元会一直
+#   留在段数据里（实测）。
+SHORT_FTS = "msg_short_fts"
+SHORT_FTS_DDL = """CREATE VIRTUAL TABLE IF NOT EXISTS msg_short_fts
+    USING fts5(tok, content='', detail=none, tokenize='ascii');"""
+# 存量补建的窗口：`id ∈ (lo, hi]` 的消息还没进短词索引，由补建（`short_backfill_step`）负责；窗口外
+# 的由触发器负责——两边互不越界，一行不会被索引两次，也不会对没索引过的行发 'delete'（无内容表
+# 收到对不上的 'delete' 会写坏）。迁移插入 `(0, max(id))`；`lo >= hi` = 补完。**行不在 = 状态未知**：
+# 触发器全部停手（谓词要求行存在），下次补建清空重来。首次导出的批量路径把窗口开成 `(0, ∞)`、收口
+# 时封顶到 `max(id)`，灌库期间不逐行切词（见 `fts_bulk_begin`）。
+SHORT_BACKFILL_DDL = (
+    "CREATE TABLE IF NOT EXISTS short_backfill ("
+    " id INTEGER PRIMARY KEY CHECK (id = 1),"
+    " lo INTEGER NOT NULL DEFAULT 0,"
+    " hi INTEGER NOT NULL DEFAULT 0)")
+_SHORT_OPEN = (1 << 63) - 1          # 批量灌库期间的窗口上界：全部待补
+
+
+def _seq(n: str) -> str:
+    """`0 .. n` 共 n+1 行的序列（`json_each` 的 key）。触发器里不许用 CTE、`generate_series` 不是内建。"""
+    return f"json_each('[' || replace(hex(zeroblob({n})), '00', '0,') || '0]')"
+
+
+def _short_tokens(col: str) -> str:
+    """`col` 的短词词元串（空格分隔；空串 / NULL 得 NULL）。**写入、删除、补建共用这一份**。
+
+    按 64 字一块切：`substr` 在文本上按字符定位是 O(位置) 的，直接逐字取是 O(n²)（2 万字一条实测
+    1.7 s）；先把块取成一个值（`json_each(json_array(…))` 每块只求值一次）再在块内逐字取，
+    就是线性的（同一条 22 ms）。块多取一字，跨块的那对双字不丢。
+    """
+    return ("(SELECT group_concat(hex(substr(b.value, j.key + 1, 1)) || ' ' || "
+            "hex(substr(b.value, j.key + 1, 2)), ' ') "
+            f"FROM (SELECT lower({col}) AS t, length({col}) AS n) s, "
+            f"{_seq('(s.n - 1) / 64')} o, "
+            "json_each(json_array(substr(s.t, o.key * 64 + 1, 65))) b, "
+            f"{_seq('63')} j "
+            "WHERE o.key * 64 + j.key < s.n)")
+
+
+# 查询词的词元：与 `_short_tokens` 同一组函数（1 字得单字词元、2 字得双字词元）
+SHORT_QUERY_TOKEN = "SELECT hex(lower(?))"
+
+
+def _short_indexed(x: str) -> str:
+    """该行归触发器维护（不在补建窗口里，且窗口行存在）。"""
+    return ("EXISTS (SELECT 1 FROM short_backfill b WHERE b.id = 1 "
+            f"AND NOT ({x} > b.lo AND {x} <= b.hi))")
+
+
+SHORT_TRIGGER_NAMES: tuple[str, ...] = ("msg_short_ai", "msg_short_ad", "msg_short_au")
+SHORT_TRIGGERS: tuple[str, ...] = (
+    f"""CREATE TRIGGER IF NOT EXISTS msg_short_ai AFTER INSERT ON messages
+WHEN {_short_indexed('new.id')} BEGIN
+    INSERT INTO msg_short_fts(rowid, tok) VALUES (new.id, {_short_tokens('new.content')});
+END;""",
+    f"""CREATE TRIGGER IF NOT EXISTS msg_short_ad AFTER DELETE ON messages
+WHEN {_short_indexed('old.id')} BEGIN
+    INSERT INTO msg_short_fts(msg_short_fts, rowid, tok)
+        VALUES ('delete', old.id, {_short_tokens('old.content')});
+END;""",
+    # 只认正文真的变了：upsert 的 DO UPDATE 只改会话名时 SET 里也有 content，别为它删一次插一次
+    f"""CREATE TRIGGER IF NOT EXISTS msg_short_au AFTER UPDATE OF content ON messages
+WHEN old.content IS NOT new.content AND {_short_indexed('old.id')} BEGIN
+    INSERT INTO msg_short_fts(msg_short_fts, rowid, tok)
+        VALUES ('delete', old.id, {_short_tokens('old.content')});
+    INSERT INTO msg_short_fts(rowid, tok) VALUES (new.id, {_short_tokens('new.content')});
+END;""",
+)
+
 # 事实记忆的状态词表：`derived.CLAIM_STATUSES` 从这里取，purge 也写这两个值——
 # 词表只该有一处定义（store 被 derived 依赖，反向 import 会成环）。
 CLAIM_RETRACTED = "retracted"
@@ -280,6 +361,10 @@ CREATE INDEX IF NOT EXISTS idx_parts_ref ON msg_parts(ref_msg_key)
 {AUX_TEXT_DDL}
 {AUX_FTS_DDL}
 {AUX_BACKFILL_DDL};
+
+-- v14：1–2 字查询的短词索引与它的补建窗口（见 SHORT_FTS_DDL 的注释）
+{SHORT_FTS_DDL}
+{SHORT_BACKFILL_DDL};
 
 CREATE TABLE IF NOT EXISTS msg_extras (
     msg_key  TEXT PRIMARY KEY,      -- = messages.msg_key
@@ -367,13 +452,14 @@ FTS_BULK_DDL = """CREATE TABLE IF NOT EXISTS fts_bulk_pending (
 # 'delete'，外部内容 FTS 当场写坏（复现：`database disk image is malformed`）。
 _SCHEMA_SANS_FTS_TRIGGERS = (_SCHEMA_BODY + "\n" + REEMBED_TRIGGER
                              + "\n" + "\n".join(DERIVED_TRIGGERS)
-                             + "\n" + "\n".join(AUX_TRIGGERS) + "\n" + FTS_BULK_DDL)
+                             + "\n" + "\n".join(AUX_TRIGGERS)
+                             + "\n" + "\n".join(SHORT_TRIGGERS) + "\n" + FTS_BULK_DDL)
 # 完整建库脚本（含 FTS 触发器）：触发器体漂移的比对基准、测试手工建旧库都用它。
 SCHEMA = _SCHEMA_SANS_FTS_TRIGGERS + "\n" + "\n".join(FTS_TRIGGERS)
 
 # 本程序已知的 main scope 最新版本。迁移只列**IF NOT EXISTS 表达不了**的变更；
 # 基线（v1）由 `migrations.apply` 隐式 stamp——那代表「整套 DDL 已由 ensure 建好」。
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 # FTS5 的 `secure-delete`（SQLite ≥ 3.42）：删除时把被删行的 token 从索引段里**当场**抹掉。
 # 不开的话 `purge --chat` 之后，被删正文的 trigram 仍留在 `*_fts_data` 的活跃页里（实测 8 个里
@@ -384,6 +470,9 @@ FTS_SECURE_DELETE_SUPPORTED = sqlite3.sqlite_version_info >= (3, 42, 0)
 FTS_SECURE_DELETE: tuple[str, ...] = (
     "INSERT INTO messages_fts(messages_fts, rank) VALUES('secure-delete', 1)",
     "INSERT INTO derived_fts(derived_fts, rank) VALUES('secure-delete', 1)",
+) if FTS_SECURE_DELETE_SUPPORTED else ()
+SHORT_SECURE_DELETE: tuple[str, ...] = (
+    "INSERT INTO msg_short_fts(msg_short_fts, rank) VALUES('secure-delete', 1)",
 ) if FTS_SECURE_DELETE_SUPPORTED else ()
 
 # v10：旧 4 段 msg_key → `…|local_id|create_time`（`messages.row_key`）。
@@ -525,6 +614,20 @@ MIGRATIONS: tuple[migrations.Migration, ...] = (
                     "INSERT OR IGNORE INTO aux_backfill(id, last_key, done) VALUES (1, '', 0)")
         + (("INSERT INTO msg_aux_fts(msg_aux_fts, rank) VALUES('secure-delete', 1)",)
            if FTS_SECURE_DELETE_SUPPORTED else ()),
+    ),
+    migrations.Migration(
+        version=14,
+        name="1–2 字查询的短词索引（单字 + 相邻双字）",
+        # 表与触发器 ensure 也会建（自愈），这里再写一遍是可审计的记录（同 v3 / v13）。**存量不在
+        # 迁移里切词**：78 万条逐行切要一两分钟，放进迁移事务就是长时间持写锁。迁移只开补建窗口
+        # `(0, max(id)]`，由导出 / 同步开始时分批补（`export.backfill_short`）；窗口之外（之后新到）
+        # 的行触发器当场跟随。新库上 max(id) 为 0，窗口一开就是关着的。secure-delete 同 v8 / v13。
+        statements=(SHORT_FTS_DDL, SHORT_BACKFILL_DDL,
+                    *(f"DROP TRIGGER IF EXISTS {n}" for n in SHORT_TRIGGER_NAMES),
+                    "INSERT INTO msg_short_fts(msg_short_fts) VALUES('delete-all')",
+                    "INSERT OR REPLACE INTO short_backfill(id, lo, hi) "
+                    "SELECT 1, 0, coalesce(max(id), 0) FROM messages",
+                    *SHORT_TRIGGERS) + SHORT_SECURE_DELETE,
     ),
 )
 
@@ -849,6 +952,11 @@ def fts_bulk_begin(con: sqlite3.Connection) -> bool:
                     (os.getpid(), int(time.time())))
         for name in FTS_TRIGGER_NAMES:
             con.execute(f"DROP TRIGGER IF EXISTS {name}")
+        # 短词索引的触发器不拆：补建窗口开成 (0, ∞)，它们对灌进来的每一行都停手；收口时封顶到
+        # max(id)，由补建整批切词（比逐行触发快约 1/3）。消息表是空的，索引本该是空的，清一次兜底。
+        con.execute(f"INSERT INTO {SHORT_FTS}({SHORT_FTS}) VALUES('delete-all')")
+        con.execute("INSERT OR REPLACE INTO short_backfill(id, lo, hi) VALUES (1, 0, ?)",
+                    (_SHORT_OPEN,))
         con.commit()
     except (sqlite3.Error, OSError) as exc:
         con.rollback()
@@ -875,6 +983,9 @@ def _finish_in_txn(con: sqlite3.Connection) -> None:
     for ddl in FTS_TRIGGERS:
         con.execute(ddl)
     con.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+    # 短词索引的窗口封顶：灌进来的行交给补建（导出收尾 / 下次导出开始时分批切词）
+    con.execute("UPDATE short_backfill SET hi = (SELECT coalesce(max(id), 0) FROM messages) "
+                "WHERE id = 1 AND hi = ?", (_SHORT_OPEN,))
     con.execute("DELETE FROM fts_bulk_pending")
 
 
@@ -1148,6 +1259,8 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
                 " LEFT JOIN derived_text d ON d.rowid = c.id WHERE d.rowid IS NULL", ()),
             # 同一类全局不变量：辅助 FTS 行没有对应的辅助文本行 = 触发器失效、引用原文可能还在索引里
             "aux_fts_orphans": n(_AUX_FTS_ORPHANS, ()),
+            # 同上（v14）：短词索引里有、消息表里没有的行 = 删除没跟上，被删正文的单字 / 双字还在
+            "short_fts_orphans": n(_SHORT_FTS_ORPHANS, ()),
         }
     ex_pred_msg = ("EXISTS (SELECT 1 FROM exclusions.excluded x WHERE x.msg_key IN "
                    f"(t.msg_key, {messages.LEGACY_KEY_SQL.format(p='t.')}))")
@@ -1195,11 +1308,15 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
             "SELECT count(*) FROM derived_fts_content c"
             " LEFT JOIN derived_text d ON d.rowid = c.id WHERE d.rowid IS NULL", ()),
         "aux_fts_orphans": n(_AUX_FTS_ORPHANS, ()),
+        "short_fts_orphans": n(_SHORT_FTS_ORPHANS, ()),
     }
 
 
 _AUX_FTS_ORPHANS = (f"SELECT count(*) FROM msg_aux_fts_content c"
                     f" LEFT JOIN {AUX_TABLE} a ON a.id = c.id WHERE a.id IS NULL")
+# 无内容表没有 `_content`，「索引里有哪些行」看 `_docsize`（每行恰好一条，正文为空也有）
+_SHORT_FTS_ORPHANS = (f"SELECT count(*) FROM {SHORT_FTS}_docsize d"
+                      " LEFT JOIN messages m ON m.id = d.id WHERE m.id IS NULL")
 
 
 # 按 `msg_key` 存会话副本的表（`account|chat_md5|…` 前缀）。`messages` 不在其列：它有 account /
@@ -1248,7 +1365,7 @@ def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
 
 
 def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[str, int]:
-    """删掉一个会话在本工具里的全部副本。**十三张表，一张不漏**（spec §5.1；v13 加了 `msg_aux_text`；另有三张 FTS 由触发器跟随、两张向量元数据表就地改写。EA-041 补的 `msg_extras` 与 `msg_parts` / `media_refs` 同属按 `msg_key` 前缀删的宽谓词那一类，孤儿行照样盖得住）。
+    """删掉一个会话在本工具里的全部副本。**十三张表，一张不漏**（spec §5.1；v13 加了 `msg_aux_text`；另有四张 FTS（v14 加了短词索引）由触发器跟随、两张向量元数据表就地改写。EA-041 补的 `msg_extras` 与 `msg_parts` / `media_refs` 同属按 `msg_key` 前缀删的宽谓词那一类，孤儿行照样盖得住）。
 
     **调用方负责**：① 事务边界（自己 `BEGIN IMMEDIATE` / `commit`）；
     ② `PRAGMA secure_delete=ON`——实测默认设置下被删消息的正文仍留在 index.db 的 freelist
@@ -1306,7 +1423,7 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
         " WHERE account=? AND status!='retracted'"
         " AND claim_id NOT IN (SELECT claim_id FROM fact_evidence)", (account,))
     con.execute(f"DELETE FROM messages WHERE account=? AND {ident.messages_where}",
-                ident.messages_args)  # FTS 跟随
+                ident.messages_args)  # FTS 与短词索引跟随（触发器；secure-delete 由 v8 / v14 开）
     con.execute(f"DELETE FROM display_names WHERE account=? AND {ident.chat_id_where}",
                 ident.chat_id_args)
     # 重嵌队列与失败账本：它们是**工作清单**，不是用户数据。删掉与删除同一事务——
@@ -1720,6 +1837,81 @@ def aux_backfill_apply(con: sqlite3.Connection,
         con.execute("UPDATE aux_backfill SET last_key = ?, done = ? WHERE id = 1",
                     (last_key or "", 0 if last_key is not None else 1))
         con.commit()
+    except (sqlite3.Error, OSError) as exc:
+        if con.in_transaction:
+            con.rollback()
+        raise index_unavailable(exc) from exc
+
+
+def _short_window(con: sqlite3.Connection) -> tuple[int, int] | None:
+    row = con.execute("SELECT lo, hi FROM short_backfill WHERE id = 1").fetchone()
+    return None if row is None else (int(row[0]), int(row[1]))
+
+
+def _short_pending(con: sqlite3.Connection, win: tuple[int, int]) -> int:
+    lo, hi = win
+    return 0 if lo >= hi else con.execute(
+        "SELECT count(*) FROM messages WHERE id > ? AND id <= ?", (lo, hi)).fetchone()[0]
+
+
+def short_index_ready(con: sqlite3.Connection) -> bool:
+    """短词索引能不能代替 LIKE：窗口行在、且窗口里已没有消息。常态（补完）只读一行。"""
+    win = _short_window(con)
+    return win is not None and _short_pending(con, win) == 0
+
+
+def short_index_empty_but_messages_not(con: sqlite3.Connection) -> bool:
+    """「就绪」的短词索引其实是空的（表被删后由 ensure 建回、不回填）：两个 O(1) 探针，
+    与 `messages_fts_docsize` 那一对同一思路——查询 0 命中时用它把「真没有」与「失同步」分开。"""
+    return (con.execute(f"SELECT 1 FROM {SHORT_FTS}_docsize LIMIT 1").fetchone() is None
+            and con.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None)
+
+
+def short_index_progress(con: sqlite3.Connection) -> dict:
+    """`{"ready", "indexed", "total"}`：`indexed` 是索引里实有的行数（docsize），`total` 是消息行数。
+    给检索的「补建中」说明与 `doctor` 用；两次整表计数，只在没就绪 / 诊断时调。"""
+    total = con.execute("SELECT count(*) FROM messages").fetchone()[0]
+    indexed = con.execute(f"SELECT count(*) FROM {SHORT_FTS}_docsize").fetchone()[0]
+    return {"ready": short_index_ready(con), "indexed": indexed, "total": total}
+
+
+def short_backfill_step(con: sqlite3.Connection, batch: int) -> int:
+    """补建一页（**一个短写事务**），返回这一页切进索引的消息行数；窗口已关时返回 0。
+
+    窗口在写锁下重读（锁内复查）：读到的 `(lo, hi]` 与这一页的写入之间没有别的写者，所以这一页
+    的行不会被触发器同时索引，也不会漏掉在途删除——删除在窗口里时触发器停手，行没了自然取不到。
+    窗口已关时顺带核一次账（两次整表计数，每次导出一次）：行不在，或索引行数与消息行数对不上
+    （表被删后由 ensure 建回、手工改库），就清空并把窗口重开成 `(0, max(id)]`，从头补。
+    """
+    try:
+        _begin_immediate(con)
+        win = _short_window(con)
+        if win is not None and win[0] >= win[1]:
+            n_idx = con.execute(f"SELECT count(*) FROM {SHORT_FTS}_docsize").fetchone()[0]
+            n_msg = con.execute("SELECT count(*) FROM messages").fetchone()[0]
+            if n_idx == n_msg:
+                con.commit()
+                return 0
+            win = None
+        if win is None:
+            con.execute(f"INSERT INTO {SHORT_FTS}({SHORT_FTS}) VALUES('delete-all')")
+            for stmt in SHORT_SECURE_DELETE:
+                con.execute(stmt)
+            hi = con.execute("SELECT coalesce(max(id), 0) FROM messages").fetchone()[0]
+            con.execute("INSERT OR REPLACE INTO short_backfill(id, lo, hi) VALUES (1, 0, ?)", (hi,))
+            win = (0, hi)
+        lo, hi = win
+        ids = [r[0] for r in con.execute(
+            "SELECT id FROM messages WHERE id > ? AND id <= ? ORDER BY id LIMIT ?",
+            (lo, hi, int(batch)))]
+        if ids:
+            con.execute(f"INSERT INTO {SHORT_FTS}(rowid, tok) SELECT id, "
+                        f"{_short_tokens('content')} FROM messages WHERE id > ? AND id <= ?",
+                        (lo, ids[-1]))
+        con.execute("UPDATE short_backfill SET lo = ? WHERE id = 1",
+                    (ids[-1] if len(ids) >= batch else hi,))
+        con.commit()
+        return len(ids)
     except (sqlite3.Error, OSError) as exc:
         if con.in_transaction:
             con.rollback()

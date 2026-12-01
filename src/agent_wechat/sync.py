@@ -196,7 +196,7 @@ def diagnose(account: str | None = None) -> dict:
         "index": {"exists": store.DB_PATH.exists()},
         "schema": {"latest": store.SCHEMA_VERSION, "version": None, "pending": None},
         "fts": {"messages": None, "indexed": None, "triggers_ok": None, "desync": None,
-                "bulk_pending": None},
+                "bulk_pending": None, "short": None},
         "watermarks": {"rows": None, "accounts": None},
         "audit": {"cursors": None},
         "dirty": {"pending": None, "failed": None, "max_attempts": None,
@@ -293,9 +293,18 @@ def diagnose(account: str | None = None) -> dict:
                 out["fts"]["desync"] = (out["fts"]["indexed"] != out["fts"]["messages"])
                 if out["fts"]["desync"] and not bulk_live:
                     out["problems"].append("FTS 索引与消息表行数不一致（重跑一次导出即可重建）")
+            # v14 短词索引（1–2 字查询）的补建进度：没补完是预期态（导出 / 同步时分批补），只报进度；
+            # 补完了行数还对不上才是问题（下次导出开始时核账、自动重建）
+            if has(f"{store.SHORT_FTS}_docsize") and has("short_backfill") and has("messages"):
+                out["fts"]["short"] = store.short_index_progress(con)
+                if out["fts"]["short"]["ready"] and (out["fts"]["short"]["indexed"]
+                                                     != out["fts"]["short"]["total"]):
+                    out["problems"].append("短词索引与消息表行数不一致（下次导出时自动重建）")
             names = {r[0] for r in con.execute(
                 "SELECT name FROM sqlite_master WHERE type='trigger'")}
-            required = {"msg_reembed_au"} | (set() if bulk_live else set(store.FTS_TRIGGER_NAMES))
+            # 短词索引的触发器批量灌库时也不拆（见 `store.fts_bulk_begin`），恒在
+            required = ({"msg_reembed_au", *store.SHORT_TRIGGER_NAMES}
+                        | (set() if bulk_live else set(store.FTS_TRIGGER_NAMES)))
             out["fts"]["triggers_ok"] = required <= names
             if not out["fts"]["triggers_ok"]:
                 out["problems"].append("FTS/重嵌触发器缺失")

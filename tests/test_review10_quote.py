@@ -324,7 +324,7 @@ def test_migration_v13_creates_the_tables_and_queues_a_backfill(tmp_path, monkey
     with store.open() as con:
         _downgrade_to_v12(con)
     with store.open() as con:            # 重连 → 迁移 v13
-        assert migrations.stored_version(con, migrations.SCOPE_MAIN) == store.SCHEMA_VERSION == 13
+        assert migrations.stored_version(con, migrations.SCOPE_MAIN) == store.SCHEMA_VERSION == 14
         assert store.aux_backfill_cursor(con) == ""
         assert _aux(con) == {}, "迁移本身不逐行解析（不长时间持写锁）"
         if store.FTS_SECURE_DELETE_SUPPORTED:

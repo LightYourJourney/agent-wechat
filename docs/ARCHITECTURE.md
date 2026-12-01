@@ -45,7 +45,7 @@ src/agent_wechat/
 ├── store.py        本地检索库：DDL、幂等 upsert、水位线、FTS 触发器
 ├── migrations.py   版本化 schema 迁移：版本表、按 scope 顺序执行、未来版本拒绝、失败回滚
 │                   （只认 scope 与版本，不认识任何业务表——DDL 仍归各 owner）
-├── search.py       检索路由：trigram FTS / LIKE 兜底
+├── search.py       检索路由：trigram FTS / 短词索引（1-2 字）/ LIKE 兜底
 ├── vector.py       向量索引与语义检索（唯一接触 fastembed 与 sqlite-vec 的隔离带；fastembed 是可选安装项 [semantic]）
 ├── tasks.py        长任务注册表：后台线程 + 进度落盘 + 中断回收（不认识任何具体任务）
 ├── usecases/       用例层（包）：两个入口共享的入口策略（参数归一化、账号/会话解析、结果形状）
@@ -129,7 +129,8 @@ export.run_export
       ⓪ 锚点：源表 local_id = 水位线那行不在或 create_time 对不上 → 表被重建过，水位线归零重扫
       ① 前向：local_id > 导出水位线 → 新消息
       ② 回看：local_id > audit_cursor 的一小段旧行（默认 100 行/会话/轮）
-  → 开始前：v13 之前的 msg_parts 分批补辅助检索文本（export.backfill_aux；每页一个短写事务，补完即止）
+  → 开始前：v13 之前的 msg_parts 分批补辅助检索文本（export.backfill_aux；每页一个短写事务，补完即止）；
+     v14 之前的消息分批切进短词索引（export.backfill_short；同样每页一个短写事务，补完后每轮只核一次账）
   → fetchmany(batch) 分批解码 → 批量幂等 upsert + 水位线推进（同一事务）
      同一事务里还写：media_refs（图片/视频/贴纸）与 msg_parts（appmsg 49：完整 XML 经 appmsg.to_part，
      与 `appmsg rebuild` 同一份产出）+ 它的检索投影 msg_aux_text（引用原文 / 转发子消息正文）
@@ -137,6 +138,7 @@ export.run_export
      恢复触发器、清标记（store.fts_bulk）。store.connect() 跑的 DDL 不含 FTS 触发器，最后由
      _ensure_fts_triggers 在写锁下判标记：灌库进行中不建；灌库已不在进行（进程被杀——含 pid
      已被一个晚于标记启动的进程复用——或本进程收口失败）当场补建；没有标记就照常补建缺的触发器。进行中的关键词检索改走 LIKE
+     短词索引的 3 条触发器不拆：补建窗口开成 (0, ∞) 让它们停手，收口时封顶到 max(id)，导出收尾当场分批切词
   → 数据提交之后才推进 audit_cursor（回看游标；绕圈覆盖整段历史）
   → ①② 读完整的区间内，索引有、源表回查不到的行标 source_gone_at（标记不删；分片读完才落库，
      判据见 §7「源库删除：标记，不删」）；写入时源里读到的行清掉这个标记
@@ -148,9 +150,13 @@ export.run_export
 
 ```
 search.search(query)
-  → 正文：≥3 字符 FTS5 trigram MATCH（短语子串，snippet 高亮）；1-2 字符 LIKE '%q%' 兜底
-    （建议限定 contact，否则全表扫描）
-  → 辅助文本（schema v13）：msg_aux_fts（引用原文 / 合并转发子消息，同 trigram；1-2 字同样 LIKE），
+  → 正文：≥3 字符 FTS5 trigram MATCH（短语子串，snippet 高亮）；1-2 字符走短词索引 msg_short_fts
+    （schema v14：单字 + 相邻双字的 UTF-8 十六进制词元，命中集合与 LIKE '%q%' 逐条相同；mode=short）——
+    按命中量挑执行方式：少（<2000）由索引驱动回表；中由 (account, ts) 索引从新到旧扫、索引命中做 IN 集合；
+    极多（≥2 万）直接从新到旧逐行 LIKE、凑够 limit 即停（答案相同，更便宜）。补建没完成 / 失同步 /
+    结构不完整时退回 LIKE '%q%'（mode=like，degraded 里说明原因与进度）
+  → 辅助文本（schema v13）：msg_aux_fts（引用原文 / 合并转发子消息，同 trigram；1-2 字直接 LIKE——表小，
+    先扫它再按 msg_key 回表），
     与正文同一组 WHERE（账号 / 会话 / 时间窗 / DENY / 墓碑）
   → 按 msg_key 去重（正文命中优先）、按时间从新到旧取前 limit；只在辅助文本命中的带 matched_in
 ```
@@ -300,7 +306,7 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
 | 方向 | 现状 | 路径 |
 |---|---|---|
 | 向量语义检索 | 已实现：`vector.py`（fastembed 本地嵌入 + sqlite-vec KNN） | 逐条消息 + 确定性上下文前缀；`vec0` 表按 `account\|chat_md5` partition key 分片、`account` metadata 做账号隔离；水位线按 `messages.id` 续跑；导出与嵌入解耦（手动触发） |
-| 1-2 字高频查询 | LIKE 兜底（限 contact 时够用） | 增加 bigram 影子 FTS 表（存储约 +2×，做成配置项） |
+| 1-2 字查询 | 已实现（schema v14）：短词索引 `msg_short_fts`（单字 + 相邻双字，无内容表、`detail=none`），体积约为 trigram 的 0.5 倍；20 万行合成库不限会话的 1–2 字查询（`search()` 全程）从 140–410 ms 降到 3–8 ms | 补建期间退回 LIKE；辅助文本（引用 / 转发）仍 LIKE（表小） |
 | 更大规模（千万级） | 单文件 SQLite（百万级实测流畅） | 分库（按账号/年份）或迁移 PostgreSQL + pgvector |
 | 媒体导出 | 已实现：`media.py`（图片 dat 解密 / 语音 SILK→WAV / 视频定位）+ `media_refs` 映射 | 按会话导出与存量回填已就绪；按相册批量导出未做 |
 | 媒体与消息关联 | 已实现：CLI `media locate` / MCP `get_message_media` 按 `msg_key` 回答四态（`none` / `exported` / `exportable` / `gone`），信封另给 `counts` 与 `by_kind` 拆分（`image` / `video` / `voice` / `sticker` 四项） | 不写微信目录、不写 `out_dir`、不联网；判定做 `pathlib` 探测与索引只读查询，语音的本体判定要解密 `media_*.db`（默认只有密文快照在 `tmp/` 短暂存在，CLI 回退后端时才是明文，见 SECURITY.md §4）。`exportable` 在本机实质上是语音专属——图片/视频本体只为**近期（尚未导出）**的消息保留；**贴纸是第四类，只可能 `gone` 或 `exported`（永不 `exportable`）**，那个 `gone` 的语义是「取不出来」：微信把它存成加密格式、方案未破（且本机那份是缩略档），与「本机有没有」无关。**贴纸的字节来源是 CDN 取件**（`media export --kinds …sticker --with-cdn`），默认关，见 TOOLS.md §9 / §11 与 SECURITY.md §1「零网络例外」第 3 条 |

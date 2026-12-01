@@ -344,6 +344,12 @@ def test_search_rejects_blank_query_and_escapes_like_wildcards(con, monkeypatch)
     con.commit()
     monkeypatch.setattr(store, "open", lambda: _Ctx(con))
     res = search.search("a%", account="acct")
+    assert res["mode"] == "short", res               # v14：1–2 字走短词索引，元字符天然是字面量
+    assert [h["content"] for h in res["hits"]] == ["a%b"], res
+    # 短词索引没就绪（补建窗口开着）时退回 LIKE 支路：转义同样要成立
+    con.execute("UPDATE short_backfill SET lo = 0, hi = (SELECT max(id) FROM messages)")
+    con.commit()
+    res = search.search("a%", account="acct")
     assert res["mode"] == "like", res
     assert [h["content"] for h in res["hits"]] == ["a%b"], res
 

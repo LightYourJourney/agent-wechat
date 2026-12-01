@@ -93,11 +93,13 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
             # v13 之前写下的 msg_parts 还没有辅助检索文本：在导出开始前分批补完（每批一个短写事务，
             # 补完即不再扫）。放在这里而不是迁移里：迁移事务里逐行解压 + 解析会长时间持写锁。
             backfill_aux(con)
+            # v14 之前的消息还没进短词索引（1–2 字查询）：同样分批补完，补完前检索退回 LIKE
+            backfill_short(con)
 
             last_reported = 0
             # 消息表为空（首次导出）时走 FTS 批量路径：拆触发器灌库、退出时一次 rebuild（成败都收口；
             # 进程被杀则由下次 `store.connect()` 按中断标记补做）。
-            with store.fts_bulk(con, enabled=chat_id is None):
+            with store.fts_bulk(con, enabled=chat_id is None) as bulk:
                 for rows, refs, parts in r.iter_all(chat_id=chat_id, resume=resume,
                                              audit_cursors=audit_cursors,
                                              audit_rows=audit_window,
@@ -124,6 +126,10 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                             last_reported == 0 or total - last_reported >= 20_000):
                         last_reported = total
                         progress(total)
+            if bulk:
+                # 批量路径灌进来的行不逐行切词（见 `store.fts_bulk_begin`）：收口后当场分批补上，
+                # 首次导出一结束 1–2 字检索就走索引
+                backfill_short(con)
 
             # ---- 历史回看（Phase 02）----
             # 回看在同一次分片解密里完成（`iter_all` 的 audit_* 参数）：另开一趟会多付一次
@@ -151,6 +157,20 @@ def _write_parts(con: sqlite3.Connection, parts: Sequence[appmsg.Part]) -> int:
         return 0
     return store.upsert_msg_parts(con, [p.row() for p in parts],
                                   aux={p.msg_key: p.aux for p in parts})
+
+
+def backfill_short(con: sqlite3.Connection, *, batch: int = store.BATCH) -> int:
+    """短词索引（v14）的存量补建：把补建窗口里的消息分批切进索引，返回本次切进去的行数。
+
+    照 `backfill_aux` 的形状：每页一个短写事务（`store.short_backfill_step`，窗口在写锁下重读），
+    进度与那一页的写入同一个事务提交；重复调用、中途被杀都安全，补完一次就不再扫（之后每次只核
+    一次账）。切词在 SQL 里做（触发器只能跑 SQL，补建与它共用同一份表达式），所以不像 aux 那样
+    「解析在锁外」——一页 2000 行持锁约零点几秒。
+    """
+    done = 0
+    while n := store.short_backfill_step(con, batch):
+        done += n
+    return done
 
 
 def backfill_aux(con: sqlite3.Connection, *, batch: int = store.BATCH) -> int:

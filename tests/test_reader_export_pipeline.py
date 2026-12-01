@@ -627,8 +627,8 @@ def test_search_modes_and_isolation(env):
     assert res["mode"] == "fts" and res["total"] == 1
     assert res["hits"][0]["chat_id"] == FRIEND
     assert "压缩" in res["hits"][0]["snip"]
-    res2 = search.search("压缩", account=ACCT)               # 2 字 → LIKE 兜底
-    assert res2["mode"] == "like" and res2["total"] == 1
+    res2 = search.search("压缩", account=ACCT)               # 2 字 → 短词索引（v14；此前 LIKE 兜底）
+    assert res2["mode"] == "short" and res2["total"] == 1
     assert search.search("开会", chat_id="888@chatroom", account=ACCT)["total"] == 1
     assert search.search("开会", chat_id=FRIEND, account=ACCT)["total"] == 0
     with store.open() as con:                             # 多账号隔离

@@ -1054,7 +1054,7 @@ def _render_degradations(degraded: Iterable[usecases.Degradation | dict | str]) 
 
 # 计划表与执行报告共用的五张表。顺序固定（不按字典序）：两次运行的输出可以直接 diff。
 _CHAT_TABLES = (
-    ("messages", "消息", "含 FTS 索引（由既有触发器跟随）"),
+    ("messages", "消息", "含 FTS 与短词索引（由触发器跟随）"),
     ("vectors", "向量", ""),
     ("parts", "appmsg 部件", ""),
     ("aux", "引用原文 / 转发记录检索文本", "含辅助 FTS（触发器跟随）"),
@@ -1067,6 +1067,7 @@ _CHAT_TABLES = (
     ("derived_tombstones", "派生删除墓碑", ""),
     ("derived_fts_orphans", "派生 FTS 孤儿行", "全局不变量，正常恒为 0"),
     ("aux_fts_orphans", "辅助 FTS 孤儿行", "全局不变量，正常恒为 0"),
+    ("short_fts_orphans", "短词索引孤儿行", "全局不变量，正常恒为 0"),
 )
 
 

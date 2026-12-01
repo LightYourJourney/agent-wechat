@@ -308,7 +308,7 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
-| `query` | string | **是** | — | 检索词（≥3 字符走 FTS5 trigram；1-2 字自动 LIKE；空/全空白被拒，`%`/`_` 按字面量） |
+| `query` | string | **是** | — | 检索词（≥3 字符走 FTS5 trigram；1-2 字走短词索引，补建完成前自动 LIKE；空/全空白被拒，`%`/`_` 按字面量） |
 | `contact` | string | 否 | null | 限定会话：username 直接使用；展示名解析出多个联系人时返回 `need_confirm`，未命中返回 `error`——**不会静默扩大检索范围** |
 | `limit` | int | 否 | 20 | 返回上限（1-1000，超出按 1000 处理；CLI `search -n` 同） |
 | `before_ts` | int | 否 | null | 只搜这个时刻（unix 秒，**不含**）之前的消息；用上一页的 `next_before_ts` 续搜 |
@@ -335,7 +335,9 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 ```
 
 **说明**：
-- `mode`: `fts`（trigram 命中，含高亮 `snip`）| `like`（1-2 字兜底，不含 `snip`）
+- `mode`: `fts`（trigram 命中，含高亮 `snip`）| `short`（1-2 字走短词索引，schema v14，不含 `snip`；命中集合与
+  `like` 逐条相同）| `like`（逐行扫描兜底，不含 `snip`：短词索引补建完成之前的 1-2 字查询、首次导出进行中、
+  索引结构不完整时；补建中 `degraded` 里有一条 `search_short`：「短词索引补建中（已补 N/M）」）
 - 命中按时间**从新到旧**。返回带 `truncated`：结果超出体积预算（与 §3 同一个预算）时丢掉较旧的命中，
   `truncated` 为 `true`，并给出 `next_before_ts` 与一句 `hint`——拿它当 `before_ts` 再调一次续搜。
   条数到了 `limit` 且确实还有更早的命中时也给 `next_before_ts`（多取一条精确判断，刚好取尽时不给），口径同 §3：**每页都以整秒为界**，
@@ -343,7 +345,8 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 - 关键词匹配消息**正文**：全文索引里另有会话 id 一列，检索限定在正文列，所以搜恰好是某个会话 id 片段的词
   （≥3 字）不会命中该会话的全部消息
 - **也匹配引用原文与合并转发的子消息**（第十轮，schema v13）：回复里被引用的那段原话、合并转发里各条子消息的
-  正文不在消息正文里，另存在一张独立的 trigram 全文表（`msg_aux_fts`，≥3 字走它、1–2 字同样 LIKE 兜底）。
+  正文不在消息正文里，另存在一张独立的 trigram 全文表（`msg_aux_fts`，≥3 字走它；1–2 字直接 LIKE——这张表只占
+  消息的百分之几，扫一遍是毫秒级，不另建短词索引）。
   入表的是 §13 已经对外给出的**过滤后**文字（`quote.content` / `children[].text`）：被引用的图片 / 文件等
   非文本消息只有类型占位，内层 XML 与其中的密钥 / CDN / 上传凭据一字不进。只在这里命中的那条另带
   **`matched_in`**（`"quote"` / `"forwarded"`），`snip` 取自命中的那段，`content` 仍是这条消息自己的正文；
@@ -352,7 +355,7 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
   升级前已有的 `msg_parts` 行由下一次导出分批补进这张表（见 DATA_MODEL.md §3），补完之前它们搜不到
 - 已立墓碑的消息（`purge --chat` 先落墓碑再删行，两步之间行还在）不会命中；见「通用约定」
 - `contact` 指向 `AGENT_WECHAT_DENY` 里的会话时返回 error；不限会话时这些会话在 SQL 里就被排除（见「通用约定」）
-- 1-2 字查询**建议传 `contact`**，否则全表扫描（秒级）
+- 1-2 字查询走短词索引（v14），不传 `contact` 也不必全表扫描；只有补建完成之前（见上）才逐行扫描（秒级）
 - 索引库存在但为空时返回 `{"hits": [], "hint": "本地索引为空：请先运行 export_full_history", ...}`；索引库根本不存在时返回
   ``{"error": "本地索引还不存在", "hint": "请先运行一次导出（MCP：`export_full_history`）"}``（不建库，见「通用约定」）
 - `msg_key` 是消息的稳定标识（短形态，见「通用约定」），跨导出保持不变；

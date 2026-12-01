@@ -73,13 +73,18 @@ def test_fts_hit_uses_display_name(db):
 
 
 def test_like_fallback_uses_display_name(db):
-    """LIKE 兜底那条路径（查询 <= 2 字，trigram 匹配不到）。"""
+    """查询 <= 2 字（trigram 匹配不到）的两条路径：短词索引（v14）与它没补完时的 LIKE 兜底。"""
     with store.open() as con:
         _seed(con, mk_row("acct", "888@chatroom", 1, "开会啦",
                           sender_id="wxid_a", sender_name="wxid_a"))
         store.replace_roster(con, "acct", [("888@chatroom", "wxid_a", "张三")])
     res = search.search("开会", account="acct")
-    assert res["mode"] == "like", f"前提：两个字走 LIKE 兜底，实际 {res['mode']}"
+    assert res["mode"] == "short", f"前提：两个字走短词索引，实际 {res['mode']}"
+    assert res["hits"][0]["sender_name"] == "张三", f"短词索引路径没走 join：{res['hits'][0]}"
+    with store.open() as con:            # 补建窗口重新打开 = 短词索引没就绪 → LIKE 兜底
+        con.execute("UPDATE short_backfill SET lo = 0, hi = (SELECT max(id) FROM messages)")
+    res = search.search("开会", account="acct")
+    assert res["mode"] == "like", f"前提：没就绪时走 LIKE 兜底，实际 {res['mode']}"
     assert res["hits"][0]["sender_name"] == "张三", f"LIKE 路径没走 join：{res['hits'][0]}"
 
 
