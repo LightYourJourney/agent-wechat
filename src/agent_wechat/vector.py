@@ -145,18 +145,38 @@ def _date(ts: int) -> str:
         return ""
 
 
+# 引用原文进文档文本的长度上限（字）：回复的语义主要在被回的那句话上，但整段长文会盖过
+# 回复本身（bge-small 只看前 512 token）。与「上文」前缀的 30 字同一思路，给得稍宽。
+QUOTE_DOC_MAX = 60
+
+
+def _quoted(row: sqlite3.Row | Mapping) -> str | None:
+    """这条消息引用的原文（`msg_aux_text` 里 kind=quote 的那段，经 `_SELECT_PAGE` /
+    `_DIRTY_ROW_SQL` 的 LEFT JOIN 带进来）。行里没有这一列（测试直接造的 dict）时按没有算。"""
+    return row["quote_text"] if "quote_text" in row.keys() else None
+
+
 def doc_text(row: sqlite3.Row | messages.MessageRow, prev: str | None) -> str:
     """入库文本 = 确定性上下文前缀 + 正文。
 
     前缀解决「好的」「在吗」这类短消息单条 embedding 语义不可靠的问题
     （Anthropic Contextual Retrieval 方法学：失败检索率 -49%，见 spec §5）。
+    回复消息（appmsg 57）在正文前拼上被引用的原文（`回复「…」：`，≤ `QUOTE_DOC_MAX` 字，第十轮）：
+    它的正文往往只有「对」「好的」，被回的那句话才是语义所在。引用原文是 `get_message_parts`
+    已经对外给出的那份过滤后的文字（`appmsg.aux_text`）。合并转发的子消息**不进**：动辄几十条，
+    文档会长到把这条消息自己的语义冲没（它们只进关键词检索）。
     """
     parts = [f"[{_date(row['ts'])} {_who(row)}]"]
     if prev:
         head = prev.replace("\n", " ")[:30]
         if head:
             parts.append(f"上文: {head}…")
-    parts.append(f"| {(row['content'] or '').strip()}")
+    body = (row['content'] or '').strip()
+    quoted = (_quoted(row) or "").replace("\n", " ").strip()
+    if quoted:
+        clip = quoted[:QUOTE_DOC_MAX] + ("…" if len(quoted) > QUOTE_DOC_MAX else "")
+        body = f"回复「{clip}」：{body}"
+    parts.append(f"| {body}")
     return " ".join(parts)
 
 
@@ -403,11 +423,15 @@ def _set_vector_watermark(con: sqlite3.Connection, account: str, rowid: int) -> 
 # （SQLITE_BUSY_SNAPSHOT，报 `database is locked`，且不等 busy timeout）——写入时对
 # messages 的存活复查也会读到那个旧快照。`NOT INDEXED` 让它走 rowid 区间扫描、按 id 序
 # 取满 LIMIT 即停；不加时规划器选 idx_msg_ts 再整段临时排序，每页都要 O(账号行数)。
+# 引用原文（`doc_text` 的一部分）随行带出：LEFT JOIN 走 `msg_aux_text.msg_key` 的唯一索引，
+# `NOT INDEXED` 只约束 messages 那一侧（仍按 rowid 区间扫）。
+_QUOTE_JOIN = (" LEFT JOIN msg_aux_text q ON q.msg_key = m.msg_key AND q.kind = 'quote'")
 _SELECT_PAGE = (
     "SELECT " + messages.column_list(
         "id", "msg_key", "account", "chat_md5", "chat_id", "ts", "local_id", "msg_type",
-        "sender_id", "sender_name", "is_self", "content", "media_hint")
-    + " FROM messages NOT INDEXED WHERE account = ? AND id > ? ORDER BY id LIMIT ?")
+        "sender_id", "sender_name", "is_self", "content", "media_hint", prefix="m.")
+    + ", q.text AS quote_text FROM messages m NOT INDEXED" + _QUOTE_JOIN
+    + " WHERE m.account = ? AND m.id > ? ORDER BY m.id LIMIT ?")
 
 _INSERT_VEC = ("INSERT INTO vec_messages(msg_rowid, embedding, acct_chat, account, ts, preview) "
                "VALUES (?,?,?,?,?,?)")
@@ -941,12 +965,13 @@ def _queued(con: sqlite3.Connection, key: str) -> tuple[int | None, str | None]:
 # 上一条的正文）不受影响，不再级联。此前一律级联：改一条就把整段会话之后的每一条都重嵌一遍
 # （每轮 4 批地推进，队列长期挂着一条）。其余原因照旧级联（保守：触发器的 ON CONFLICT 会用后来
 # 的原因覆盖先前的，`sender` 可能盖住了 `content`）。
-_NO_CASCADE_REASON = "prefix"
+# `quote`（第十轮）同理：变的是这条自己引用的原文，后继的上文前缀只取它的正文，不受影响。
+_NO_CASCADE_REASONS = ("prefix", "quote")
 
 # 重嵌要看的一行：消费时读一次，写之前（`_doc_changed`）在写锁下再读一次，两处同一份列清单
-_DIRTY_ROW_SQL = ("SELECT id, msg_key, account, chat_md5, chat_id, ts, local_id, msg_type,"
-                  " sender_id, sender_name, is_self, content, media_hint"
-                  " FROM messages WHERE msg_key=?")
+_DIRTY_ROW_SQL = ("SELECT m.id, m.msg_key, m.account, m.chat_md5, m.chat_id, m.ts, m.local_id,"
+                  " m.msg_type, m.sender_id, m.sender_name, m.is_self, m.content, m.media_hint,"
+                  " q.text AS quote_text FROM messages m" + _QUOTE_JOIN + " WHERE m.msg_key=?")
 
 
 def _queued_keys(con: sqlite3.Connection, accounts: Sequence[str] | None,
@@ -1034,7 +1059,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                 _delete_vec(con, row["id"])
                 store.dequeue_reembed(con, key)
                 # 消息变为不可嵌入（如撤回）时同样级联通知后继消息重算上文前缀，避免后继 preview 残留被撤回原文
-                if reasons.get(key) != _NO_CASCADE_REASON:
+                if reasons.get(key) not in _NO_CASCADE_REASONS:
                     nxt = _next_embed_key(con, row)
                     if nxt:
                         store.enqueue_reembed(con, nxt, reason="prefix")
@@ -1101,7 +1126,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                 _write_vec(con, row, v, preview=preview)
                 store.dequeue_reembed(con, key)
                 nxt = (_next_embed_key(con, cur)       # 按写锁下重读的行查（见 `_doc_changed`）
-                       if reasons.get(key) != _NO_CASCADE_REASON else None)
+                       if reasons.get(key) not in _NO_CASCADE_REASONS else None)
                 if nxt:
                     # 原因与触发器写的那几种并列：`prefix` = 自己的正文没变、
                     # 是前一条变了导致上文前缀过时。

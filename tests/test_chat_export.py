@@ -280,8 +280,14 @@ def test_chat_export_degrades_loudly_when_msg_parts_is_empty(con, chat_env, caps
     把 `count_msg_parts == 0` 那段降级公告删掉，这条断言会红。
 
     F4（复审补强）：再加一段**生产端 → 渲染器**的接线——把 usecases 里的 `drift=False`
-    删掉，下面那句「不含结构不符」必须红（此前用例手造对象，绕过了生产者）。"""
+    删掉，下面那句「不含结构不符」必须红（此前用例手造对象，绕过了生产者）。
+
+    第十轮：判据从账号级的 `count_msg_parts == 0` 改成「范围里是 appmsg、msg_parts 却没有」的
+    条数（导出开始写 msg_parts 之后，账号级判据对升级前入库的历史失明）——所以夹具里要有一条
+    appmsg（此前这里种的是纯文本，靠空表触发）。"""
     _seed(con)
+    con.execute("UPDATE messages SET msg_type = 49, content = '[appmsg: 某链接]'")
+    con.commit()
     res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
     caps = {d.capability for d in res.degraded}
     assert any("msg_parts" in c for c in caps), f"未回填必须公告，实际 degraded={caps}"

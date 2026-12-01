@@ -245,7 +245,7 @@ def test_missing_shard_is_eviction_not_deletion(tmp_path, monkeypatch):
     from agent_wechat import reader
     r = reader.MessageReader(ACCT)
     list(r.iter_all(audit_cursors={(SHARD, md5(FRIEND)): 0}, audit_rows=10,
-                    audit_sink=lambda rows, refs: None))
+                    audit_sink=lambda rows, refs, parts: None))
     assert ("message_1.db", md5(FRIEND)) not in r.audit_marks
     with store.open() as con:
         assert con.execute(
@@ -395,7 +395,7 @@ def test_audit_peak_memory_is_flat_across_history_sizes(tmp_path, monkeypatch):
             seen = []
             list(r.iter_all(resume=dict(resume), batch=100, audit_cursors={},
                             audit_rows=25,
-                            audit_sink=lambda rows, refs: seen.append(len(rows))))
+                            audit_sink=lambda rows, refs, parts: seen.append(len(rows))))
             return sum(seen)
 
         tracemalloc.start()

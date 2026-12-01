@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import sqlite3
-import zlib
 
 from typing import TYPE_CHECKING
 
@@ -98,7 +97,7 @@ def media_rebuild_refs(account: str | None = None,
     n = 0
     skipped = 0
     with store.open() as con:
-        for _rows, refs in ctx.reader.iter_all():
+        for _rows, refs, _parts in ctx.reader.iter_all():
             k = store.upsert_media_refs(con, refs)
             skipped += k
             n += len(refs) - k            # ← 计数契约：只数未被排除的
@@ -178,8 +177,13 @@ def msgextra_rebuild(account: str | None = None,
 def appmsg_rebuild_parts(account: str | None = None,
                          progress: Callable[[int], None] | None = None,
                          on_skipped: Callable[[int], None] | None = None) -> dict:
-    """全量重扫微信库回填 msg_parts（spec §4.1）。幂等；**只写 msg_parts**——
-    不碰 messages / FTS / 向量 / 水位线。
+    """全量重扫微信库回填 msg_parts（spec §4.1）。幂等；**只写 msg_parts 与它的辅助检索文本**
+    （`msg_aux_text`，v13：引用原文 / 合并转发子消息正文）——不碰 messages / messages_fts / 水位线。
+    引用原文变了的、已嵌过向量的消息会进重嵌队列（`store.upsert_msg_parts`），向量本身不动。
+
+    第十轮起**导出也写 msg_parts**（`export.run_export`，同一个 `appmsg.to_part`）：本命令留给
+    存量历史（导出写 msg_parts 之前就进了索引的 appmsg），以及刷新引用回指（`ref_msg_key`）
+    ——回指只有这趟账号级全量扫描解得出来。
 
     两阶段，因为引用可以跨分片（实测分片内命中 99.86% 是下界）：
       1. 一边把 server_id→msg_key 灌进 TEMP TABLE，一边把 appmsg 攒批写 msg_parts
@@ -219,7 +223,7 @@ def appmsg_rebuild_parts(account: str | None = None,
         con.execute("CREATE TEMP TABLE sid_map("
                     "server_id INTEGER PRIMARY KEY, msg_key TEXT NOT NULL)")
         sid_buf: list[tuple[int, str]] = []
-        part_buf: list[tuple[str, int, int | None, str | None, bytes]] = []
+        part_buf: list[appmsg.Part] = []
 
         def flush(wrote_parts: bool) -> None:
             """把两批攒下的行落库。**同一批里一起写**：`sid_map` 与 `msg_parts` 都只是
@@ -234,7 +238,10 @@ def appmsg_rebuild_parts(account: str | None = None,
                 con.executemany("INSERT OR IGNORE INTO sid_map VALUES (?,?)", sid_buf)
                 sid_buf.clear()
             if part_buf:
-                skipped += store.upsert_msg_parts(con, part_buf)
+                # 辅助检索文本（引用原文 / 转发子消息正文）与载荷同一句写入：同一批 key 的旧辅助
+                # 文本按本轮解析结果替换（没有的就删），被排除清单挡下的两样都不写
+                skipped += store.upsert_msg_parts(
+                    con, [p.row() for p in part_buf], aux={p.msg_key: p.aux for p in part_buf})
                 part_buf.clear()
             if wrote_parts and progress:
                 # 进度报的也是**实际落库**的数（与 `run_export` / `media_rebuild_refs` 同款）：
@@ -247,22 +254,15 @@ def appmsg_rebuild_parts(account: str | None = None,
             if sid:
                 sid_buf.append((sid, key))
             if raw is not None:
-                res = appmsg.parse(raw)
-                if res.reason == "rejected":
+                # 解析 / 规范化 / 压缩 / 辅助文本走 `appmsg.to_part`——导出管道（`reader._export_piece`）
+                # 写 msg_parts 用的是同一个函数，两条写入路径的存盘形态一字不差
+                reason, part = appmsg.to_part(key, raw)
+                if reason == "rejected":
                     rejected += 1
-                elif res.reason == "malformed" or res.appmsg is None or res.normalized is None:
-                    # 后两条只为让类型收窄：成功（reason 为 None）时两者必有，见 ParseResult
+                elif part is None:
                     malformed += 1
                 else:
-                    # `quote` 仅 kind=57 才非 None；`svrid` 在 XML 里是字符串，转不出 int
-                    # 时 `_to_int` 已经给了 None（**不抛**）。给 None 的那条**照样落库**，
-                    # 否则它的正文也跟着没了。
-                    svrid = res.appmsg.quote.svrid if res.appmsg.quote else None
-                    # 正文用 `parse` 已经算出的规范化文本（`res.normalized`），**不再**
-                    # 调一次 `normalize`——那样既白跑一遍，又把存盘形态耦合到「`normalize`
-                    # 幂等」这个隐含前提上。
-                    part_buf.append((key, res.appmsg.kind, svrid, None,
-                                     zlib.compress(res.normalized.encode(), 6)))
+                    part_buf.append(part)
                     parts += 1
             if len(sid_buf) >= store.BATCH or len(part_buf) >= store.BATCH:
                 flush(bool(part_buf))

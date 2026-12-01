@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
-from . import reader, store
+from . import appmsg, reader, store
 
 
 def run_export(acct: str, chat_id: str | None = None, full: bool = False,
@@ -52,6 +52,11 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
     源库删除（schema v12）：前向扫描与回看每读完一段完整区间，就把索引里这段区间内、源表里已经
     找不到的行标上 `source_gone_at`（**标记，不删**；判据见 `reader.MessageReader.iter_all`）；
     之后又在源里读到同一 msg_key 时由 `store.upsert_batch_counted` 清掉。
+
+    appmsg（第十轮）：type 49 的行在**写 messages 的同一事务**里写 `msg_parts` 与辅助检索文本
+    （`reader._export_piece` 产出，与 `appmsg rebuild` 同一个 `appmsg.to_part`）。被排除的 key
+    一样不落库，计进跳过数（`on_skipped` 本来就是跨表的行数）。`ref_msg_key` 不在这里解：
+    回指要账号级的 `server_id → msg_key` 表，只有 `appmsg rebuild` 那趟全量扫描建得出来。
     """
     r = (_reader_factory or reader.MessageReader)(acct)
     total = 0
@@ -78,17 +83,22 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
             # 下一轮会从 0 重新走）。全量时不回看，也别读游标。
             audit_window = 0 if full else (store.audit_rows() if audit_rows is None else audit_rows)
             audit_cursors = store.load_audit_cursors(con, acct) if audit_window > 0 else {}
-            def _audit_sink(rows: list, refs: list) -> None:
+            def _audit_sink(rows: list, refs: list, parts: list) -> None:
                 """回看批次：写法与前向一致，但**不计入** `total`（见 run_export 的契约）。"""
                 if refs:
                     store.upsert_media_refs(con, refs)
+                _write_parts(con, parts)
                 store.upsert_batch(con, rows)
+
+            # v13 之前写下的 msg_parts 还没有辅助检索文本：在导出开始前分批补完（每批一个短写事务，
+            # 补完即不再扫）。放在这里而不是迁移里：迁移事务里逐行解压 + 解析会长时间持写锁。
+            backfill_aux(con)
 
             last_reported = 0
             # 消息表为空（首次导出）时走 FTS 批量路径：拆触发器灌库、退出时一次 rebuild（成败都收口；
             # 进程被杀则由下次 `store.connect()` 按中断标记补做）。
             with store.fts_bulk(con, enabled=chat_id is None):
-                for rows, refs in r.iter_all(chat_id=chat_id, resume=resume,
+                for rows, refs, parts in r.iter_all(chat_id=chat_id, resume=resume,
                                              audit_cursors=audit_cursors,
                                              audit_rows=audit_window,
                                              audit_sink=_audit_sink if audit_window > 0 else None,
@@ -104,6 +114,8 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                         # 写事务里，Task 4 fix1）；upsert_batch 复用同一事务并在尾部 commit——
                         # 两者同事务（spec §4.3），本批的读与写之间没有窗口。
                         skipped += store.upsert_media_refs(con, refs)
+                    # appmsg 的 msg_parts（+ 辅助检索文本）同一事务：没有 refs 时由它开 IMMEDIATE
+                    skipped += _write_parts(con, parts)
                     dropped, inserted = store.upsert_batch_counted(con, rows)
                     skipped += dropped
                     # 只计真正新插入的：表重建判据触发的整会话重扫会把旧行原样再读一遍
@@ -131,3 +143,35 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
     if on_reader is not None:
         on_reader(r)
     return total
+
+
+def _write_parts(con: sqlite3.Connection, parts: Sequence[appmsg.Part]) -> int:
+    """一批 appmsg 部件写进 msg_parts（+ 辅助检索文本），返回被排除清单挡下的行数。不 commit。"""
+    if not parts:
+        return 0
+    return store.upsert_msg_parts(con, [p.row() for p in parts],
+                                  aux={p.msg_key: p.aux for p in parts})
+
+
+def backfill_aux(con: sqlite3.Connection, *, batch: int = store.BATCH) -> int:
+    """v13 之前写下的 `msg_parts` 行补辅助检索文本（引用原文 / 转发子消息正文），返回本次处理的
+    行数。**补完一次就不再扫**（进度在 `aux_backfill`）；重复调用、中途被杀都安全——按主键序
+    逐页推进，进度与那一页的写入同一个事务提交。
+
+    为什么分批、且解析在锁外：存量可能有几万行（本机 66,663 行），一次做完要逐行解压 + 解析，
+    放进一个事务（或迁移）就是长时间持写锁——并发的检索、导出、`purge` 都要等。每页只在写入
+    那一刻拿锁（`store.aux_backfill_apply` 在锁内复查这一页的 key 还在不在 msg_parts）。
+    文本口径与新写入的行完全相同（`appmsg.parse_stored` → `appmsg.aux_text`）。
+    """
+    cursor = store.aux_backfill_cursor(con)
+    done = 0
+    while cursor is not None:
+        page = store.aux_backfill_page(con, cursor, batch)
+        want: dict[str, tuple[str, str] | None] = {}
+        for key, blob in page:
+            res = appmsg.parse_stored(blob)
+            want[key] = appmsg.aux_text(res.appmsg) if res.appmsg is not None else None
+        cursor = page[-1][0] if len(page) >= batch else None
+        store.aux_backfill_apply(con, want, cursor)
+        done += len(page)
+    return done

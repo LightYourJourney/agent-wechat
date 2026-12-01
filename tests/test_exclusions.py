@@ -149,7 +149,7 @@ def test_full_reimport_does_not_resurrect(tmp_path):
            "ts": 100, "msg_type": 1, "sender_id": None, "sender_name": None,
            "is_self": 0, "content": "本该删掉的", "media_hint": None}
     class _R:
-        def iter_all(self, **kw): yield [row], []
+        def iter_all(self, **kw): yield [row], [], []
     n = export_mod.run_export("a", full=True, on_reader=None, _reader_factory=lambda _a: _R())
     assert n == 0, "被排除的行不许计入导出条数"
     con = store.connect()
@@ -205,12 +205,12 @@ def test_tombstone_committed_mid_export_still_blocks_later_batches(tmp_path):
 
     class _R:
         def iter_all(self, **kw):
-            yield [_row(1, "正常的")], []
+            yield [_row(1, "正常的")], [], []
             con = store.connect()            # ← 导出进行中，另一个写者提交墓碑
             exclusions.add(con, [(doomed["msg_key"], "a", "aaaa")])
             con.commit()
             con.close()
-            yield [doomed], []
+            yield [doomed], [], []
 
     n = export_mod.run_export("a", full=True, on_reader=None, _reader_factory=lambda _a: _R())
     assert n == 1, "第 2 批在被挡下之前就写进去了（陈旧集合）"

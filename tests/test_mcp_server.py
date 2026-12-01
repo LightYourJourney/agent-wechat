@@ -869,8 +869,9 @@ def test_get_message_parts_empty_index_carries_hint(monkeypatch):
                 keys="acct|deadbeef|message_0.db|1")
     assert res["parts"] == []
     assert res["degraded"] == [{"capability": "msg_parts",
-                                "effect": "msg_parts 未回填：引用 / 链接 / 文件 / 转账"
-                                          "一律取不到内容"}]
+                                # 第十轮：导出也写 msg_parts，「表空」不再只意味着「没回填」
+                                "effect": "msg_parts 还是空的（没回填过、导出也还没写进任何 "
+                                          "appmsg）：引用 / 链接 / 文件 / 转账一律取不到内容"}]
     assert "agent-wechat appmsg rebuild" in res["hint"]
     effect = res["degraded"][0]["effect"]
     assert effect not in res["hint"] and res["hint"] not in effect, \

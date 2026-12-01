@@ -156,6 +156,13 @@ def _appmsg_block(a: AppMsg, ref_anchor: str | None) -> str:
             inner.append("<div>" + _esc(line) + "</div>")
     if a.transfer is not None:
         inner.append(f"<div>{_transfer_block(a.transfer)}</div>")
+    # 合并转发的子消息：复用引用块的样式（`.q` / `.src`），不加新 CSS。只有白名单四项进产物
+    for c in a.children:
+        inner.append(f'<div class="q"><div class="src">'
+                     f'{_esc(chat_text.forward_head(c.sender, c.time))}：</div>{_esc(c.text)}</div>')
+    note = chat_text.forward_truncated_note(a.children_omitted, a.children_clipped)
+    if note:
+        inner.append(f'<div class="src">（{_esc(note)}）</div>')
     if a.fields:
         rows = "".join(f"<tr><td>{_esc(k)}</td><td>{_esc(v)}</td></tr>"
                        for k, v in a.fields)

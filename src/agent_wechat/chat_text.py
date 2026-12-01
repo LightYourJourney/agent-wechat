@@ -125,6 +125,18 @@ KIND_LABEL = {"image": "图片", "voice": "语音", "video": "视频", "sticker"
 # 引用块的两句措辞：displayname 为空是 0.81% 的常态——补一个**显式的**「未署名」，不猜
 # 名字，也不留空（留空渲染成「引用 ：」，看起来像坏了）；回指不到时说清楚原文从哪来。
 QUOTE_UNSIGNED = "（未署名）"
+
+
+def forward_head(sender: str | None, time: str | None) -> str:
+    """合并转发子消息的抬头（发送人 · 时间）。两个模板共用措辞；发送人空时用引用那条的占位。"""
+    return " · ".join(x for x in (sender or QUOTE_UNSIGNED, time) if x)
+
+
+def forward_truncated_note(omitted: int, clipped: int) -> str | None:
+    """子消息被上限截掉时的说明（`AppMsg.children_omitted` / `children_clipped`）；没截返回 None。"""
+    parts = ([f"另有 {omitted} 条子消息超过上限未列出"] if omitted else []) + (
+        [f"{clipped} 条子消息正文过长已截断"] if clipped else [])
+    return "；".join(parts) or None
 QUOTE_UNRESOLVED = "原消息不在本次范围内，无法跳转 —— 以上是引用自带的原文。"
 
 

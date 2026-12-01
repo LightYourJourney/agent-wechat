@@ -262,6 +262,15 @@ def _appmsg_lines(a: AppMsg, ref_anchor: str | None) -> list[str]:
             out.append("文件名：" + _esc_md_inline(line))
     if a.transfer is not None:
         out.append(_transfer_line(a.transfer))
+    # 合并转发的子消息：每条一个 blockquote（多行逐行加 `> `，理由同引用块）
+    for c in a.children:
+        c_lines = _LINE_BREAK.split(_esc_md(c.text))
+        out.append(f"> **{_esc_md_inline(chat_text.forward_head(c.sender, c.time))}**：{c_lines[0]}")
+        out.extend(f"> {cl}" if cl else ">" for cl in c_lines[1:])
+        out.append("")         # 空行隔开相邻两条，否则 Markdown 会把它们并成同一个 blockquote
+    note = chat_text.forward_truncated_note(a.children_omitted, a.children_clipped)
+    if note:
+        out.append(f"（{_esc_md_inline(note)}）")
     for k, v in a.fields:
         out.append(f"- {_esc_md_inline(k)}：{_esc_md_inline(v)}")
     return out

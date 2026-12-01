@@ -129,7 +129,10 @@ export.run_export
       ⓪ 锚点：源表 local_id = 水位线那行不在或 create_time 对不上 → 表被重建过，水位线归零重扫
       ① 前向：local_id > 导出水位线 → 新消息
       ② 回看：local_id > audit_cursor 的一小段旧行（默认 100 行/会话/轮）
+  → 开始前：v13 之前的 msg_parts 分批补辅助检索文本（export.backfill_aux；每页一个短写事务，补完即止）
   → fetchmany(batch) 分批解码 → 批量幂等 upsert + 水位线推进（同一事务）
+     同一事务里还写：media_refs（图片/视频/贴纸）与 msg_parts（appmsg 49：完整 XML 经 appmsg.to_part，
+     与 `appmsg rebuild` 同一份产出）+ 它的检索投影 msg_aux_text（引用原文 / 转发子消息正文）
      首次导出（消息表为空）：先拆 3 条 FTS 触发器并落中断标记（同一事务），灌完一次 rebuild、
      恢复触发器、清标记（store.fts_bulk）。store.connect() 跑的 DDL 不含 FTS 触发器，最后由
      _ensure_fts_triggers 在写锁下判标记：灌库进行中不建；灌库已不在进行（进程被杀——含 pid
@@ -145,8 +148,11 @@ export.run_export
 
 ```
 search.search(query)
-  → ≥3 字符：FTS5 trigram MATCH（短语子串，snippet 高亮）
-  → 1-2 字符：LIKE '%q%' 兜底（建议限定 contact，否则全表扫描）
+  → 正文：≥3 字符 FTS5 trigram MATCH（短语子串，snippet 高亮）；1-2 字符 LIKE '%q%' 兜底
+    （建议限定 contact，否则全表扫描）
+  → 辅助文本（schema v13）：msg_aux_fts（引用原文 / 合并转发子消息，同 trigram；1-2 字同样 LIKE），
+    与正文同一组 WHERE（账号 / 会话 / 时间窗 / DENY / 墓碑）
+  → 按 msg_key 去重（正文命中优先）、按时间从新到旧取前 limit；只在辅助文本命中的带 matched_in
 ```
 
 ### 3.6 语义检索（本地嵌入，手动触发）
@@ -155,7 +161,8 @@ search.search(query)
 vector.build_index(accounts, rebuild)       # 长任务，读的是已导出的本地 messages 表
   → 先拿数据目录下 vector_build.lock 的非阻塞 flock（MCP / CLI / sync 三个入口互斥；拿不到即抛 VectorBusy）
   → 按账号水位线（vector_watermark.last_rowid）续扫 messages
-  → 逐条构造嵌入文本：`[日期 发送者] 上文: <上一条入索引消息的前 30 字>… | 正文`（确定性前缀）
+  → 逐条构造嵌入文本：`[日期 发送者] 上文: <上一条入索引消息的前 30 字>… | 正文`（确定性前缀）；
+    回复消息的正文前拼 `回复「<引用原文前 60 字>」：`（LEFT JOIN msg_aux_text 的 quote；转发子消息不进）
   → fastembed（ONNX，CPU）批量嵌入 → vec0 虚表 vec_messages（cosine，512 维）
   → 每 COMMIT_ROWS 行提交（数据+水位线同事务）；rebuild 时先 DROP 再重建（指定账号时只删该账号的行；覆盖全部账号时照样 DROP）
   → 乱序入库的行（比本会话已见消息更早）按时间回查上文，并把时间上已嵌入的后继投进脏队列
@@ -297,7 +304,7 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
 | 更大规模（千万级） | 单文件 SQLite（百万级实测流畅） | 分库（按账号/年份）或迁移 PostgreSQL + pgvector |
 | 媒体导出 | 已实现：`media.py`（图片 dat 解密 / 语音 SILK→WAV / 视频定位）+ `media_refs` 映射 | 按会话导出与存量回填已就绪；按相册批量导出未做 |
 | 媒体与消息关联 | 已实现：CLI `media locate` / MCP `get_message_media` 按 `msg_key` 回答四态（`none` / `exported` / `exportable` / `gone`），信封另给 `counts` 与 `by_kind` 拆分（`image` / `video` / `voice` / `sticker` 四项） | 不写微信目录、不写 `out_dir`、不联网；判定做 `pathlib` 探测与索引只读查询，语音的本体判定要解密 `media_*.db`（默认只有密文快照在 `tmp/` 短暂存在，CLI 回退后端时才是明文，见 SECURITY.md §4）。`exportable` 在本机实质上是语音专属——图片/视频本体只为**近期（尚未导出）**的消息保留；**贴纸是第四类，只可能 `gone` 或 `exported`（永不 `exportable`）**，那个 `gone` 的语义是「取不出来」：微信把它存成加密格式、方案未破（且本机那份是缩略档），与「本机有没有」无关。**贴纸的字节来源是 CDN 取件**（`media export --kinds …sticker --with-cdn`），默认关，见 TOOLS.md §9 / §11 与 SECURITY.md §1「零网络例外」第 3 条 |
-| 会话时间线导出（appmsg 富文本） | 已实现：`appmsg.py`（三步规范化 + 解析）+ `msg_parts` 原始载荷表 + `chatview.py`（`ChatView` 组装与落盘）+ `chat_html.py` / `chat_md.py`（两个纯模板，措辞共享在 `chat_text.py`）+ `chat_index.py`（索引页）；CLI `chat export` / `chat index` / `appmsg rebuild`，MCP `export_chat` / `get_message_parts` | appmsg（引用 / 链接 / 文件 / 转账）渲染成结构化块，媒体以相对路径引用**同级**的既有媒体树（`chat export` 的 `--out` 必须与 `media export` 同根）；`appmsg rebuild` / `extras rebuild` 是显式的一次性动作（幂等；后者补位置/名片的结构化载荷）；Markdown 有三处固有损失（第四处「语法不转义」已在 EA-037 收口），**不假装与 HTML 等价**（见 USAGE.md §7） |
+| 会话时间线导出（appmsg 富文本） | 已实现：`appmsg.py`（三步规范化 + 解析）+ `msg_parts` 原始载荷表 + `chatview.py`（`ChatView` 组装与落盘）+ `chat_html.py` / `chat_md.py`（两个纯模板，措辞共享在 `chat_text.py`）+ `chat_index.py`（索引页）；CLI `chat export` / `chat index` / `appmsg rebuild`，MCP `export_chat` / `get_message_parts` | appmsg（引用 / 链接 / 文件 / 转账）渲染成结构化块，媒体以相对路径引用**同级**的既有媒体树（`chat export` 的 `--out` 必须与 `media export` 同根）；`msg_parts` 由导出在写消息的同一事务里写（第十轮起），`appmsg rebuild` 补导出写它之前入库的历史并刷新回指，`extras rebuild` 补位置/名片的结构化载荷（都幂等）；合并转发（19）解析出子消息列表（白名单四项）；引用原文与转发子消息进辅助 FTS（`msg_aux_fts`）可检索；Markdown 有三处固有损失（第四处「语法不转义」已在 EA-037 收口），**不假装与 HTML 等价**（见 USAGE.md §7） |
 | 朋友圈读取与导出 | 已实现：`moments.py`（离线解析 `sns.db`）+ `moments_html.py`（单文件 HTML）+ `sns_media.py`（远程媒体，默认关） | 远程媒体需联网——`--with-media` / `with_media=True` 显式开启，只连微信 CDN——后缀 `*.qpic.cn` / `*.video.qq.com`，加精确主机 `wxapp.tc.qq.com`（**不含子域**）；默认全程零网络；本地缓存图不参与（文件名与动态对不上）；发布 / 删除等写操作不做 |
 | 群成员显示名 | 已实现：索引库存 `display_names` 名册，查询时 join；实时路径 `recent` 用内存名册 | 群昵称在 `contact.db` 的 `chat_room.ext_buffer`（protobuf，字段 f2，可选），回落 `contact.remark` / `nick_name` |
 | 增量自动同步 | 已实现：CLI `agent-wechat sync`（环境检查 → 增量导出含回看 → 向量脏队列）与 `agent-wechat schedule install`（launchd plist，默认不启用、从不调用 `launchctl`） | 手工触发仍是 `export`（秒级）；调度只写 `~/Library/LaunchAgents/com.agent-wechat.sync.plist`，启用 / 停用由用户自己执行 |

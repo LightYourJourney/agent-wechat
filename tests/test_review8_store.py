@@ -221,7 +221,7 @@ class _Reader:
         self.audit_marks = {}
 
     def iter_all(self, **kw):
-        yield list(self._rows), []
+        yield list(self._rows), [], []
 
 
 def _export(rows) -> int:

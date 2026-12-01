@@ -80,7 +80,9 @@ mode=fts total=2
 
 **分词规则**：≥3 个字符走 FTS5 trigram（精确子串，快）；1-2 个字符自动降级为
 LIKE（`mode=like`）。1-2 字查询若不限定 `--contact` 会做全表扫描（秒级），建议尽量带上。
-关键词只匹配消息**正文**（不匹配会话 id）；`search -n` 的上限是 **1000**（与 MCP `search_history` 的 `limit` 同，超出按 1000 处理）。
+关键词匹配消息**正文**（不匹配会话 id），也匹配**回复里被引用的原话**与**合并转发里的子消息**（第十轮；
+只在那里命中时行尾带「（命中引用原文：…）」/「（命中转发记录：…）」，MCP 里是 `matched_in`，见 TOOLS.md §6）；
+`search -n` 的上限是 **1000**（与 MCP `search_history` 的 `limit` 同，超出按 1000 处理）。
 
 **Agent 方式**：「我和 XXX 聊过 XX 吗」→ Agent 调 `search_history(query, contact=...)`。
 
@@ -316,8 +318,8 @@ agent-wechat decrypt message/message_0.db --out m0.db   # 导出明文库（调�
 链接 / 文件 / 转账）渲染成结构化块，媒体以相对路径引用**同级**的既有媒体树。
 
 ```bash
-# 前提：先跑过一次 export（读的是本地索引库）；appmsg 的内容还需先 `appmsg rebuild`，
-# 位置/名片的结构化块还需先 `extras rebuild`（都在下面「旁路表」那一节）
+# 前提：先跑过一次 export（读的是本地索引库；新到的 appmsg 导出即有内容，升级前入库的历史
+# 还需跑一次 `appmsg rebuild`），位置/名片的结构化块还需先 `extras rebuild`（都在下面「旁路表」那一节）
 agent-wechat chat export --chat 小李
 # 会话 wxid_abc123def456   58 条   appmsg=12 image=3 system=2 text=41
 # 产物：/Users/you/.agent-wechat/media/<会话md5>/chat/index.html
@@ -391,11 +393,14 @@ EA-037 代码收口，见下）：**
   另在 stderr 印「没写成：index.html …」并以退出码 1 结束。写失败时盘上上一次导出的同名产物**原样保留**
   （原子写，不留半截，也不删旧文件）。
 - 导出过贴纸（`media export --kinds …,sticker --with-cdn`）时，产物里贴纸按图片显示。
+- 合并转发（19）列出子消息（「发送人 · 时间：正文」，非文本子项是 `[图片]` 之类的占位；最多 200 条、
+  每条 ≤500 字，超出时印一句说明）；头像、CDN、密钥、文件路径、链接 URL 一律不进产物。
 - 范围内的消息比 `--limit` 多（`truncated`，确有更早的没导进来；恰好等于 `--limit` 时不算）与 appmsg 的 `unparsed`（解不开）/ `rejected`（载荷含 DTD /
   实体声明，我们主动拒绝）**各印两处**：stderr 一次、产物顶部一次——产物会离开这次会话，
   只回终端的话读产物的人看不到。
-- 降级说明走 stderr（`⚠️` 前缀），并同时印在产物顶部（`降级：…`）：`msg_parts` 未回填
-  （appmsg 只显示 `[appmsg: 标题]`，跑 `appmsg rebuild`）、显示名降级（标题与发送者回落成原始标识）。
+- 降级说明走 stderr（`⚠️` 前缀），并同时印在产物顶部（`降级：…`）：范围里有 N 条 appmsg 在 `msg_parts`
+  里没有行（导出写它之前入库的历史；它们只显示 `[appmsg: 标题]`，跑 `appmsg rebuild`）、显示名降级（标题与
+  发送者回落成原始标识）。
   范围内每条消息的媒体状态都会查到（按 500 条一批查全，不受 `--limit` 大小影响）。
 - 索引页只列**磁盘上真有产物**、且目录名是十六进制会话 md5 的会话（别的目录不是本工具写的，跳过），页面带 CSP；索引里查不到的会话（导出之后重建过索引 / `purge --index`）
   印「条数未知（索引里没有这个会话）」——**不是「0 条」**；一个产物都没有时不写空壳页面，
@@ -405,9 +410,10 @@ Agent 侧对应 MCP 工具 `export_chat`（参数与返回结构见 TOOLS.md §1
 
 ### appmsg（回填 appmsg 原始载荷）
 
-`chat export` 里的 appmsg 结构化内容、以及 MCP 的 `get_message_parts`，读的都是本地索引库的
-`msg_parts` 表（见 DATA_MODEL.md §3）。**这张表不会随 `export` 自动生成**——它由这条命令显式
-回填（存量历史如此，将来也是），重跑幂等：
+`chat export` 里的 appmsg 结构化内容、MCP 的 `get_message_parts`、以及引用原文 / 合并转发子消息的
+检索，读的都是本地索引库的 `msg_parts` 表（与它的检索投影 `msg_aux_text`，见 DATA_MODEL.md §3）。
+**第十轮起 `export` 在写消息的同一事务里写这张表**（新到的、回看到的 appmsg 导出即有内容）；这条命令
+留给**导出写它之前就进了索引的历史**，以及刷新引用回指（`ref_msg_key` 只有它解得出来）。重跑幂等：
 
 ```bash
 agent-wechat appmsg rebuild
@@ -417,16 +423,20 @@ agent-wechat appmsg rebuild
 
 - **要解密全部分片**（引用回指需要一张账号级的 `server_id → msg_key` 表，而被引用的原文大多
   是普通文本消息），所以与其它读微信库的命令一样**需要 passphrase 缓存**（先 bootstrap）。
-- **只写 `msg_parts`**：不碰 `messages` / FTS / 向量表 / 水位线（本机回填前后逐表指纹相同）。
+- **只写 `msg_parts` 与它的辅助检索文本**：不碰 `messages` / `messages_fts` / 水位线；引用原文变了的、
+  已嵌过向量的消息进重嵌队列（向量本身由下一次 `vector-build` 重嵌）。
 - **耗时与体积（本机实测）**：37.5–38.7 s、`index.db` **+232.8 MB**。
 - **覆盖范围**：它扫的是**微信库**，覆盖「回填那一刻微信库里已有的 appmsg」（载荷为 NULL 的
-  除外）；`export` **不写**这张表，所以**回填之后新到微信**的 appmsg 要重跑一次才有内容。
+  除外）。回填之后新到微信的 appmsg 由 `export` 写，不必再跑；**但导出写入的行没有回指**（`ref_msg_key`
+  为空，HTML 里那条引用不可点跳，原文照常显示），要回指时再跑一次本命令。
+- **升级到 schema v13 之后**，已有的 `msg_parts` 行由下一次 `export` 分批补进引用原文的检索表（每批一个
+  短事务，补完即止；本机六万余行约十几秒），补完之前那部分引用原文搜不到；新写入的行当场可搜。
 - **回指是快照**：`ref_msg_key` 取的是回填那一刻的答案。被引用的消息若**后来才**导出进索引，
   重跑一次 `appmsg rebuild` 即刷新（幂等）；它只影响「能否跳到原消息」，**被引用的原文不受
   影响**。
 - 那一条输出里的两组计数**分母不同**，别并排当同一个读：`本轮写入` 是本轮扫描落库的条数；
   `回指解析 / 未解析` 是跑完后**该账号整张 `msg_parts` 表**里回指解出 / 没解出的条数。
-- MCP 侧**没有**对应工具——回填是显式的一次性运维动作；未回填时 `export_chat` /
+- MCP 侧**没有**对应工具——回填是显式的一次性运维动作；范围里有缺内容的 appmsg 时 `export_chat` /
   `get_message_parts` 的信封会带 `degraded` 与 `hint` 指出这件事（TOOLS.md §12 / §13）。
 
 `chat export` 里的**位置（48）/ 名片（42）**结构化块、以及 MCP `get_message_parts` 信封的
@@ -621,10 +631,12 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 **`--extras`（位置 / 名片载荷）**、**`--media`（媒体与聊天导出）**、**`--moments`（朋友圈导出）**、`--tmp`（解密临时目录）。
 
 `--parts` 删的是 `index.db` 里 `msg_parts` 表的**全部行**（所有账号；引用 / 链接 / 文件 / 转账的
-完整 appmsg 载荷，`appmsg rebuild` 回填的那张表），**库文件留着**——不必为了它连 68 万向量一起
+完整 appmsg 载荷）与它的检索投影 `msg_aux_text`（引用原文 / 转发子消息正文，计划表里单列一行；删
+`msg_parts` 时触发器也会连带它，辅助全文索引开了 `secure-delete`、不留 trigram），**库文件留着**——不必为了它连 68 万向量一起
 `--index` 重建。计划表的体积列印的是**行数**；删除前开 `secure_delete`、删后尽力截断 `-wal`
 （同 `purge --chat`），释放量记 0（删行不缩小库文件）。要按会话删请用 `purge --chat`（它本就连
-该会话的 `msg_parts` 一起删）。删后重跑 `appmsg rebuild` 即可回填；`export` 不写它。它按行删、
+该会话的 `msg_parts` 与检索投影一起删）。删后重跑 `appmsg rebuild` 即可回填；之后的 `export` 也会把
+新到与回看到的 appmsg 写回来。它按行删、
 不删任何文件名，所以**不经**下文的 `lsof` 持有者闸门与符号链接闸门（`index.db` 被 MCP server
 开着是常态），在飞长任务闸门照常生效；索引库不存在时什么都不做、也不会把库建出来。`--all`
 删整个库文件，计划表里不再单列这一行。

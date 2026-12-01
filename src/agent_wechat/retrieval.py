@@ -157,6 +157,10 @@ def _hit_snippet(content: str, snip: str, custom_ids: re.Pattern[str] | None) ->
     return ("…" if start else "") + masked[start:]
 
 
+# 非正文命中时片段前的标注（`matched_in` 的取值见 `appmsg.AUX_QUOTE` / `AUX_FORWARDED`）
+_MATCHED_LABEL = {"quote": "引用原文", "forwarded": "转发记录"}
+
+
 def _clip(flat: str, limit: int) -> tuple[str, bool]:
     """按预算截断；返回 (片段, 是否被截)。省略号也算进预算。"""
     if len(flat) <= limit:
@@ -177,7 +181,10 @@ def _normalize(hit: dict, source: str) -> dict:
             "snip": hit.get("snip") if source == "keyword" else None,
             "distance": hit.get("distance") if source == "semantic" else None,
             # 三路取自同一条 messages 行，谁先到都一样；只在为真时有这个键（`take_source_deleted`）
-            messages.SOURCE_DELETED: hit.get(messages.SOURCE_DELETED)}
+            messages.SOURCE_DELETED: hit.get(messages.SOURCE_DELETED),
+            # 关键词路只在引用原文 / 转发子消息里命中时有这两个键（`search.search`）
+            "matched_in": hit.get("matched_in") if source == "keyword" else None,
+            "matched_text": hit.get("matched_text") if source == "keyword" else None}
 
 
 def fuse(keyword_hits: list[dict], semantic_hits: list[dict],
@@ -320,7 +327,14 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         if remaining <= 0:
             break
         hit = entry["hit"]
-        if hit.get("snip") and hit.get("content"):
+        if hit.get("matched_in"):
+            # 只命中了辅助文本（引用原文 / 转发子消息）：片段取自那段文字——正文里没有这个词，
+            # 拿正文定位只会给出一段看不出为什么命中的开头。同样先遮整段再切（`_hit_snippet`）。
+            label = _MATCHED_LABEL.get(hit["matched_in"], hit["matched_in"])
+            flat = f"[{label}] " + (_hit_snippet(hit["matched_text"], hit["snip"], custom_ids)
+                                    if hit.get("snip") else
+                                    mask_snippet(hit.get("matched_text"), custom_ids))
+        elif hit.get("snip") and hit.get("content"):
             flat = _hit_snippet(hit["content"], hit["snip"], custom_ids)
         else:
             flat = mask_snippet(hit.get("content") or hit.get("media_hint"), custom_ids)
@@ -337,6 +351,9 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         if hit.get(messages.SOURCE_DELETED):
             # 只在为真时出键：CLI `retrieve` 原样打印 JSON，写成 null 也会占一行
             out[messages.SOURCE_DELETED] = True
+        if hit.get("matched_in"):
+            # 同理只在非正文命中时出键（与正文同时命中按正文算，`search.search` 已去重）
+            out["matched_in"] = hit["matched_in"]
         hits.append(out)
 
     return {

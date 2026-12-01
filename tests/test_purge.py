@@ -130,8 +130,10 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 16 → 17（第十轮审查）：`--parts`（index.db 里的 msg_parts 表），路径即被 patch 的
     # `store.DB_PATH`，落点在 tmp 内。
     # 17 → 18（同轮）：`--extras`（msg_extras 表），路径同上。
-    assert len(arts) == 18, \
-        f"红线：清单条目数由 18 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
+    # 18 → 19（同轮，schema v13）：`--parts` 多一张表 msg_aux_text（引用原文 / 转发子消息的
+    # 检索投影），路径同上（`store.DB_PATH`），落点在 tmp 内。
+    assert len(arts) == 19, \
+        f"红线：清单条目数由 19 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
     for a in arts:
         assert a.path != REAL_HOME and REAL_HOME not in a.path.parents, \
             f"红线：{a.path} 指向真实数据目录"
@@ -1552,7 +1554,7 @@ def test_media_rebuild_refs_cannot_revive_a_purged_chat(tmp_path, monkeypatch):
 
     class _Reader:
         def iter_all(self, **_kw):
-            yield [], [ref]        # 微信库里那条还在——这正是这条路要拦的东西
+            yield [], [ref], []    # 微信库里那条还在——这正是这条路要拦的东西
 
     monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
         "C", (), {"account": "a", "reader": _Reader()})())

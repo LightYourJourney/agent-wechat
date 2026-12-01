@@ -446,11 +446,7 @@ def _decode_part(raw_xml: bytes) -> tuple["appmsg.AppMsg | None", str, int]:
     「`unparsed` 与 `rejected` 在两个入口口径不同」）。两处都按同一个「解压失败与解不开合
     计 `unparsed`、主动拒绝单独计 `rejected`」的分工（spec §5）。
     """
-    try:
-        raw = zlib.decompress(raw_xml).decode("utf-8", "ignore")
-    except zlib.error:
-        return None, "unparsed", 0
-    res = appmsg.parse(raw)
+    res = appmsg.parse_stored(raw_xml)        # 解压失败按 malformed 报，下面合计进 unparsed
     if res.reason == "rejected":
         return None, "rejected", 0
     if res.reason is not None:            # 'malformed'

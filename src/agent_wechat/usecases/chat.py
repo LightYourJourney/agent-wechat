@@ -323,10 +323,6 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
             keys = [r["msg_key"] for r in rows]
             with store.open() as con:
                 got = store.msg_parts_by_keys(con, keys)
-                # 「回填过没有」**只能**由表的状态回答：`appmsg rebuild` 只写 msg_parts、不写
-                # messages，join 出来的条数会把「没回填」与「这些消息本来就没有可读内容」混成
-                # 一种（丙 R23 的教训——两者在产物里长得一模一样）。
-                backfilled = store.count_msg_parts(con, ctx.account)
                 # EA-041 的位置/名片：**与 parts 同一趟、同一个 keys 集合**读出原始载荷，
                 # 解析在库外做（与 parts 的分工一致：store 只管字节，解析归用例层）。
                 extras_raw = store.extras_by_keys(con, keys)
@@ -392,13 +388,18 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
                 extras[key] = x
 
         degraded: list[Degradation] = []
-        if not backfilled:
-            # 与「这些消息本来就没有可读内容」**必须印得不一样**：前者可以补救（跑一次回填），
-            # 后者是数据本身就长这样（丙 R23）。复用 Degradation 信封，不新造并行类型。
+        # 范围里「是 appmsg、msg_parts 却没有」的条数。第十轮起导出就写 msg_parts，账号级的「回填过
+        # 没有」（`count_msg_parts > 0`）不再说明问题：新到的 appmsg 一导出表就非空，而升级前入库的
+        # 历史照样缺——所以按**这一批行**数。缺的成因只剩「导出写它之前就入库的历史」（跑一次回填
+        # 可补）与「载荷为空 / 解不开 / 被拒」（数据本身就长这样，计进 unparsed / rejected 的不在此列）。
+        # 与「这些消息本来就没有可读内容」**必须印得不一样**（丙 R23）。复用 Degradation 信封。
+        missing = sum(1 for r in rows
+                      if r["msg_type"] == messages.TYPE_APPMSG and r["msg_key"] not in got)
+        if missing:
             degraded.append(Degradation(
                 capability="msg_parts", db="index.db", table="msg_parts", missing_columns=(),
-                effect="msg_parts 未回填，appmsg 会显示成 `[appmsg: 标题]`；"
-                       "运行 `agent-wechat appmsg rebuild` 补齐",
+                effect=f"{missing} 条 appmsg 没有 msg_parts（导出写入之前入库的历史，或载荷为空），"
+                       "会显示成 `[appmsg: 标题]`；运行 `agent-wechat appmsg rebuild` 补齐",
                 drift=False))
 
         view = chatview.build(
@@ -505,9 +506,10 @@ class MessagePartsResult:
     #: 位置 / 名片、或回填之后才到。「哪些没答」要说出来，不能让调用方自己拿输入去比对才发现
     #: 少了。计入 unparsed / rejected 的不算没答。
     unanswered: tuple[str, ...] = ()
-    #: `unanswered` 里**索引说它是 appmsg**、msg_parts 却没有的那些（原样、保序）：回填跑在它
-    #: 到达微信之前（或载荷本身为空），重跑 `appmsg rebuild` 可补。其余没答的就是「不是 appmsg /
-    #: 不属于该会话 / 没导出」——此前这几种在信封里逐字节相同（`backfilled` 是账号级的）。
+    #: `unanswered` 里**索引说它是 appmsg**、msg_parts 却没有的那些（原样、保序）：第十轮起导出就写
+    #: msg_parts，缺的是「导出写它之前就入库的历史」（跑 `appmsg rebuild` 可补）或载荷为空 / 解不开。
+    #: 其余没答的就是「不是 appmsg / 不属于该会话 / 没导出」——此前这几种在信封里逐字节相同
+    #: （`backfilled` 是账号级的）。
     not_backfilled: tuple[str, ...] = ()
 
 
@@ -552,8 +554,8 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
             # 存成**布尔**（不是条数）：入口要的是「回填过没有」这一个判断，条数没人用，
             # 而一个叫 `backfilled` 的 int 字段读起来像布尔、用起来像计数（两边都骗）。
             backfilled = store.count_msg_parts(con, ctx.account) > 0
-            # 「回填之后才到」与「本来就不是 appmsg」按**这条消息在索引里的类型**分：是 appmsg
-            # 却不在 msg_parts 里，就是回填跑在它到达微信之前（或载荷为空），重跑回填可补。
+            # 「缺内容的 appmsg」与「本来就不是 appmsg」按**这条消息在索引里的类型**分：是 appmsg
+            # 却不在 msg_parts 里，就是导出写 msg_parts 之前入库的历史（或载荷为空），跑回填可补。
             # 只问 `wanted` 里没答出的那些——它已按会话前缀与墓碑滤过，DENY 在入口就拒了，
             # 不会借这个信号泄露别的会话或已销毁消息的类型。
             missing = [k for k in wanted if k not in got]

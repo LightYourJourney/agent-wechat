@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import dataclass
 
 from . import messages
@@ -90,6 +91,7 @@ def is_dangerous(raw: str) -> bool:
 KIND_QUOTE = 57
 KIND_LINK = 5
 KIND_FILE = 6
+KIND_FORWARD = 19
 KIND_TRANSFER = 2000
 
 # 含义已确认的类型名。**含义未确认的（4 / 62 / 87 / 36 / 2001…）不入表**，
@@ -98,7 +100,7 @@ KIND_NAMES = {
     KIND_QUOTE: "引用",
     KIND_LINK: "链接",
     KIND_FILE: "文件",
-    19: "合并转发",
+    KIND_FORWARD: "合并转发",
     33: "小程序",
     KIND_TRANSFER: "转账",
     51: "视频号",
@@ -126,8 +128,9 @@ _NAMED_SUBTREES = {
 #   · 重测结果（本机 index.db，2026-09-17）：1,023 个 `recorditem`，**原样 `ET.fromstring`
 #     就 100% 可解析**，套完 §4.2 三步仍是 1,023/1,023 —— spec §10.3 转述的「611 可解析 /
 #     813 不可解析」在这份语料上**没有复现**，那 813 条不是规范化问题（假设被推翻）。
-#   · 所以它该按 `refermsg` 的先例处理：**是载荷，不是叶子**，不当叶子也不在本期解析成结构
-#     （那是新能力，spec 也没要求）。据实处理的结论就是这一条规则。
+#   · 所以它该按 `refermsg` 的先例处理：**是载荷，不是叶子**，不进字段表。合并转发（19）的
+#     子消息列表由 `_forward_children` 另行解析成 `AppMsg.children`（第十轮：白名单四项，
+#     凭据/CDN/路径类子元素一个都不往外走）；其余 kind 上的 `recorditem` 仍只是跳过。
 #   · 不跳的后果是**用户可见**的：字段值是一段原始 XML，实测中位 ~9.5 KB、最长 224,800
 #     字符，含 `&#x0A;` 实体 —— 它同时进 HTML/Markdown 的字段表与 `get_message_parts` 的
 #     MCP 信封。`test_recorditem_is_not_a_leaf_field` 钉住这条。
@@ -332,6 +335,23 @@ class Transfer:
 
 
 @dataclass(frozen=True)
+class ForwardItem:
+    """合并转发（19）里的一条子消息。**只有这四项**：内层 `<dataitem>` 里的头像地址、
+    `cdndataurl` / `cdndatakey` / `fullmd5`、本地文件路径、链接 URL 之类一律不建模、不往外走。
+
+    `text`：文本子项（datatype 1）是 `<datadesc>` 原文（与引用的文本原文同一立场：用户正文
+    不做值过滤）；其余给类型占位 `[图片]` / `[datatype:N]`，带标题的（链接 / 文件 / 嵌套的
+    聊天记录）在占位后接标题。超过 `_FORWARD_TEXT_MAX` 字的截断并以 `…` 收尾（计数见
+    `AppMsg.children_clipped`）。
+    """
+
+    sender: str | None      # <sourcename>：发送人的显示名（转发那一刻的快照）
+    time: str | None        # <sourcetime>：可读时间串，原样（形态不统一，不猜时区、不转 unix 秒）
+    datatype: int | None    # <dataitem datatype="…">
+    text: str | None
+
+
+@dataclass(frozen=True)
 class AppMsg:
     kind: int
     title: str | None
@@ -340,6 +360,11 @@ class AppMsg:
     link: Link | None                        # 仅 5
     file: FileRef | None                     # 仅 6
     transfer: Transfer | None                # 仅 2000
+    # 仅 19：子消息列表（上限 `_FORWARD_MAX_ITEMS` 条，超出的条数记 `children_omitted`；
+    # 正文被截断的条数记 `children_clipped`）。内层解不开 / 被守卫拒绝时为空——外层照常可读。
+    children: tuple[ForwardItem, ...] = ()
+    children_omitted: int = 0
+    children_clipped: int = 0
 
 
 @dataclass(frozen=True)
@@ -546,6 +571,70 @@ def _transfer(appmsg_el: ET.Element) -> Transfer:
     )
 
 
+# 合并转发子项的类型名。**依据是公开的「聊天记录 / 收藏」格式**（datatype 1 文本、2 图片、
+# 3 语音、4 视频、5 链接、6 位置、8 文件、17 嵌套的聊天记录），**未在本机做计数核实**——
+# 名字只用于占位显示，认不出的一律 `[datatype:N]`，不猜（同 `KIND_NAMES` 的立场）。
+_FORWARD_TYPE_TEXT = 1
+_FORWARD_TYPE_NAMES = {2: "图片", 3: "语音", 4: "视频", 5: "链接", 6: "位置", 8: "文件",
+                       17: "聊天记录"}
+# 上限：子项条数、单条正文字数、内层 XML 的字符数。真机实测内层最长 224,800 字符（见上面
+# `_INNER_XML_PAYLOADS` 的注释）；1 MB 之外整段不解析（载荷对手可控，别让一条消息吃满内存）。
+# 条数与字数超出的部分**计数**（`children_omitted` / `children_clipped`），不静默丢。
+_FORWARD_MAX_ITEMS = 200
+_FORWARD_TEXT_MAX = 500
+_FORWARD_MAX_XML = 1_000_000
+
+
+def _forward_item(el: ET.Element) -> ForwardItem:
+    """一条 `<dataitem>` → 白名单四项。非文本子项的标题过一道凭据值过滤（链接标题、文件名
+    是用户可见的文字，但对手可控、可能带 `?token=` 一类，与 `Link.url` 的值过滤同一判据）。"""
+    dt = _to_int(el.get("datatype"))
+    if dt == _FORWARD_TYPE_TEXT:
+        text = el.findtext("datadesc")
+    else:
+        head = f"[{_FORWARD_TYPE_NAMES.get(dt, f'datatype:{dt}')}]" if dt is not None \
+            else "[datatype:?]"
+        title = (el.findtext("datatitle") or "").strip()
+        if title and (_has_credential_param(title) or _xml_like(title)):
+            title = ""
+        text = f"{head} {title}" if title else head
+    return ForwardItem(sender=el.findtext("sourcename"), time=el.findtext("sourcetime"),
+                       datatype=dt, text=text)
+
+
+def _forward_children(appmsg_el: ET.Element) -> tuple[tuple[ForwardItem, ...], int, int]:
+    """合并转发（19）的内层 `<recorditem>` → `(子消息, 超出条数上限的条数, 正文被截断的条数)`。
+
+    内层是**转义后**嵌进外层的第二份 XML（ET 解外层时已还原成文本）。它与外层一样对手可控，
+    所以走同一个 `_parse_root`：规范化 + DTD/实体守卫（判两次）+ `ET.fromstring`，**不抛**；
+    解不开 / 被拒 / 超长时返回空列表，外层的标题与字段表照常可读。
+    只取 `<datalist>` 的直接子项、不递归嵌套的聊天记录（17 只给占位 + 标题）：递归会把一条消息
+    的体积与深度交给对手。
+    """
+    inner = appmsg_el.findtext("recorditem")
+    if not inner or len(inner) > _FORWARD_MAX_XML:
+        return (), 0, 0
+    root = _parse_root(inner)[0]
+    datalist = root.find("datalist") if root is not None else None
+    if datalist is None:
+        return (), 0, 0
+    items: list[ForwardItem] = []
+    omitted = clipped = 0
+    for el in datalist:                  # 直接子项：嵌套聊天记录里的 dataitem 不算
+        if el.tag != "dataitem":
+            continue
+        if len(items) >= _FORWARD_MAX_ITEMS:
+            omitted += 1
+            continue
+        item = _forward_item(el)
+        if item.text and len(item.text) > _FORWARD_TEXT_MAX:
+            item = ForwardItem(item.sender, item.time, item.datatype,
+                               item.text[:_FORWARD_TEXT_MAX - 1] + "…")
+            clipped += 1
+        items.append(item)
+    return tuple(items), omitted, clipped
+
+
 def _parse_root(raw: str) -> tuple[ET.Element | None, str | None, str | None]:
     """规范化 + 危险载荷守卫 + `ET.fromstring`：`(root, reason, normalized)`，**不抛**。
 
@@ -604,6 +693,8 @@ def parse(raw: str) -> ParseResult:
             dropped += 1
             continue
         fields.append((p, v))
+    children, omitted, clipped = (_forward_children(appmsg_el) if kind == KIND_FORWARD
+                                  else ((), 0, 0))
     return ParseResult(
         AppMsg(
             kind=kind,
@@ -613,8 +704,80 @@ def parse(raw: str) -> ParseResult:
             link=_link(appmsg_el) if kind == KIND_LINK else None,
             file=_file(appmsg_el) if kind == KIND_FILE else None,
             transfer=_transfer(appmsg_el) if kind == KIND_TRANSFER else None,
+            children=children,
+            children_omitted=omitted,
+            children_clipped=clipped,
         ),
         None,
         norm,
         dropped,
     )
+
+
+def parse_stored(raw_xml: bytes) -> ParseResult:
+    """解压 + 解析一条**已存盘**的 `msg_parts.raw_xml`。**对任意 bytes 全定义、不抛**：
+    解压失败按 `malformed` 报（与「XML 解不开」同一类——调用方都把两者合计成 `unparsed`）。
+    `usecases._decode_part` 与辅助文本的存量补建共用这一份解码口径。"""
+    try:
+        raw = zlib.decompress(raw_xml).decode("utf-8", "ignore")
+    except zlib.error:
+        return ParseResult(None, "malformed")
+    return parse(raw)
+
+
+# ---------------------------------------------------------------- 辅助检索文本（schema v13）
+#
+# 引用原文（57）与合并转发的子消息正文（19）不在 `messages.content` 里，关键词检索靠
+# `msg_aux_text` / `msg_aux_fts` 这张独立的表补上。**入索引的只有下面这份文本**：
+#   · 引用：`Quote.content`——即 `get_message_parts` 已经对外给出的那份（非文本引用已换成类型
+#     占位、凭据形态的内层 XML 一字不进，见 `_quote_content` / `_xml_like`）；
+#   · 合并转发：`ForwardItem.text` 逐条换行拼接（白名单四项里的正文那一项，见 `ForwardItem`）。
+# 两者都从 `parse` 的结果取，所以与信封、HTML / Markdown 产物**同一个口径**：过滤改了，三处同变。
+AUX_QUOTE = "quote"
+AUX_FORWARDED = "forwarded"
+# 单条辅助文本的总长上限（字）：子消息 200 条 × 500 字的极端形态也不让一行 FTS 无限长。
+AUX_TEXT_MAX = 20_000
+
+
+def aux_text(a: AppMsg) -> tuple[str, str] | None:
+    """一条 appmsg 的辅助检索文本 `(kind, text)`；没有可索引的文字时 `None`。"""
+    quoted = a.quote.content if a.quote is not None else None
+    if quoted and quoted.strip():
+        return AUX_QUOTE, quoted[:AUX_TEXT_MAX]
+    body = "\n".join(c.text for c in a.children if c.text)
+    if body.strip():
+        return AUX_FORWARDED, body[:AUX_TEXT_MAX]
+    return None
+
+
+@dataclass(frozen=True)
+class Part:
+    """`msg_parts` 的一行 + 它的辅助检索文本。**导出与 `appmsg rebuild` 共用这一份产出**
+    （`to_part`）：规范化、解析、压缩与辅助文本的口径一字不差，两处只差 `ref_msg_key`——
+    回指要一张账号级的 `server_id → msg_key` 表，只有回填那一趟全量扫描建得出来。"""
+
+    msg_key: str
+    kind: int
+    ref_svrid: int | None
+    raw_xml: bytes                       # 规范化后的 XML，zlib 压缩
+    aux: tuple[str, str] | None
+
+    def row(self) -> tuple[str, int, int | None, None, bytes]:
+        """`store.upsert_msg_parts` 的五元组；`ref_msg_key` 位恒为 None（见类 docstring）。"""
+        return (self.msg_key, self.kind, self.ref_svrid, None, self.raw_xml)
+
+
+def to_part(msg_key: str, raw: str) -> tuple[str | None, Part | None]:
+    """一条微信原文 → `(失败原因, Part)`：成功时原因为 None；`'rejected'` / `'malformed'` 时
+    没有 Part（这两种**不落库**，与回填一直以来的口径相同）。"""
+    res = parse(raw)
+    if res.reason == "rejected":
+        return "rejected", None
+    if res.reason is not None or res.appmsg is None or res.normalized is None:
+        # 后两条只为让类型收窄：成功（reason 为 None）时两者必有，见 ParseResult
+        return "malformed", None
+    # `quote` 仅 kind=57 才非 None；`svrid` 转不出 int 时 `_to_int` 已给 None（不抛），照样落库。
+    # 正文用 `parse` 已经算出的规范化文本，**不再**调一次 `normalize`（见 ParseResult.normalized）。
+    svrid = res.appmsg.quote.svrid if res.appmsg.quote else None
+    return None, Part(msg_key, res.appmsg.kind, svrid,
+                      zlib.compress(res.normalized.encode(), 6), aux_text(res.appmsg))

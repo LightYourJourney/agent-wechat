@@ -313,6 +313,15 @@ def _gone_suffix(hit: dict) -> str:
     return f"（{chat_text.SOURCE_DELETED_NOTE}）" if hit.get(messages.SOURCE_DELETED) else ""
 
 
+def _matched_suffix(hit: dict) -> str:
+    """只在引用原文 / 转发子消息里命中时（`matched_in`）：行尾带上命中的那段，正文里没有这个词。"""
+    where = {"quote": "引用原文", "forwarded": "转发记录"}.get(hit.get("matched_in") or "")
+    if not where:
+        return ""
+    text = (hit.get("matched_text") or "").replace("\n", " ")
+    return f"（命中{where}：{text[:60]}{'…' if len(text) > 60 else ''}）"
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     from . import usecases
     res = usecases.search_history(args.query, contact=args.contact, limit=args.n,
@@ -323,7 +332,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     for h in res["hits"]:
         who = "我" if h["is_self"] else (h["sender_name"] or h["sender_id"] or "?")
         print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
-              f"{_gone_suffix(h)}")
+              f"{_matched_suffix(h)}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
     return 0
 
@@ -1048,6 +1057,7 @@ _CHAT_TABLES = (
     ("messages", "消息", "含 FTS 索引（由既有触发器跟随）"),
     ("vectors", "向量", ""),
     ("parts", "appmsg 部件", ""),
+    ("aux", "引用原文 / 转发记录检索文本", "含辅助 FTS（触发器跟随）"),
     ("extras", "位置 / 名片载荷", ""),
     ("refs", "媒体引用", ""),
     ("display_names", "群成员显示名", ""),
@@ -1056,6 +1066,7 @@ _CHAT_TABLES = (
     ("evidence", "事实证据", ""),
     ("derived_tombstones", "派生删除墓碑", ""),
     ("derived_fts_orphans", "派生 FTS 孤儿行", "全局不变量，正常恒为 0"),
+    ("aux_fts_orphans", "辅助 FTS 孤儿行", "全局不变量，正常恒为 0"),
 )
 
 

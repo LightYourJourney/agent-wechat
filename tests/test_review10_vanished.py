@@ -230,7 +230,7 @@ def test_v12_adds_the_column_and_leaves_old_rows_null(tmp_path, monkeypatch):
 
     con = store.connect(db)
     try:
-        assert migrations.stored_version(con, migrations.SCOPE_MAIN) == store.SCHEMA_VERSION == 12
+        assert migrations.stored_version(con, migrations.SCOPE_MAIN) == store.SCHEMA_VERSION == 13
         cols = [r[1] for r in con.execute("PRAGMA table_info(messages)")]
         assert cols[-1] == "source_gone_at"
         assert [tuple(r) for r in con.execute("SELECT source_gone_at FROM messages")] == [(None,)]

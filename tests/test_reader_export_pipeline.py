@@ -705,13 +705,13 @@ def test_iter_all_respects_the_batch_size(env, tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "XWECHAT_FILES", root)
     monkeypatch.setattr(store, "BATCH", 2)
     batches = list(reader.MessageReader(ACCT).iter_all())
-    rows = [r for b, _refs in batches for r in b]
+    rows = [r for b, _refs, _parts in batches for r in b]
     assert rows, "夹具必须有行"
     assert len(rows) == len({r["msg_key"] for r in rows}), "批次边界上丢行或重复"
-    assert all(0 < len(b) <= 2 for b, _ in batches), [len(b) for b, _ in batches]
+    assert all(0 < len(b) <= 2 for b, _, _ in batches), [len(b) for b, _, _ in batches]
     # F5：refs 半边此前无护栏（旧夹具没有媒体行，删掉 flush 处的 `refs = []` 全量仍绿）。
     # 现在同一张表出两批：各批 refs 拼起来必须恰好 2 条、不重复（漏重置 → 第二批重复）。
-    refs = [ref for _b, rf in batches for ref in rf]
+    refs = [ref for _b, rf, _p in batches for ref in rf]
     assert len(refs) == 2, f"两张图片各一条 ref：{refs}"
     assert len(refs) == len({r[0] for r in refs}), "refs 在各批间重复（`refs = []` 未重置）"
 
@@ -862,7 +862,7 @@ def test_iter_all_resolves_a_chat_whose_name_lives_in_another_shard(tmp_path, mo
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     keys.save_cached_hex(SELF, PW.encode().hex())
 
-    rows = [r for batch, _refs in reader.MessageReader(ACCT).iter_all() for r in batch]
+    rows = [r for batch, _refs, _parts in reader.MessageReader(ACCT).iter_all() for r in batch]
     cids = {r["chat_id"] for r in rows}
     assert lone in cids, f"名字在别的分片里也必须解出：{sorted(cids)}"
     assert all(not c.startswith("md5:") for c in cids), sorted(cids)
@@ -904,7 +904,7 @@ def test_iter_all_survives_a_shard_without_name2id_and_records_the_drift(env, tm
     """
     _tree_with_a_name2id_less_newest_shard(env, tmp_path, monkeypatch)
     r = reader.MessageReader(ACCT)
-    rows = [row for batch, _ in r.iter_all(FRIEND) for row in batch]
+    rows = [row for batch, _, _ in r.iter_all(FRIEND) for row in batch]
     assert len(rows) == 7, [x["content"] for x in rows]
     assert any(d.capability == "username_pool" and d.table == "Name2Id"
                for d in r._drift), [(d.capability, d.table) for d in r._drift]
@@ -948,7 +948,7 @@ def test_iter_all_chat_id_set_is_unchanged(env):
 
     （EA-018 的「名字收窄到本分片」优化**已回滚**——它会让「名字只在别的分片 Name2Id 里」
     的会话退化，见下面那条反例用例。）"""
-    rows = [r for batch, _refs in reader.MessageReader("wxid_t_a1b2").iter_all()
+    rows = [r for batch, _refs, _parts in reader.MessageReader("wxid_t_a1b2").iter_all()
             for r in batch]
     assert rows
     assert all(not r["chat_id"].startswith("md5:") for r in rows), \
@@ -962,7 +962,7 @@ def test_iter_all_still_emits_raw_usernames(env):
     而索引库从此一半名字一半 wxid。
     """
     r = reader.MessageReader(ACCT)
-    raw = [row for rows, _ in r.iter_all(GROUP) for row in rows]
+    raw = [row for rows, _, _ in r.iter_all(GROUP) for row in rows]
     group_rows = [x for x in raw if x.get("sender_id") == FRIEND]
     assert group_rows, "前提：iter_all 里有 FRIEND 的消息"
     assert group_rows[0]["sender_name"] == FRIEND, \
@@ -1493,8 +1493,8 @@ def test_iter_all_yields_refs_for_image_message(env, tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "XWECHAT_FILES", _tree_with_image_message(env, tmp_path))
 
     batches = list(reader.MessageReader(ACCT).iter_all())
-    rows = [r for batch, _ in batches for r in batch]
-    refs = [ref for _, rf in batches for ref in rf]
+    rows = [r for batch, _, _ in batches for r in batch]
+    refs = [ref for _, rf, _ in batches for ref in rf]
     key = messages.row_key(ACCT, md5(FRIEND), "message_0.db", 1, T0)
     assert refs == [(key, "image", "e" * 32, IMG_MD5)]   # packed 大写 hex 被归一小写
     assert len(rows) == 3                                 # 图片 1 + 分片 1 的旧 2：yield 改形不丢行
@@ -1733,8 +1733,8 @@ def test_iter_all_yields_a_sticker_ref_carrying_the_xml_md5(env, tmp_path, monke
     monkeypatch.setattr(paths, "XWECHAT_FILES", root)
 
     batches = list(reader.MessageReader(ACCT).iter_all())
-    rows = [r for batch, _ in batches for r in batch]
-    refs = [ref for _, rf in batches for ref in rf]
+    rows = [r for batch, _, _ in batches for r in batch]
+    refs = [ref for _, rf, _ in batches for ref in rf]
     key = messages.row_key(ACCT, md5(FRIEND), "message_0.db", 1, T0)
     assert refs == [(key, "sticker", sticker_md5, None)]
     sticker = next(r for r in rows if r["msg_type"] == 47)
@@ -1778,7 +1778,7 @@ def test_recent_and_iter_all_pass_emoticon_captions_down(env, tmp_path, monkeypa
     assert len(calls) == 1, f"recent 该在循环外取一次名字，实际取了 {len(calls)} 次"
 
     calls.clear()
-    rows = [row for batch, _ in r.iter_all(FRIEND) for row in batch]
+    rows = [row for batch, _, _ in r.iter_all(FRIEND) for row in batch]
     assert [x["content"] for x in rows if x["msg_type"] == 47] == ["[贴纸:滑稽]"] * 3
     assert len(calls) == 1, f"iter_all 该在循环外取一次名字，实际取了 {len(calls)} 次"
 

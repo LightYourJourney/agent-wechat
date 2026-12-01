@@ -138,6 +138,13 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
            exclude_chats: Collection[str] = ()) -> dict:
     """返回 {"hits": [...], "mode": "fts"|"like", "total": n, "degraded": [...]}。
 
+    **两路关键词**（第十轮）：正文（`messages_fts` / LIKE）与辅助文本（`msg_aux_fts`：引用原文、
+    合并转发的子消息正文，schema v13）。两路共用同一组 WHERE（账号、会话、时间窗、DENY、墓碑），
+    按 `msg_key` 去重——**与正文同时命中按正文算**；只在辅助文本里命中的 hit 多两个键：
+    `matched_in`（`quote` / `forwarded`）与 `matched_text`（命中的那段辅助文本全文，给片段遮盖用：
+    先遮整段再切，见 `retrieval._hit_snippet`）。合并后按时间从新到旧取前 `limit` 条。`mode` 只描述
+    正文那一路。
+
     account 必传：检索严格限定该账号的数据（多账号索引隔离）。
     时间窗：`after_ts` 含下界、`before_ts` 不含上界（与 `messages_in_range` /
     `media.month_bounds` 同口径）——这是 Phase 05 给统一检索加的参数，默认不限。
@@ -263,8 +270,52 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
                               "effect": "FTS 索引失同步：索引里一行都没有而消息表非空"
                                         "（搜索会漏掉全部结果）——重跑一次全量导出即可重建"})
 
+        aux_rows = _aux_rows(con, query.strip(), w, args, limit, notes)
+
     hits = [messages.take_source_deleted(dict(r)) for r in rows]
+    if aux_rows:
+        seen = {h["msg_key"] for h in hits}
+        hits += [messages.take_source_deleted(dict(r)) for r in aux_rows
+                 if r["msg_key"] not in seen]
+        # 稳定排序：同一秒里正文命中排在前面（与各自 SQL 的 `ORDER BY m.ts DESC` 同向）
+        hits = sorted(hits, key=lambda h: -int(h.get("ts") or 0))[:limit]
     return {"hits": hits, "mode": mode, "total": len(hits), "degraded": notes}
+
+
+def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit: int,
+              notes: list[dict]) -> list[sqlite3.Row]:
+    """辅助文本那一路：引用原文 / 合并转发子消息正文（`msg_aux_text`，v13）。
+
+    WHERE 片段与正文那一路**是同一个**（`w` / `args`，别名 `m` 指向 messages）：墓碑、DENY、
+    会话、时间窗一处判、两路同口径——辅助文本只是「这条消息的另一段可检索文字」，命中的仍是
+    那条消息。≥3 字走 trigram FTS（与 `messages_fts` 同分词器），1–2 字走 LIKE（同正文的兜底）。
+    结构不完整（极老的库、表被手工删）时降级、不报错；其余库侧失败与正文那一路同样翻成项目异常。
+    """
+    base = (f"SELECT {_HIT_COLUMNS}, {{snip}} AS snip, a.kind AS matched_in, "
+            f"a.text AS matched_text FROM {{src}} "
+            f"JOIN messages m ON m.msg_key = a.msg_key {store._SENDER_JOIN} "
+            f"WHERE {{match}} AND {w} ORDER BY m.ts DESC LIMIT ?")
+    if len(q) >= 3:
+        sql = base.format(
+            snip="snippet(msg_aux_fts, 0, '【', '】', '…', 12)",
+            src=f"msg_aux_fts JOIN {store.AUX_TABLE} a ON a.id = msg_aux_fts.rowid",
+            match="msg_aux_fts MATCH ?")
+        params = [fts_phrase(q), *args, limit]
+    else:
+        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        sql = base.format(snip="NULL", src=f"{store.AUX_TABLE} a",
+                          match="a.text LIKE ? ESCAPE '\\'")
+        params = [like, *args, limit]
+    try:
+        return con.execute(sql, params).fetchall()
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc)
+        if not _is_structural(msg):
+            raise _runtime_failure(msg) from exc
+        notes.append({"capability": "search_aux",
+                      "effect": f"引用原文 / 转发记录的检索表不完整（{msg}）——这部分没有搜；"
+                                "重跑一次导出即可重建"})
+        return []
 
 
 def messages_in_range(chat_id: str, *, account: str,

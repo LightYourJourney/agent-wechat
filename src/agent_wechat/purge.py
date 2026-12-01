@@ -108,11 +108,15 @@ def known_artifacts() -> tuple[Artifact, ...]:
     out += [Artifact("index", p, "file", True, "重建 ≈2.5–3 小时（68 万向量）")
             for p in store.db_paths()]
     # 两张旁路载荷表：住在 index.db 里，此前没有具名范围，只能 `--index`（连 68 万向量一起重建）
-    # 或 `--all` 连带删。按行删，库文件不动；`export` 不写它们，删掉之后只有各自的回填命令会
-    # 写回来。表名的唯一出处是 store 的常量。
+    # 或 `--all` 连带删。按行删，库文件不动。删掉之后由各自的回填命令写回来；parts 另外会被
+    # 之后的导出逐步写回（第十轮起导出写新到与回看到的 appmsg）。表名的唯一出处是 store 的常量。
     # · parts：appmsg 的原始 XML（引用 / 链接 / 文件 / 转账的完整载荷）
     # · extras：位置（48）/ 名片（42）的规范化 XML（坐标、地址、名片里的微信号）
+    # · parts 的检索投影（v13，引用原文 / 转发子消息正文）：随 parts 一个开关。排在 parts 之前，
+    #   让它的删除与核查各有一行（删 parts 时触发器也会连带删它，这一行就是那条连带的核查）
     out += [Artifact("parts", store.DB_PATH, "table", True,
+                     "随 msg_parts 重建（导出 / `appmsg rebuild`）", table=store.AUX_TABLE),
+            Artifact("parts", store.DB_PATH, "table", True,
                      "重跑 `appmsg rebuild`（重扫微信库）", table=store.PARTS_TABLE),
             Artifact("extras", store.DB_PATH, "table", True,
                      "重跑 `extras rebuild`（重扫微信库）", table=store.EXTRAS_TABLE)]

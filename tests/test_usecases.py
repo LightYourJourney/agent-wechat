@@ -393,7 +393,7 @@ def test_export_task_carries_skipped_rows_beside_rows(tmp_path, monkeypatch):
             pass
 
         def iter_all(self, **kw):
-            yield victim_rows + keep_rows, []      # 微信库里那两条「还在」
+            yield victim_rows + keep_rows, [], []  # 微信库里那两条「还在」
 
         audit_marks: dict = {}
         _drift: list = []        # 真实 reader 的漂移账本：runner 跑完会经 on_reader 收它
@@ -814,7 +814,7 @@ def test_media_rebuild_refs_reports_progress(stub):
     在 CLI 上全程无输出。"""
     refs = [(messages.row_key("acct", "md5", "message_0.db", 1, None), "image", "fk",
              None)]
-    stub["iter_all"] = [([], refs)]
+    stub["iter_all"] = [([], refs, [])]
     seen = []
     n = usecases.media_rebuild_refs(progress=seen.append)
     assert n == 1 and seen == [1], (n, seen)
@@ -837,11 +837,12 @@ def test_msgextra_rebuild_flushes_in_batches_and_reports_progress(stub):
 def test_appmsg_rebuild_parts_reports_skipped_rows(stub, monkeypatch):
     """有行被排除清单挡下时回调一次 `on_skipped(行数)`——「成功但有保留」的出口，
     静默吞掉会让用户以为全量回填干净了。"""
-    import types as _types
     stub["iter_parts"] = [(1, "acct|md5|message_0.db|1", b"<msg/>")]
-    monkeypatch.setattr(usecases.appmsg, "parse", lambda raw: _types.SimpleNamespace(
-        reason=None, appmsg=_types.SimpleNamespace(kind=1, quote=None), normalized="x"))
-    monkeypatch.setattr(store, "upsert_msg_parts", lambda con, rows: len(rows))
+    # 第十轮：解析 / 压缩 / 辅助文本合进 `appmsg.to_part`（导出与回填共用），桩打在它上面；
+    # `upsert_msg_parts` 多了 `aux` 关键字参数
+    monkeypatch.setattr(usecases.appmsg, "to_part", lambda key, raw: (
+        None, usecases.appmsg.Part(key, 1, None, b"x", None)))
+    monkeypatch.setattr(store, "upsert_msg_parts", lambda con, rows, **kw: len(rows))
     seen = []
     usecases.appmsg_rebuild_parts(on_skipped=seen.append)
     assert seen == [1], seen

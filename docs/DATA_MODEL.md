@@ -106,6 +106,9 @@ CREATE VIRTUAL TABLE messages_fts USING fts5(
 天然支持中文子串与专名/人名匹配；代价是无法匹配 <3 字符的查询——由 `search.py`
 的 LIKE 路由兜底（1-2 字查询）。见 ARCHITECTURE.md §4。
 
+引用原文与合并转发的子消息正文不在 `content` 里，另有一张独立的辅助全文表 `msg_aux_fts`（同一个 trigram
+分词器，schema v13，见下文 `msg_parts` 之后）；关键词检索两张表一起查。
+
 向量表（`vec_messages` / `vector_meta` / `vector_watermark`）见 ARCHITECTURE.md §3.6。
 
 `display_names` 与 `roster_meta` 两张表由 `store.SCHEMA` 建
@@ -193,24 +196,66 @@ CREATE INDEX IF NOT EXISTS idx_parts_ref ON msg_parts(ref_msg_key)
 - `idx_parts_ref` 是建在 `ref_msg_key` 上的**部分索引**（`WHERE ref_msg_key IS NOT NULL`）。
   **当前所有读路径都按 `msg_key`（主键）取，还没有按目标反查的消费者**——索引在 DDL 里，
   但别把它读成「已经有按引用反查的功能」。
-- **谁写它**：只有 CLI `agent-wechat appmsg rebuild`（`usecases.appmsg_rebuild_parts`）。
-  它全量重扫微信原库分片、**只写 `msg_parts`**——不碰 `messages` / `messages_fts` /
-  向量表 / 水位线（本机回填前后逐表指纹相同）。幂等：重跑覆盖同一批 `msg_key`。
-  MCP 侧没有对应工具——回填是显式的一次性运维动作。
-- **覆盖范围**：`appmsg rebuild` 扫的是**微信库**（全部分片的 `Msg_%` 表，载荷为 NULL 的除外），
-  不是索引库；而 **`export` 不写这张表**。所以 `msg_parts` 覆盖的是「回填那一刻微信库里已有的
-  appmsg」——回填之后新到微信的消息要重跑回填才有行，**这与它何时被导出无关**。
+- **谁写它（两条路，同一份产出）**：
+  1. **导出管道**（第十轮起）：`reader._export_piece` 对 type 49 的行把 `message_content` 解压后的**完整
+     XML**（与回填同源，不是 `content` 里的标题占位）交给 `appmsg.to_part`，`export.run_export` 在**写
+     `messages` 的同一事务**里写进这张表（前向扫描与回看都写）；被排除清单挡下的不写、计进跳过数。
+  2. CLI `agent-wechat appmsg rebuild`（`usecases.appmsg_rebuild_parts`）：全量重扫微信原库分片，只写
+     `msg_parts` 与它的辅助文本（见下）——不碰 `messages` / `messages_fts` / 水位线。幂等：重跑覆盖同一批
+     `msg_key`。MCP 侧没有对应工具。
+  两条路共用 `appmsg.to_part`：规范化、解析、`zlib` 压缩与辅助文本**口径一字不差**；被守卫拒绝 / 解不开的
+  两边都不落库。差别只在 `ref_msg_key`：回指要一张账号级的 `server_id → msg_key` 表，只有回填那趟全量
+  扫描建得出来，**导出写入的行恒为 NULL**；导出重写一行时 `ref_svrid` 没变就保留已解出的回指（不抹掉回填结果）。
+- **覆盖范围**：导出写的是「导出读到的 appmsg」（新到的、`--full` 重扫的、回看到的），回填写的是「回填那一刻
+  微信库里已有的 appmsg」（全部分片的 `Msg_%` 表，载荷为 NULL 的除外）。所以导出写 `msg_parts` 之前就进了
+  索引的**历史** appmsg 要跑一次回填才有行；之后新到的导出即有。
 - **陈旧规则（必须写进文档，不能只活在代码里）**：`ref_msg_key` 是**回填那一刻的快照**。
   被引用的消息若**后来才**导出进索引，`ref_msg_key` 不会自己变——**重跑 `appmsg rebuild`
   即刷新**（幂等；本机实测 37.5–38.7 s）。**渲染从不依赖回指成功**：被引用的原文一直带在
   `raw_xml` 的 `<refermsg><content>` 里，回指只决定「能不能跳到原消息」。
 - **计数不 join `messages`**：`store.count_msg_parts` 按 `msg_key` 前缀计数，理由与
   `count_media_refs` 完全相同——`appmsg rebuild` 只写 `msg_parts`、不写 `messages`，
-  join 出来的 0 会把「没回填」与「这些消息本来就没有可读内容」混成一种。
+  join 出来的 0 会把「没回填」与「这些消息本来就没有可读内容」混成一种。它只回答「表里有没有这个
+  账号的行」（`get_message_parts` 的账号级空答案）；「这批消息里哪些 appmsg 缺内容」按行判（索引说它是
+  49、表里却没有），`chat export` 的降级与 `get_message_parts` 的 `not_backfilled` 都用后者。
 - **规模（本机实测）**：66,663 行，`index.db` **+232.8 MB**（`raw_xml` 压缩存储；appmsg
   的 XML 一个字节都不进 `messages`）。
 - 与 `media_refs` 的分工：那张表回答「媒体本体在不在、在哪」，这张表回答「appmsg 的内容是
-  什么」。两者都以 `msg_key` 为主键，存量历史都只由显式的重建动作回填。
+  什么」。两者都以 `msg_key` 为主键，导出时顺带写、存量历史由显式的重建动作回填。
+
+**辅助检索文本 `msg_aux_text` / `msg_aux_fts`**（schema v13）：
+
+```sql
+CREATE TABLE IF NOT EXISTS msg_aux_text (
+    id      INTEGER PRIMARY KEY,              -- FTS rowid
+    msg_key TEXT NOT NULL UNIQUE,             -- = msg_parts.msg_key
+    kind    TEXT NOT NULL,                    -- quote | forwarded
+    text    TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS msg_aux_fts USING fts5(text, tokenize='trigram');
+-- 三条触发器（ai / au / ad）让 msg_aux_fts 跟随 msg_aux_text（形态同 derived_text / derived_fts）；
+-- msg_parts_aux_ad：msg_parts 删一行，它的辅助文本一并删
+CREATE TABLE IF NOT EXISTS aux_backfill (id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_key TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0);
+```
+
+- **是 `msg_parts.raw_xml` 的检索投影**：引用（57）存 `Quote.content`，合并转发（19）存子消息正文逐条
+  换行拼接（`ForwardItem.text`），单条上限 20,000 字。文本取自解析结果（`appmsg.aux_text`），与
+  `get_message_parts` 对外给出的**是同一份过滤后的文字**——非文本引用只有类型占位，内层 XML 与其中的
+  密钥 / CDN / 上传凭据一字不进（口径见 SECURITY.md §1）。没有可索引文字的 appmsg（链接、转账…）没有行。
+- **写入**跟着 `store.upsert_msg_parts` 走（`aux=` 参数，导出与回填都传），与载荷**同一事务**；只改真的变了的行。
+  引用原文变了、且这条消息已经嵌过向量（id 不高于该账号的向量水位线）时，同一事务里投递一条
+  `pending_reembed`（原因 `quote`；已在队列里的不改原因）。
+- **删除**由 `msg_parts` 上的触发器连带：`purge --chat` / `purge --parts` / 任何删 `msg_parts` 的路径都不会
+  漏掉它；`delete_chat` 另按 `msg_key` 前缀再删一遍（盖住触发器之外的孤儿），`chat_row_counts` 计 `aux` 与
+  全局不变量 `aux_fts_orphans`（计划与核查都看得见）。`purge --parts` 的计划多一行这张表。迁移 v13 给
+  `msg_aux_fts` 开了 FTS5 `secure-delete`（同 v8），被删的引用原文不留 trigram（SQLite < 3.42 除外）。
+- **检索**：`search.search` 的关键词一路同时查它（同一组 WHERE：账号 / 会话 / 时间窗 / DENY / 墓碑），只在
+  这里命中的 hit 带 `matched_in`；向量文档文本经 LEFT JOIN 取 kind=quote 的那段（`vector.doc_text`）。
+- **存量补建**：迁移 v13 只建表并插一行进度（`done=0`），**不在迁移里逐行解析**（几万行解压 + 解析会长时间
+  持写锁，而每次 `connect()` 都可能撞上迁移）。补建由 `export.backfill_aux` 在每次导出开始时做：按主键序
+  每页 2000 行，解析在锁外、写入一页一个短写事务（写之前在锁内复查这一页的 key 还在 `msg_parts`、没立碑），
+  进度与那一页同一笔提交；补完置 `done=1` 不再扫。中途被杀从断点续。
 
 **排除清单表 `excluded`**——**它在另一个库文件里**（`exclusions.db`，不是 `index.db`），
 DDL 归 `exclusions.py` 的 `exclusions.SCHEMA`，由 `store.connect()` 把它 `ATTACH` 成
@@ -314,7 +359,7 @@ CREATE TABLE watermark (
 | `WCDB_CT_message_content=0`（明文） | 直接 UTF-8 |
 | `local_type` 高位含标志位（如 244813135921） | `& 0xffffffff` 取真实类型 |
 | 群消息正文 `<sender_wxid>:\n<正文>` | 前缀拆出 `sender_id`/`sender_name`，正文归 content（`sender_name` 是原值，展示时由 `display_names` 名册覆盖） |
-| 非文本消息（图片/语音/appmsg XML…） | content = `[image]` / `[appmsg: 标题]` 等提示；**appmsg 的原始 XML 另存 `msg_parts.raw_xml`**（见 §3），其余类型的原始载荷不入库 |
+| 非文本消息（图片/语音/appmsg XML…） | content = `[image]` / `[appmsg: 标题]` 等提示；**appmsg 的原始 XML 另存 `msg_parts.raw_xml`**（导出时写，见 §3），引用原文 / 合并转发子消息的过滤后文字另存 `msg_aux_text`（检索投影），其余类型的原始载荷不入库 |
 | 贴纸 `msg_type=47` 的 `<emoji>` XML | 解析**只保留两样**：`md5` 与名称——**原始 XML 不入库**（它满是凭据）。`content` = `[贴纸:名称]` / `[贴纸#md5前8位]`；名称先取 XML 的 `desc/emojiattr`，取不到再按 md5 查本机 `emoticon.db`（见 §7）；源 XML 无合法 md5 时不改 `content`，`media_hint` 与 `content` 都保持 `[sticker]`。解析器还会返回 `pack_id`（包归属），但**解析后即丢弃、不落库**——没有任何列存它 |
 | `real_sender_id`（整数） | 经同库 `Name2Id` 表解析为 username |
 | 表 md5 无法反查会话名 | `chat_id = "md5:<hash>"`（数据不丢，展示降级） |
@@ -466,7 +511,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
   版本迁移：`main v2` 把 FTS 三条触发器重建为代码里的最新定义（EA-077 的旧体漂移）；
   `main v3`（Phase 02）建立历史回看游标与重嵌队列（`audit_cursor` / `pending_reembed`）
   并重建重嵌触发器；`main v4`（Phase 03）新增重嵌失败账本 `reembed_failures`；
-  `main v5`（Phase 03）给队列加 `reason` 列（表重建）；`main v6`（Phase 04）新增同步终态表 `sync_state`；`main v7`（Phase 06）新增派生文本（`derived_text` / `derived_tombstone` / `derived_fts`）与事实记忆（`fact_claim` / `fact_evidence`）；`main v8` 给 `messages_fts` / `derived_fts` 开 FTS5 `secure-delete`（删除时连倒排索引里的 trigram 一起抹掉；SQLite < 3.42 时为空迁移，只记版本）；`main v9` 换掉重嵌触发器，会话名（`chat_id`）变化不再入队（向量文本与向量行都不含它，此前自愈一次就整会话重嵌）。`main v10` 给 `msg_key` 追加第五段 `create_time` 并就地改写各表的键、`watermark` 加 `anchor_ts` 列（识别微信删表重建，见 §4）；`main v11` 删掉 v10 改不了的回填缓存孤儿（见 §4）；`main v12` 给 `messages` 加 `source_gone_at` 列（源库删除的标记，老行为 NULL，见 §2）并建 `idx_msg_src`。
+  `main v5`（Phase 03）给队列加 `reason` 列（表重建）；`main v6`（Phase 04）新增同步终态表 `sync_state`；`main v7`（Phase 06）新增派生文本（`derived_text` / `derived_tombstone` / `derived_fts`）与事实记忆（`fact_claim` / `fact_evidence`）；`main v8` 给 `messages_fts` / `derived_fts` 开 FTS5 `secure-delete`（删除时连倒排索引里的 trigram 一起抹掉；SQLite < 3.42 时为空迁移，只记版本）；`main v9` 换掉重嵌触发器，会话名（`chat_id`）变化不再入队（向量文本与向量行都不含它，此前自愈一次就整会话重嵌）。`main v10` 给 `msg_key` 追加第五段 `create_time` 并就地改写各表的键、`watermark` 加 `anchor_ts` 列（识别微信删表重建，见 §4）；`main v11` 删掉 v10 改不了的回填缓存孤儿（见 §4）；`main v12` 给 `messages` 加 `source_gone_at` 列（源库删除的标记，老行为 NULL，见 §2）并建 `idx_msg_src`。`main v13` 新建引用原文 / 合并转发子消息的检索投影 `msg_aux_text` + `msg_aux_fts`（含触发器、`msg_parts` 删除连带、FTS5 `secure-delete`）与存量补建进度 `aux_backfill`——存量不在迁移里补，由之后的导出分批补（见 §3）。
 - **整次升级 = 一笔事务**：`BEGIN IMMEDIATE; <本次全部待执行迁移的 DDL>; <逐条写版本行>;
   COMMIT`。任一句失败整次回滚（版本停在升级前），抛 `SchemaMigrationError`；下次连接重做。
   已是最新的库走只读快路径，**不拿写锁**；重复执行是 no-op（`applied_at` 都不变）。
@@ -590,4 +635,4 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 - `conflicts_with` 必须是**同账号**已有的另一条主张，不能指向自己。
 
 
-> Phase 07 没有 schema 变更（当时为 main v7，当前最新为 v12）；工作台只读索引库，唯一写操作是派生文本删除。
+> Phase 07 没有 schema 变更（当时为 main v7，当前最新为 v13）；工作台只读索引库，唯一写操作是派生文本删除。

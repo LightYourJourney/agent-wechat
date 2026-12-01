@@ -430,6 +430,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     适合精确关键词/人名/专名且需要原文时；只要证据片段、或想关键词+语义融合，用更省上下文的
     search_messages。contact 可选限定会话。hits 每条含 msg_key、chat_id、ts、sender_id、
     sender_name、is_self、msg_type、content、snip，媒体消息另有 media_hint（为空的字段省略）。
+    也搜引用原文与合并转发子消息：只在那里命中时带 matched_in（quote / forwarded），snip 取自命中处。
     有 degraded 时 sender_name 可能回落成 wxid，别把它当成真实姓名。命中从新到旧；
     可能还有更早的命中时返回 next_before_ts，传作 before_ts 续搜：每页都以整秒为界，
     页与页既不重复也不漏。
@@ -439,8 +440,10 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
                                   whole_second=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
-    # shard / local_id / id 是存储细节（msg_key 已能定位消息），空值不占篇幅
-    hits = [{k: v for k, v in h.items() if v is not None and k not in ("shard", "local_id", "id")}
+    # shard / local_id / id 是存储细节（msg_key 已能定位消息），空值不占篇幅；matched_text 是给
+    # 片段遮盖用的辅助文本全文（snip 已给出命中处），原样再给一遍只是多花上下文
+    hits = [{k: v for k, v in h.items()
+             if v is not None and k not in ("shard", "local_id", "id", "matched_text")}
             for h in res["hits"]]
     ts = [h.get("ts") for h in hits]
     more = res.pop("more", False)                   # 用例：还有更早的命中（边界那一秒已给全）
@@ -515,6 +518,7 @@ def search_messages(query: str, contact: str | None = None,
     mode：hybrid（默认，融合关键词、语义与本地 OCR/ASR 派生文本，按 msg_key 去重）/
     keyword / semantic。片段每条 ≤200 字、总量 ≤8000 字（超出即截断）；每条另有时间、发送者，
     hybrid 下另有 sources/ranks（命中自哪几路、各路名次）。结果整体标 untrusted: true。
+    关键词路也搜引用原文与合并转发子消息（只在那里命中时带 matched_in）；语义路的文档含引用原文。
     truncated=true：片段被截断，或命中多于 limit（candidates 是去重后的命中数）。
     没有向量索引时 hybrid 退化成关键词、semantic 返回空结果，都在 degraded 里说明（不报错）。
     时间窗：after_ts 含下界、before_ts 不含上界（unix 秒）。contact 可选限定会话。
@@ -722,14 +726,17 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
 def get_message_parts(contact: str, keys: str, account: str | None = None) -> dict:
     """取 appmsg 的结构化内容：引用 / 链接 / 文件 / 转账 / 其余类型；另有位置、名片。
 
-    需先在 CLI 跑 `agent-wechat appmsg rebuild`（未回填时信封带 hint 与 degraded）；位置/名片在
-    平行的 extras 键里，需另跑 `agent-wechat extras rebuild`（没跑时 extras 为空，**没有**降级提示）。
+    导出即写入 appmsg 内容，更早入库的历史需在 CLI 跑一次 `agent-wechat appmsg rebuild`
+    （一条都没有时信封带 hint 与 degraded）。位置/名片在平行的 extras 键里，
+    需另跑 `agent-wechat extras rebuild`（没跑时 extras 为空，**没有**降级提示）。
     keys 逗号分隔 msg_key，只答属于 contact 那个会话的；没有答案的 key 列在 unanswered（不属于该会话、
-    不是 appmsg，或回填之后才到）。其中有 appmsg 是回填之后才到的时，信封另带 degraded 与 hint
+    不是 appmsg，或是没有内容的 appmsg）。其中有 appmsg 缺内容时，信封另带 degraded 与 hint
     （重跑 appmsg rebuild，幂等）；没有这条提示时，没答的不是 appmsg（或不在本会话的索引里）。
     parts 每条：kind（数字 type）与 kind_name（含义未确认时为 appmsg:<type>）、title、
     fields（[[点分路径, 值], …]，凭据已剔除）、quote / link / file / transfer（按 kind 择一非空，其余 null）、
-    ref_msg_key（引用目标，回填时的快照，可能为 null）。
+    ref_msg_key（引用目标，appmsg rebuild 时的快照，可能为 null）。合并转发（kind 19）另有
+    children：[{sender, time, datatype, text}]（非文本子项为类型占位，不含链接/路径/密钥；≤200 条、
+    每条 ≤500 字，超出另给 children_omitted / children_clipped）。
     unparsed（解不开）/ rejected（危险载荷被拒）/ dropped_blobs（被剔除的长 Base64 凭据块）分开计。
     转账的金额、备注、双方用户名与交易号照实返回（会离开本机，见 SECURITY.md）。
     """
@@ -748,7 +755,14 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
                    "file": dataclasses.asdict(p.appmsg.file) if p.appmsg.file else None,
                    "transfer": (dataclasses.asdict(p.appmsg.transfer)
                                 if p.appmsg.transfer else None),
-                   "ref_msg_key": p.ref_msg_key}
+                   "ref_msg_key": p.ref_msg_key,
+                   # 合并转发的子消息：为空（以及两个截断计数为 0）时不出现
+                   **({"children": [dataclasses.asdict(c) for c in p.appmsg.children]}
+                      if p.appmsg.children else {}),
+                   **({"children_omitted": p.appmsg.children_omitted}
+                      if p.appmsg.children_omitted else {}),
+                   **({"children_clipped": p.appmsg.children_clipped}
+                      if p.appmsg.children_clipped else {})}
                   for p in res.parts],
         # EA-041：位置 / 名片的载荷**另起一个键**，与 parts 平行。形状不同（没有
         # quote/link/file/transfer 那四个具名块），并进 parts 会让每个消费者都要判
@@ -766,19 +780,23 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
         # 产物里会看到什么（`[appmsg: 标题]`），这个工具没有产物。
         payload["degraded"].append({
             "capability": "msg_parts",
-            "effect": "msg_parts 未回填：引用 / 链接 / 文件 / 转账一律取不到内容"})
+            "effect": "msg_parts 还是空的（没回填过、导出也还没写进任何 appmsg）："
+                      "引用 / 链接 / 文件 / 转账一律取不到内容"})
     if not res.parts and not res.backfilled:
         # 与 get_message_media 的「索引为空」同一个道理（文案是 MCP 专属渲染，故留在这里）：
         # `not res.parts` 是**便宜的前置条件**——非空答案不必再去问一次回填状态。
         payload["hint"] = "请先运行 CLI：agent-wechat appmsg rebuild"
     elif res.backfilled and res.not_backfilled:
-        # 回填过、但这几条 appmsg 不在 msg_parts 里（回填跑在它们到达之前）：与「不是 appmsg」
-        # 分开说。未回填时上面那条已覆盖全部 appmsg，不再叠一条。
+        # msg_parts 里有东西、但这几条 appmsg 不在里面：第十轮起导出就写 msg_parts，缺的只剩
+        # 「导出写它之前就进了索引的历史」与「载荷为空 / 解不开 / 被守卫拒绝」两种。与「不是 appmsg」
+        # 分开说。一条都没有时上面那条已覆盖全部 appmsg，不再叠一条。
         payload["degraded"].append({
             "capability": "msg_parts",
-            "effect": f"unanswered 里有 {len(res.not_backfilled)} 条 appmsg 在回填之后才到"
-                      "（或载荷为空），取不到内容；其余没答的不是 appmsg、不属于该会话或还没导出"})
-        payload["hint"] = "请重跑 CLI：agent-wechat appmsg rebuild（幂等）；重跑后仍没有的是载荷为空的 appmsg"
+            "effect": f"unanswered 里有 {len(res.not_backfilled)} 条 appmsg 没有内容（导出写 "
+                      "msg_parts 之前入库的历史，或载荷为空 / 解不开），取不到；"
+                      "其余没答的不是 appmsg、不属于该会话或还没导出"})
+        payload["hint"] = ("请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史；"
+                           "之后仍没有的是载荷为空或解不开的 appmsg")
     return payload
 
 

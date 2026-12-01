@@ -78,6 +78,8 @@ class Message:
 
 # `media_refs` 的一行：(msg_key, kind, file_key, extra)。前向扫描与回看共用（见 `_batched`）。
 RefRow = tuple[str, str, str | None, str | None]
+# 导出管道产出的一批：`(messages 行, media_refs 行, msg_parts 行)`——三者由调用方写进同一个事务
+Batch = tuple[list[messages.MessageRow], list[RefRow], list[appmsg.Part]]
 
 # 单条正文解压失败时的占位正文（见 `_decode_row`）。
 UNDECODABLE = "[解压失败]"
@@ -994,11 +996,16 @@ class MessageReader:
     def _export_piece(self, row: tuple, *, shard: str, md5hex: str,
                       chat_map: Mapping[str, str], n2i: Mapping[int, str],
                       sticker_names: Mapping[str, str] | None
-                      ) -> tuple[messages.MessageRow, RefRow | None]:
-        """一行源数据 → `(messages 行, media_ref 或 None)`。
+                      ) -> tuple[messages.MessageRow, RefRow | None, appmsg.Part | None]:
+        """一行源数据 → `(messages 行, media_ref 或 None, msg_parts 行或 None)`。
 
         **前向扫描与回看共用**：两条路径若各写一份 refs 提取，导出与回看对同一条
         消息会得出不同的 `media_refs`（贴纸那种「`file_key` 位放 md5」的约定尤其容易走偏）。
+
+        appmsg（49）顺带产出 `msg_parts` 行（第十轮）：此前只有 `appmsg rebuild` 写这张表，回填之后
+        新到的 appmsg 只能显示 `[appmsg: 标题]`。原文与回填同源——`message_content` 解压后的
+        **完整** XML（`_decode_row` 产出的 content 只是标题占位），经同一个 `appmsg.to_part`
+        规范化 / 解析 / 压缩；被守卫拒绝或解不开的不产出（同回填，两种都不落库）。
         """
         lid, ltype, sender, ts, mc, ct, packed = row
         m = self._decode_row(lid, ltype, sender, ts, mc, ct, md5hex, chat_map, n2i,
@@ -1019,55 +1026,67 @@ class MessageReader:
             # 贴纸引用：`file_key` 位放 md5（它就是这个 kind 的定位键），`xml_md5` 位留 None。
             ref = (messages.row_key(self.acct, md5hex, shard, lid, m.ts),
                    "sticker", m.sticker_md5, None)
+        part = None
+        if m.msg_type == messages.TYPE_APPMSG and mc is not None:
+            try:
+                raw = _decode_content(mc, ct)
+            except errors.DecryptError:      # 坏帧：`_decode_row` 已记过降级，载荷就不写了
+                raw = None
+            if raw is not None:
+                part = appmsg.to_part(messages.row_key(self.acct, md5hex, shard, lid, m.ts),
+                                      raw)[1]
         return messages.make_row(
             account=self.acct, chat_md5=md5hex, chat_id=m.chat_id,
             shard=shard, local_id=m.local_id, ts=m.ts,
             msg_type=m.msg_type, sender_id=m.sender_id,
             sender_name=m.sender_name, is_self=1 if m.is_self else 0,
-            content=m.content, media_hint=m.media_hint), ref
+            content=m.content, media_hint=m.media_hint), ref, part
 
     def _batched(self, src_rows: Iterable[tuple], *, batch: int, shard: str, md5hex: str,
                  chat_map: Mapping[str, str], n2i: Mapping[int, str],
                  sticker_names: Mapping[str, str] | None
-                 ) -> Iterator[tuple[list[messages.MessageRow], list[RefRow]]]:
-        """源行 → `(messages 行批次, refs 批次)`。**前向扫描与回看共用**：
+                 ) -> Iterator[Batch]:
+        """源行 → `(messages 行批次, refs 批次, msg_parts 批次)`。**前向扫描与回看共用**：
 
         以前两条路径各写一份解码 + 分批循环，改一处忘另一处就会让「导出」与「回看」
         对同一条消息产出不同的 media_refs（贴纸的 `file_key` 位放 md5 尤其容易走偏）。
         """
         rows: list[messages.MessageRow] = []
         refs: list[RefRow] = []
+        parts: list[appmsg.Part] = []
         for row in src_rows:
-            out, ref = self._export_piece(
+            out, ref, part = self._export_piece(
                 row, shard=shard, md5hex=md5hex, chat_map=chat_map,
                 n2i=n2i, sticker_names=sticker_names)
             if ref:
                 refs.append(ref)
+            if part:
+                parts.append(part)
             rows.append(out)
             if len(rows) >= batch:
-                yield rows, refs
-                rows, refs = [], []
+                yield rows, refs, parts
+                rows, refs, parts = [], [], []
         if rows:
-            yield rows, refs
+            yield rows, refs, parts
 
     def iter_all(self, chat_id: str | None = None,
                  resume: dict[tuple[str, str], int] | None = None,
                  batch: int | None = None, *,
                  audit_cursors: Mapping[tuple[str, str], int] | None = None,
                  audit_rows: int = 0,
-                 audit_sink: Callable[[list, list], None] | None = None,
+                 audit_sink: Callable[[list, list, list], None] | None = None,
                  anchors: Mapping[tuple[str, str], int | None] | None = None,
                  on_rebuilt: Callable[[str, str], None] | None = None,
                  indexed_in: Callable[[str, str, int, int | None],
                                       Iterable[tuple[int, int]]] | None = None,
                  on_vanished: Callable[[str, str, list[tuple[int, int]]], None] | None = None
-                 ) -> Iterator[tuple[list[messages.MessageRow], list[RefRow]]]:
+                 ) -> Iterator[Batch]:
         """全量流式导出（生成器）。逐分片→逐表→按批 yield。
 
         resume: {(shard, chat_md5): 已导出的 max(local_id)}（来自 store.load_export_watermarks；
         local_id 是分片内序号，键必须含 shard）。
         `audit_cursors` / `audit_rows` / `audit_sink`（Phase 02）：在同一次分片解密里
-        顺带回看每个 `(分片, 会话)` 的旧行，经 `audit_sink(rows, refs)` 交给调用方——
+        顺带回看每个 `(分片, 会话)` 的旧行，经 `audit_sink(rows, refs, parts)` 交给调用方——
         **不混进 yield**：`rows` 是「本轮新写入」的已发布计数契约，混进来会让每次增量都
         报出几万行。回看后的游标记在 `self.audit_marks`，由调用方在数据提交后落盘。
         `audit_sink is None` 时完全不回看（`audit_rows` 也就无所谓）。
@@ -1088,10 +1107,10 @@ class MessageReader:
           标记攒到分片读完才交出去；
         - 表重建（水位线归零重扫）：旧一代的键确实不在源里了，标上；新一代照常写入、不标。
 
-        yield (rows, refs)：rows 是 list[dict]，字段与 store.upsert_batch 对齐；refs 是
+        yield (rows, refs, parts)：rows 是 list[dict]，字段与 store.upsert_batch 对齐；refs 是
         [(msg_key, media_kind, file_key, xml_md5)]，与 store.upsert_media_refs 对齐——
-        图片/视频消息顺带抽取（spec §4.3），贴纸消息带出 md5（`file_key` 位），
-        调用方得以把两者写进同一个事务。
+        图片/视频消息顺带抽取（spec §4.3），贴纸消息带出 md5（`file_key` 位）；parts 是 appmsg 的
+        `appmsg.Part`（`msg_parts` 行 + 辅助检索文本，第十轮），调用方得以把三者写进同一个事务。
         """
         batch = batch or store.BATCH
         resume = resume or {}
@@ -1164,10 +1183,10 @@ class MessageReader:
                                 f"SELECT {_EXPORT_COLUMNS} FROM '{table}' "
                                 f"WHERE local_id > ? ORDER BY local_id LIMIT ?",
                                 (a_start, int(audit_rows))).fetchall()
-                            for a_rows, a_refs in self._batched(
+                            for a_rows, a_refs, a_parts in self._batched(
                                     got, batch=batch, shard=shard.name, md5hex=md5hex,
                                     chat_map=chat_map, n2i=n2i, sticker_names=sticker_names):
-                                audit_sink(a_rows, a_refs)
+                                audit_sink(a_rows, a_refs, a_parts)
                             # 仅在 audit_sink 全部提交成功后推进游标，防止中途异常跳过未提交段
                             self.audit_marks[(shard.name, md5hex)] = (
                                 0 if len(got) < audit_rows else int(got[-1][0]))

@@ -340,8 +340,16 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
   `truncated` 为 `true`，并给出 `next_before_ts` 与一句 `hint`——拿它当 `before_ts` 再调一次续搜。
   条数到了 `limit` 且确实还有更早的命中时也给 `next_before_ts`（多取一条精确判断，刚好取尽时不给），口径同 §3：**每页都以整秒为界**，
   页尾那一秒的命中整块给出（可超预算、超 `limit`），页与页既不重复也不漏。`total` 是本次返回的条数
-- 关键词只匹配消息**正文**：全文索引里另有会话 id 一列，检索限定在正文列，所以搜恰好是某个会话 id 片段的词
+- 关键词匹配消息**正文**：全文索引里另有会话 id 一列，检索限定在正文列，所以搜恰好是某个会话 id 片段的词
   （≥3 字）不会命中该会话的全部消息
+- **也匹配引用原文与合并转发的子消息**（第十轮，schema v13）：回复里被引用的那段原话、合并转发里各条子消息的
+  正文不在消息正文里，另存在一张独立的 trigram 全文表（`msg_aux_fts`，≥3 字走它、1–2 字同样 LIKE 兜底）。
+  入表的是 §13 已经对外给出的**过滤后**文字（`quote.content` / `children[].text`）：被引用的图片 / 文件等
+  非文本消息只有类型占位，内层 XML 与其中的密钥 / CDN / 上传凭据一字不进。只在这里命中的那条另带
+  **`matched_in`**（`"quote"` / `"forwarded"`），`snip` 取自命中的那段，`content` 仍是这条消息自己的正文；
+  与正文同时命中的按正文算（不带 `matched_in`）。墓碑、DENY、时间窗、`contact` 与正文同一口径，
+  两路合并后按时间从新到旧取前 `limit` 条，翻页口径不变。CLI `search` 在行尾加「（命中引用原文：…）」。
+  升级前已有的 `msg_parts` 行由下一次导出分批补进这张表（见 DATA_MODEL.md §3），补完之前它们搜不到
 - 已立墓碑的消息（`purge --chat` 先落墓碑再删行，两步之间行还在）不会命中；见「通用约定」
 - `contact` 指向 `AGENT_WECHAT_DENY` 里的会话时返回 error；不限会话时这些会话在 SQL 里就被排除（见「通用约定」）
 - 1-2 字查询**建议传 `contact`**，否则全表扫描（秒级）
@@ -356,7 +364,8 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 - 微信里已经删掉（索引里还留着）的命中带 `source_deleted: true`，其余不带这个键（见「通用约定」）；
   CLI `search` 在该行行尾加「（微信里已删除）」。
 - `degraded` 键（§3）非空有三类来源：显示名降级（那时 `sender_name` 会回落成 wxid，
-  **不要**当成真实姓名呈现）、索引库问题（结构不完整 / FTS 失同步——按 `effect`
+  **不要**当成真实姓名呈现）、索引库问题（结构不完整 / FTS 失同步 / 引用原文的检索表不完整
+  `search_aux`——按 `effect`
   里的说明处理，失同步时本次结果**不完整**，别把它当「真的没搜到」），以及**首次导出
   进行中**（FTS 批量重建期间关键词检索退化成 LIKE，`effect` 会说明「结果只含已入库的
   部分，较慢」——此时结果可能不全）
@@ -411,6 +420,11 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - **历史改写会被增量构建修正**：Phase 02 投递到 `pending_reembed`，本工具每轮消费最多
   4 批（每批 64 条），只重嵌改动的那条与受上文前缀影响的后继。积压与失败次数用
   CLI `agent-wechat vector-status` 查看（只读）。
+- **回复消息的文档文本含引用原文**（第十轮）：引用（appmsg 57）在正文前拼上「回复「被引用的原话」：」
+  （原话最多 60 字，超出以 `…` 截断；取 §13 的 `quote.content`，即过滤后的那份）。合并转发的子消息**不进**
+  向量（动辄几十条，会把这条消息自己的语义冲没；它们只进关键词检索，见 §6）。引用原文变了（导出 /
+  回填 / 存量补建写入了新的原文）且这条消息已经嵌过时，投递一条 `quote` 原因的重嵌（不级联后继：后继的
+  上文前缀只取正文）。升级后存量的引用消息会在补建辅助文本时**整批进重嵌队列**，由之后的构建逐轮消费。
 
 ---
 
@@ -838,9 +852,13 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   不只回终端：产物会离开这次会话，只回终端的话读产物的人看不到。
 - 范围内每条消息的媒体状态都会查到（按 500 条一批查全），`limit` 大于 500 也不会有消息缺媒体块。
 - `degraded` 键**恒存在**（形状同 §3 的 `{capability, effect}`），当前两个来源：
-  1. `msg_parts` 未回填 → appmsg 会显示成 `[appmsg: 标题]`，跑 CLI `agent-wechat appmsg
-     rebuild` 补齐（本机实测 37.5–38.7 s、幂等）；
+  1. 范围里有 appmsg 在 `msg_parts` 里没有行（`effect` 给条数）→ 它们显示成 `[appmsg: 标题]`，跑 CLI
+     `agent-wechat appmsg rebuild` 补齐（本机实测 37.5–38.7 s、幂等）。第十轮起 `export` 就写
+     `msg_parts`，缺的只剩「导出写它之前就进了索引的历史」与载荷为空的 appmsg（重跑后仍缺的就是后者）；
+     判据按**这一批行**，不再按账号级的「回填过没有」；
   2. 显示名降级（`roster`，如 `contact.db` 漂移）→ 标题与发送者回落成原始标识。
+- 合并转发（19）渲染出子消息列表（每条「发送人 · 时间：正文」，非文本子项是类型占位），超出上限时
+  印一句「另有 N 条子消息超过上限未列出」；字段与 §13 的 `children` 同一份（白名单四项）。
 - 贴纸导出过（§9）时，产物里按**图片**显示（HTML 内嵌、Markdown 图片引用），与图片同一渲染。
 - 会话在 `AGENT_WECHAT_DENY` 里时返回 error（见「通用约定」）。
 - **不联网、不写微信目录**：只往 `out_dir` 下写产物（目录 0700、文件 0600 的聊天原文）。
@@ -853,28 +871,30 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 是 §11 的姊妹工具：那个答「有没有媒体、什么类型、在哪」，这个答「内容是什么」。由调用方给
 `keys` 自己缩小范围，故逐条回传明细不会膨胀上下文。
 
-**前提**：需先运行 **CLI `agent-wechat appmsg rebuild`**——内容读的是本地检索库的 `msg_parts`
-表。**未回填时每个 key 都答不出东西**，此时信封另带 `hint` 与 `degraded` 说明。
+**前提**：内容读的是本地检索库的 `msg_parts` 表。第十轮起 **`export` 在写消息的同一事务里写
+`msg_parts`**（与回填同一份解析 / 规范化 / 压缩），新到的 appmsg 导出即有内容；导出写它**之前**就进了
+索引的历史 appmsg 需跑一次 **CLI `agent-wechat appmsg rebuild`** 补齐。**表里一行都没有时每个 key 都
+答不出东西**，此时信封另带 `hint` 与 `degraded` 说明。
 
 **空答案有三种成因，信封分得开**：
 
-1. **未回填**（账号级）→ `degraded` + `hint`（「请先运行 CLI：agent-wechat appmsg rebuild」）；
+1. **`msg_parts` 一行都没有**（账号级：没回填过、导出也还没写进任何 appmsg）→ `degraded` + `hint`
+   （「请先运行 CLI：agent-wechat appmsg rebuild」）；
 2. 这条消息本来就不是 appmsg → 只列在 `unanswered`，**不带**回填相关的 `degraded` / `hint`；
-3. **回填之后才到微信的 appmsg**（或那条 appmsg 的载荷本身为空——两者都不产生行）——
-   按**索引里这条消息的类型**判（是 appmsg、`msg_parts` 里却没有）：`degraded` 多一条
-   `msg_parts`（`effect` 写明 `unanswered` 里有几条属于这种），`hint` 为「请重跑 CLI：agent-wechat
-   appmsg rebuild（幂等）…」。回填扫的是**微信库**（全部分片的全部 `Msg_%` 表，载荷为 NULL 的
-   除外），不是索引库——所以「行在不在」取决于**消息何时到达微信**，与它何时导出无关（`export`
-   **不写** `msg_parts`）；重跑后仍没有的，就是载荷为空的 appmsg。
+3. **缺内容的 appmsg**——按**索引里这条消息的类型**判（是 appmsg、`msg_parts` 里却没有）：成因是
+   「导出写 `msg_parts` 之前入库的历史」，或那条 appmsg 的载荷本身为空 / 解不开 / 被守卫拒绝（这几种
+   回填与导出都不产生行）。`degraded` 多一条 `msg_parts`（`effect` 写明 `unanswered` 里有几条属于这种），
+   `hint` 为「请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史…」；跑过之后仍没有的，就是
+   载荷为空或解不开的 appmsg。
 
-`unanswered` 里混有第 2、3 种时，那条提示只给条数、不点名是哪几条：照 hint 重跑一次回填，之后
-还没答的就都是第 2 种。不属于该会话、还没导出到索引、或已被 `purge --chat` 销毁的 key 同样只列在
+`unanswered` 里混有第 2、3 种时，那条提示只给条数、不点名是哪几条：照 hint 跑一次回填，之后
+还没答的就都是第 2 种（或载荷为空的 appmsg）。不属于该会话、还没导出到索引、或已被 `purge --chat` 销毁的 key 同样只列在
 `unanswered`，不触发第 3 种的提示（已销毁消息的类型不会借这条提示泄露出来）。
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `contact` | string | **是** | — | username（`wxid_*` / 自定义微信号 / `*@chatroom` / `filehelper`）或展示名（歧义返回 `need_confirm`，形状见 §3；未命中返回 `{"error": "找不到联系人「XXX」，请用 list_contacts 查询"}`）。**`keys` 只答属于该会话的**：别的会话的 key 列进 `unanswered` |
-| `keys` | string | **是** | — | 逗号分隔的 `msg_key`（取自 §3 / §6 / §8 返回的 `msg_key` 字段）。msg_parts 里没有的 key（回填跑在它之前、不是 appmsg）与别的会话的 key 一起原样列在 `unanswered`——其中是 appmsg 的那些另由 `degraded` + `hint` 点出（见上「三种成因」）。**载荷解不开 / 被主动拒绝的不在此列**：它们进下面的 `unparsed` / `rejected` 计数。空串 → `parts: []` |
+| `keys` | string | **是** | — | 逗号分隔的 `msg_key`（取自 §3 / §6 / §8 返回的 `msg_key` 字段）。msg_parts 里没有的 key（导出写它之前入库的历史、不是 appmsg）与别的会话的 key 一起原样列在 `unanswered`——其中是 appmsg 的那些另由 `degraded` + `hint` 点出（见上「三种成因」）。**载荷解不开 / 被主动拒绝的不在此列**：它们进下面的 `unparsed` / `rejected` 计数。空串 → `parts: []` |
 | `account` | string | 否 | null | 同通用约定 |
 
 **成功返回**：
@@ -918,6 +938,17 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 **说明**：
 - 每条恒有十个键：`msg_key` / `kind` / `kind_name` / `title` / `fields` / `quote` / `link` /
   `file` / `transfer` / `ref_msg_key`。顺序按入参 `keys`（去重后、保序）。
+- **合并转发（`kind=19`）另有 `children`**（第十轮；为空时不出现）：内层 `<recorditem>` 解析出的子消息列表，
+  每条恒为四个键 `{sender, time, datatype, text}`——发送人显示名（转发那一刻的快照）、`<sourcetime>` 原样的
+  可读时间串（不转 unix 秒、不猜时区）、子项类型（数字）、正文。文本子项（`datatype=1`）给原文（与引用的
+  文本原文同一立场，不做值过滤）；其余给类型占位 `[图片]` / `[语音]` / `[视频]` / `[链接]` / `[位置]` /
+  `[文件]` / `[聊天记录]`，认不出的 `[datatype:N]`（这张名字表依据公开的聊天记录格式，**未在本机计数核实**），
+  链接 / 文件 / 嵌套聊天记录在占位后接标题（标题带凭据参数或像 XML 时只留占位）。**头像地址、CDN 地址与
+  密钥（`cdndataurl` / `cdndatakey` / `fullmd5`）、本地文件路径、链接 URL 一律不出**——只建模这四项。
+  上限：最多 200 条（多出的条数在 `children_omitted`）、每条正文 ≤500 字（被截断的条数在
+  `children_clipped`，截断处以 `…` 收尾），两个计数为 0 时不出现；内层 XML 超过 1 MB 不解析。
+  嵌套的聊天记录不递归展开（只给 `[聊天记录] 标题`）。内层与外层走同一个安全解析（规范化 + DTD / 实体
+  守卫）：内层解不开或被拒时没有 `children`，外层的标题与字段表照常。
 - **`extras` 是位置（48）/ 名片（42）的载荷**，与 `parts` **平行的一个键**（不是并进它）：
   它们的形状不同（没有 `quote`/`link`/`file`/`transfer`），并进去会让每个消费者都要判
   「这条到底是不是 appmsg」。每条恒有四个键：`msg_key` / `kind` / `kind_name` / `fields`，
@@ -964,8 +995,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   **内层 XML 载荷也不在**：`recorditem`（合并转发 19 的内层聊天记录，另一个 `refermsg`
   同族的载荷）**不是叶子值**——它是一整段**转义后嵌进来**的 XML 文本，实测中位 ~9.5 KB、
   最长 224,800 字符；`recorditem` / `refermsg` 在**任何嵌套深度**都不进字段表（包在几层容器里也一样）。
-  同层的可读摘录（如 `<des>`）照常留在 `fields` 里；要看完整的子消息
-  列表请读 `msg_parts.raw_xml`。嵌套超过 **64 层**（相对 `<appmsg>`，直接子节点为 1）的子树**整棵跳过**，
+  同层的可读摘录（如 `<des>`）照常留在 `fields` 里；合并转发（19）的子消息列表在
+  上面的 `children` 里（其它 kind 上的 `recorditem` 仍只是跳过）。嵌套超过 **64 层**（相对 `<appmsg>`，直接子节点为 1）的子树**整棵跳过**，
   不进字段表。
 - **转账（type 2000）照实返回**：金额 `amount_desc`、备注 `memo`、双方用户名 `payer` /
   `receiver`、交易号 `transaction_id`，另加 `paysubtype`（中文语义无权威映射，原样给数字）、
@@ -973,14 +1004,16 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   **这些内容会离开本机**（信封进 agent / LLM 上下文）——与 `search_history` 已在信封返回消息
   正文一致，不为转账单开例外，见 SECURITY.md §1「MCP 信封里的消息正文」。
 - `ref_msg_key` 是引用（`kind=57`）的目标，**取的是回填那一刻的快照**：目标消息若后来才导出进
-  索引，重跑 `appmsg rebuild`（幂等）即刷新。解不到时是 `null`（**不是空串**）——「解不到」与
+  索引，重跑 `appmsg rebuild`（幂等）即刷新。**导出写入的行不解回指**（要一张账号级的
+  `server_id → msg_key` 表，只有回填那趟全量扫描建得出来）：新到的引用在跑过回填之前是 `null`；导出
+  重写一行时不会抹掉回填已经解出的回指。解不到时是 `null`（**不是空串**）——「解不到」与
   「没有引用」在渲染上同义，被引用的原文一直在 `quote.content` 里。
 - `quote.content` 只在被引用的是**文本**（以及撤回提示这类系统消息）时是原文；被引用的是图片 / 语音 /
   链接 / 文件等非文本消息时，原始内容是一整段带 `aeskey`、CDN 地址与上传凭据的内层 XML，**不原样给**，
   换成占位：appmsg 取内层标题（`[链接] 标题`、`[文件] 报告.pdf`，解析不了时 `[appmsg]`），媒体类给
   与正文同款的 `[image]` / `[voice]` / `[sticker]`，未知类型 `[type<N>]`。会话导出页同此。
 - `unanswered` 恒存在：给了却**没有任何答案**的 key（原样、去重保序）——别的会话的、不是 appmsg /
-  位置 / 名片的、回填之后才到的、已被 `purge --chat` 立碑的（删除进行中或删行失败时行还在，也不返回）。
+  位置 / 名片的、缺内容的 appmsg（见上「三种成因」第 3 种）、已被 `purge --chat` 立碑的（删除进行中或删行失败时行还在，也不返回）。
   进了 `unparsed` / `rejected` 的不算没答。
 - `unparsed` / `rejected` / `dropped_blobs` **三个都恒存在**。前两个口径与 §12 `export_chat`
   逐字同源（同一份解码）：`unparsed` 是「解压失败（半拷贝的 WAL / 手工改过的索引库）或 XML
@@ -992,13 +1025,14 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   对模型是纯噪声，且 Base64 一包就让值过滤失明）。所以它说的是**「按规则剔掉了」**，
   不是「读不出来」——字段表少几行时靠它区分「本来就没有」与「被剔掉了」。**它不含
   `unparsed` / `rejected` 的那些条**（那两条路径在字段过滤之前就早退了，恒为 0）。
-- 未回填时信封给**两条**、且**分工不复读**：`degraded` 给结构化记录
-  （`capability: "msg_parts"`，`effect` 说清少了什么：「msg_parts 未回填：引用 / 链接 /
-  文件 / 转账一律取不到内容」），`hint` 只给**可操作的那一句**「请先运行 CLI：
+- `msg_parts` 一行都没有时信封给**两条**、且**分工不复读**：`degraded` 给结构化记录
+  （`capability: "msg_parts"`，`effect` 说清少了什么：「msg_parts 还是空的（没回填过、导出也还没写进任何
+  appmsg）：引用 / 链接 / 文件 / 转账一律取不到内容」），`hint` 只给**可操作的那一句**「请先运行 CLI：
   `agent-wechat appmsg rebuild`」。空答案必须自证是哪一种空（与 §11 的「本地索引为空」
-  同一约定）。回填过、但 `unanswered` 里有 appmsg 是回填之后才到的，同样两条：`degraded`
-  一条 `msg_parts`（「unanswered 里有 N 条 appmsg 在回填之后才到…」），`hint` 为「请重跑 CLI：
-  agent-wechat appmsg rebuild（幂等）；重跑后仍没有的是载荷为空的 appmsg」（未回填时不叠加这条）。
+  同一约定）。表里有行、但 `unanswered` 里有缺内容的 appmsg，同样两条：`degraded`
+  一条 `msg_parts`（「unanswered 里有 N 条 appmsg 没有内容（导出写 msg_parts 之前入库的历史，或载荷为空 /
+  解不开）…」），`hint` 为「请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史；之后仍没有的是载荷
+  为空或解不开的 appmsg」（表空时不叠加这条）。
 - 索引库打不开 / 读不了（损坏、半拷贝的 WAL、权限）→ `{"error": "本地检索库不可用：…",
   "hint": "索引库可能损坏；删除 index.db 后重跑一次导出即可重建"}`（只有「索引还不存在」才追加 MCP 命令名后缀），**不是**一个空
   `parts`——空答案会把「库坏了」谎报成「没有可读内容」。
@@ -1025,7 +1059,9 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 **返回**：`mode / total / candidates / truncated / budget{…} / degraded / hits / untrusted`；
 每条 hit 有 `msg_key / chat_id / ts / when / sender / is_self / snippet`，`hybrid` 下另有
 `sources / ranks`（命中自哪几路、各路名次；单路模式下它们恒为那一路，MCP 不返回），语义命中另有
-`distance`；微信里已删除的命中另有 `source_deleted: true`（只在为真时出现）。**没有 `content`**——完整正文用 §15。顶层 `untrusted: true` 标明整份结果是不可信数据
+`distance`；微信里已删除的命中另有 `source_deleted: true`（只在为真时出现）；关键词一路只在引用原文 /
+合并转发子消息里命中的另有 `matched_in`（`"quote"` / `"forwarded"`，口径见 §6），它的 `snippet` 取自命中的
+那段、以「[引用原文] 」/「[转发记录] 」开头（同样先遮盖整段再截取）；语义一路的文档文本含引用原文（见 §7）。**没有 `content`**——完整正文用 §15。顶层 `untrusted: true` 标明整份结果是不可信数据
 （CLI `retrieve` 每条 hit 上也各有一个，MCP 省掉了这份重复）。
 
 - 片段取自命中处（命中前约 40 字起），**先遮盖整条正文再截取**，截断边界不会切出漏网的半截号码；

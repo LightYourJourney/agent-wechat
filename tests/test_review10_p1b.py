@@ -248,8 +248,9 @@ def test_purge_parts_deletes_every_row_and_nothing_else(phome, capsys):
 
 def test_purge_parts_without_an_index_creates_nothing(phome, capsys):
     plan = purge.plan(frozenset({"parts"}))
-    (item,) = plan.items
-    assert item.exists is False and item.rows == 0
+    # 第十轮：parts 范围多了一张表（v13 的辅助检索文本 msg_aux_text），两行都不在
+    assert [i.artifact.table for i in plan.items] == [store.AUX_TABLE, store.PARTS_TABLE]
+    assert all(i.exists is False and i.rows == 0 for i in plan.items)
     with pytest.raises(SystemExit) as ei:
         cli.main(["purge", "--parts", "--yes"])
     assert ei.value.code == 0

@@ -37,8 +37,9 @@ BATCH = 2000
 
 # 两张旁路载荷表的表名（`purge --parts` / `--extras` 按行删它们，表名只在本模块定义一处）。
 # 下面的 SCHEMA 与各条 SQL 仍写字面量：它们是同一个名字的建表/读写处，改名时一并改。
-PARTS_TABLE = "msg_parts"       # appmsg 原始 XML（`appmsg rebuild` 回填）
+PARTS_TABLE = "msg_parts"       # appmsg 原始 XML（导出时写；存量由 `appmsg rebuild` 回填）
 EXTRAS_TABLE = "msg_extras"     # 位置 / 名片载荷（`extras rebuild` 回填）
+AUX_TABLE = "msg_aux_text"      # v13：引用原文 / 合并转发子消息正文（`msg_parts` 的检索投影）
 
 # `IN (?,…)` 的分批大小。**批大小与 SQLite 的变量上限无关**：旧注释写的「上限 999」
 # 早已过时（`SQLITE_MAX_VARIABLE_NUMBER` 自 3.32（2020）起默认 32766）。留着的理由
@@ -157,6 +158,43 @@ FACT_EVIDENCE_DDL = """CREATE TABLE IF NOT EXISTS fact_evidence (
 
 AUDIT_TABLES = (AUDIT_CURSOR_DDL, PENDING_REEMBED_DDL, REEMBED_FAILURES_DDL)
 
+# v13：辅助检索文本——引用原文（57）与合并转发子消息正文（19）。它们不在 `messages.content` 里，
+# 关键词检索靠这张表补上。**是 `msg_parts.raw_xml` 的投影**（文本由 `appmsg.aux_text` 从解析
+# 结果取，与 `get_message_parts` 对外给出的是同一份过滤后的文字，内层 XML 一字不进）：
+# 写入跟着 `upsert_msg_parts` 走（同一事务），删除由 `msg_parts` 上的触发器连带（任何一条删
+# `msg_parts` 的路径——`purge --chat` / `--parts`、v11 那类清理——都不会漏掉它）。
+# 形态照 `derived_text` / `derived_fts`：普通表 + 独立的 trigram FTS（rowid 对齐），三条触发器跟随。
+AUX_TEXT_DDL = """CREATE TABLE IF NOT EXISTS msg_aux_text (
+    id      INTEGER PRIMARY KEY,              -- FTS rowid
+    msg_key TEXT NOT NULL UNIQUE,             -- = msg_parts.msg_key
+    kind    TEXT NOT NULL,                    -- quote | forwarded
+    text    TEXT NOT NULL
+);"""
+AUX_FTS_DDL = """CREATE VIRTUAL TABLE IF NOT EXISTS msg_aux_fts
+    USING fts5(text, tokenize='trigram');"""
+AUX_TRIGGERS: tuple[str, ...] = (
+    """CREATE TRIGGER IF NOT EXISTS msg_aux_fts_ai AFTER INSERT ON msg_aux_text BEGIN
+    INSERT INTO msg_aux_fts(rowid, text) VALUES (new.id, new.text);
+END;""",
+    """CREATE TRIGGER IF NOT EXISTS msg_aux_fts_au AFTER UPDATE OF text ON msg_aux_text BEGIN
+    UPDATE msg_aux_fts SET text = new.text WHERE rowid = old.id;
+END;""",
+    """CREATE TRIGGER IF NOT EXISTS msg_aux_fts_ad AFTER DELETE ON msg_aux_text BEGIN
+    DELETE FROM msg_aux_fts WHERE rowid = old.id;
+END;""",
+    # 载荷没了，它的检索投影一并没：删除路径不必各自记得这张表
+    """CREATE TRIGGER IF NOT EXISTS msg_parts_aux_ad AFTER DELETE ON msg_parts BEGIN
+    DELETE FROM msg_aux_text WHERE msg_key = old.msg_key;
+END;""",
+)
+# 存量补建的进度：v13 之前写下的 `msg_parts` 行还没有辅助文本。一行（id=1）：`last_key` 是已补到
+# 的 msg_key（按主键序），`done=1` 后不再扫。迁移插入这一行；行不在按「已完成」处理（不补）。
+AUX_BACKFILL_DDL = (
+    "CREATE TABLE IF NOT EXISTS aux_backfill ("
+    " id INTEGER PRIMARY KEY CHECK (id = 1),"
+    " last_key TEXT NOT NULL DEFAULT '',"
+    " done INTEGER NOT NULL DEFAULT 0)")
+
 # 事实记忆的状态词表：`derived.CLAIM_STATUSES` 从这里取，purge 也写这两个值——
 # 词表只该有一处定义（store 被 derived 依赖，反向 import 会成环）。
 CLAIM_RETRACTED = "retracted"
@@ -237,6 +275,11 @@ CREATE TABLE IF NOT EXISTS msg_parts (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_parts_ref ON msg_parts(ref_msg_key)
     WHERE ref_msg_key IS NOT NULL;
+
+-- v13：引用原文 / 合并转发子消息正文的检索投影（见 AUX_TEXT_DDL 的注释）
+{AUX_TEXT_DDL}
+{AUX_FTS_DDL}
+{AUX_BACKFILL_DDL};
 
 CREATE TABLE IF NOT EXISTS msg_extras (
     msg_key  TEXT PRIMARY KEY,      -- = messages.msg_key
@@ -323,13 +366,14 @@ FTS_BULK_DDL = """CREATE TABLE IF NOT EXISTS fts_bulk_pending (
 # 刚拆掉的触发器建回来，灌库自己的 UPDATE（会话名自愈）随即对一行从未进过索引的记录做 FTS
 # 'delete'，外部内容 FTS 当场写坏（复现：`database disk image is malformed`）。
 _SCHEMA_SANS_FTS_TRIGGERS = (_SCHEMA_BODY + "\n" + REEMBED_TRIGGER
-                             + "\n" + "\n".join(DERIVED_TRIGGERS) + "\n" + FTS_BULK_DDL)
+                             + "\n" + "\n".join(DERIVED_TRIGGERS)
+                             + "\n" + "\n".join(AUX_TRIGGERS) + "\n" + FTS_BULK_DDL)
 # 完整建库脚本（含 FTS 触发器）：触发器体漂移的比对基准、测试手工建旧库都用它。
 SCHEMA = _SCHEMA_SANS_FTS_TRIGGERS + "\n" + "\n".join(FTS_TRIGGERS)
 
 # 本程序已知的 main scope 最新版本。迁移只列**IF NOT EXISTS 表达不了**的变更；
 # 基线（v1）由 `migrations.apply` 隐式 stamp——那代表「整套 DDL 已由 ensure 建好」。
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 # FTS5 的 `secure-delete`（SQLite ≥ 3.42）：删除时把被删行的 token 从索引段里**当场**抹掉。
 # 不开的话 `purge --chat` 之后，被删正文的 trigram 仍留在 `*_fts_data` 的活跃页里（实测 8 个里
@@ -468,6 +512,19 @@ MIGRATIONS: tuple[migrations.Migration, ...] = (
         # 「列已存在」，同 v10 的 `anchor_ts`）。老行一律 NULL = 未发现缺失：标记只由之后的
         # 回看 / 前向扫描逐条核对得出，迁移本身不猜。
         statements=("ALTER TABLE messages ADD COLUMN source_gone_at INTEGER", MSG_SRC_INDEX),
+    ),
+    migrations.Migration(
+        version=13,
+        name="引用原文 / 合并转发子消息的检索投影（辅助 FTS）",
+        # 表与触发器 ensure 也会建（自愈）；这里再写一遍是可审计的记录（同 v3）。**存量不在迁移里
+        # 补**：v13 之前的 `msg_parts` 可能有几万行，逐行解压 + 解析放进迁移事务就是长时间持写锁
+        # （每次 `connect()` 都可能撞上）。迁移只插一行进度（`done=0`），由导出 / 回填分批补
+        # （`export.backfill_aux`，每批一个短写事务）。secure-delete 与 v8 同理：被删的引用原文
+        # 不留 trigram（SQLite < 3.42 不认这条命令，那时跳过，残留边界同 v8）。
+        statements=(AUX_TEXT_DDL, AUX_FTS_DDL, *AUX_TRIGGERS, AUX_BACKFILL_DDL,
+                    "INSERT OR IGNORE INTO aux_backfill(id, last_key, done) VALUES (1, '', 0)")
+        + (("INSERT INTO msg_aux_fts(msg_aux_fts, rank) VALUES('secure-delete', 1)",)
+           if FTS_SECURE_DELETE_SUPPORTED else ()),
     ),
 )
 
@@ -1066,6 +1123,8 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
                                   (acct_chat,)).fetchone()[0]
                         if has_table(con, "vec_messages") else 0),
             "parts": n("SELECT count(*) FROM msg_parts WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
+            # v13：引用原文 / 转发子消息正文的检索投影（随 msg_parts 的触发器连带删，这里照样单数）
+            "aux": n(f"SELECT count(*) FROM {AUX_TABLE} WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
             "refs": n("SELECT count(*) FROM media_refs WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
             "extras": n("SELECT count(*) FROM msg_extras WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
             "display_names": n(
@@ -1087,6 +1146,8 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
             "derived_fts_orphans": n(
                 "SELECT count(*) FROM derived_fts_content c"
                 " LEFT JOIN derived_text d ON d.rowid = c.id WHERE d.rowid IS NULL", ()),
+            # 同一类全局不变量：辅助 FTS 行没有对应的辅助文本行 = 触发器失效、引用原文可能还在索引里
+            "aux_fts_orphans": n(_AUX_FTS_ORPHANS, ()),
         }
     ex_pred_msg = ("EXISTS (SELECT 1 FROM exclusions.excluded x WHERE x.msg_key IN "
                    f"(t.msg_key, {messages.LEGACY_KEY_SQL.format(p='t.')}))")
@@ -1111,6 +1172,8 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
         "vectors": vec_cnt,
         "parts": n(f"SELECT count(*) FROM msg_parts t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
                    (len(p), p)),
+        "aux": n(f"SELECT count(*) FROM {AUX_TABLE} t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
+                 (len(p), p)),
         "refs": n(f"SELECT count(*) FROM media_refs t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
                   (len(p), p)),
         "extras": n(f"SELECT count(*) FROM msg_extras t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
@@ -1131,13 +1194,18 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
         "derived_fts_orphans": n(
             "SELECT count(*) FROM derived_fts_content c"
             " LEFT JOIN derived_text d ON d.rowid = c.id WHERE d.rowid IS NULL", ()),
+        "aux_fts_orphans": n(_AUX_FTS_ORPHANS, ()),
     }
+
+
+_AUX_FTS_ORPHANS = (f"SELECT count(*) FROM msg_aux_fts_content c"
+                    f" LEFT JOIN {AUX_TABLE} a ON a.id = c.id WHERE a.id IS NULL")
 
 
 # 按 `msg_key` 存会话副本的表（`account|chat_md5|…` 前缀）。`messages` 不在其列：它有 account /
 # chat_md5 两列，走 `ChatIdentity.messages_where`。
-_MSG_KEY_TABLES = ("msg_parts", "media_refs", "msg_extras", "derived_text", "derived_tombstone",
-                   "fact_evidence", "pending_reembed", "reembed_failures")
+_MSG_KEY_TABLES = ("msg_parts", AUX_TABLE, "media_refs", "msg_extras", "derived_text",
+                   "derived_tombstone", "fact_evidence", "pending_reembed", "reembed_failures")
 
 
 def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
@@ -1180,7 +1248,7 @@ def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
 
 
 def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[str, int]:
-    """删掉一个会话在本工具里的全部副本。**十二张表，一张不漏**（spec §5.1；另有两张 FTS 由触发器跟随、两张向量元数据表就地改写。EA-041 补的 `msg_extras` 与 `msg_parts` / `media_refs` 同属按 `msg_key` 前缀删的宽谓词那一类，孤儿行照样盖得住）。
+    """删掉一个会话在本工具里的全部副本。**十三张表，一张不漏**（spec §5.1；v13 加了 `msg_aux_text`；另有三张 FTS 由触发器跟随、两张向量元数据表就地改写。EA-041 补的 `msg_extras` 与 `msg_parts` / `media_refs` 同属按 `msg_key` 前缀删的宽谓词那一类，孤儿行照样盖得住）。
 
     **调用方负责**：① 事务边界（自己 `BEGIN IMMEDIATE` / `commit`）；
     ② `PRAGMA secure_delete=ON`——实测默认设置下被删消息的正文仍留在 index.db 的 freelist
@@ -1195,7 +1263,7 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     - **墓碑必须先落**（由调用方在本函数之前写，同一事务）：先删后挡的话，崩在中间就是
       「删了但没挡」，那批东西会复活；先挡后删最坏只是「挡住了但没删掉」，核查看得见、重跑能收口。
 
-    另**九**处**按宽谓词删**（`vec_messages` 用 `acct_chat` 分区键，其余八张用 `msg_key` 前缀：
+    另**十**处**按宽谓词删**（`vec_messages` 用 `acct_chat` 分区键，其余九张用 `msg_key` 前缀：
     见 `_MSG_KEY_TABLES`），不是经 `messages` 子查询删——所以它们与 `messages` 的先后不再有约束，
     而且消息行早就不在了的**孤儿行照样盖得住**（子查询版会漏掉孤儿，见 `chat_row_counts`）。
     """
@@ -1214,6 +1282,9 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     # `msg_parts` / `media_refs` 按 **`msg_key` 前缀**删，同样为了盖住孤儿行（见 chat_row_counts）。
     # 不能用 LIKE：account 里含 `_` 与 `%`，两个都是通配符。
     con.execute("DELETE FROM msg_parts WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
+    # 辅助文本已由 msg_parts 的触发器连带删掉；再按前缀删一遍，盖住触发器之外留下的孤儿
+    # （手工改库、旧版本留下的行）。辅助 FTS 由它自己的触发器跟随，secure-delete 由迁移 v13 开。
+    con.execute(f"DELETE FROM {AUX_TABLE} WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
     con.execute("DELETE FROM media_refs WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
     con.execute("DELETE FROM msg_extras WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
     # Phase 06：派生文本、它的删除墓碑、以及事实记忆的证据/主张。派生 FTS 由触发器跟随。
@@ -1528,19 +1599,28 @@ def extras_by_keys(con: sqlite3.Connection,
 
 
 def upsert_msg_parts(con: sqlite3.Connection,
-                     rows: list[tuple[str, int, int | None, str | None, bytes]]) -> int:
+                     rows: list[tuple[str, int, int | None, str | None, bytes]],
+                     aux: Mapping[str, tuple[str, str] | None] | None = None) -> int:
     """批量幂等写 msg_parts。返回**被排除而跳过的**行数（`0` = 全写入）。
     不 commit：与 upsert_media_refs 同约定，由调用方收口。
 
     被排除的 `msg_key` 一条都不落库——`appmsg rebuild` 直接回微信库重扫，不拦的话
     被删消息的 appmsg 原始载荷（含完整正文）会重新长回来（spec §5.4 第 2 条）。
 
-    判据与写入同事务，与 `upsert_batch` 同款（理由与窗口形状见 `upsert_media_refs`：
-    `appmsg rebuild` 的第一批同样是一次运行里与本函数有关的唯一暴露点）。
-    **但本函数唯一的调用方 `appmsg_rebuild_parts` 恰是「已开 deferred 事务」的形态**
-    （它先写 TEMP 表 sid_map），那句 guard 在那里不触发——所以它在入口自己
-    `BEGIN IMMEDIATE`；这个洞在调用方堵，见 `usecases.appmsg_rebuild_parts`。
+    判据与写入同事务，与 `upsert_batch` 同款（理由与窗口形状见 `upsert_media_refs`）。
+    两个调用方：导出管道（`export.run_export`，自动提交态进来，这里的 guard 真的触发）与
+    `appmsg_rebuild_parts`（**已开 deferred 事务**的形态——它先写 TEMP 表 sid_map，guard 在那里
+    不触发，所以它在入口自己 `BEGIN IMMEDIATE`，见那边的注释）。
     仍**不 commit**（契约不变，提交由调用方收口）；`rows` 为空时提前返回，不开事务。
+
+    `ref_msg_key` 为 NULL 的来行**不覆盖**库里已解出的回指（`ref_svrid` 没变时）：导出写的行
+    恒为 NULL（回指要回填那趟账号级扫描才建得出来），不能把上一次 `appmsg rebuild` 的结果抹掉；
+    回填自己在第二阶段对整账号重算一遍，不受影响。
+
+    `aux`（v13）：`{msg_key: (kind, text) 或 None}`——辅助检索文本，**与载荷同一事务**替换
+    （None = 这条没有可索引的文字，旧的删掉）；被排除的 key 两样都不写。不给（None）时不碰
+    辅助文本（只有测试夹具这样调）。引用原文真的变了、且这条消息已经嵌过向量时投递重嵌
+    （`doc_text` 含引用原文，见 `vector.doc_text`）。
     """
     if not rows:
         return 0
@@ -1554,11 +1634,96 @@ def upsert_msg_parts(con: sqlite3.Connection,
                 "INSERT INTO msg_parts (msg_key, appmsg_type, ref_svrid, ref_msg_key, raw_xml) "
                 "VALUES (?,?,?,?,?) "
                 "ON CONFLICT(msg_key) DO UPDATE SET appmsg_type=excluded.appmsg_type, "
-                "ref_svrid=excluded.ref_svrid, ref_msg_key=excluded.ref_msg_key, "
-                "raw_xml=excluded.raw_xml", keep)
+                "ref_msg_key=CASE WHEN excluded.ref_msg_key IS NULL "
+                "  AND msg_parts.ref_svrid IS excluded.ref_svrid "
+                "  THEN msg_parts.ref_msg_key ELSE excluded.ref_msg_key END, "
+                "ref_svrid=excluded.ref_svrid, raw_xml=excluded.raw_xml", keep)
+            if aux is not None:
+                _replace_aux(con, {r[0]: aux.get(r[0]) for r in keep})
     except (sqlite3.Error, OSError) as exc:
         raise index_unavailable(exc) from exc
     return len(rows) - len(keep)
+
+
+def _replace_aux(con: sqlite3.Connection, want: Mapping[str, tuple[str, str] | None]) -> None:
+    """把这批 key 的辅助文本换成 `want`（None = 删掉）。**只改真的变了的行**：FTS 触发器与重嵌
+    投递都只为变化付代价——回看每轮重读同一批 appmsg，原样写回会让 FTS 删一次插一次。
+    调用方负责事务（与载荷同一事务）。"""
+    keys = list(want)
+    old: dict[str, tuple[str, str]] = {}
+    for i in range(0, len(keys), KEYS_BATCH):
+        chunk = keys[i:i + KEYS_BATCH]
+        old.update((k, (kind, text)) for k, kind, text in con.execute(
+            f"SELECT msg_key, kind, text FROM {AUX_TABLE} "
+            f"WHERE msg_key IN ({','.join('?' * len(chunk))})", chunk))
+    gone = [(k,) for k, v in want.items() if v is None and k in old]
+    put = [(k, v[0], v[1]) for k, v in want.items() if v is not None and old.get(k) != v]
+    if gone:
+        con.executemany(f"DELETE FROM {AUX_TABLE} WHERE msg_key = ?", gone)
+    if put:
+        con.executemany(
+            f"INSERT INTO {AUX_TABLE}(msg_key, kind, text) VALUES (?,?,?) "
+            "ON CONFLICT(msg_key) DO UPDATE SET kind=excluded.kind, text=excluded.text", put)
+
+    def quoted(v: tuple[str, str] | None) -> str | None:
+        return v[1] if v is not None and v[0] == "quote" else None
+    # 只有**引用原文**进向量文本（合并转发的子消息不进，见 `vector.doc_text`）
+    changed = [k for k, v in want.items() if quoted(v) != quoted(old.get(k))]
+    if changed and has_table(con, "vector_watermark"):
+        # 只投递**已经嵌过**的消息（id 不高于该账号的向量水位线）：还没嵌的由前向扫描按当前
+        # 内容嵌，投进去也只是被 `apply_dirty` 作废。消息还没进索引（导出时载荷先于消息行写）
+        # 的自然查不到。已在队列里的行**不改原因**：`quote` 不级联后继，别降掉更强的原因。
+        con.executemany(
+            "INSERT INTO pending_reembed(msg_key, changed_at, reason) "
+            "SELECT m.msg_key, CAST(strftime('%s','now') AS INTEGER), 'quote' FROM messages m "
+            "WHERE m.msg_key = ? AND EXISTS (SELECT 1 FROM vector_watermark w "
+            "  WHERE w.account = m.account AND w.last_rowid >= m.id) "
+            "ON CONFLICT(msg_key) DO UPDATE SET changed_at=excluded.changed_at",
+            [(k,) for k in changed])
+
+
+def aux_backfill_cursor(con: sqlite3.Connection) -> str | None:
+    """存量补建的进度：还没补完时返回已补到的 msg_key（`''` = 从头），补完了（或进度行不在）
+    返回 None。"""
+    row = con.execute("SELECT last_key, done FROM aux_backfill WHERE id = 1").fetchone()
+    return None if row is None or row[1] else row[0]
+
+
+def aux_backfill_page(con: sqlite3.Connection, after: str,
+                      n: int) -> list[tuple[str, bytes]]:
+    """按主键序取 `after` 之后的 n 行 `(msg_key, raw_xml)`：存量补建的一页（只读）。"""
+    return [(k, b) for k, b in con.execute(
+        "SELECT msg_key, raw_xml FROM msg_parts WHERE msg_key > ? ORDER BY msg_key LIMIT ?",
+        (after, int(n)))]
+
+
+def aux_backfill_apply(con: sqlite3.Connection,
+                       want: Mapping[str, tuple[str, str] | None],
+                       last_key: str | None) -> None:
+    """写一页补建结果并推进进度（`last_key=None` = 补完了），**一个短写事务**内提交。
+
+    解析在锁外做完才进来，所以这里先在写锁下复查：页里的 key 此刻不在 `msg_parts`（读完这一页
+    之后被 `purge --chat` / `--parts` 删掉了），或已立碑，就**不写**——否则被删的引用原文会以
+    一行孤儿辅助文本复活（删除只靠 `msg_parts` 上的触发器连带）。
+    """
+    try:
+        _begin_immediate(con)
+        keys = list(want)
+        alive: set[str] = set()
+        for i in range(0, len(keys), KEYS_BATCH):
+            chunk = keys[i:i + KEYS_BATCH]
+            alive.update(k for (k,) in con.execute(
+                f"SELECT msg_key FROM msg_parts WHERE msg_key IN ({','.join('?' * len(chunk))})",
+                chunk))
+        alive -= _filter_excluded(con, sorted(alive))
+        _replace_aux(con, {k: v for k, v in want.items() if k in alive})
+        con.execute("UPDATE aux_backfill SET last_key = ?, done = ? WHERE id = 1",
+                    (last_key or "", 0 if last_key is not None else 1))
+        con.commit()
+    except (sqlite3.Error, OSError) as exc:
+        if con.in_transaction:
+            con.rollback()
+        raise index_unavailable(exc) from exc
 
 
 def msg_parts_by_keys(con: sqlite3.Connection, keys: Sequence[str]
@@ -1821,7 +1986,7 @@ def enqueue_reembed(con: sqlite3.Connection, msg_key: str,
     消费时读的是 `messages` 的**当前**内容，所以中间版本不需要保留。
     """
     # 已在队列里的行**不被 `prefix` 降级**：它原来的原因（正文变了）决定消费时要不要级联到
-    # 后继（`vector._NO_CASCADE_REASON`）；降成 `prefix` 就再也不级联，后继的前缀永远过时。
+    # 后继（`vector._NO_CASCADE_REASONS`）；降成 `prefix` 就再也不级联，后继的前缀永远过时。
     con.execute(
         "INSERT INTO pending_reembed(msg_key, changed_at, reason) VALUES (?, ?, ?) "
         "ON CONFLICT(msg_key) DO UPDATE SET changed_at=excluded.changed_at, "

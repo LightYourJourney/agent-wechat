@@ -173,7 +173,7 @@ def test_v10_migration_rekeys_every_table_and_keeps_ids(tmp_path, monkeypatch):
     con = store.connect(db)                                   # 触发 v10
     try:
         assert con.execute("SELECT version FROM schema_version WHERE scope='main'"
-                           ).fetchone()[0] == store.SCHEMA_VERSION == 12
+                           ).fetchone()[0] == store.SCHEMA_VERSION == 13
         got = dict(con.execute("SELECT local_id, msg_key FROM messages").fetchall())
         assert got == {r["local_id"]: r["msg_key"] for r in rows}, "改写结果须与 row_key 同形"
         assert dict(con.execute("SELECT local_id, id FROM messages").fetchall()) == ids
