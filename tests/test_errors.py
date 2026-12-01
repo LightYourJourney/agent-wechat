@@ -49,9 +49,9 @@ def test_all_project_errors_share_one_base():
     expected = {
         "AccountNotFound", "CaptureError", "ContainerWriteRefused", "ContactNotFound", "DerivedBusy", "DerivedInputError",
         "DataNotFound", "DecryptError", "DependencyMissing", "HomeUnavailable",
-        "IndexUnavailable", "KeyNotFound", "MediaKeyError", "MediaOutputError", "OutDirRefused",
+        "IndexMissing", "IndexUnavailable", "KeyNotFound", "MediaKeyError", "MediaOutputError", "OutDirRefused",
         "PurgeRefused", "SchemaDrift", "SchemaMigrationError", "SearchInputError",
-        "ScopeDenied", "SourceUnreadable", "SnsMediaError", "SyncBusy", "SyncInputError", "TaskBusy", "TaskNotFound", "VectorError", "VectorIndexEmpty",
+        "ScopeDenied", "SourceUnreadable", "SnsMediaError", "SyncBusy", "SyncInputError", "TaskBusy", "TaskNotFound", "VectorBusy", "VectorError", "VectorIndexEmpty",
     }
     assert derived == expected, {
         "丢了基类": sorted(expected - derived), "新增未登记": sorted(derived - expected)}

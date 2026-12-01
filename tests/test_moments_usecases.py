@@ -59,8 +59,8 @@ def _add_post(xml: str, tid: int = 2) -> None:
 
 
 def _jpeg() -> bytes:
-    """`fetch` 的契约是返回**已解密明文**；这是最小可嗅探的 JPEG。"""
-    return b"\xff\xd8\xff" + bytes(64)
+    """`fetch` 的契约是返回**已解密明文**；这是最小可嗅探、收了尾（EOI）的 JPEG。"""
+    return b"\xff\xd8\xff" + bytes(64) + b"\xff\xd9"
 
 
 def _files_outside(ancestor: pathlib.Path, out_root: pathlib.Path) -> list[pathlib.Path]:
@@ -110,7 +110,7 @@ def test_export_creates_locked_down_tree(env):
 
 
 def test_export_with_media_downloads_and_links(env):
-    plain = b"\xff\xd8\xff" + bytes(64)      # `fetch` 的契约是**已解密明文**，直接喂它
+    plain = b"\xff\xd8\xff" + bytes(64) + b"\xff\xd9"      # `fetch` 的契约是**已解密明文**，直接喂它
 
     def fake_fetch(m, **kw):
         return plain

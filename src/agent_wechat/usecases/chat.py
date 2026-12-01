@@ -95,18 +95,24 @@ def timeline(chat_id: str, *, account: str | None = None,
     acct = account or acc_mod.resolve_account(None)
     if not chat_id:
         raise errors.ContactNotFound("会话不能为空")
-    with store.open() as con:
-        return store.message_page(con, acct, chat_id, before_ts=before_ts,
-                                  before_local_id=before_local_id,
-                                  limit=pkg_clamp_limit(limit, (1, 100)))
+    try:
+        with store.open() as con:
+            return store.message_page(con, acct, chat_id, before_ts=before_ts,
+                                      before_local_id=before_local_id,
+                                      limit=pkg_clamp_limit(limit, (1, 100)))
+    except sqlite3.DatabaseError as exc:      # 库损坏不许裸穿 core（MCP 会报「内部错误」）
+        raise store.index_unavailable(exc) from exc
 
 
 def chats(account: str | None = None, query: str = "", limit: int = 50) -> list[dict]:
     """会话选择器：索引里出现过的会话（有界、不读微信库）。"""
     acct = account or acc_mod.resolve_account(None)
-    with store.open() as con:
-        return store.chats_in_index(con, acct, query=query,
-                                    limit=pkg_clamp_limit(limit, (1, 100)))
+    try:
+        with store.open() as con:
+            return store.chats_in_index(con, acct, query=query,
+                                        limit=pkg_clamp_limit(limit, (1, 100)))
+    except sqlite3.DatabaseError as exc:      # 同 timeline
+        raise store.index_unavailable(exc) from exc
 
 
 def warm_up(account: str | None = None) -> None:
@@ -533,6 +539,9 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
             given = list(dict.fromkeys(keys))
             full_of = {k: store.resolve_msg_key(con, ctx.account, k) for k in given}
             wanted = [k for k in dict.fromkeys(full_of.values()) if k.startswith(prefix)]
+            # 已立碑的消息不答（`purge --chat` 的承诺，同 get_context）：滤掉后自然归进 unanswered
+            tombs = exclusions.excluded_keys(con, wanted, batch=store.KEYS_BATCH)
+            wanted = [k for k in wanted if k not in tombs]
             got = store.msg_parts_by_keys(con, wanted)
             # EA-041：与 parts 同一趟、同一个 wanted 集合读出原始载荷，解析在库外做。
             extras_raw = store.extras_by_keys(con, wanted)

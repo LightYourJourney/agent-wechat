@@ -125,8 +125,10 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 跟随被 patch 的 CACHE_FILE）、翻页提示缓存（`reader.hints_path()`，跟随被 patch 的 HOME_DIR）。
     # 三条都逐个核对过落点在 tmp 内（下面的循环也会再查一遍）。
     # 14 → 15（第七轮审查）：向量构建互斥锁 `vector.lock_file()`，跟随被 patch 的 HOME_DIR。
-    assert len(arts) == 15, \
-        f"红线：清单条目数由 15 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
+    # 15 → 16（第八轮审查）：翻页提示缓存的读-改-写锁 `reader.hints_lock_file()`，跟随被 patch
+    # 的 HOME_DIR，落点在 tmp 内。
+    assert len(arts) == 16, \
+        f"红线：清单条目数由 16 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
     for a in arts:
         assert a.path != REAL_HOME and REAL_HOME not in a.path.parents, \
             f"红线：{a.path} 指向真实数据目录"
@@ -2299,14 +2301,16 @@ def test_execute_all_records_an_rmtree_that_cannot_start(tmp_path, monkeypatch):
     home.mkdir(parents=True)
     (home / "index.db").write_bytes(b"x" * 10)
     p = purge.plan(frozenset(), all_=True)
-    real_iterdir = pathlib.Path.iterdir
+    # 第八轮：整树删除改为按目录 fd 列条目（`os.scandir(fd)`，不跟随被换成链接的数据目录），
+    # 桩跟着打在那一步上（只拦 fd 形态的调用）。
+    real_scandir = os.scandir
 
-    def boom(self):
-        if self == home:
+    def boom(path=".", *a, **kw):
+        if isinstance(path, int):
             raise OSError(28, "No space left（桩）")
-        return real_iterdir(self)
+        return real_scandir(path, *a, **kw)
 
-    monkeypatch.setattr(pathlib.Path, "iterdir", boom)
+    monkeypatch.setattr(os, "scandir", boom)
     r = purge.execute(p)
     assert any(x == home and "No space" in s for x, s in r.failed), r.failed
 

@@ -16,10 +16,12 @@
 ├── tasks.json.lock         # tasks.json 的跨进程锁（空文件）
 ├── sync.lock               # sync 的全局互斥锁（空文件）
 ├── derived.lock            # 本地 OCR/ASR 识别（derived ingest）的互斥锁（空文件）
+├── vector_build.lock       # 向量构建的跨进程互斥锁（MCP build_vector_index / CLI vector-build / sync 向量阶段；空文件）
 ├── media/                  # 媒体导出产物（图片/语音 WAV/视频，0700，明文）
 ├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）
 ├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）
-├── shard_hints.json        # 翻页缓存：「这个分片里没有早于 X 的消息」按分片签名；每条含分片绝对路径、会话 md5、签名摘要与时间界，不存正文（0600；签名一变即作废，不是数据源；purge --chat 剔掉该会话的条目，整个文件随 purge --all 删）
+├── shard_hints.json.lock   # 翻页缓存读-改-写的跨进程锁（空文件；数据目录存在时才建）
+├── shard_hints.json        # 翻页缓存：「这个分片里没有早于 X 的消息」按分片签名；每条含分片绝对路径、会话 md5、签名摘要与时间界，不存正文（0600；签名一变即作废，不是数据源；purge --chat 剔掉该会话的条目并递增 `epoch`——常驻进程见到 epoch 变了就丢弃自己还没存盘的条目，被删会话不会被写回；数据目录不在时不保存、不重建目录；整个文件随 purge --all 删）
 ├── sync.log                # 同步日志（JSONL，只记计数：不写正文、密钥、媒体路径；见 sync.py）
 ├── sync.launchd.out.log    # launchd 定时同步的 stdout / stderr（schedule install 之后才会有）
 ├── sync.launchd.err.log
@@ -221,7 +223,7 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
   （名册那条判据仍读它们，所以「投影失真」在这里有两处后果：删除侧不再受影响，
   名册侧会**错拦或漏拦**——那是另一个消费者的账，别混起来读。）
 - 写入端是 `purge --chat`：用 `INSERT … SELECT … FROM messages WHERE account=? AND
-  chat_id=?` **从同一谓词派生**（不是先在内存里读一个 `msg_key` 集合再照着写）；
+  (chat_md5=? OR chat_id IN (<真名>, md5:<hex>))` **从同一谓词派生**（真名与退化形态一并覆盖）（不是先在内存里读一个 `msg_key` 集合再照着写）；
   同一轮还会由 `exclusions.add_from_side_tables` 把该会话在 `msg_parts` / `media_refs` /
   `msg_extras` 里的**孤儿** `msg_key` 也写进清单（`messages` 里有的那些已由
   `add_from_messages` 写过，`OR IGNORE` 跳过）——不挡的话，下次回填命令会把刚删掉的
@@ -513,8 +515,12 @@ CREATE TABLE IF NOT EXISTS reembed_failures (
 `prefix`。前向扫描**开始之后**才进队列的行，即使 `id` 落在本轮刚嵌过的区间里也照常重嵌
 （扫描读到的可能是改动之前的正文）；扫描前已在队列里的行，只有扫描嵌入的正文与当前正文一致才算本轮已嵌过
 （比正文而非秒级 `changed_at`，同一秒内的第二次改写也会重嵌）。
+`prefix` 还有第三个来源：前向扫描遇到**乱序入库**的行（比本会话已见的消息更早、却后入库）时，它自己的上文
+按时间回查（与重嵌同口径），并把它在时间上**已嵌入**的后继以 `prefix` 投进队列。
 `purge --chat` 会在删除事务里连这两张表一起清（它们是工作清单，不是用户数据）。
-`vector.build_index` 每轮消费最多 4 批（每批 64 条），`rebuild=True` 清空队列（指定账号时只清该账号的向量、水位线与队列行）。
+`vector.build_index` 每轮消费最多 4 批（每批 64 条），`rebuild=True` 清空队列（指定账号时只清该账号的向量、水位线与队列行；指定的账号覆盖向量侧出现的全部账号时
+按整库重建处理）。`vector_meta.embedded` 在按账号清除的同一事务里按实际行数重算；`skipped` 是自上次整库重建以来的
+累计值，按账号重建时先扣掉该账号原先的估计跳过数，免得重扫时再算一遍。
 
 
 ## 12. 同步终态（Phase 04）

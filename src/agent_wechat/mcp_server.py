@@ -249,7 +249,9 @@ def _guard(fn: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return fn(*args, **kwargs)
-        except errors.IndexUnavailable as exc:
+        except errors.IndexMissing as exc:
+            # 只有「还没导出」这一种成因追加导出工具名：锁冲突/权限/损坏时也提示它，
+            # 会诱导 agent 再起一个写入者（那些照常走下面的通用信封）。
             payload = errors.to_payload(exc)
             payload["hint"] = f"{payload.get('hint', '')}（MCP：`export_full_history`）"
             return payload
@@ -273,11 +275,12 @@ def _needs_index(fn: Callable[..., Any]) -> Callable[..., Any]:
     """依赖本地索引的**只读**工具：索引库不存在时直接答「还没有」，不进用例。
 
     这些工具标了 readOnlyHint，不该在空数据目录下凭空建出 index.db / -wal / -shm 与
-    exclusions.db（用例里的 `store.open()` 会建）。放在 `_guard` 之内。"""
+    exclusions.db（用例里的 `store.open()` 会建）。放在 `_guard` 之内：抛 `IndexMissing`，
+    导出工具名由 `_guard` 按类型追加。"""
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         if not store.DB_PATH.exists():
-            return {"error": "本地索引还不存在", "hint": "请先运行 export_full_history"}
+            raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
         return fn(*args, **kwargs)
     return wrapper
 

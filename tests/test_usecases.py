@@ -619,7 +619,7 @@ def test_cli_recent_n_1000_is_capped_at_500(stub, capsys):
 
 # ---------- build_vector_index：wire 单数 account → core 复数 accounts ----------
 
-def test_build_vector_index_translates_account_to_accounts(monkeypatch):
+def test_build_vector_index_translates_account_to_accounts(monkeypatch, tmp_path):
     """wire 层语义不变（省略 = 索引全部账号）的护栏：翻译只发生在用例层。
 
     core 的 `accounts` 是复数列表（None = 全部、[] = 一个都不索引）；
@@ -629,7 +629,11 @@ def test_build_vector_index_translates_account_to_accounts(monkeypatch):
     seen: list[tuple] = []
     monkeypatch.setattr(usecases, "start_vector_build",
                         lambda accounts, rebuild: seen.append((accounts, rebuild)) or "tid")
-    monkeypatch.setattr(paths, "account_dirs", lambda: ["acct"])   # 显式账号要先过存在性校验
+    # 显式账号要先过存在性校验（看本地索引里有没有该账号的消息）
+    from helpers import mk_row
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
+    with store.open() as con:
+        store.upsert_batch(con, [mk_row("acct", "chatA", 1, "明天开评审会")])
 
     assert usecases.build_vector_index(account=None) == {"task_id": "tid", "status": "running"}
     assert usecases.build_vector_index(account="acct") == {"task_id": "tid", "status": "running"}

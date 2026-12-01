@@ -148,7 +148,10 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
         "settings set target.preload-symbols false\n"
         f"process attach -p {pid}\n"
         f"breakpoint set -n CCKeyDerivationPBKDF -c '${len_reg} == 32'\n"
-        "breakpoint command add 1\n"
+        # 不写断点编号：缺省挂到**最近设的**断点（lldb `help breakpoint command add`，本机实测：
+        # 先有 1 号断点时照样挂到刚设的 2 号）。写死 1 时，用户 ~/.lldbinit 里设过断点就挂错，
+        # 登录卡住、超时后误报「未捕获到 passphrase」。
+        "breakpoint command add\n"
         f"memory read --size 1 --count 32 --format x ${pw_reg}\n"
         "detach\n"
         "quit\n"
@@ -181,7 +184,9 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
     try:
         proc = subprocess.Popen(
             # 路径要 shell 转义：`TMPDIR` 含空格或 `;` 时，不转义的 cat 读不到脚本。
-            ["bash", "-c", f"TERM=dumb lldb < <(cat {shlex.quote(sp)}; sleep {timeout})"],
+            # `-x`（--no-lldbinit）：不执行用户的 ~/.lldbinit——那里的断点、别名、stop-hook 都会
+            # 干扰本脚本（断点编号错位即其一）。
+            ["bash", "-c", f"TERM=dumb lldb -x < <(cat {shlex.quote(sp)}; sleep {timeout})"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             start_new_session=True)
     except (OSError, subprocess.TimeoutExpired) as exc:

@@ -16,7 +16,8 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                on_partial: Callable[[int, int], None] | None = None) -> int:
     """全量/增量导出。恒定内存：reader 流式产批 → store 批量幂等 upsert。
 
-    **返回值 = 未被排除的行数**（= 实际入库行数，spec §5.4 的计数契约）。加了排除清单之后
+    **返回值 = 本次真正新插入的行数**（spec §5.4 的计数契约；已在索引里的行重读一遍不算——
+    表重建判据触发的整会话重扫、`full` 重扫已有数据时都是如此）。加了排除清单之后
     「读到的行数」与「入库的行数」不再相等：被 `purge --chat` 删掉的那些仍在微信库里，
     每次全量重扫都会读到，而它们一条都不许入库。照旧返回读到的行数，CLI 印的
     「本轮 N 行」与索引总量的增量就对不上，MCP 的 agent 也会据此以为导入了 N 条。
@@ -94,9 +95,10 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                         # 写事务里，Task 4 fix1）；upsert_batch 复用同一事务并在尾部 commit——
                         # 两者同事务（spec §4.3），本批的读与写之间没有窗口。
                         skipped += store.upsert_media_refs(con, refs)
-                    dropped = store.upsert_batch(con, rows)
+                    dropped, inserted = store.upsert_batch_counted(con, rows)
                     skipped += dropped
-                    total += len(rows) - dropped
+                    # 只计真正新插入的：表重建判据触发的整会话重扫会把旧行原样再读一遍
+                    total += inserted
                     if progress and total > last_reported and (
                             last_reported == 0 or total - last_reported >= 20_000):
                         last_reported = total

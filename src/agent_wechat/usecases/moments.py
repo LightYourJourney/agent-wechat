@@ -144,15 +144,24 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
             # 下载失败时的「回填」同理：没有产物才会走到下载，所以探测放在下载**之前**一处就够。
             # 新名探不到再探旧名（`legacy`，本次修复前的命名）：不认旧名的话升级后全部历史媒体
             # 要重下，CDN 已清理的那些更会丢掉引用。代价是**升级前**已撞名的旧产物仍按旧口径复用；
-            # 新下载只写新名，不再产生新的撞名文件。
+            # 新下载只写新名，不再产生新的撞名文件。旧名只认 mtime 不早于帖子发布时间的
+            # （`not_before`）：早于发布的文件不可能是这条帖子下的，升级后新发的帖子填同一个
+            # md5 时不得认领它。
             saved = (_existing_artifact(out_root, m.kind, mon, stem)
-                     or _existing_artifact(out_root, m.kind, mon, legacy))
+                     or _existing_artifact(out_root, m.kind, mon, legacy,
+                                           not_before=p.create_time))
             if saved is None:
                 data = do_fetch(m)
                 ext = _sniff_ext(data)
                 if ext is None:
                     report.media_failed += 1
                     report.media_garbage += 1          # 降级说明在收尾处统一写一条
+                    out.append(m)
+                    continue
+                if not media._image_complete(data, ext):
+                    # 半截 JPEG/PNG（连接中途断开、CDN 给了不完整的体）魔数照样对：落盘后会被
+                    # 上面的「已有产物」永久复用。算失败、不落盘，下次重下。视频不在此校验。
+                    report.media_failed += 1
                     out.append(m)
                     continue
                 saved = media.save_artifact(out_root, "media", m.kind, mon, stem, ext, data)
@@ -173,7 +182,8 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
                 # 清掉它们会把能拿到的封面全变成乱码。临时对象让 fetch 的职责不变。
                 tcover = dataclasses.replace(m, url=m.thumb)
                 cover = (_existing_artifact(out_root, m.kind, mon, f"{stem}_thumb", ("jpg",))
-                         or _existing_artifact(out_root, m.kind, mon, f"{legacy}_thumb", ("jpg",)))
+                         or _existing_artifact(out_root, m.kind, mon, f"{legacy}_thumb", ("jpg",),
+                                               not_before=p.create_time))
                 if cover is not None:
                     thumb_local = str(cover.relative_to(out_root))
                 elif sns_media.build_url(tcover) is not None:
@@ -186,6 +196,8 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
                             report.media_failed += 1
                             if cext is None:
                                 report.media_garbage += 1
+                        elif not media._image_complete(cdata, cext):
+                            report.media_failed += 1           # 半截封面：同本体，不落盘
                         else:
                             csaved = media.save_artifact(out_root, "media", m.kind, mon,
                                                  f"{stem}_thumb", cext, cdata)
@@ -204,16 +216,19 @@ def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
 
 
 def _existing_artifact(out_root: pathlib.Path, kind: str, mon: str, stem: str,
-                       exts: tuple[str, ...] = ("jpg", "png", "gif", "webp", "mp4")
-                       ) -> pathlib.Path | None:
+                       exts: tuple[str, ...] = ("jpg", "png", "gif", "webp", "mp4"),
+                       *, not_before: int | None = None) -> pathlib.Path | None:
     """上次导出落下的产物（扩展名由当时下到的内容决定，故逐个探测 `_sniff_ext` 的全部取值）。
 
     路径经 `media._out_path` 拼（与 `save_artifact` 同源）；空文件不算已有。
+    `not_before`（unix 秒）：给了时只认 `st_mtime` 不早于它的文件（两者都是 epoch 秒，与时区无关）。
     """
     for ext in exts:
         p = media._out_path(out_root, "media", kind, mon, stem, ext)
         try:
-            if p.is_file() and p.stat().st_size > 0:
+            st = p.stat() if p.is_file() else None
+            if st is not None and st.st_size > 0 and (
+                    not_before is None or st.st_mtime >= not_before):
                 return p
         except OSError:
             continue

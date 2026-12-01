@@ -66,6 +66,20 @@ def not_tombstoned(alias: str = "m") -> str:
             f"({alias}.msg_key, {messages.LEGACY_KEY_SQL.format(p=alias + '.')}))")
 
 
+def tombstone_filter(con: sqlite3.Connection, account: str, alias: str = "m") -> list[str]:
+    """该账号**有墓碑**时返回 `[not_tombstoned(alias)]`，没有返回 `[]`（直接 extend 进 WHERE）。
+
+    谓词要对每条候选行查一次排除清单：聚合/整会话这类读全行的查询会被它拖慢一个量级
+    （60 万行合成库 `chats_in_index` 实测 0.95 s → 9 s），而绝大多数账号一条墓碑都没有。
+    先按 `idx_excluded_chat` 探一下，没有就不加。探针与主查询不在同一快照：其间新提交的
+    墓碑对应的行在删行事务提交前仍可能返回——等同于这次读早一步发生，不是新的不一致。
+    """
+    if con.execute("SELECT 1 FROM exclusions.excluded WHERE account=? LIMIT 1",
+                   (account,)).fetchone() is None:
+        return []
+    return [not_tombstoned(alias)]
+
+
 def _is_structural(msg: str) -> bool:
     """sqlite 报的是「索引库结构不完整」（可降级），还是别的失败（要翻译/重抛）。"""
     return "no such table" in msg or "no such column" in msg
@@ -127,7 +141,7 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
         raise SearchInputError("检索串不能包含 NUL 字符")
     check_ts("after_ts", after_ts)
     check_ts("before_ts", before_ts)
-    where: list[str] = ["m.account = ?", not_tombstoned()]
+    where: list[str] = ["m.account = ?"]
     args: list[object] = [account]
     if after_ts is not None:
         where.append("m.ts >= ?")
@@ -141,14 +155,15 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
 
     notes: list[dict] = []
     with store.open() as con:
-        if chat_id:
-            # 参数顺序要与片段在 WHERE 里的位置一致：会话片段紧跟 account 之后
-            try:
+        try:   # 墓碑探针与会话片段都要查一次库：同样可能撞上损坏
+            where.extend(tombstone_filter(con, account))      # 无参数片段，位置不影响 args
+            if chat_id:
+                # 参数顺序要与片段在 WHERE 里的位置一致：会话片段紧跟 account 之后
                 chat_sql, chat_args = chat_filter(con, account, chat_id)
-            except sqlite3.DatabaseError as exc:      # 它也查一次 messages：同样可能撞上损坏
-                raise _runtime_failure(str(exc)) from exc
-            where.insert(1, chat_sql)
-            args[1:1] = chat_args
+                where.insert(1, chat_sql)
+                args[1:1] = chat_args
+        except sqlite3.DatabaseError as exc:
+            raise _runtime_failure(str(exc)) from exc
         w = " AND ".join(where)
         mode = "fts"
         bulk = False
@@ -254,7 +269,7 @@ def messages_in_range(chat_id: str, *, account: str,
     此时 `truncated` 仍按 `len(rows) == limit` 算，会是 `False` —— 那是「真的都进来了」而不是错，
     但调用方不该依赖这个巧合。
     """
-    where: list[str] = ["m.account = ?", not_tombstoned()]
+    where: list[str] = ["m.account = ?"]
     args: list[object] = [account]
     if after_ts is not None:
         where.append("m.ts >= ?")
@@ -263,6 +278,7 @@ def messages_in_range(chat_id: str, *, account: str,
         where.append("m.ts < ?")
         args.append(before_ts)
     with store.open() as con:
+        where.extend(tombstone_filter(con, account))
         chat_sql, chat_args = chat_filter(con, account, chat_id)
         where.insert(1, chat_sql)
         args[1:1] = chat_args

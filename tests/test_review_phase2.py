@@ -153,7 +153,8 @@ def test_sync_retry_counts_rows_committed_and_skipped_by_the_failed_attempt(
         tmp_path, monkeypatch, full):
     """失败那次已提交 1 行、跳过 1 行（被排除），重试时水位线已前进。增量：两个数都要累加进来
     （此前 skipped 数不到）；全量：重试清水位线重扫整段，失败那次不能再加一遍（此前按 max(id)
-    推算会把那 1 行数两次）。"""
+    推算会把那 1 行数两次）。第八轮起行数只计「真正新插入」，全量重试重扫时那 1 行已在库里、
+    不会再数，所以失败那次的行数两种模式都累加。"""
     _env(tmp_path, monkeypatch)
     monkeypatch.setattr(sync, "SOURCE_RETRY_DELAY", 0)
     _exclude_first_message()

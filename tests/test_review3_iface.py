@@ -206,7 +206,8 @@ def test_index_reading_tools_do_not_create_the_index(tool, wx):  # noqa: F811
     before = {p.name for p in home.iterdir()}
     assert not store.DB_PATH.exists()
     res = _call(tool, _NEEDS_INDEX[tool])
-    assert res == {"error": "本地索引还不存在", "hint": "请先运行 export_full_history"}
+    assert res == {"error": "本地索引还不存在",
+                   "hint": "请先运行一次导出（MCP：`export_full_history`）"}
     assert {p.name for p in home.iterdir()} == before
     assert not store.DB_PATH.exists()
 

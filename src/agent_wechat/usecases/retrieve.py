@@ -1,7 +1,8 @@
 """检索与长任务用例：关键词/统一检索、上下文、向量构建与任务查询。"""
 from __future__ import annotations
 
-from .. import account as acc_mod
+import sqlite3
+
 from .. import errors, messages, retrieval, search, store, tasks, vector
 from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm, _display_or_id,
                     _refresh_roster, pkg_clamp_limit, pkg_context, to_accounts)
@@ -151,6 +152,28 @@ def start_vector_build(accounts: list[str] | None, rebuild: bool) -> str:
     return tasks.start("vector", _run, account=single_account, rebuild=rebuild)
 
 
+def ensure_indexed_account(account: str) -> None:
+    """向量构建的显式账号校验：看**本地索引里有没有该账号的消息**（向量构建只读索引）。
+
+    不看微信账号目录（`account.resolve_account`）：换机只拷了索引、或微信已退出该账号时，
+    索引里的消息照样能嵌；反过来目录在、索引里一条都没有，构建什么都不嵌。MCP
+    `build_vector_index` 与 CLI `vector-build --account` 共用这一份。只读，不建库。
+    """
+    if not store.DB_PATH.exists():
+        raise errors.IndexMissing("本地索引还不存在", hint="先导出聊天记录，再构建向量索引")
+    try:
+        with store.open_readonly() as con:
+            found = con.execute("SELECT 1 FROM messages WHERE account=? LIMIT 1",
+                                (account,)).fetchone()
+    except sqlite3.Error as exc:
+        raise store.index_unavailable(exc) from exc
+    if not found:
+        raise errors.AccountNotFound(
+            f"索引里没有账号 {account} 的消息",
+            hint="核对账号目录名（形如 wxid_xxx_abcd）；该账号还没导出过就先导出；"
+                 "省略账号即索引全部账号")
+
+
 def build_vector_index(account: str | None = None, rebuild: bool = False) -> dict:
     """注意 account 语义与其它工具相反：省略表示索引**全部**账号（见 TOOLS.md §7）。
 
@@ -165,7 +188,7 @@ def build_vector_index(account: str | None = None, rebuild: bool = False) -> dic
     if account:
         # 显式账号先校验（与其它工具一致：不存在就报错）——否则 `account="typo"` 会登记一条
         # 什么都不嵌的任务正常结束，调用方以为建好了。
-        acc_mod.resolve_account(account)
+        ensure_indexed_account(account)
     return {"task_id": start_vector_build(to_accounts(account), rebuild),
             "status": "running"}
 

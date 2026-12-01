@@ -250,7 +250,8 @@ def test_a_task_whose_finish_never_persisted_is_not_running_here(tmp_path, monke
     while tasks.status(tid)["status"] == "running" and time.time() < deadline:
         time.sleep(0.02)
 
-    assert tasks.status(tid)["status"] == "failed"
+    # 第八轮（F6）：runner 成功、只是终态没写进盘——终态是 done（rows 保留），不再记成 failed
+    assert tasks.status(tid)["status"] == "done"
     assert all(t["id"] != tid for t in tasks.running())
     monkeypatch.setattr(tasks, "_finish", real_finish)
     tid2 = tasks.start("export", lambda _t: 1, account="acct", chat_id=None, full=False)
@@ -259,7 +260,7 @@ def test_a_task_whose_finish_never_persisted_is_not_running_here(tmp_path, monke
     while tasks.status(tid2)["status"] == "running" and time.time() < deadline:
         time.sleep(0.02)
     # 环境恢复后的下一次落盘把它写回去：别的进程（purge）也看得到
-    assert tasks.snapshot()[tid]["status"] == "failed"
+    assert tasks.snapshot()[tid]["status"] == "done"
 
 
 # ---------- 8. 常驻进程不把别的进程剔掉的提示写回去 ----------
@@ -269,6 +270,7 @@ def test_save_hints_does_not_resurrect_entries_forgotten_elsewhere(tmp_path, mon
     shard.write_bytes(b"x")
     sig = reader._file_sig(shard)
     victim, keeper = "a" * 32, "b" * 32
+    paths.HOME_DIR.mkdir(parents=True)      # 第八轮：数据目录不在时 `_save_hints` 不存（不建目录）
     reader._empty_before[(sig, victim)] = 100
     reader._save_hints()
     # 另一个进程（CLI 的 purge --chat）只改了文件，本进程内存表里还留着 victim

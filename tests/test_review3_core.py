@@ -79,6 +79,7 @@ def test_a_malformed_hints_file_is_ignored(body):
 
 
 def test_forget_hints_drops_only_that_chat(tmp_path):
+    paths.HOME_DIR.mkdir(parents=True, exist_ok=True)   # 数据目录不在时 `_save_hints` 不存（不建目录）
     shard = tmp_path / "message_0.db"
     shard.write_bytes(b"x")
     sig = reader._file_sig(shard)

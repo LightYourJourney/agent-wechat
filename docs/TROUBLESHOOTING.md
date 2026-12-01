@@ -38,7 +38,8 @@
 
 2. **是否在等待窗口内重新登录了**——passphrase 只在登录时派生一次，必须在
    bootstrap 的 5 分钟窗口内执行微信内「退出登录 → 重新登录」
-3. lldb 是否可用：`which lldb`（无则 `xcode-select --install`）
+3. lldb 是否可用：`which lldb`（无则 `xcode-select --install`）。bootstrap 以 `lldb -x` 启动、不读 `~/.lldbinit`，
+   你自己 `.lldbinit` 里的断点不会再让读密钥的命令挂错地方
 
 ### 1.2b `lldb 在捕获完成前就退出了（多半是 attach 微信失败）：error: …`
 
@@ -207,7 +208,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | `pending` 持续不降 | 没跑 `vector-build`，或积压超过每轮 4 批（256 条） | 再跑几次；`--rebuild` 不必要 |
 | `failed` / `max_attempts` 升高 | 嵌入模型加载失败、维度不符 | 先修环境（模型缓存/依赖），再重跑；失败行在队列里等重试，不会丢 |
 | 检索结果仍是旧语义 | 队列还没被消费 | 跑 `vector-build`（增量即可），再看 `pending` 归零 |
-| `semantic_search` 报「与当前模型不一致」 | 索引由别的模型建的 | `vector-build --rebuild`（会清空队列，全量重嵌） |
+| `semantic_search` 报「与当前模型不一致」 | 索引由别的模型建的 | `vector-build --rebuild`（**不带 `--account`**；会清空队列，全量重嵌） |
 | 模型缓存缺失时构建报错 | 首次使用需要本地模型 | `vector-build` 首次会下载约 95MB；离线环境请先准备好缓存 |
 | 构建报「嵌入模型加载失败（模型缓存可能已损坏）」 | 模型文件损坏（下载中断、磁盘问题） | 删除 `~/.agent-wechat/models/` 后重跑 `vector-build` 重新下载 |
 | 构建报「向量索引正被另一条构建写入，本次未执行」 | MCP、CLI `vector-build` 与 `sync` 的向量阶段同一时刻只允许一个 | 等正在跑的那个结束再重试 |
@@ -226,8 +227,9 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | `source_unavailable` | 微信数据目录/分片读不到（含快照复制失败；密钥校验通过但库页损坏也归这里） | 检查完整磁盘访问权限与容器路径；库页损坏时重试一次 |
 | `index_unavailable` | 索引库打不开 / 迁移失败 | 看 `doctor` 的 schema 段；必要时恢复备份 |
 | `vector_unavailable` | 消息已同步，向量阶段失败（含**没装**可选组件 `[semantic]` 的情形） | 没装语义检索组件时先装：`uv sync --extra semantic`（或 INSTALL.md §2.1 的安装方式）；否则准备本地模型缓存后重跑 `vector-build` |
+| `vector_busy` | 消息已同步；另一个向量构建（MCP `build_vector_index` / CLI `vector-build`）正持有构建锁，本轮跳过向量阶段。**算成功**（`ok: true`、退出码 0） | 不用处理，下一轮会补上；想立刻补就等那个构建结束后跑 `vector-build` |
 | `disk_low` | 可用空间 < 200 MB | 清理磁盘 |
-| `concurrent` | 另一个同步在跑（全局锁） | 等它结束；`doctor` 看 `sync_state`（本次不覆盖） |
+| `concurrent` | 另一个同步在跑（全局锁），或正在执行 `purge` | 等它结束；`doctor` 看 `sync_state`（本次不覆盖） |
 | `disk_error` | 磁盘错误（EIO/ENOSPC 等） | 修磁盘/权限后重跑 |
 | `failed` | 未预期异常（详情带类型） | 看 `detail` 后重跑；持续失败请报 issue |
 

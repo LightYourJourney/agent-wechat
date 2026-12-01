@@ -2,8 +2,10 @@
 
 **默认关闭**：只有显式运行 `agent-wechat ui` 才会起服务；进程退出即关闭。
 **只监听 loopback**，并把 Host/Origin 钉死在本机——防 DNS rebinding 与跨站请求。
-**凭访问令牌进门**：令牌只出现在终端打印的链接里（同 Jupyter），首次访问换成 HttpOnly
-cookie；没有它，页面、静态资源与接口一律 403——loopback 挡不住本机的其他账户与进程。
+**凭访问令牌进门**：令牌只出现在终端打印的链接的 fragment 里（`/#token=…`，fragment 不发给
+服务器），前端存进 sessionStorage（按源隔离，含端口）、每个 `/api/*` 请求以 `X-AW-Token` 头带上；
+没有它，接口一律 401——loopback 挡不住本机的其他账户与进程。不用 cookie：cookie 不按端口隔离，
+本机别的端口上起的服务被打开时就能从 Cookie 头读走它。页面/脚本/样式不含数据与令牌，不鉴权。
 **不服务任何文件系统路径**：页面/脚本/样式都是本模块里的字符串，`/../index.db`
 这类请求一律 404（没有路径拼接这条路）。**不写访问日志**：查询串本身就是敏感内容。
 
@@ -37,7 +39,6 @@ _CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; "
 _INDEX_HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="aw-csrf" content="__CSRF__">
 <title>agent-wechat 本地工作台</title>
 <link rel="stylesheet" href="/style.css"></head>
 <body>
@@ -46,6 +47,8 @@ _INDEX_HTML = """<!doctype html>
   <p class="warn">这里会显示你的聊天内容。仅在本机使用，不要截图外传；
   页面不联网、不写浏览器缓存。MCP 的本地 stdio 也不等于内容不会进入云端模型。</p>
 </header>
+<p id="noauth" class="warn" hidden>请用终端里打印的链接打开（`agent-wechat ui` 启动时印出的
+带 #token= 的地址）。</p>
 <main>
 <section>
   <h2>账号 / 会话</h2>
@@ -84,8 +87,16 @@ label{display:inline-block;margin:4px 8px 4px 0}input,select{padding:4px}
 pre{white-space:pre-wrap}"""
 
 _APP_JS = r"""'use strict';
-const csrf = document.querySelector('meta[name=aw-csrf]').content;
 const $ = (id) => document.getElementById(id);
+// 访问令牌在终端链接的 fragment 里（不发给服务器）：读出存进 sessionStorage（按源隔离，含端口），
+// 随即从地址栏抹掉，不留在历史里。此后每个接口请求以 X-AW-Token 头带上。
+const tokenMatch = /^#token=([A-Za-z0-9_-]+)$/.exec(location.hash);
+if (tokenMatch) {
+  sessionStorage.setItem('aw_token', tokenMatch[1]);
+  history.replaceState(null, '', location.pathname + location.search);
+}
+const token = sessionStorage.getItem('aw_token');
+function needLink() { $('noauth').hidden = false; }
 let cursor = null;
 const fmt = (ts) => new Date(ts * 1000).toLocaleString();
 function el(tag, text, cls) {
@@ -95,8 +106,9 @@ function el(tag, text, cls) {
   return n;
 }
 async function api(path, opts) {
-  const res = await fetch(path, {...opts, headers: {...(opts && opts.headers), 'X-AW-CSRF': csrf}});
+  const res = await fetch(path, {...opts, headers: {...(opts && opts.headers), 'X-AW-Token': token}});
   const body = await res.json();
+  if (res.status === 401) needLink();      // 服务重启过：令牌每次启动重新生成
   if (!res.ok) throw new Error(body.error || res.status);
   return body;
 }
@@ -190,7 +202,8 @@ $('chat').addEventListener('change', () => loadTimeline(true));
 $('loadChats').addEventListener('click', loadChats);
 $('search').addEventListener('click', doSearch);
 $('older').addEventListener('click', () => loadTimeline(false));
-loadAccounts().catch((e) => { $('status').textContent = String(e); });
+if (token) loadAccounts().catch((e) => { $('status').textContent = String(e); });
+else needLink();
 """
 
 
@@ -219,12 +232,9 @@ def _origin_ok(origin: str | None, port: int) -> bool:
 class _State:
     def __init__(self, port: int) -> None:
         self.port = port
-        self.csrf = secrets.token_hex(16)
-        # 访问令牌：只印在终端的链接里。CSRF 令牌嵌在首页 HTML 里、防的是跨站；
-        # 它防的是**本机**的其他账户/进程（loopback 对它们是敞开的，Host 校验也挡不住）。
+        # 访问令牌：只印在终端链接的 fragment 里。防**本机**的其他账户/进程（loopback 对它们
+        # 是敞开的，Host 校验也挡不住），也兼作 CSRF 令牌——见 `_Handler._reject_unauthed`。
         self.token = secrets.token_urlsafe(32)
-        # cookie 不分端口：名字带上端口，同时开两个工作台时互不覆盖。
-        self.cookie = f"aw_token_{port}"
 
 
 def _same(given: str, expect: str) -> bool:
@@ -277,45 +287,16 @@ class _Handler(BaseHTTPRequestHandler):
             return True
         return False
 
-    def _authed(self) -> bool:
-        for part in (self.headers.get("Cookie") or "").split(";"):
-            name, _, value = part.strip().partition("=")
-            if name == self.state.cookie and _same(value, self.state.token):
-                return True
-        return False
+    def _reject_unauthed(self) -> bool:
+        """`/api/*`（GET 与 POST）一律要 `X-AW-Token` 头等于本进程的访问令牌（常量时间比较）。
 
-    def _reject_unauthed(self, *, api: bool) -> bool:
-        if self._authed():
+        它同时顶替了原先单独的 CSRF 令牌（`X-AW-CSRF`）：跨站页面带不上自定义请求头（要过
+        CORS 预检，本服务不应答），也读不到令牌本身——拒读条件只严不松。不认 cookie。"""
+        given = self.headers.get("X-AW-Token") or ""
+        if given and _same(given, self.state.token):
             return False
-        if api:
-            _json(self, 403, {"error": "未授权：请用 `agent-wechat ui` 在终端打印的链接打开工作台"})
-        else:
-            _text(self, 403, "请用终端打印的链接打开（`agent-wechat ui` 启动时印出的带 token 的地址）。",
-                  "text/plain; charset=utf-8")
+        _json(self, 401, {"error": "未授权：请用 `agent-wechat ui` 在终端打印的链接打开工作台"})
         return True
-
-    def _token_login(self, query: str) -> bool:
-        """`/?token=…` 对了 → 种 cookie 并 302 到不带 token 的 `/`（令牌不留在地址栏/历史里）。"""
-        token = (urllib.parse.parse_qs(query).get("token") or [""])[0]
-        if not (token and _same(token, self.state.token)):
-            return False
-        self.send_response(302)
-        self.send_header("Location", "/")
-        self.send_header("Set-Cookie", f"{self.state.cookie}={self.state.token}; "
-                                       "HttpOnly; SameSite=Strict; Path=/")
-        self.send_header("Content-Length", "0")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.end_headers()
-        return True
-
-    def _reject_csrf(self) -> bool:
-        """每进程随机令牌（`X-AW-CSRF`）。GET `/api/*` 与 POST 共用这一份判据。"""
-        given = self.headers.get("X-AW-CSRF") or ""
-        if not (given and _same(given, self.state.csrf)):
-            _json(self, 403, {"error": "CSRF 校验失败"})
-            return True
-        return False
 
     def do_GET(self) -> None:                # noqa: N802 — BaseHTTPRequestHandler 协议
         sem = getattr(self.server, "aw_sem", None)
@@ -332,13 +313,9 @@ class _Handler(BaseHTTPRequestHandler):
         if self._reject_host():
             return
         path = urllib.parse.urlparse(self.path)
-        if path.path == "/" and path.query and self._token_login(path.query):
-            return
-        if self._reject_unauthed(api=path.path.startswith("/api/")):
-            return
+        # 页面/脚本/样式不含数据与令牌，不鉴权（令牌在 fragment 里，打开首页的请求本就不带它）
         if path.path == "/":
-            _text(self, 200, _INDEX_HTML.replace("__CSRF__", self.state.csrf),
-                  "text/html; charset=utf-8")
+            _text(self, 200, _INDEX_HTML, "text/html; charset=utf-8")
             return
         if path.path == "/app.js":
             _text(self, 200, _APP_JS, "text/javascript; charset=utf-8")
@@ -347,7 +324,7 @@ class _Handler(BaseHTTPRequestHandler):
             _text(self, 200, _STYLE, "text/css; charset=utf-8")
             return
         if path.path.startswith("/api/"):
-            if self._reject_csrf():
+            if self._reject_unauthed():
                 return
             qs = urllib.parse.parse_qs(path.query)
             try:
@@ -375,12 +352,10 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle_post(self) -> None:
         if self._reject_host():
             return
-        if self._reject_unauthed(api=True):
+        if self._reject_unauthed():
             return
         if not _origin_ok(self.headers.get("Origin"), self.state.port):
             _json(self, 403, {"error": "Origin 不在本机允许列表"})
-            return
-        if self._reject_csrf():
             return
         path = urllib.parse.urlparse(self.path)
         if path.path != "/api/derived/delete":
@@ -538,13 +513,9 @@ def _route(path: str, qs: dict) -> dict:
         chat = _one(qs, "chat") or None
         if chat:
             retrieval.ensure_allowed(chat, denied)
-        res = derived.list_derived(acct, chat=chat, limit=_limit(qs, 100))
-        if denied and not chat:
-            from . import messages as msg_mod
-            denied_md5 = {msg_mod.chat_md5(c) for c in denied}
-            items = [it for it in res["items"] if msg_mod.chat_md5(it["chat_id"]) not in denied_md5]
-            res = {"total": len(items), "items": items}
-        return res
+        # 拒读会话在 SQL 里排除：先截断再滤，被拒会话占满窗口时结果变少、total 少报
+        return derived.list_derived(acct, chat=chat, limit=_limit(qs, 100),
+                                    exclude_chats=denied)
     if path == "/api/media":
         # 注意：语音消息四态探测会解密本机 media_*.db（与 CLI `media locate` 同源）
         key = _one(qs, "key")
@@ -610,8 +581,8 @@ def serve(port: int = DEFAULT_PORT, *, host: str = "127.0.0.1",
     在只解析 IPv6 的机器上才有意义，URL 里的地址要加方括号。"""
     httpd = create_server(host, port)
     addr = f"[{host}]" if ":" in host else host
-    # 带访问令牌的链接只印在这里：凭它进门，别贴给别人（同 Jupyter）。
-    url = f"http://{addr}:{httpd.server_address[1]}/?token={httpd.aw_state.token}"  # type: ignore[attr-defined]
+    # 带访问令牌的链接只印在这里：凭它进门，别贴给别人（同 Jupyter）。令牌放 fragment，不发给服务器。
+    url = f"http://{addr}:{httpd.server_address[1]}/#token={httpd.aw_state.token}"  # type: ignore[attr-defined]
     print(f"本地工作台：{url}（仅本机；链接含访问令牌，勿外传；Ctrl-C 停止）")
     if open_browser:
         import webbrowser

@@ -100,8 +100,9 @@ def test_rebuild_with_account_refused_when_index_has_foreign_model(con):
     assert _vec_count(con) == 1, "被拒时不许先清表"
 
 
-def test_build_vector_index_rejects_unknown_account(monkeypatch):
-    monkeypatch.setattr(paths, "account_dirs", lambda: ["wxid_testacct01_ab12"])
+def test_build_vector_index_rejects_unknown_account(con, monkeypatch):
+    store.upsert_batch(con, [_row("wxid_testacct01_ab12", CHAT, 1, "第一句正文")])
+    con.commit()
     started: list = []
     monkeypatch.setattr(usecases, "start_vector_build",
                         lambda accounts, rebuild: started.append(accounts) or "tid")

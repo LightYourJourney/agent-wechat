@@ -471,10 +471,21 @@ def ingest(account: str, chat: str | None = None, *,
 
 
 def list_derived(account: str, *, chat: str | None = None, kind: str | None = None,
-                 status: str | None = None, limit: int = 100) -> dict:
+                 status: str | None = None, limit: int = 100,
+                 exclude_chats: Collection[str] = ()) -> dict:
+    """`exclude_chats`（`AGENT_WECHAT_DENY`）在 SQL 里排除——先 LIMIT 再滤的话，被拒会话
+    占满窗口时结果变少、total 少报。"""
     limit = max(1, min(int(limit), 500))
     where = ["account = ?"]
     args: list[object] = [account]
+    if exclude_chats:
+        # 按 `chat_md5` 判（同 `search_derived`）：派生表没有 chat_md5 列、`chat_id` 可能停在
+        # 退化形态，而 msg_key 的前两段就是 `account|chat_md5|`——取它比 JOIN messages 好：
+        # 源消息行不在的派生行也排除得掉。
+        prefix_len = len(account) + 1 + 32 + 1
+        where.append(f"substr(msg_key, 1, {prefix_len}) NOT IN"
+                     f" ({','.join('?' * len(exclude_chats))})")
+        args.extend(f"{account}|{messages.chat_md5(c)}|" for c in exclude_chats)
     if chat:
         where.append("chat_id = ?")
         args.append(chat)
@@ -571,8 +582,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     cols = ("SELECT d.derivation_id, d.msg_key, d.chat_id, d.kind, d.text, d.engine, m.ts,"
             f" {store._SENDER_EXPR} AS sender, m.is_self")
     joins = f" JOIN messages m ON m.msg_key = d.msg_key {store._SENDER_JOIN}"
-    # 源消息已立碑（purge 两段式的中间态：墓碑已提交、删行未提交）也不返回，口径同 `search.search`
-    filt = f" AND d.status != 'deleted' AND {search.not_tombstoned()}"
+    filt = " AND d.status != 'deleted'"
     args: list[object] = [account]
     if after_ts is not None:
         filt += " AND m.ts >= ?"
@@ -587,6 +597,11 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
         args.extend(messages.chat_md5(c) for c in exclude_chats)
     q_stripped = query.strip()
     with store.open() as con:
+        # 源消息已立碑（purge 两段式的中间态：墓碑已提交、删行未提交）也不返回，口径同 `search.search`；
+        # 该账号没有墓碑时不加谓词（`search.tombstone_filter`：逐行查排除清单会拖慢常见词检索）。
+        # 谓词不带占位符，接在 filt 中间不影响参数顺序。
+        for cond in search.tombstone_filter(con, account):
+            filt += f" AND {cond}"
         if chat_id:
             # 按**消息行**的会话判（派生表没有 chat_md5 列，且它的 chat_id 可能停在另一种形态），
             # 真名与退化 id 两种形态都算——同 `search.search`

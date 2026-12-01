@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import fcntl
 import hashlib
 import html
 import json
@@ -177,12 +178,57 @@ _hints_saved_at: float | None = None      # None = 本进程还没写过；首�
 # `_save_hints` 只写**不在这里**的——也就是上次保存以来新学到的：常驻 MCP 进程的内存表里还留着
 # 别的进程 `purge --chat`（`forget_hints`）刚从文件剔掉的会话，整张表并回去会让痕迹复活。
 _hints_persisted: set[tuple] = set()
+# purge 计数（文件里的 `epoch` 字段）：`forget_hints` 每剔一次就递增。这里记本进程上次读/写时看到的
+# 那个值（连同文件路径——HOME 改指之后旧值不作数，按 0 算）。`_save_hints` 发现文件里的值变了，
+# 说明期间别的进程 purge 过：本进程**未存盘**的条目可能正是被删会话的，整批丢掉不写回。
+_hints_epoch: tuple[str, int] | None = None
 
 
 def hints_path() -> pathlib.Path:
     """提示缓存文件。调用时求值：测试把 HOME_DIR 指到临时目录后要跟着走；`purge` 的产物清单
     也从这里取路径。"""
     return paths.HOME_DIR / _HINTS_NAME
+
+
+def hints_lock_file() -> pathlib.Path:
+    """`forget_hints` 与 `_save_hints` 读-改-写互斥的锁文件（0 字节）。调用时求值，`purge` 的产物
+    清单也从这里取路径。锁打在独立文件上而不是提示文件本身：`atomic_write` 每次都换 inode。"""
+    return paths.HOME_DIR / (_HINTS_NAME + ".lock")
+
+
+@contextlib.contextmanager
+def _hints_file_lock() -> Iterator[None]:
+    """跨进程互斥（写法同 `tasks._file_lock`）。**不建目录**：数据目录不在时 `open` 抛
+    FileNotFoundError，由调用方当作「不存」处理——purge --all 之后不许把数据目录建回来。"""
+    with open(hints_lock_file(), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _file_epoch(data: object) -> int:
+    """文件里的 purge 计数；没有这个字段的旧文件（或值畸形）视为 0。"""
+    e = data.get("epoch", 0) if isinstance(data, dict) else 0
+    return e if isinstance(e, int) and not isinstance(e, bool) else 0
+
+
+def _known_epoch() -> int:
+    path = str(hints_path())
+    return _hints_epoch[1] if _hints_epoch is not None and _hints_epoch[0] == path else 0
+
+
+def hinted_chats() -> frozenset[str] | None:
+    """落盘提示文件里出现的会话 md5（`purge --chat` 的核查用）。文件不在 → 空集；读不出来 → None。"""
+    try:
+        data = json.loads(hints_path().read_text(encoding="utf-8"))
+        return frozenset(e[1] for e in data["entries"]
+                         if isinstance(e, list) and len(e) == 4 and isinstance(e[1], str))
+    except FileNotFoundError:
+        return frozenset()
+    except Exception:                    # noqa: BLE001 —— 畸形 ≡ 判不出来
+        return None
 
 
 def _sig_digest(sig: tuple) -> str:
@@ -201,8 +247,10 @@ def _load_hints() -> None:
         if _hints_loaded:
             return
         _hints_loaded = True
+    global _hints_epoch
     try:
         data = json.loads(hints_path().read_text(encoding="utf-8"))
+        _hints_epoch = (str(hints_path()), _file_epoch(data))
         entries = data["entries"] if data.get("version") == 1 else []
         if not isinstance(entries, list):
             return
@@ -235,20 +283,31 @@ def _load_hints() -> None:
 
 def forget_hints(chat_md5s: Iterable[str]) -> None:
     """把这些会话的条目从内存表与落盘文件里剔掉（`purge --chat` 用）。失败不抛：文件读不出来
-    时整个删掉——它只是缓存，宁可丢掉全部提示也不留下被销毁会话的 md5。"""
+    时整个删掉——它只是缓存，宁可丢掉全部提示也不留下被销毁会话的 md5。
+
+    写回时 `epoch` 递增（即使没有条目可剔）：常驻进程内存里还没存盘的条目可能正是这些会话的，
+    它们下次 `_save_hints` 见到计数变了就整批丢掉（见 `_hints_epoch`）。读-改-写持
+    `_hints_file_lock`，与别的进程的 `_save_hints` 互斥；文件不在就不写（数据目录不在更不建）。"""
+    global _hints_epoch
     gone = set(chat_md5s)
     with _empty_lock:
         for key in [k for k in _empty_before if k[1] in gone]:
             del _empty_before[key]
             _hints_persisted.discard(key)
     path = hints_path()
+    if not path.exists():
+        return
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        kept = [e for e in data["entries"]
-                if isinstance(e, list) and len(e) == 4 and e[1] not in gone]
-        if len(kept) != len(data["entries"]):
+        with _hints_file_lock():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            kept = [e for e in data["entries"]
+                    if isinstance(e, list) and len(e) == 4 and e[1] not in gone]
+            epoch = _file_epoch(data) + 1
             paths.atomic_write(path, json.dumps(
-                {"version": 1, "entries": kept}, ensure_ascii=False).encode("utf-8"))
+                {"version": 1, "epoch": epoch, "entries": kept},
+                ensure_ascii=False).encode("utf-8"))
+        # 本进程内存里这些会话的条目上面已经剔掉：跟上新计数，别把自己的其它未存盘条目也丢了
+        _hints_epoch = (str(path), epoch)
     except FileNotFoundError:
         return
     except Exception:                    # noqa: BLE001 —— 读不出来 / 写不回去：整个删掉
@@ -260,8 +319,12 @@ def _save_hints() -> None:
     """把内存里**上次保存以来新学到的**条目并回文件（限流；失败不影响读消息）。
 
     只写新条目、不写整张内存表：文件里已有的那些由文件自己说了算——别的进程剔掉的条目
-    （`forget_hints`）不许被本进程的旧内存表写回来（见 `_hints_persisted`）。"""
-    global _hints_saved_at
+    （`forget_hints`）不许被本进程的旧内存表写回来（见 `_hints_persisted`）。新条目本身也可能
+    是被删会话的（purge 之后本进程才学到、还没存）：文件的 `epoch` 与本进程记的不同时整批丢掉。
+
+    数据目录不在就不存（不 `ensure_home_dirs()`）：purge --all 之后不许把它建回来。读-改-写持
+    `_hints_file_lock`，与别的进程的 `forget_hints` 互斥。"""
+    global _hints_saved_at, _hints_epoch
     now = time.monotonic()
     with _hints_lock:
         # 用 None 表示「还没写过」而不是拿 0 当哨兵：`monotonic()` 是开机时长，
@@ -272,33 +335,43 @@ def _save_hints() -> None:
     with _empty_lock:
         items = [(k, v) for k, v in _empty_before.items()
                  if k not in _hints_persisted][-_HINTS_MAX:]
-    if not items:
+    if not items or not paths.HOME_DIR.is_dir():
         return
+    path = hints_path()
     try:
-        data = json.loads(hints_path().read_text(encoding="utf-8"))
-        old = [e for e in data["entries"] if isinstance(e, list) and len(e) == 4]
-    except (OSError, ValueError, KeyError, TypeError):
-        old = []
-    # `below` 为 None 表示「这一片里根本没有该会话的表」（内存里是 inf）
-    fresh = {(sig[0], md5): [sig[0], md5, _sig_digest(sig),
-                             None if below == float("inf") else int(below)]
-             for (sig, md5), below in items}
-    merged: dict[tuple, list] = {(e[0], e[1]): e for e in old
-                                 if isinstance(e[0], str) and isinstance(e[1], str)}
-    for key, e in fresh.items():
-        prev = merged.get(key)
-        # 同一份分片（摘要相同）的两条提示取更强的那个；分片变过则直接换成新的
-        if prev is not None and prev[2] == e[2] and isinstance(prev[3], (int, type(None))):
-            stronger = max(float("inf") if prev[3] is None else prev[3],
-                           float("inf") if e[3] is None else e[3])
-            e = [e[0], e[1], e[2], None if stronger == float("inf") else int(stronger)]
-        merged[key] = e
-    try:
-        paths.ensure_home_dirs()
-        paths.atomic_write(hints_path(), json.dumps(
-            {"version": 1, "entries": list(merged.values())[-_HINTS_MAX:]},
-            ensure_ascii=False).encode("utf-8"))
-    except (OSError, errors.AgentWeChatError):
+        with _hints_file_lock():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                old = [e for e in data["entries"] if isinstance(e, list) and len(e) == 4]
+            except (OSError, ValueError, KeyError, TypeError):
+                data, old = None, []
+            epoch = _file_epoch(data)
+            if epoch != _known_epoch():
+                # 期间别的进程 purge 过：未存盘的整批丢掉（已在文件里的以文件为准），跟上新计数
+                with _empty_lock:
+                    for key in [k for k in _empty_before if k not in _hints_persisted]:
+                        del _empty_before[key]
+                _hints_epoch = (str(path), epoch)
+                return
+            # `below` 为 None 表示「这一片里根本没有该会话的表」（内存里是 inf）
+            fresh = {(sig[0], md5): [sig[0], md5, _sig_digest(sig),
+                                     None if below == float("inf") else int(below)]
+                     for (sig, md5), below in items}
+            merged: dict[tuple, list] = {(e[0], e[1]): e for e in old
+                                         if isinstance(e[0], str) and isinstance(e[1], str)}
+            for key, e in fresh.items():
+                prev = merged.get(key)
+                # 同一份分片（摘要相同）的两条提示取更强的那个；分片变过则直接换成新的
+                if prev is not None and prev[2] == e[2] and isinstance(prev[3], (int, type(None))):
+                    stronger = max(float("inf") if prev[3] is None else prev[3],
+                                   float("inf") if e[3] is None else e[3])
+                    e = [e[0], e[1], e[2], None if stronger == float("inf") else int(stronger)]
+                merged[key] = e
+            paths.atomic_write(path, json.dumps(
+                {"version": 1, "epoch": epoch, "entries": list(merged.values())[-_HINTS_MAX:]},
+                ensure_ascii=False).encode("utf-8"))
+            _hints_epoch = (str(path), epoch)
+    except OSError:
         return
     with _empty_lock:
         # 写入期间又被加强过的（值变了）留着下次写

@@ -34,6 +34,14 @@ def jpeg_like(n: int) -> bytes:
     return b"\xff\xd8\xff" + body[: n - 5] + b"\xff\xd9"
 
 
+def mp4_like(fill: bytes = b"") -> bytes:
+    """顶层 box 链完整（ftyp + moov + mdat）的最小假 mp4；`fill` 进 mdat，区分不同文件。
+    视频本体导出会校验 box 链（`media._mp4_incomplete`），裸字节会被当成半截视频。"""
+    def box(t: bytes, payload: bytes) -> bytes:
+        return (8 + len(payload)).to_bytes(4, "big") + t + payload
+    return box(b"ftyp", b"isom\x00\x00\x00\x00") + box(b"moov", bytes(8)) + box(b"mdat", fill)
+
+
 def test_detect_ext_magics():
     assert media.detect_ext(b"\xff\xd8\xffxx") == "jpg"
     assert media.detect_ext(b"\x89PNG\r\n") == "png"
@@ -187,7 +195,7 @@ def test_resolve_video_mp4_then_thumb(tmp_path, monkeypatch):
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
     vdir.mkdir(parents=True)
-    (vdir / "abcd.mp4").write_bytes(b"x")
+    (vdir / "abcd.mp4").write_bytes(mp4_like(b"x"))
     (vdir / "ef01_thumb.jpg").write_bytes(b"x")
     assert media.resolve_video(account, ts, "abcd") == (vdir / "abcd.mp4", False)
     assert media.resolve_video(account, ts, "ef01") == (vdir / "ef01_thumb.jpg", True)
@@ -221,9 +229,12 @@ def make_media_tree(tmp_path, monkeypatch):
     # 不是 V0——老注释把「V0 全文件 XOR」当成磁盘形态，与 §2.1/§2.3 矛盾。
     wxgf = b"wxgf" + b"\x00\x00\x00\x01" + b"\x00" * 16
     (img / "c0de.dat").write_bytes(build_v2_dat(wxgf, b"\x22" * 20, aes, FAKE_XOR))
+    # 钉成「无 ffmpeg」：本机装了 ffmpeg 时，它对这段假 HEVC 报解码错误，第八轮起按 failed 计
+    # （D19c），夹具的「存原容器」前提就不成立了——与机器上装没装 ffmpeg 无关才可复现。
+    monkeypatch.setattr(media, "_find_ffmpeg", lambda: None)
     (paths.XWECHAT_FILES / account / "msg/video/2026-09").mkdir(parents=True, exist_ok=True)
     vdir = paths.XWECHAT_FILES / account / "msg/video/2026-09"
-    (vdir / "abcd.mp4").write_bytes(b"m" * 32)
+    (vdir / "abcd.mp4").write_bytes(mp4_like(b"m" * 32))
     (vdir / "ef01_thumb.jpg").write_bytes(b"t" * 16)
     return root, account, cm
 
@@ -239,7 +250,7 @@ def test_export_media_images_and_videos(tmp_path, monkeypatch):
     saved = list((out / cm / "image" / "2026-09").iterdir())
     assert {p.suffix for p in saved} == {".jpg", ".wxgf"}     # 解出 jpg；wxgf 原容器
     assert any(p.suffix == ".jpg" for p in (out / cm / "video" / "2026-09").iterdir())
-    assert (out / cm / "video" / "2026-09" / "abcd.mp4").read_bytes() == b"m" * 32
+    assert (out / cm / "video" / "2026-09" / "abcd.mp4").read_bytes() == mp4_like(b"m" * 32)
 
 
 def test_export_media_key_error_degrades_not_raises(tmp_path, monkeypatch):
@@ -278,7 +289,7 @@ def test_export_media_max_files_truncates(tmp_path, monkeypatch):
     vdir = paths.XWECHAT_FILES / account / "msg/video/2026-09"
     vdir.mkdir(parents=True)
     for i in range(5):
-        (vdir / f"{i:04d}{'0' * 28}.mp4").write_bytes(b"m")
+        (vdir / f"{i:04d}{'0' * 28}.mp4").write_bytes(mp4_like(b"m"))
     rep = media.export_media(account, ["c@chatroom"], kinds=["video"],
                              months=["2026-09"], out_dir=root / "home" / "media", max_files=2)
     assert rep.video.ok == 2 and rep.truncated is True
@@ -472,7 +483,7 @@ def test_export_media_multi_chat_skips_video(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     vdir = paths.XWECHAT_FILES / account / "msg/video/2026-09"
     vdir.mkdir(parents=True)
-    (vdir / "abcd.mp4").write_bytes(b"m" * 8)
+    (vdir / "abcd.mp4").write_bytes(mp4_like(b"m" * 8))
     (vdir / "ef01_thumb.jpg").write_bytes(b"t" * 8)
     out = root / "home" / "media"
     rep = media.export_media(account, ["chatA@chatroom", "chatB@chatroom"], kinds=["video"],
@@ -512,13 +523,13 @@ def test_video_export_attributes_across_two_chats(tmp_path, monkeypatch):
     fk = "aa" * 16
     vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
     vdir.mkdir(parents=True)
-    (vdir / f"{fk}.mp4").write_bytes(b"video-bytes")
+    (vdir / f"{fk}.mp4").write_bytes(mp4_like(b"video-bytes"))
     con = _video_index(tmp_path, account, [("wxid_a", 1, ts, fk)])
     rep = media.export_media(account, ["wxid_a", "wxid_b"], kinds=["video"], con=con)
     assert rep.video.ok == 1                 # 不再因为「多会话」而跳过
     assert not any("归属" in d for d in rep.degraded)
     assert (pathlib.Path(rep.out_dir) / messages.md5_of("wxid_a") / "video"
-            / media.month_of(ts) / f"{fk}.mp4").read_bytes() == b"video-bytes"
+            / media.month_of(ts) / f"{fk}.mp4").read_bytes() == mp4_like(b"video-bytes")
 
 
 def test_video_export_refs_rerun_is_skipped(tmp_path, monkeypatch):
@@ -535,7 +546,7 @@ def test_video_export_refs_rerun_is_skipped(tmp_path, monkeypatch):
     fk = "ab" * 16
     vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
     vdir.mkdir(parents=True)
-    (vdir / f"{fk}.mp4").write_bytes(b"video-bytes")
+    (vdir / f"{fk}.mp4").write_bytes(mp4_like(b"video-bytes"))
     con = _video_index(tmp_path, account, [("wxid_a", 1, ts, fk)])
     out = root / "home" / "media"
 
@@ -568,7 +579,7 @@ def test_a_thumbnail_does_not_block_the_video_body_that_shows_up_later(
     assert run().video.thumb == 1
     again = run()
     assert (again.video.thumb, again.video.skipped) == (0, 1), "本体仍不在：维持缩略图"
-    (vdir / f"{fk}.mp4").write_bytes(b"m" * 64)
+    (vdir / f"{fk}.mp4").write_bytes(mp4_like(b"m" * 64))
     third = run()
     assert third.video.ok == 1, third.video
     assert (out / messages.md5_of("wxid_a") / "video" / mon / f"{fk}.mp4").exists()
@@ -582,7 +593,7 @@ def test_one_video_referenced_twice_counts_once(tmp_path, monkeypatch):
     vdir.mkdir(parents=True)
     a, b = "aa" * 16, "bb" * 16
     for fk in (a, b):
-        (vdir / f"{fk}.mp4").write_bytes(b"v")
+        (vdir / f"{fk}.mp4").write_bytes(mp4_like(b"v"))
     con = _video_index(tmp_path, account, [("wxid_a", 1, ts, a), ("wxid_a", 2, ts, b),
                                            ("wxid_a", 3, ts, b)])
     out = root / "home" / "media"
@@ -728,7 +739,7 @@ def test_video_export_refs_at_limit_do_not_fake_truncation(tmp_path, monkeypatch
     fk_a, fk_b = "cc" * 16, "dd" * 16
     vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(aug)
     vdir.mkdir(parents=True)
-    (vdir / f"{fk_a}.mp4").write_bytes(b"m" * 8)      # 9 月那条不必落盘：它在过滤阶段就出局
+    (vdir / f"{fk_a}.mp4").write_bytes(mp4_like(b"m" * 8))      # 9 月那条不必落盘：它在过滤阶段就出局
     con = _video_index(tmp_path, account, [("wxid_a", 1, aug, fk_a), ("wxid_a", 2, sep, fk_b)])
     rep = media.export_media(account, ["wxid_a"], kinds=["video"], months=[media.month_of(aug)],
                              max_files=1, con=con)
@@ -781,10 +792,10 @@ def test_export_media_video_read_error_counts_missing(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     vdir = paths.XWECHAT_FILES / account / "msg/video/2026-09"
     vdir.mkdir(parents=True)
-    (vdir / "aaaa.mp4").write_bytes(b"m" * 8)
+    (vdir / "aaaa.mp4").write_bytes(mp4_like(b"m" * 8))
     (vdir / "cccc_thumb.jpg").write_bytes(b"t" * 8)
     bad_mp4, bad_thumb = vdir / "bbbb.mp4", vdir / "dddd_thumb.jpg"
-    bad_mp4.write_bytes(b"m" * 8)
+    bad_mp4.write_bytes(mp4_like(b"m" * 8))
     bad_thumb.write_bytes(b"t" * 8)              # 两个读不了的文件：本体与缩略图各占一处
     # 真的读不了（0000），不桩某个读函数：视频改成流式复制之后读法换了，判据不该跟着换。
     for f in (bad_mp4, bad_thumb):
@@ -810,7 +821,7 @@ def _video_fixture(account, ts: int) -> str:
     mon = media.month_of(ts)
     vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
     vdir.mkdir(parents=True)
-    (vdir / "abcd.mp4").write_bytes(b"m" * 8)
+    (vdir / "abcd.mp4").write_bytes(mp4_like(b"m" * 8))
     return mon
 
 
@@ -1227,7 +1238,7 @@ def test_export_media_video_write_error_counts_missing(tmp_path, monkeypatch):
     mon = _video_fixture(account, int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
     vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
     (vdir / "cccc_thumb.jpg").write_bytes(b"t" * 8)
-    (vdir / "bbbb.mp4").write_bytes(b"m" * 8)
+    (vdir / "bbbb.mp4").write_bytes(mp4_like(b"m" * 8))
     (vdir / "dddd_thumb.jpg").write_bytes(b"t" * 8)
     real_chmod = pathlib.Path.chmod
     # 按**文件名**匹配：chmod 打在导出目标（out_root 下），不是微信树里的源文件——
@@ -1310,7 +1321,7 @@ def test_export_media_unverifiable_out_root_mode_degrades_once(tmp_path, monkeyp
     mon = _video_fixture(account, int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
     vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
     for i in range(2):
-        (vdir / f"e{i:03d}.mp4").write_bytes(b"m" * 8)
+        (vdir / f"e{i:03d}.mp4").write_bytes(mp4_like(b"m" * 8))
     rep = media.export_media(account, ["c@chatroom"], kinds=["video"],
                              months=[mon], out_dir=out)
     assert rep.video.ok == 3                          # 权限没收紧不影响导出本身
@@ -1849,7 +1860,7 @@ def test_export_media_video_remaining_equals_the_files_a_resume_adds(tmp_path, m
     vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
     vdir.mkdir(parents=True)
     for stem in ("aaaa", "bbbb"):
-        (vdir / f"{stem}.mp4").write_bytes(b"m" * 8)
+        (vdir / f"{stem}.mp4").write_bytes(mp4_like(b"m" * 8))
         (vdir / f"{stem}_thumb.jpg").write_bytes(b"t" * 8)
     out = root / "home" / "media"
     chat_dir = out / hashlib.md5("c@chatroom".encode()).hexdigest() / "video" / mon
@@ -3074,7 +3085,7 @@ def test_video_refs_path_counts_truncated_and_missing(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
     vdir.mkdir(parents=True)
-    (vdir / f"{fk}.mp4").write_bytes(b"video-bytes")
+    (vdir / f"{fk}.mp4").write_bytes(mp4_like(b"video-bytes"))
     con = _video_index(tmp_path / "a", account, [("wxid_a", 1, ts, fk)])
     try:
         rep = media.export_media(account, ["wxid_a"], kinds=["video"], con=con, max_files=0)
@@ -3100,7 +3111,7 @@ def test_video_refs_path_counts_truncated_and_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(media, "resolve_video", real_resolve)
 
     # ④ 落盘失败 + ⑤ progress(done)
-    (vdir / f"{'dd' * 16}.mp4").write_bytes(b"video-bytes")   # 本体在，卡在落盘那一步
+    (vdir / f"{'dd' * 16}.mp4").write_bytes(mp4_like(b"video-bytes"))   # 本体在，卡在落盘那一步
     con = _video_index(tmp_path / "d", account, [("wxid_a", 4, ts, "dd" * 16)])
     real_save = media.save_artifact
     monkeypatch.setattr(media, "save_artifact", lambda *a: None)
@@ -3633,7 +3644,7 @@ def test_a_purge_during_the_export_does_not_leave_media_behind(tmp_path, monkeyp
     vdir.mkdir(parents=True)
     keys_ = ("a" * 32, "b" * 32)
     for k in keys_:
-        (vdir / f"{k}.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42 secret " + k.encode())
+        (vdir / f"{k}.mp4").write_bytes(mp4_like(b"\x00\x00\x00\x18ftypmp42 secret " + k.encode()))
     rows = [messages.make_row(account=account, chat_md5=cm, chat_id=chat, shard="message_0.db",
                               local_id=i, ts=ts + i, msg_type=43, sender_id=None,
                               sender_name=None, is_self=0, content="[video]", media_hint="video")

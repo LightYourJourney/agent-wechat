@@ -46,11 +46,13 @@ KEY_INVALID = "key_invalid"
 SOURCE_UNAVAILABLE = "source_unavailable"
 INDEX_UNAVAILABLE = "index_unavailable"
 VECTOR_UNAVAILABLE = "vector_unavailable"
+# 另一个向量构建正持有构建锁：消息已同步、本轮跳过向量，**不算失败**（下一轮会补上）
+VECTOR_BUSY = "vector_busy"
 DISK_LOW = "disk_low"
 DISK_ERROR = "disk_error"
 CONCURRENT = "concurrent"
 FAILED = "failed"
-_OK_STATUSES = frozenset({OK, NO_NEW})
+_OK_STATUSES = frozenset({OK, NO_NEW, VECTOR_BUSY})
 
 
 @dataclasses.dataclass
@@ -370,6 +372,9 @@ def _sync_vector(acct: str) -> dict:
             embedder=vector.FastEmbedEmbedder(local_files_only=True))
         return {"embedded": res["embedded_this_run"],
                 "skipped_rows": res["skipped_this_run"]}
+    except errors.VectorBusy as exc:
+        # 别的进程正在构建向量（持构建锁）：不是「不可用」，本轮跳过、记成 vector_busy
+        return {"skipped": True, "reason": VECTOR_BUSY, "detail": str(exc)}
     except errors.AgentWeChatError as exc:
         # 索引库打不开 / 迁移失败 / 模型不可用：都算**向量阶段**失败——消息已经同步完了，
         # 归类成 vector_unavailable（部分成功），而不是把整次同步说成失败。
@@ -422,13 +427,14 @@ def run_sync(account: str | None = None, *, full: bool = False,
                 # 不等下一轮。导出幂等、已提交的批次不重做；第一次读到的降级不重复计。
                 # 计数按各次尝试**累加**：失败的那次可能已提交了部分分片，重试时水位线已前进、
                 # 只返回剩下的行——只记最后一次会把「导进了 N 行」报成 no_new / exported=0。
-                # 失败的尝试拿不到返回值，它已提交/已跳过的行由 `on_partial` 报回来。`full` 不累加：
-                # 重试会清水位线重扫整段历史，失败那次的行会被重试再数一遍。
+                # 失败的尝试拿不到返回值，它已提交/已跳过的行由 `on_partial` 报回来。行数一律累加：
+                # 口径是「真正新插入的行」，`full` 重试清水位线重扫时这些行已在库里、不会再数一遍。
+                # 跳过数在 `full` 下不累加：重扫会把被排除的行再挡一遍、再报一次。
                 base = len(res.degraded)
 
                 def _partial(rows: int, skipped: int) -> None:
+                    res.exported += rows
                     if not full:
-                        res.exported += rows
                         skipped_rows["n"] += skipped
 
                 for attempt in range(1 + SOURCE_RETRIES):
@@ -485,6 +491,10 @@ def run_sync(account: str | None = None, *, full: bool = False,
                 res.status = VECTOR_UNAVAILABLE
                 res.detail = res.vector["error"]
                 res.hint = "消息已同步；向量索引失败见 doctor 的 vector/dirty 段"
+            elif (res.vector or {}).get("reason") == VECTOR_BUSY:
+                res.status = VECTOR_BUSY
+                res.detail = res.vector.get("detail")
+                res.hint = "消息已同步；另一个向量构建正在进行，本轮跳过向量，下一轮会补上"
 
     except _Abort as exc:
         res.status, res.detail, res.hint = exc.status, exc.detail, exc.hint

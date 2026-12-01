@@ -309,6 +309,8 @@ def cmd_vector_build(args: argparse.Namespace) -> int:
     def progress(n: int) -> None:
         print(f"  已嵌入 {n} 行…", flush=True)
 
+    if args.account:                    # 与 MCP build_vector_index 同一校验：看索引里有没有该账号
+        usecases.retrieve.ensure_indexed_account(args.account)
     with tasks.claim("cli_vector", account=args.account):   # 理由同 cmd_export
         res = vector.build_index(accounts=usecases.to_accounts(args.account),
                                  rebuild=args.rebuild, progress=progress)
@@ -1192,6 +1194,12 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
             # 索引与导出物都不在，任务注册表与翻页提示缓存里指名该会话的条目照样要清
             # （USAGE「按会话销毁」承诺的两处痕迹）；这两步都不开索引。
             purge.forget_chat_traces(t["chat_id"] for t in targets)
+            # 清完按 `verify_chat` 的口径重读一遍：`forget_chat_traces` 失败不抛（注册表读不出来、
+            # 在飞记录不删），不核查就退 0 等于对着残留报成功。
+            residue = purge.chat_trace_residue(t["chat_id"] for t in targets)
+            if residue:
+                print("核查：仍有指名该会话的痕迹：" + "；".join(residue), file=sys.stderr)
+                return 1
         return 0
     plan = purge.plan_chat(targets)
     _render_chat_plan(plan, args.chat)
@@ -1571,7 +1579,7 @@ def main(argv: list[str] | None = None) -> None:
         # EA-096：core 的 hint 只给中立动作；入口专属的命令名在此按**异常类型**追加
         # （与 ContactNotFound 的后缀同一处约定），保证印出来的命令在本入口可直接执行。
         text = errors.to_text(exc)
-        if isinstance(exc, errors.IndexUnavailable):
+        if isinstance(exc, errors.IndexMissing):    # 锁/损坏不追加：那会诱导再起一个写入者
             text += "（CLI：`agent-wechat export`）"
         elif isinstance(exc, errors.VectorIndexEmpty):
             text += "（CLI：`agent-wechat vector-build`）"

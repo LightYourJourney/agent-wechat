@@ -268,7 +268,7 @@ def test_capture_script_path_survives_shell_metacharacters_in_tmpdir(monkeypatch
     seen = {}
 
     def fake_popen(argv, **kw):
-        cmd = argv[2].replace("TERM=dumb lldb", "cat").replace("sleep 1", "true")
+        cmd = argv[2].replace("TERM=dumb lldb -x", "cat").replace("sleep 1", "true")
         seen["out"] = _sub.run(["bash", "-c", cmd], capture_output=True, text=True)
         return SimpleNamespace()
     monkeypatch.setattr(bootstrap, "subprocess", SimpleNamespace(

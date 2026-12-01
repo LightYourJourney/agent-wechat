@@ -67,6 +67,13 @@ class VectorIndexEmpty(VectorError):
     """
 
 
+class VectorBusy(VectorError):
+    """另一个向量构建正持有构建锁，本次未执行（不是「不可用」：等它结束再跑即可）。
+
+    与其它 VectorError 分开，好让 sync 把它记成 `vector_busy` 而不是 `vector_unavailable`。
+    """
+
+
 class CaptureError(AgentWeChatError):
     """lldb 捕获 passphrase 失败。"""
 
@@ -203,6 +210,14 @@ class IndexUnavailable(AgentWeChatError):
     没有消息可判，答案只可能是一个零，而那个零会把「库坏了」谎报成「这个会话没有媒体」。
     不包装的话裸 sqlite3.Error / OSError 会穿透适配层（本模块开篇的契约）：CLI 那边是一整个
     traceback，MCP 落到 generic_payload 兜底，agent 只拿到「内部错误: …」。
+    """
+
+
+class IndexMissing(IndexUnavailable):
+    """本地检索库**不存在或为空**（还没导出过）。只有这一种成因的修法是「先跑一次导出」。
+
+    与其它 IndexUnavailable（被锁、权限、损坏、排除清单坏）分开，好让适配层只给它追加
+    入口专属的导出命令名——锁冲突时还提示「去跑导出」会诱导再起一个写入者。
     """
 
 

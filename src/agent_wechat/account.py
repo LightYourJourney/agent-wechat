@@ -42,9 +42,12 @@ def _parse_pids(out: str) -> list[int]:
 
 
 def _owner_uid() -> int:
-    """微信该属于谁：sudo 下是发起者（`SUDO_UID`，形状不对就不认），否则是当前用户。"""
+    """微信该属于谁：以 root 跑在 sudo 下是发起者（`SUDO_UID`，形状不对就不认），否则是当前用户。
+
+    只在 euid 为 0 时认 `SUDO_UID`：`sudo -u <本人>` 由 root/他人发起时，`SUDO_UID` 是**发起者**，
+    而当前进程已是本人——拿发起者的 uid 去 pgrep 会找不到本人的微信。"""
     sudo_uid = os.environ.get("SUDO_UID", "")
-    return int(sudo_uid) if sudo_uid.isdigit() else os.getuid()
+    return int(sudo_uid) if os.geteuid() == 0 and sudo_uid.isdigit() else os.getuid()
 
 
 def wechat_pid() -> int | None:

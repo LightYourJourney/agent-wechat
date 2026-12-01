@@ -165,6 +165,7 @@ def test_wechat_pid_is_scoped_to_current_uid(monkeypatch):
 
 def test_wechat_pid_under_sudo_uses_the_invoking_user(monkeypatch):
     monkeypatch.setenv("SUDO_UID", "501")
+    monkeypatch.setattr(account.os, "geteuid", lambda: 0)     # sudo 提权到 root 才认 SUDO_UID
     seen = _capture(monkeypatch)
     account.wechat_pid()
     assert seen["argv"] == ["pgrep", "-x", "-u", "501", "WeChat"]

@@ -56,6 +56,7 @@ MCP 与 CLI 两个入口共享的一层：参数归一化、账号/会话解析�
 ## 上文前缀
 向量入库文本的确定性前缀，形如 `[2025-09-10 张三] 上文: … | 正文`——用前一条消息给
 短消息补语义（增量续跑时会自动回查水位线前同会话最近一条可嵌入消息，最多回扫 500 条）。
+乱序入库的行（比同会话已见消息更早）按时间回查上文，它在时间上的后继投进重嵌队列。
 出处：`vector.doc_text`、`vector._prev_text`、[docs/TOOLS.md](docs/TOOLS.md) §7。
 
 ## 分区键（partition key）
@@ -80,7 +81,8 @@ MCP 与 CLI 两个入口共享的一层：参数归一化、账号/会话解析�
 每次操作跨进程重读合并写回，重启后 `get_task_status` 仍答得上来）。`rows` 有**两个写入方**：运行中
 `tasks.update(rows=)` 写进度（本轮已处理行数，单调递增），跑完由 runner 返回值覆盖为终值。`_harvest()`
 按 PID 存活（`pid_alive`）、进程启动时刻（防 PID 复用）与 24 小时心跳过期把死掉的 `running` 收割为
-`failed`（无 `interrupted` 枚举值），不会误杀另一进程正在跑的任务。**任务登记归 usecases / 运维编排**，
+`failed`（无 `interrupted` 枚举值），不会误杀另一进程正在跑的任务。收尾写盘失败时终态（runner 成功就是 `done` 并保留 `rows`）先记在本进程内存里，
+本进程下一次 `status()` / `running()`（`get_task_status` 走这里）或任何注册表写入时补写落盘。**任务登记归 usecases / 运维编排**，
 core 管道只负责执行。同步执行的写盘工作（`media_export` / `chat_export` / `moments_export` / `chat_index` /
 `cli_export` / `cli_vector` / `rebuild` / `sync` / `derived_ingest`）经 `tasks.claim` 登记在飞记录，每 10 分钟自刷心跳；销毁类（`purge` /
 `purge_chat`）与它们**双向互斥**——一方在跑时另一方拒绝开始。出处：`tasks.py`、`usecases/chat.py`、`usecases/retrieve.py`。

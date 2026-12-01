@@ -32,47 +32,31 @@ def _raw(port: int, path: str, headers: dict | None = None, host: str = "127.0.0
 
 
 def test_webui_requires_the_access_token_everywhere(srv):
-    """首页曾把 CSRF 令牌嵌进 HTML、谁 GET `/` 都给：本机任何账户/进程都能读全部聊天。"""
-    for path in ("/", "/app.js", "/style.css", "/?token=wrong"):
+    """数据接口一律要访问令牌（第八轮起走 `X-AW-Token` 请求头，不再用 cookie）；静态页不含令牌。"""
+    for path in ("/", "/app.js", "/style.css"):
         res, body = _raw(srv.port, path)
-        assert res.status == 403, path
-        assert srv.csrf.encode() not in body, path
-    res, body = _raw(srv.port, "/")
-    assert "终端打印的链接" in body.decode()
-    # 拿到 CSRF 也不够：没有访问令牌照样 403
-    res, _ = _raw(srv.port, "/api/status", {"X-AW-CSRF": srv.csrf})
-    assert res.status == 403
-    res, _ = _raw(srv.port, "/api/status", {"X-AW-CSRF": srv.csrf,
-                                             "Cookie": f"aw_token_{srv.port}=wrong"})
-    assert res.status == 403
-
-
-def test_webui_token_link_sets_cookie_and_redirects(srv):
-    res, _ = _raw(srv.port, f"/?token={srv.token}")
-    assert res.status == 302 and res.getheader("Location") == "/"
-    cookie = res.getheader("Set-Cookie") or ""
-    assert cookie.startswith(f"aw_token_{srv.port}={srv.token};")
-    for attr in ("HttpOnly", "SameSite=Strict", "Path=/"):
-        assert attr in cookie, attr
-    jar = {"Cookie": cookie.split(";")[0]}
-    res, body = _raw(srv.port, "/", jar)
-    assert res.status == 200 and srv.csrf.encode() in body
-    assert _raw(srv.port, "/app.js", jar)[0].status == 200
-    res, _ = _raw(srv.port, "/api/status", {**jar, "X-AW-CSRF": srv.csrf})
-    assert res.status == 200
-    # 有 cookie 仍要 CSRF 头（防跨站）
-    assert _raw(srv.port, "/api/status", jar)[0].status == 403
+        assert res.status == 200, path
+        assert srv.token.encode() not in body, path
+    res, _ = _raw(srv.port, "/api/status")
+    assert res.status == 401
+    res, _ = _raw(srv.port, "/api/status", {"X-AW-Token": "wrong"})
+    assert res.status == 401
+    # cookie 不再被认：带着旧式 cookie、不带头照样被拒
+    res, _ = _raw(srv.port, "/api/status", {"Cookie": f"aw_token_{srv.port}={srv.token}"})
+    assert res.status == 401
+    res, _ = _raw(srv.port, "/api/status", {"X-AW-Token": srv.token})
+    assert res.status == 200 and res.getheader("Set-Cookie") is None
 
 
 def test_webui_post_requires_the_access_token(srv):
     conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
     conn.request("POST", "/api/derived/delete", body=b'{"derivation_id": "x"}',
-                 headers={"Origin": f"http://127.0.0.1:{srv.port}", "X-AW-CSRF": srv.csrf,
+                 headers={"Origin": f"http://127.0.0.1:{srv.port}",
                           "Content-Type": "application/json"})
     res = conn.getresponse()
     res.read()
     conn.close()
-    assert res.status == 403
+    assert res.status == 401
 
 
 def test_serve_prints_and_opens_the_token_link(tmp_path, monkeypatch, capsys):
@@ -94,7 +78,7 @@ def test_serve_prints_and_opens_the_token_link(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(webbrowser, "open", opened.append)
     webui.serve(0, open_browser=True)
     h = made[0]
-    url = f"http://127.0.0.1:{h.server_address[1]}/?token={h.aw_state.token}"  # type: ignore[attr-defined]
+    url = f"http://127.0.0.1:{h.server_address[1]}/#token={h.aw_state.token}"  # type: ignore[attr-defined]
     assert url in capsys.readouterr().out
     assert opened == [url]
 
@@ -107,7 +91,7 @@ def srv(tmp_path, monkeypatch):
     t.start()
     try:
         st = httpd.aw_state                       # type: ignore[attr-defined]
-        yield tw.Simple(port=httpd.server_address[1], csrf=st.csrf, token=st.token, tmp=tmp_path)
+        yield tw.Simple(port=httpd.server_address[1], token=st.token, tmp=tmp_path)
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -125,7 +109,7 @@ def test_webui_can_listen_on_ipv6_loopback(tmp_path, monkeypatch):
     t.start()
     try:
         port, tok = httpd.server_address[1], httpd.aw_state.token  # type: ignore[attr-defined]
-        res, _ = _raw(port, "/", {"Cookie": f"aw_token_{port}={tok}"}, host="::1")
+        res, _ = _raw(port, "/api/status", {"X-AW-Token": tok}, host="::1")
         assert res.status == 200
     finally:
         httpd.shutdown()

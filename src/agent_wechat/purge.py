@@ -121,6 +121,8 @@ def known_artifacts() -> tuple[Artifact, ...]:
         # 翻页提示缓存：存着分片路径与会话 md5（与 `media/<md5>/` 的目录名同级敏感）。
         # `purge --chat` 只剔该会话的条目（`reader.forget_hints`），整个文件随 `--all` 删。
         Artifact(None, reader.hints_path(), "file", True, "无"),
+        # 翻页提示缓存读-改-写的跨进程锁（0 字节），同 tasks.lock_file 那条
+        Artifact(None, reader.hints_lock_file(), "file", False, "无"),
         # 唯一一个删了就不可重建的产物：它没了，被删的内容下次导出就全回来了（spec §4.1③）
         Artifact(None, exclusions.path(), "file", True,
                  "不可重建：它没了，被删内容下次导出会回来", unrebuildable=True),
@@ -256,8 +258,88 @@ def _same_dir(a: pathlib.Path, b: pathlib.Path) -> bool:
 def _contains_by_identity(root: pathlib.Path, target: pathlib.Path) -> bool:
     """按目录身份判 `root` 是不是 `target` 的祖先：`target` 的某个祖先 `anc` 之下那段相对路径
     接到 `root` 后面，指的就是 `target` 本身。覆盖 `/users`（大小写）与
-    `/System/Volumes/Data/Users`（firmlink）这类字符串上不是祖先、实际是祖先的拼写。"""
-    return any(_same_dir(root / target.relative_to(anc), target) for anc in target.parents)
+    `/System/Volumes/Data/Users`（firmlink）这类字符串上不是祖先、实际是祖先的拼写。
+
+    拼出来的路径**逐级 lstat**，中途任何一级是符号链接就不算：`samefile` 会跟随链接，数据目录里
+    一条 `<home>/me -> ~` 就让拼出的 `<home>/me` 与主目录「同一个」，误拒「主目录的祖先」。
+    `root` 由调用方 resolve 过（自身不含链接），firmlink 与大小写变体都不是链接，照常比得上。"""
+    return any(not _crosses_symlink(root, root / target.relative_to(anc))
+               and _same_dir(root / target.relative_to(anc), target)
+               for anc in target.parents)
+
+
+def _crosses_symlink(root: pathlib.Path, path: pathlib.Path) -> bool:
+    """`root` 之下到 `path` 的每一级里有没有符号链接。某一级不存在 → True（拼出的路径不可能是
+    现存目录，按「不是同一目录」处理）；判不出来（权限 / IO）→ 原样抛 OSError，调用方拒绝。"""
+    p = root
+    for part in path.relative_to(root).parts:
+        p = p / part
+        try:
+            if stat.S_ISLNK(os.lstat(p).st_mode):
+                return True
+        except OSError as exc:
+            if exc.errno in _ABSENT_ERRNOS:
+                return True
+            raise
+    return False
+
+
+def _refuse_protected(resolved: pathlib.Path, homes: Sequence[pathlib.Path],
+                      note: str = "") -> None:
+    """`resolved`（已解析）是用户主目录、其祖先、系统或共享目录 → PurgeRefused；判不出来同样拒绝。
+    数据目录本身（`_check_home_is_sane`）与每个具名产物的待删路径（`plan`）共用这一道判据；
+    `note` 点明待删路径是哪个范围的目标（数据目录本身时为空）。"""
+    # 常见系统/共享顶层目录（含 $TMPDIR 根）：只按精确相等拦截，不影响其下独立子目录（如测试夹具）。
+    sys_dirs = {
+        pathlib.Path(d).resolve(strict=False)
+        for d in ("/tmp", "/private/tmp", "/var", "/private/var", "/etc", "/private/etc",
+                  "/Library", "/System", "/Applications", "/usr", "/bin", "/sbin",
+                  tempfile.gettempdir())
+    }
+    # 「相等 / 祖先」除了比字符串还要比**目录身份**（同 `paths.container_verdict`）：大小写不敏感
+    # 的 APFS 上 `/users/<你>`、`/TMP`，以及 firmlink 的 `/System/Volumes/Data/Users/<你>`、
+    # `/System/Volumes/Data/private/tmp`，与 `resolve()` 的产物字符串不等、却是同一个目录——
+    # 只比字符串时这些拼写全部过闸（sudo 下连容器兜底也不在），实测删掉了主目录里的文件。
+    try:
+        for h in homes:
+            if resolved == h or _same_dir(resolved, h):
+                raise errors.PurgeRefused(f"拒绝销毁用户主目录：{resolved}{note}",
+                                          hint="AGENT_WECHAT_HOME 指向了不该被销毁的目录")
+            if h.is_relative_to(resolved) or _contains_by_identity(resolved, h):
+                raise errors.PurgeRefused(f"拒绝销毁用户主目录的祖先：{resolved}{note}",
+                                          hint="AGENT_WECHAT_HOME 指向了不该被销毁的目录")
+        is_sys = resolved in sys_dirs or any(_same_dir(resolved, d) for d in sys_dirs)
+    except OSError as exc:
+        # 判不出来就不删（同符号链接环那一支）
+        raise errors.PurgeRefused(
+            f"目录不可读，无法确认它是不是用户主目录（或其祖先）、系统目录，拒绝执行销毁：{resolved}{note}",
+            hint=f"{exc}；请先修正权限（需要读 + 进入权限），再重试") from exc
+    if is_sys:
+        raise errors.PurgeRefused(f"拒绝销毁系统或共享目录：{resolved}{note}",
+                                  hint="AGENT_WECHAT_HOME 必须指向独立的数据子目录（如 ~/.agent-wechat）")
+
+
+def _check_target_is_sane(a: Artifact, homes: Sequence[pathlib.Path]) -> None:
+    """具名产物的待删路径本身也过 `_refuse_protected`：数据目录过了闸，不等于它下面的目标也安全
+    ——`AGENT_WECHAT_HOME=/private`（`/private` 不在系统目录名单里）时 `--tmp` 要删的就是系统的
+    `/private/tmp`。只解析**父目录**、不跟随末级：末级是符号链接的情形由 execute 的链接闸门管
+    （它删的是链接本身，或按逃逸拒绝），这里跟随反而会把「链接指向 ~」误说成「目标是主目录」。"""
+    note = f"（{'--' + a.scope if a.scope else '--all'} 的待删路径）"
+    # 先 lstat（同 `_item` 的口径与文案）：不存在的路径删不到任何东西，不必判；父目录不可读时
+    # 报「无法读取待删路径」，别让下面的身份比对把病因说成「判不出是不是主目录」。
+    try:
+        a.path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        raise errors.PurgeRefused(f"无法读取待删路径：{a.path}",
+                                  hint=f"{exc}；请先修正权限再重试") from exc
+    try:
+        resolved = a.path.parent.resolve(strict=False) / a.path.name
+    except (OSError, RuntimeError) as exc:
+        raise errors.PurgeRefused(f"无法解析待删路径，拒绝执行销毁：{a.path}{note}",
+                                  hint=f"{exc}；请检查该路径是否为符号链接环") from exc
+    _refuse_protected(resolved, homes, note)
 
 
 def _check_home_is_sane(home: pathlib.Path) -> None:
@@ -295,34 +377,7 @@ def _check_home_is_sane(home: pathlib.Path) -> None:
         raise errors.PurgeRefused(
             f"无法确认用户主目录位置，拒绝销毁：{resolved}",
             hint="请检查 HOME 环境变量或系统用户配置后重试")
-    # 常见系统/共享顶层目录（含 $TMPDIR 根）：只按精确相等拦截，不影响其下独立子目录（如测试夹具）。
-    sys_dirs = {
-        pathlib.Path(d).resolve(strict=False)
-        for d in ("/tmp", "/private/tmp", "/var", "/private/var", "/etc", "/private/etc",
-                  "/Library", "/System", "/Applications", "/usr", "/bin", "/sbin",
-                  tempfile.gettempdir())
-    }
-    # 「相等 / 祖先」除了比字符串还要比**目录身份**（同 `paths.container_verdict`）：大小写不敏感
-    # 的 APFS 上 `/users/<你>`、`/TMP`，以及 firmlink 的 `/System/Volumes/Data/Users/<你>`、
-    # `/System/Volumes/Data/private/tmp`，与 `resolve()` 的产物字符串不等、却是同一个目录——
-    # 只比字符串时这些拼写全部过闸（sudo 下连容器兜底也不在），实测删掉了主目录里的文件。
-    try:
-        for h in homes:
-            if resolved == h or _same_dir(resolved, h):
-                raise errors.PurgeRefused(f"拒绝销毁用户主目录：{resolved}",
-                                          hint="AGENT_WECHAT_HOME 指向了不该被销毁的目录")
-            if h.is_relative_to(resolved) or _contains_by_identity(resolved, h):
-                raise errors.PurgeRefused(f"拒绝销毁用户主目录的祖先：{resolved}",
-                                          hint="AGENT_WECHAT_HOME 指向了不该被销毁的目录")
-        is_sys = resolved in sys_dirs or any(_same_dir(resolved, d) for d in sys_dirs)
-    except OSError as exc:
-        # 判不出来就不删（同符号链接环那一支）
-        raise errors.PurgeRefused(
-            f"目录不可读，无法确认它是不是用户主目录（或其祖先）、系统目录，拒绝执行销毁：{resolved}",
-            hint=f"{exc}；请先修正权限（需要读 + 进入权限），再重试") from exc
-    if is_sys:
-        raise errors.PurgeRefused(f"拒绝销毁系统或共享目录：{resolved}",
-                                  hint="AGENT_WECHAT_HOME 必须指向独立的数据子目录（如 ~/.agent-wechat）")
+    _refuse_protected(resolved, homes)
     # 微信容器（及其上级）是只读红线：`purge --all/--media/--tmp` 不经过 `paths.ensure_home_dirs()`，
     # 必须在这里拦截。`None`（判不出来，例如父目录不可读）同样拒绝（fail-closed），文案指明真因。
     verdict = paths.container_verdict(resolved)
@@ -410,7 +465,12 @@ def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
         raise errors.PurgeRefused(f"目录不可读，拒绝生成销毁计划：{home}",
                                   hint="请先修正权限（需要读 + 进入权限），再重试")
     # --all 时 items 仍全部列出：计划表要显示 index/keys 的重建代价（spec §3 的 --all 表样）
-    items = tuple(_item(a) for a in known_artifacts() if all_ or a.scope in scopes)
+    selected = [a for a in known_artifacts() if all_ or a.scope in scopes]
+    # 每个待删路径本身也不许是系统目录 / 主目录（及其祖先）：dry-run 与 --yes 都经过这里
+    homes = _user_homes()
+    for a in selected:
+        _check_target_is_sane(a, homes)
+    items = tuple(_item(a) for a in selected)
     loose: tuple[LooseEntry, ...] = ()
     if all_:
         known = {a.path for a in known_artifacts()}
@@ -704,26 +764,41 @@ def _remove_home_tree(home: pathlib.Path, failed: list[tuple[pathlib.Path, str]]
     放行，往半删的目录里写。最后删它，删除期间那条记录一直在。删完注册表到 rmdir 之间才进场的
     写入者会让 rmdir 失败（目录非空）——那时数据已经删完，失败照实进 `failed`。
     部分失败不中止（同 `rmtree` 的 onexc 语义），逐条记进 `failed`。
+
+    **按目录 fd 删，不按路径删**：安全检查到这里之间隔着 lsof（窗口可达 15 s），这期间数据目录
+    被换成符号链接时，`home.iterdir()` + 逐条路径删会跟随链接、清空链接目标（旧的整树 rmtree
+    会拒绝链接）。`O_NOFOLLOW` 打开拿到 fd 之后，列条目与删除都相对这个 fd（`dir_fd=`），
+    名字再被换也删不到别处；打开就遇到链接（ELOOP）时记进 `failed`，一个字节都不删。
     """
     def onexc(_fn: object, p: str | os.PathLike, exc: BaseException) -> None:
-        failed.append((pathlib.Path(p), str(exc)))
+        q = pathlib.Path(p)
+        failed.append((q if q.is_absolute() else home / q, str(exc)))
 
-    last = [tasks.TASKS_FILE, tasks.lock_file()]
+    last = [p.name for p in (tasks.TASKS_FILE, tasks.lock_file()) if p.parent == home]
     try:
-        entries = sorted(home.iterdir())
+        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
         failed.append((home, str(exc)))
         return
-    for p in [e for e in entries if e not in last] + [e for e in last if e in entries]:
-        try:
-            if p.is_dir() and not p.is_symlink():
-                shutil.rmtree(p, onexc=onexc)
-            else:
-                p.unlink()
-        except OSError as exc:
-            onexc(None, p, exc)
     try:
-        home.rmdir()
+        try:
+            with os.scandir(fd) as it:
+                names = sorted(e.name for e in it)
+        except OSError as exc:
+            failed.append((home, str(exc)))
+            return
+        for name in [n for n in names if n not in last] + [n for n in last if n in names]:
+            try:
+                if stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
+                    shutil.rmtree(name, dir_fd=fd, onexc=onexc)
+                else:
+                    os.unlink(name, dir_fd=fd)       # 文件与符号链接：只删名字，不跟随
+            except OSError as exc:
+                onexc(None, name, exc)
+    finally:
+        os.close(fd)
+    try:
+        home.rmdir()      # rmdir 不跟随末级链接（是链接时 ENOTDIR），照实进 failed
     except OSError as exc:
         failed.append((home, str(exc)))
 
@@ -1261,8 +1336,26 @@ def forget_chat_traces(chat_ids: Iterable[str]) -> None:
     reader.forget_hints(md5s)
 
 
-def _chat_md5s(plan: ChatPlan) -> frozenset[str]:
-    return frozenset(messages.chat_md5(e.chat_id) for e in plan.entries)
+def chat_trace_residue(chat_ids: Iterable[str]) -> list[str]:
+    """`forget_chat_traces` 那两处痕迹的核查：任务注册表与翻页提示缓存里还指名这些会话的条目。
+    **不开索引**（无索引那条 CLI 路也用它）；读不出来 ≠ 没有残留（它可能正留着会话 id），照残留报。
+
+    **公开**：`verify_chat` 与 CLI 的无索引分支用同一个判据——CLI 另写一份就会各说各话。"""
+    md5s = frozenset(messages.chat_md5(c) for c in chat_ids)
+    out: list[str] = []
+    registry = tasks.snapshot()
+    if registry is None:
+        out.append(f"任务注册表 {tasks.TASKS_FILE}（读不出来，无法核查）")
+    else:
+        n = sum(1 for rec in registry.values() if _task_names_chat(rec, md5s))
+        if n:
+            out.append(f"任务注册表 {tasks.TASKS_FILE}：{n} 条记录")
+    hinted = reader.hinted_chats()
+    if hinted is None:
+        out.append(f"翻页提示缓存 {reader.hints_path()}（读不出来，无法核查）")
+    elif hinted & md5s:
+        out.append(f"翻页提示缓存 {reader.hints_path()}：{len(hinted & md5s)} 个会话的条目")
+    return out
 
 
 def _task_names_chat(rec: dict, md5s: frozenset[str]) -> bool:
@@ -1313,15 +1406,7 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
         live_index = index_page_listing(e.chat_id for e in plan.entries)
         if live_index is not None and name_there(live_index):
             leftover.append(f"总目录页 {live_index}")
-        # 任务注册表：读不出来 ≠ 没有残留（它可能正留着会话 id），照残留报。
-        registry = tasks.snapshot()
-        if registry is None:
-            leftover.append(f"任务注册表 {tasks.TASKS_FILE}（读不出来，无法核查）")
-        else:
-            md5s = _chat_md5s(plan)
-            n = sum(1 for rec in registry.values() if _task_names_chat(rec, md5s))
-            if n:
-                leftover.append(f"任务注册表 {tasks.TASKS_FILE}：{n} 条记录")
+        leftover += chat_trace_residue(e.chat_id for e in plan.entries)
     except (sqlite3.Error, OSError, errors.IndexUnavailable, errors.SchemaMigrationError) as exc:   # EA-074：connect 段已翻过一次
         # 同 plan_chat：读不了库时不许裸 sqlite3.Error 逃到 CLI。而且**「核查不了」必须与
         # 「核查通过」区分开**——静默返回一个空 leftover 就是对着未知状态报 ✅。

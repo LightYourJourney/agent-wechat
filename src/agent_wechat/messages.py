@@ -245,12 +245,19 @@ class KeyParts:
     create_time: int | None        # 旧 4 段键为 None
 
 
+# 数字段的上界：SQLite INTEGER 是 int64。超出时绑定参数抛裸 OverflowError（MCP「内部错误」、
+# 批量里一个畸形键拖垮整批），判成「不是键」走调用方的「找不到」分支。
+_INT64_MAX = 2 ** 63 - 1
+
+
 def _is_ascii_uint(s: str) -> bool:
-    return bool(s) and s.isascii() and s.isdecimal()
+    # 先按去前导零后的位数挡：超长数字串 `int()` 会撞 Python 的字符串转整数位数上限（ValueError）
+    return (bool(s) and s.isascii() and s.isdecimal()
+            and len(s.lstrip("0")) <= 19 and int(s) <= _INT64_MAX)
 
 
 def split_key(msg_key: str) -> KeyParts | None:
-    """拆键；段数不是 4/5 或数字段不可解析 → None（调用方各自报错）。
+    """拆键；段数不是 4/5 或数字段不可解析（含超出 int64）→ None（调用方各自报错）。
 
     local_id 与 create_time 用 ASCII 十进制判而不是直接 `int()`：后者也收 ` 1` / `1_0` / `+1`，
     那不是本工具写得出来的键（create_time 允许带前导 `-` 兼容异常负时间戳）。
@@ -285,7 +292,7 @@ def short_key(msg_key: str) -> str:
 
 
 def split_short_key(key: str) -> tuple[str, int, int] | None:
-    """短键 → `(chat_md5 前缀, local_id, create_time)`；不是短键形态返回 None。"""
+    """短键 → `(chat_md5 前缀, local_id, create_time)`；不是短键形态（含数字段超出 int64）返回 None。"""
     parts = key.split(":")
     if (len(parts) != 3 or len(parts[0]) != SHORT_KEY_PREFIX_LEN
             or any(c not in "0123456789abcdef" for c in parts[0])

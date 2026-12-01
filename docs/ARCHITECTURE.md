@@ -20,7 +20,7 @@
 ```
 src/agent_wechat/
 ├── paths.py        路径常量与账号目录解析（纯函数，可注入 HOME_DIR 测试）
-├── account.py      登录态检测：pgrep -x WeChat + lsof -n -P 判定当前账号
+├── account.py      登录态检测：pgrep -x -u <当前用户> WeChat + lsof -n -P 判定当前账号
 ├── keys.py         passphrase 缓存、PBKDF2 派生、page1 HMAC 自验证
 ├── bootstrap.py    lldb 断点捕获 passphrase（唯一 sudo 环节）
 ├── decrypt.py      db+wal+shm 三元组快照 → 进程内 SQLCipher 只读连接（`open_db`；CLI 导出为回退）
@@ -58,7 +58,7 @@ src/agent_wechat/
 ├── purge.py        数据销毁：清单 → 计划 → 执行 → 核查（只做 CLI，不进 MCP）
 ├── exclusions.py   被销毁会话的排除清单（`exclusions.db` 的墓碑；**唯一不可重建的产物**，
 │                   由 `store.connect()` ATTACH 进来，写入端的拦截判据与写入同事务）
-├── webui.py       本地只读工作台（Phase 07）：stdlib HTTP + loopback/Host/CSRF/CSP；
+├── webui.py       本地只读工作台（Phase 07）：stdlib HTTP + loopback/Host/访问令牌头/CSP；
 │                   无文件服务、无访问日志、无遥测；只调用 core/usecases
 ├── derived.py     本地 OCR/ASR 派生文本与事实记忆（Phase 06）：只调用本机引擎、
 │                   只处理已导出媒体；派生文本按 msg_key 关联、删除留墓碑
@@ -83,7 +83,7 @@ src/agent_wechat/
 ### 3.1 登录态检测（无侵入）
 
 ```
-pgrep -x WeChat → 主进程 PID
+pgrep -x -u <uid> WeChat → 主进程 PID（uid：root 下取 SUDO_UID，否则当前用户）
 lsof -n -P -p <PID> → 过滤 xwechat_files/<微信号>_<hex4> 目录 → 唯一命中 = 当前登录账号
 ```
 
@@ -151,11 +151,12 @@ search.search(query)
 
 ```
 vector.build_index(accounts, rebuild)       # 长任务，读的是已导出的本地 messages 表
-  → 先拿数据目录下 vector_build.lock 的非阻塞 flock（MCP / CLI / sync 三个入口互斥；拿不到即报错）
+  → 先拿数据目录下 vector_build.lock 的非阻塞 flock（MCP / CLI / sync 三个入口互斥；拿不到即抛 VectorBusy）
   → 按账号水位线（vector_watermark.last_rowid）续扫 messages
   → 逐条构造嵌入文本：`[日期 发送者] 上文: <上一条入索引消息的前 30 字>… | 正文`（确定性前缀）
   → fastembed（ONNX，CPU）批量嵌入 → vec0 虚表 vec_messages（cosine，512 维）
-  → 每 COMMIT_ROWS 行提交（数据+水位线同事务）；rebuild 时先 DROP 再重建（指定账号时只删该账号的行）
+  → 每 COMMIT_ROWS 行提交（数据+水位线同事务）；rebuild 时先 DROP 再重建（指定账号时只删该账号的行；覆盖全部账号时照样 DROP）
+  → 乱序入库的行（比本会话已见消息更早）按时间回查上文，并把时间上已嵌入的后继投进脏队列
   → 前向扫描之后消费 `pending_reembed` 脏队列（Phase 03）：每条只重嵌改动的那条，
     外加因「上文前缀」依赖而过时的**后继**；向量写与队列删同一事务，失败记账重试
 
@@ -277,8 +278,8 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
 - **自验证门**：任何密钥候选必须通过 page1 HMAC-SHA512 校验才被接受（唯一真值判据）；
   该公式经合成加密库对照实验做了真/假双向验证
 - **缓存**：passphrase 文件 0600；目录 0700；不写日志、不进错误信息
-- **临时文件**：默认后端只在 0700 目录放**密文**快照（明文不落盘）；CLI 回退与 `decrypt --out`
-  才产生单分片明文，用后即焚；语音导出与默认后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；`~/.agent-wechat/` 由代码在首次使用时
+- **临时文件**：默认后端只在 0700 目录放**密文**快照（明文不落盘）；CLI 回退
+  才产生单分片明文，用后即焚（`decrypt --out` 则是显式持久写出整库明文，见 SECURITY.md §1）；语音导出与默认后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；`~/.agent-wechat/` 由代码在首次使用时
   自动加入 Time Machine 排除（先 `tmutil isexcluded` 查询，未排除才 `addexclusion`；失败需手动执行）；索引明文依赖
   FileVault
 - **MCP 传输**：stdio，无网络端口

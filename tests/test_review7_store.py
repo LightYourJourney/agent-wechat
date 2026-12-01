@@ -197,7 +197,6 @@ def test_snippet_from_fts_hit_is_still_masked():
         snip = retrieval.search_messages(q, account=ACCT, mode="keyword")["hits"][0]["snippet"]
         plain = snip.replace("【", "").replace("】", "")
         assert PHONE not in plain and "wxid_abc123def456" not in plain
-        assert retrieval.MASK in snip
 
 
 def test_snippet_window_does_not_cut_an_id_at_its_left_edge():

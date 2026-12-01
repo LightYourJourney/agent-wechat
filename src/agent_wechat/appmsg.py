@@ -193,11 +193,17 @@ _SECRET_PARAM = re.compile(r"(?:^|[?&;,#])([A-Za-z0-9_.\-]+)=")
 # 漏网）。只认字符串值：`"has_key": true` 这类布尔/数字不是凭据。引号前可带反斜杠——JSON 再被
 # 包进 JSON 字符串时是 `\"token\":\"…\"`。参数名照旧交给 `_SECRET_SEG` / `_SECRET_PARAM_EXACT` 判。
 _SECRET_JSON_KEY = re.compile(r'\\?"([A-Za-z0-9_.\-]+)\\?"\s*:\s*\\?"')
+# 同一判据的**冒号形态**：`…;Recall_sign:XXXX;…`（不带引号、分号分隔；真机 `weappinfo.pagepath`、
+# `webviewshared.publisherId` 各一条漏网）。**只认紧跟 `;` / `&` 的 `name:`**——行首、空白后的
+# `token: xxx` 是正文里的「标签：内容」，不认（用户拍板的口径）。名字判据照旧同一份。
+_SECRET_COLON_PARAM = re.compile(r"[;&]([A-Za-z0-9_.\-]+):")
 # 百分号解码的最多轮数：`%253F` 这类双重（及三重）编码要解几轮才露出 `?token=`。
 _UNQUOTE_ROUNDS = 3
 # URL userinfo（`https://user:pw@host/…`）：口令直接写在 URL 里。`?` / `#` 也排除在外——
 # 否则 `https://h:8080?email=a@b.com` 里查询串中的 `@` 会被当成 userinfo 的结尾（误伤）。
-_URL_USERINFO = re.compile(r"://[^/@\s?#]+:[^/@\s?#]*@")
+# 用户名段**排除 `:`**：两段字符集都含 `:` 时，`"://" + ":" * N`（无 `@`）要在用户名与口令间
+# 逐个试分界点，O(N²) 回溯（实测 20 KB 值解析 16 s）。userinfo 以第一个 `:` 分界，口令里仍可有 `:`。
+_URL_USERINFO = re.compile(r"://[^/@\s?#:]+:[^/@\s?#]*@")
 
 
 def _has_credential_param(value: str) -> bool:
@@ -206,14 +212,16 @@ def _has_credential_param(value: str) -> bool:
     原值与**逐轮百分号解码**后的值任一命中即算：嵌套 URL 常被编码进另一个 URL 的参数里
     （`?u=https%3A%2F%2Fb.com%2F%3Ftoken%3D…`），不解码就看不见内层的 `token=`；只解一轮时
     双重编码的 `%253Ftoken%253D` 照样漏，所以解到不再变化为止，最多 `_UNQUOTE_ROUNDS` 轮。
-    查询参数之外也认 JSON 形态的键（`"access_token":"…"`），名字判据同一份。
+    查询参数之外也认 JSON 形态的键（`"access_token":"…"`）与紧跟 `;` / `&` 的冒号形态
+    （`;Recall_sign:…`），名字判据同一份。
     """
     v = value
     for _ in range(_UNQUOTE_ROUNDS + 1):        # 原值 + 最多 3 轮解码，每轮都判
         if _URL_USERINFO.search(v):
             return True
         if any(_SECRET_SEG.search(m.group(1)) or m.group(1).lower() in _SECRET_PARAM_EXACT
-               for pat in (_SECRET_PARAM, _SECRET_JSON_KEY) for m in pat.finditer(v)):
+               for pat in (_SECRET_PARAM, _SECRET_JSON_KEY, _SECRET_COLON_PARAM)
+               for m in pat.finditer(v)):
             return True
         decoded = urllib.parse.unquote(v)
         if decoded == v:

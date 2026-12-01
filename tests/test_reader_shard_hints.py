@@ -10,6 +10,7 @@ from agent_wechat import paths, reader
 def _shard(tmp_path: pathlib.Path, data: bytes = b"shard") -> pathlib.Path:
     p = tmp_path / "message" / "message_0.db"
     p.parent.mkdir(parents=True, exist_ok=True)
+    paths.HOME_DIR.mkdir(parents=True, exist_ok=True)   # 数据目录不在时 `_save_hints` 不存（不建目录）
     p.write_bytes(data)
     return p
 

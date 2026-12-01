@@ -58,8 +58,7 @@ def srv(tmp_path, monkeypatch):
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     try:
-        yield Simple(port=port, csrf=httpd.aw_state.csrf, token=httpd.aw_state.token,
-                     tmp=tmp_path)
+        yield Simple(port=port, token=httpd.aw_state.token, tmp=tmp_path)
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -73,10 +72,8 @@ class Simple:
 def _req(s: Simple, path: str, *, method="GET", headers=None, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", s.port, timeout=5)
     hdrs = dict(headers or {})
-    if method == "GET" and path.startswith("/api/"):
-        hdrs.setdefault("X-AW-CSRF", s.csrf)      # 前端 `api()` 每次都带；缺 token 的用例显式给 None
-    # 浏览器凭终端链接换到的访问 cookie（见 test_review_media 的令牌用例）；每个请求都带
-    hdrs.setdefault("Cookie", f"aw_token_{s.port}={s.token}")
+    if path.startswith("/api/"):
+        hdrs.setdefault("X-AW-Token", s.token)    # 前端 `api()` 每次都带；缺 token 的用例显式给 None
     hdrs = {k: v for k, v in hdrs.items() if v is not None}
     payload = None
     if body is not None:
@@ -96,13 +93,13 @@ def _json(res, raw):
 
 # ---------------------------------------------------------------- 静态面
 
-def test_index_has_csp_notice_and_csrf(srv):
+def test_index_has_csp_and_notice(srv):
     res, raw = _req(srv, "/")
     assert res.status == 200
     assert res.getheader("Content-Security-Policy")
     assert res.getheader("Cache-Control") == "no-store"
     text = raw.decode()
-    assert "不要截图外传" in text and srv.csrf in text
+    assert "不要截图外传" in text and srv.token not in text
 
 
 def test_assets_are_served_without_filesystem_access(srv):
@@ -131,10 +128,10 @@ def test_get_api_requires_csrf_token(srv):
     读接口同样要 token，否则任意网页都能触发检索 / 模型加载 / 诊断。"""
     for path in ("/api/status", f"/api/chats?account={ACCT}",
                  f"/api/search?account={ACCT}&q=abc"):
-        res, _ = _req(srv, path, headers={"X-AW-CSRF": None})
-        assert res.status == 403, path
-        res, _ = _req(srv, path, headers={"X-AW-CSRF": "wrong"})
-        assert res.status == 403, path
+        res, _ = _req(srv, path, headers={"X-AW-Token": None})
+        assert res.status == 401, path
+        res, _ = _req(srv, path, headers={"X-AW-Token": "wrong"})
+        assert res.status == 401, path
     res, _ = _req(srv, "/api/status")
     assert res.status == 200
 
@@ -142,24 +139,24 @@ def test_get_api_requires_csrf_token(srv):
 def test_frontend_sends_the_csrf_header_on_every_api_call(srv):
     """前端只有一个出口 `api()`：它不带头，整页功能就全挂在 403 上。"""
     _res, raw = _req(srv, "/app.js")
-    assert b"'X-AW-CSRF': csrf" in raw
+    assert b"'X-AW-Token': token" in raw
 
 
 def test_post_requires_origin_and_csrf(srv):
     res, _ = _req(srv, "/api/derived/delete", method="POST",
                   body={"derivation_id": f"{_key(1)}|ocr"})
-    assert res.status == 403, "缺 Origin/CSRF 必须拒绝"
+    assert res.status == 403, "缺 Origin 必须拒绝"
 
     res, _ = _req(srv, "/api/derived/delete", method="POST",
-                  headers={"Origin": "http://127.0.0.1:%d" % srv.port},
+                  headers={"Origin": "http://127.0.0.1:%d" % srv.port, "X-AW-Token": None},
                   body={"derivation_id": f"{_key(1)}|ocr"})
-    assert res.status == 403, "缺 CSRF 必须拒绝"
+    assert res.status == 401, "缺令牌必须拒绝"
 
     bad = _req(srv, "/api/derived/delete", method="POST",
                headers={"Origin": f"http://127.0.0.1:{srv.port}",
-                        "X-AW-CSRF": "wrong"},
+                        "X-AW-Token": "wrong"},
                body={"derivation_id": f"{_key(1)}|ocr"})
-    assert bad[0].status == 403
+    assert bad[0].status == 401
 
 
 def test_unsupported_methods_are_405(srv):
@@ -177,8 +174,7 @@ def test_accounts_are_explicit_and_validated(srv):
 def test_read_only_ui_never_creates_an_index(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch, seed=False)
     httpd = webui.create_server("127.0.0.1", 0)
-    s = Simple(port=httpd.server_address[1], csrf=httpd.aw_state.csrf,
-               token=httpd.aw_state.token, tmp=tmp_path)
+    s = Simple(port=httpd.server_address[1], token=httpd.aw_state.token, tmp=tmp_path)
     t = threading.Thread(target=httpd.serve_forever, daemon=True); t.start()
     try:
         res, body = _req(s, "/api/status")
@@ -238,7 +234,7 @@ def test_derived_list_and_delete_via_post(srv):
     items = _json(res, body)["items"]
     assert items and items[0]["text"] == "截图里的字"
 
-    headers = {"Origin": f"http://127.0.0.1:{srv.port}", "X-AW-CSRF": srv.csrf}
+    headers = {"Origin": f"http://127.0.0.1:{srv.port}"}
     res, body = _req(srv, "/api/derived/delete", method="POST", headers=headers,
                      body={"derivation_id": f"{_key(1)}|ocr"})
     assert _json(res, body)["status"] == "deleted"
@@ -312,7 +308,7 @@ def test_serve_on_ipv6_loopback_prints_a_bracketed_url(monkeypatch, capsys):
     with pytest.raises(_Stop):
         webui.serve(0, host="::1")
     assert seen == [("::1", 0)]
-    assert "http://[::1]:8765/?token=tok" in capsys.readouterr().out
+    assert "http://[::1]:8765/#token=tok" in capsys.readouterr().out
 
 
 def test_context_with_a_chat_id_contact_needs_no_wechat_key(srv):
@@ -366,7 +362,7 @@ def test_post_error_envelope_has_the_same_shape_as_get(srv):
     回归对象：POST 分支曾手写 `{"error": str(exc)}`——没有 `redact`、没有 `hint`，
     与 GET 那份两套形状；下一次谁在这里抛一个带密钥或路径的异常就漏了。
     """
-    headers = {"Origin": f"http://127.0.0.1:{srv.port}", "X-AW-CSRF": srv.csrf}
+    headers = {"Origin": f"http://127.0.0.1:{srv.port}"}
     res, body = _req(srv, "/api/derived/delete", method="POST", headers=headers,
                      body={"derivation_id": "nope"})
     data = _json(res, body)
@@ -376,7 +372,7 @@ def test_post_error_envelope_has_the_same_shape_as_get(srv):
 
 @pytest.mark.parametrize("body", [[1], 1, "x"])
 def test_a_non_object_post_body_is_a_400_not_a_dropped_connection(srv, body):
-    headers = {"Origin": f"http://127.0.0.1:{srv.port}", "X-AW-CSRF": srv.csrf}
+    headers = {"Origin": f"http://127.0.0.1:{srv.port}"}
     res, raw = _req(srv, "/api/derived/delete", method="POST", headers=headers, body=body)
     assert res.status == 400 and "JSON 对象" in _json(res, raw)["error"]
 

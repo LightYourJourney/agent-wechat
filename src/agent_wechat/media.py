@@ -215,6 +215,15 @@ def _scan_dats(dats: Sequence[pathlib.Path], limit: int = 200, v2_wanted: int = 
     return (k if n >= 4 else None), v2_samples
 
 
+def _is_v1(p: pathlib.Path) -> bool:
+    """头 6 字节是 V1 魔数。读不了返回 False（交给调用方的读取路径去报）。"""
+    try:
+        with p.open("rb") as f:
+            return f.read(len(V1_SIG)) == V1_SIG
+    except OSError:
+        return False
+
+
 def derive_keys(account: str) -> MediaKeys:
     """推导并**验证**图片密钥。无 code / 无样本 / 验证不过 → MediaKeyError（能力级降级）。"""
     codes = _kvcomm_codes()
@@ -225,9 +234,14 @@ def derive_keys(account: str) -> MediaKeys:
     # 排序在这里不可观测（`derive_keys` 不暴露「用了哪个样本」），只会给「哪个样本被选中」
     # 引入一份没有测试守护的行为变化。而「挑中哪几个 V2 样本」**不影响正确性**：任一个
     # V2 样本都能同等验到 aesKey（这正是这一门要验的东西）。回落取首个（glob 顺序）。
-    samples = v2_samples if v2_samples else (dats[:1] if dats else [])
+    # 回落**跳过 V1**（D16）：V1 布局未经真机样本确认，按它解不出魔数时会被误判成「密钥码
+    # 不匹配」，MediaKeyError 连只需 XOR 的 V0 图一并关掉。头读不了的不算 V1——照旧入选，
+    # 由下面的 read_bytes 归到「样本读不出来」。只剩 V1 时走「无可用样本」。
+    fallback = None if v2_samples else next((p for p in dats if not _is_v1(p)), None)
+    samples = v2_samples if v2_samples else ([fallback] if fallback is not None else [])
     if not samples:
-        raise errors.MediaKeyError("msg/attach 下没有样本 dat，图片密钥无从验证")
+        raise errors.MediaKeyError(
+            "msg/attach 下没有可用的样本 dat（V1 格式未经样本确认、不作验证样本），图片密钥无从验证")
     if xor_key is None:
         raise errors.MediaKeyError("样本 dat 尾部统计不出一致的 xorKey")
     blobs: list[bytes] = []
@@ -340,8 +354,46 @@ def resolve_image(account: str, chat_md5: str, ts: int, file_key: str) -> pathli
     return None
 
 
+def _mp4_incomplete(p: pathlib.Path) -> bool:
+    """视频本体**能读、且**顶层 box 链不完整（D19d）：从头按 box 头（4 字节大端 size + 4 字节
+    type；size==1 时其后 8 字节是 largesize；size==0 表示延伸到文件尾）逐个跳，必须**恰好**
+    走到文件长度，且见过 ftyp 与 moov，否则不完整。只 seek 读各 box 头，不整文件读入。
+
+    读不了返回 False（不在这里下结论）：「文件在但读不了」由复制那一步照旧计 missing（Ruling 9）。"""
+    seen: set[bytes] = set()
+    pos = 0
+    try:
+        with p.open("rb") as f:
+            total = os.fstat(f.fileno()).st_size
+            while pos < total:
+                f.seek(pos)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    return True
+                size = int.from_bytes(hdr[:4], "big")
+                seen.add(hdr[4:8])
+                if size == 1:
+                    large = f.read(8)
+                    if len(large) < 8:
+                        return True
+                    size = int.from_bytes(large, "big")
+                    if size < 16:
+                        return True
+                elif size == 0:
+                    size = total - pos
+                elif size < 8:
+                    return True
+                pos += size
+    except OSError:
+        return False
+    return not (pos == total and b"ftyp" in seen and b"moov" in seen)
+
+
 def resolve_video(account: str, ts: int, file_key: str) -> tuple[pathlib.Path, bool] | None:
-    """消息 → 视频本体（明文 mp4）；miss 回退缩略图 → (路径, True)。"""
+    """消息 → 视频本体（明文 mp4）；miss 回退缩略图 → (路径, True)。
+
+    本体的顶层 box 链不完整（微信还没下完）按「本体不在」处理（`_mp4_incomplete`）：
+    回退缩略图，导出侧不会把半截视频当本体、被 `already(accept_thumb=False)` 永久占位。"""
     mon = month_of(ts)
     for m in (mon, _shift_month(mon, -1), _shift_month(mon, 1)):
         d = paths.XWECHAT_FILES / account / "msg/video" / m
@@ -349,7 +401,7 @@ def resolve_video(account: str, ts: int, file_key: str) -> tuple[pathlib.Path, b
             continue
         for name in (f"{file_key}.mp4", f"{file_key}_raw.mp4"):
             p = d / name
-            if p.exists():
+            if p.exists() and not _mp4_incomplete(p):
                 return (p, False)
         t = d / f"{file_key}_thumb.jpg"
         if t.exists():
@@ -588,7 +640,7 @@ def _find_ffmpeg() -> str | None:
     return _ffmpeg_cache
 
 
-def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool:
+def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool | None:
     """wxgf（HEVC 容器）→ 首帧 JPEG，原子落到 dest（必需：微信目录只读）。
 
     dest 由调用方算成 out_root 下的终路径。HEVC 流走 stdin、JPEG 走 **stdout**（`image2pipe`）
@@ -597,7 +649,10 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool:
       ffmpeg 把它当图像序列模板，转码静默失败；
     - ffmpeg 直写的文件权限跟 umask，本进程被杀后还会留下一个权限没收紧的明文图。
     全过程一个中间文件都不落——**绝不能**把临时文件写到微信数据目录里（那是本次导出的
-    前置红线）。失败（无 ffmpeg / 流是坏的 / 落盘失败）→ False，调用方退回存 .wxgf 原容器。
+    前置红线）。转不了（无 ffmpeg / 找不到 HEVC 起始码 / 超时 / 落盘失败）→ False，调用方退回存
+    .wxgf 原容器。**ffmpeg 报了解码错误**（退出码非 0，或 `-loglevel error` 下 stderr 有输出）→ None：
+    调用方计 failed、不落盘、下次重试——流可能是半截的，产出的首帧不可信。实测真机约 1 成 wxgf
+    会带 `missing picture in access unit` 这类 error 级输出（第八轮用户选定照此处理）。
     """
     ff = _find_ffmpeg()
     if ff is None:
@@ -612,7 +667,11 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     jpeg = r.stdout if isinstance(r.stdout, bytes) else b""
-    if r.returncode != 0 or not jpeg.startswith(b"\xff\xd8\xff"):
+    err = getattr(r, "stderr", b"")
+    err = err if isinstance(err, bytes) else b""
+    if r.returncode != 0 or err.strip():
+        return None
+    if not jpeg.startswith(b"\xff\xd8\xff"):
         return False
     try:
         paths.atomic_write(dest, jpeg)
@@ -1082,13 +1141,84 @@ class _ExportState:
             self.progress(self.produced)
 
 
+def _jpeg_walk(buf: bytes) -> bool | None:
+    """按标记段走 JPEG 找**主图** EOI：找到 → True；走到数据尾还没找到（截断）→ False；
+    结构认不出（该是标记处不是 FF、EOI 出现在任何 SOS 之前等）→ None，由调用方退回尾部判据。
+
+    带长度的段整段跳过——EXIF 缩略图自带的 SOI/EOI 在 APP1 段内，不会被当成主图 EOI。
+    SOS 之后是熵编码数据：FF00（字节填充）、FFD0–D7（RSTn）、FFFF（填充）都不是段边界，
+    遇到别的标记才回到段循环（渐进式 JPEG 的多段 DHT/SOS 由此逐段走过）。"""
+    n = len(buf)
+    i = 2
+    seen_sos = False
+    while i < n:
+        if buf[i] != 0xFF:
+            return None
+        while i < n and buf[i] == 0xFF:          # 标记前允许填充 FF
+            i += 1
+        if i >= n:
+            return False
+        mk = buf[i]
+        i += 1
+        if mk == 0xD9:
+            return True if seen_sos else None
+        if mk == 0x01 or 0xD0 <= mk <= 0xD7:     # 无长度的独立标记
+            continue
+        if mk < 0xC0:                            # 00 / 02–BF 不是合法段标记：结构认不出
+            return None
+        if i + 2 > n:
+            return False
+        seg = int.from_bytes(buf[i:i + 2], "big")
+        if seg < 2:
+            return None
+        i += seg
+        if i > n:
+            return False
+        if mk == 0xDA:
+            seen_sos = True
+            while True:
+                j = buf.find(b"\xff", i)
+                if j < 0 or j + 1 >= n:
+                    return False
+                nxt = buf[j + 1]
+                if nxt == 0x00 or 0xD0 <= nxt <= 0xD7:
+                    i = j + 2
+                elif nxt == 0xFF:
+                    i = j + 1
+                else:
+                    i = j
+                    break
+    return False
+
+
+def _png_walk(buf: bytes) -> bool | None:
+    """按 chunk（4 字节长度 + 4 字节类型 + 数据 + 4 字节 CRC）走到 IEND：到了 → True；
+    数据先耗尽（截断）→ False；长度越界或类型不是字母（结构认不出）→ None。"""
+    n = len(buf)
+    i = 8
+    while i + 8 <= n:
+        length = int.from_bytes(buf[i:i + 4], "big")
+        kind = buf[i + 4:i + 8]
+        if length > 0x7FFFFFFF or not kind.isalpha():
+            return None
+        if kind == b"IEND":
+            return True
+        i += 12 + length
+    return False
+
+
 def _image_complete(buf: bytes, ext: str) -> bool:
-    """解出的图是否收了尾：JPEG 末尾 EOI（`FF D9`）、PNG 的 `IEND`，允许其后有少量填充字节
-    （末 64 字节内出现即可）。**只对这两种格式校验**，其它格式（gif/webp/wxgf）一律放行。"""
+    """解出的图是否收了尾。**只对 JPEG/PNG 校验**，其它格式（gif/webp/wxgf）一律放行。
+
+    结构化判定（D2）：JPEG 逐段走到主图 EOI、PNG 逐 chunk 走到 IEND，**之后跟什么不管**——
+    真机 V2 样本里有主图 EOI 后附加另一张 JPEG 的完整图（只看末 64 字节会把它永久判失败）。
+    结构认不出时退回旧的尾部判据（EOI / `IEND` 落在末 64 字节内），不比改前更严。"""
     if ext == "jpg":
-        return b"\xff\xd9" in buf[-64:]
+        r = _jpeg_walk(buf)
+        return r if r is not None else b"\xff\xd9" in buf[-64:]
     if ext == "png":
-        return b"IEND" in buf[-64:]
+        r = _png_walk(buf)
+        return r if r is not None else b"IEND" in buf[-64:]
     return True
 
 
@@ -1155,6 +1285,9 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                             buf, _dest(st.out_root, cm, "image", mon, dat.stem, "jpg"))
                     else:
                         converted = False
+                    if converted is None:
+                        st.report.image.failed += 1     # ffmpeg 报了解码错误：不落盘、下次重试
+                        continue
                     if not converted:
                         if ext == "wxgf" and not wxgf_warned:
                             st.report.degraded.append(
@@ -1300,6 +1433,10 @@ def _export_videos_by_account_scan(st: _ExportState, chat_ids: list[str], *,
                 if st.already(cm, "video", mon, f.stem, accept_thumb=False):
                     st.report.video.skipped += 1
                     mp4_stems.add(f.stem.removesuffix("_raw"))
+                    continue
+                if _mp4_incomplete(f):
+                    # 本体不完整（微信还没下完）按「本体不在」处理：不记进 mp4_stems，
+                    # 下面的缩略图照常补位；本体完整后下次再升级（同 `resolve_video`）。
                     continue
                 if st.full():
                     st.report.truncated = True
@@ -1731,9 +1868,12 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
         # 退回存原容器**并公告**。
         # （这条分支在贴纸侧此前是漏的：全库实测 0 个 wxgf 贴纸，所以从未被走到——
         #   一旦遇到，产物会是 `file` 认不出、用户打不开的 .wxgf 而不报任何异常。）
-        converted = False
+        converted: bool | None = False
         if ext == "wxgf":
             converted = _wxgf_to_jpeg(data, _dest(st.out_root, cm, "sticker", mon, md5, "jpg"))
+        if converted is None:
+            st.report.sticker.failed += 1           # ffmpeg 报了解码错误（同图片分支）
+            continue
         if not converted:
             if ext == "wxgf" and not wxgf_warned:
                 st.report.degraded.append("wxgf 贴纸未转 JPEG（无 ffmpeg 或转码失败），存原容器")

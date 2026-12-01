@@ -119,7 +119,7 @@ _MON = media.month_of(1735776000)                    # `_md5_xml` 的 createTime
 
 def _jpeg_for(m, **kw) -> bytes:
     """按 URL 出不同内容：两条动态拿到的字节必须各是各的。"""
-    return b"\xff\xd8\xff" + hashlib.md5(m.url.encode()).digest() + bytes(32)
+    return b"\xff\xd8\xff\x00" + hashlib.md5(m.url.encode()).digest() + bytes(32) + b"\xff\xd9"
 
 
 def test_two_posts_with_same_md5_attr_do_not_share_a_file(env):

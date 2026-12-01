@@ -593,7 +593,7 @@ def test_export_full_idempotent(env):
     assert wm[("message_0.db", md5(FRIEND))] == 5
     assert wm[("message_1.db", md5(FRIEND))] == 2
     assert wm[("message_0.db", md5("888@chatroom"))] == 1
-    assert export.run_export(ACCT, full=True) == 8
+    assert export.run_export(ACCT, full=True) == 0           # 全是已有行：没有新写入
     with store.open() as con:
         assert store.counts(con)["messages"] == 8            # 幂等
     assert export.run_export(ACCT) == 0                      # 增量无新数据
@@ -1507,19 +1507,19 @@ def test_run_export_writes_media_refs_same_transaction(env, tmp_path, monkeypatc
     """
     monkeypatch.setattr(paths, "XWECHAT_FILES", _tree_with_image_message(env, tmp_path))
 
-    real_batch = store.upsert_batch
+    real_batch = store.upsert_batch_counted
 
     def boom(con, rows):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(store, "upsert_batch", boom)
+    monkeypatch.setattr(store, "upsert_batch_counted", boom)
     with pytest.raises(RuntimeError, match="boom"):
         export.run_export(ACCT, full=True)
     with store.open() as con:
         assert con.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
         assert con.execute("SELECT count(*) FROM media_refs").fetchone()[0] == 0
 
-    monkeypatch.setattr(store, "upsert_batch", real_batch)
+    monkeypatch.setattr(store, "upsert_batch_counted", real_batch)
     assert export.run_export(ACCT, full=True) == 3
     with store.open() as con:
         assert con.execute("SELECT count(*) FROM messages").fetchone()[0] == 3
@@ -1849,7 +1849,7 @@ def test_rewrites_are_caught_by_the_audit_pass_but_not_by_forward_scan(tmp_path,
     # ③ `--full` 仍是即时核对手段：前向全量重扫会修正新改写（这一轮不做回看）
     build_shard(wx, ACCT, "message_0.db",
                 {FRIEND: [(1, 1, 1, T0 + 10, "第三版正文", 0)]}, [FRIEND])
-    assert export.run_export(ACCT, full=True) == 1
+    assert export.run_export(ACCT, full=True) == 0           # 改写不是新行
     with store.open() as con:
         assert con.execute("SELECT content FROM messages WHERE msg_key=?",
                            (key,)).fetchone()[0] == "第三版正文"

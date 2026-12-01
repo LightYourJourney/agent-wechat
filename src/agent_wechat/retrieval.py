@@ -39,7 +39,6 @@ CHARS_PER_TOKEN = 1.5
 MASK = "<已遮盖>"
 _SNIP_LEAD = 40                # 证据片段在命中处之前保留的字数
 _HIT_RE = re.compile(r"【(.+?)】")            # FTS `snippet()` 的命中标记（search.search 里定的）
-_TOKEN_CHAR_RE = re.compile(r"[A-Za-z0-9._%+@-]")   # 遮盖正则会匹配的全部字符
 
 # 明确支持的三种模式；其它值按入参错误拒绝（不静默回退）。
 MODES = ("keyword", "semantic", "hybrid")
@@ -139,23 +138,23 @@ def mask_snippet(text: str | None, custom_ids: re.Pattern[str] | None) -> str:
 
 
 def _hit_snippet(content: str, snip: str, custom_ids: re.Pattern[str] | None) -> str:
-    """有 FTS 命中处（`snip`）时的证据片段：从命中前 `_SNIP_LEAD` 字起取正文，先遮盖、再由
-    调用方截断（片段形态不变：不加 `【】` 标记，§14 没有这项契约）。
+    """有 FTS 命中处（`snip`）时的证据片段：**先遮盖整条正文**，再在遮盖后的文本里定位命中、
+    从命中前 `_SNIP_LEAD` 字起取，由调用方截断（片段形态不变：不加 `【】` 标记，§14 没有这项契约）。
 
-    **不直接遮盖 FTS 的 snip**：它只有十几个字的窗口，窗口边界与 `【】` 标记会把号码 / 微信号
-    切成短于遮盖门槛的半截（实测 `…id_【abcdefgh】…`：微信号主体原样漏出）。所以窗口取自正文，
-    左边界外扩到不切断字母数字串（遮盖正则认的字符全在 `_TOKEN_CHAR_RE` 里），右边不截、整段遮。
-    定位不到命中（不该发生）时回退正文开头。
+    **不先切后遮**：任何窗口边界都可能把号码 / 微信号切成短于遮盖门槛的半截（FTS 的 snip
+    `…id_【abcdefgh】…`、全角数字手机号被左边界切到不足 11 位，都实测漏出过）。整条先遮，
+    之后怎么切都只会切掉信息。命中词落在被遮盖段里（找不到）时回退遮盖后正文的开头。
     """
+    masked = mask_snippet(content, custom_ids)
     m = _HIT_RE.search(snip)
-    idx = content.find(m.group(1)) if m else -1
+    idx = masked.find(m.group(1)) if m else -1
     if idx < 0:
-        return mask_snippet(content, custom_ids)
+        return masked
     start = max(0, idx - _SNIP_LEAD)
-    while (start > 0 and _TOKEN_CHAR_RE.match(content[start - 1])
-           and _TOKEN_CHAR_RE.match(content[start])):
-        start -= 1
-    return ("…" if start else "") + mask_snippet(content[start:], custom_ids)
+    k = masked.find(MASK, max(0, start - len(MASK) + 1))
+    if 0 <= k < start:            # 别把占位符切成半个（不涉泄漏，只为可读）
+        start = k
+    return ("…" if start else "") + masked[start:]
 
 
 def _clip(flat: str, limit: int) -> tuple[str, bool]:
@@ -367,36 +366,40 @@ def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) 
     select = ("SELECT m.msg_key, m.chat_id, m.ts, m.local_id, m.is_self, m.msg_type, m.content,"
               " m.media_hint, " + store._SENDER_EXPR + " AS sender"
               " FROM messages m " + store._SENDER_JOIN)
-    with store.open() as con:
-        # MCP 的短键与 v10 前的 4 段旧键：唯一时换成库里的完整键（短键找不到时下面答「找不到」）
-        msg_key = store.resolve_msg_key(con, account, msg_key)
-        if exclusions.is_excluded(con, msg_key):
-            raise errors.DataNotFound(
-                "该消息已被销毁（排除清单里有墓碑），不会返回内容",
-                hint="这是 purge --chat 的承诺；如需恢复该会话请用 --undo")
-        row = con.execute(select + " WHERE m.msg_key=?", (msg_key,)).fetchone()
-        if row is None:
-            raise errors.DataNotFound(
-                f"找不到消息 {msg_key}",
-                hint="它可能还没导出：先运行一次 export_full_history / export")
-        ensure_allowed(row["chat_id"])
-        # 同会话邻居：按 (ts, local_id) 定序，前后各取有限条。会话按真名 / 退化 id 两种形态一并算，
-        # 否则命中行是退化形态时前后文只取到同形态的那一半。
-        # 邻居也要避开墓碑：purge 删行事务未提交时墓碑里的消息还在表里。
-        chat_sql, chat_args = search.chat_filter(con, account, row["chat_id"])
-        alive = search.not_tombstoned()
-        prev_rows = con.execute(
-            select + f" WHERE m.account=? AND {chat_sql} AND {alive}"
-                     " AND (m.ts < ? OR (m.ts = ? AND m.local_id < ?))"
-                     " ORDER BY m.ts DESC, m.local_id DESC LIMIT ?",
-            (account, *chat_args, row["ts"], row["ts"], row["local_id"], before)
-        ).fetchall()
-        next_rows = con.execute(
-            select + f" WHERE m.account=? AND {chat_sql} AND {alive}"
-                     " AND (m.ts > ? OR (m.ts = ? AND m.local_id > ?))"
-                     " ORDER BY m.ts, m.local_id LIMIT ?",
-            (account, *chat_args, row["ts"], row["ts"], row["local_id"], after)
-        ).fetchall()
+    try:
+        with store.open() as con:
+            # MCP 的短键与 v10 前的 4 段旧键：唯一时换成库里的完整键（短键找不到时下面答「找不到」）
+            msg_key = store.resolve_msg_key(con, account, msg_key)
+            if exclusions.is_excluded(con, msg_key):
+                raise errors.DataNotFound(
+                    "该消息已被销毁（排除清单里有墓碑），不会返回内容",
+                    hint="这是 purge --chat 的承诺；如需恢复该会话请用 --undo")
+            row = con.execute(select + " WHERE m.msg_key=?", (msg_key,)).fetchone()
+            if row is None:
+                raise errors.DataNotFound(
+                    f"找不到消息 {msg_key}",
+                    hint="它可能还没导出：先运行一次 export_full_history / export")
+            ensure_allowed(row["chat_id"])
+            # 同会话邻居：按 (ts, local_id) 定序，前后各取有限条。会话按真名 / 退化 id 两种形态一并算，
+            # 否则命中行是退化形态时前后文只取到同形态的那一半。
+            # 邻居也要避开墓碑：purge 删行事务未提交时墓碑里的消息还在表里。
+            chat_sql, chat_args = search.chat_filter(con, account, row["chat_id"])
+            alive = search.not_tombstoned()
+            prev_rows = con.execute(
+                select + f" WHERE m.account=? AND {chat_sql} AND {alive}"
+                         " AND (m.ts < ? OR (m.ts = ? AND m.local_id < ?))"
+                         " ORDER BY m.ts DESC, m.local_id DESC LIMIT ?",
+                (account, *chat_args, row["ts"], row["ts"], row["local_id"], before)
+            ).fetchall()
+            next_rows = con.execute(
+                select + f" WHERE m.account=? AND {chat_sql} AND {alive}"
+                         " AND (m.ts > ? OR (m.ts = ? AND m.local_id > ?))"
+                         " ORDER BY m.ts, m.local_id LIMIT ?",
+                (account, *chat_args, row["ts"], row["ts"], row["local_id"], after)
+            ).fetchall()
+    except sqlite3.DatabaseError as exc:
+        # 库损坏不许裸穿 core（MCP 会报「内部错误」）；走 store 的分类出口（锁与损坏分开给 hint）
+        raise store.index_unavailable(exc) from exc
 
     def _out(r: Mapping) -> dict:
         return {"msg_key": r["msg_key"], "time": r["ts"],

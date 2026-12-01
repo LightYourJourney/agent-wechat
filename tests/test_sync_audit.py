@@ -361,13 +361,14 @@ def test_full_skips_the_audit_and_account_full_clears_cursors(tmp_path, monkeypa
     # 单会话 full：改写被前向扫描修正，游标保持原位（不回看）
     build_shard(wx, ACCT, SHARD,
                 {FRIEND: [(1, 1, 1, T0 + 1, "full 改后", 0)] + _rows(5)[1:]}, [FRIEND])
-    assert export.run_export(ACCT, full=True, chat_id=FRIEND, audit_rows=2) == 5
+    # 第八轮起返回「真正新插入的行数」：全量重扫已在库里的 5 行，一行都不新
+    assert export.run_export(ACCT, full=True, chat_id=FRIEND, audit_rows=2) == 0
     with store.open() as con:
         assert _content(con) == "full 改后"
         assert _cursors(con)[(SHARD, md5(FRIEND))] == 2, "单会话 full 不动游标"
 
-    # 账号级 full：游标清零
-    assert export.run_export(ACCT, full=True, audit_rows=2) == 5
+    # 账号级 full：游标清零（同样一行都不新）
+    assert export.run_export(ACCT, full=True, audit_rows=2) == 0
     with store.open() as con:
         assert _cursors(con) == {}
 

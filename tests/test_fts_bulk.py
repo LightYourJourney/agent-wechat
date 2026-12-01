@@ -38,12 +38,12 @@ def _assert_consistent(con) -> None:
 def _spy_upserts(monkeypatch) -> list[set[str]]:
     """每次 upsert_batch 时库里有哪些触发器。"""
     seen: list[set[str]] = []
-    orig = store.upsert_batch
+    orig = store.upsert_batch_counted       # export 的前向批次走它（要新插入行数）
 
     def spy(con, rows):
         seen.append(_triggers(con))
         return orig(con, rows)
-    monkeypatch.setattr(store, "upsert_batch", spy)
+    monkeypatch.setattr(store, "upsert_batch_counted", spy)
     return seen
 
 
@@ -73,7 +73,7 @@ def test_export_into_a_non_empty_index_keeps_the_triggers(env, monkeypatch):
 
 
 def test_a_failure_mid_fill_still_leaves_fts_consistent_with_what_was_committed(env, monkeypatch):
-    orig = store.upsert_batch
+    orig = store.upsert_batch_counted
     calls = {"n": 0}
 
     def flaky(con, rows):
@@ -81,10 +81,10 @@ def test_a_failure_mid_fill_still_leaves_fts_consistent_with_what_was_committed(
         if calls["n"] == 2:
             raise errors.IndexUnavailable("模拟磁盘满")
         return orig(con, rows)
-    monkeypatch.setattr(store, "upsert_batch", flaky)
+    monkeypatch.setattr(store, "upsert_batch_counted", flaky)
     with pytest.raises(errors.IndexUnavailable, match="模拟磁盘满"):   # 原异常优先，不被收口盖掉
         export.run_export(ACCT)
-    monkeypatch.setattr(store, "upsert_batch", orig)
+    monkeypatch.setattr(store, "upsert_batch_counted", orig)
     with store.open() as con:
         _assert_consistent(con)                       # 第一批已提交，且检索得到
 

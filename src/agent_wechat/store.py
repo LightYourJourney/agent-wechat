@@ -897,7 +897,14 @@ def _heal_degraded_chat_ids(con: sqlite3.Connection, rows: list[messages.Message
 
 
 def upsert_batch(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> int:
-    """批量幂等写入。rows 来自 reader 的解码输出（messages.make_row 构造）。
+    """批量幂等写入，返回**被排除而跳过的**行数。要「真正新插入多少行」用 `upsert_batch_counted`。"""
+    return upsert_batch_counted(con, rows)[0]
+
+
+def upsert_batch_counted(con: sqlite3.Connection,
+                         rows: list[messages.MessageRow]) -> tuple[int, int]:
+    """批量幂等写入，返回 `(被排除而跳过的行数, 真正新插入的行数)`。
+    rows 来自 reader 的解码输出（messages.make_row 构造）。
     返回**被排除而跳过的**行数（`0` = 全写入）；排除清单里的 `msg_key` 一条都不落库。
 
     排除判据与写入同事务：调用方可能已经开了事务（`export` 先写 refs），那就在那个事务里；
@@ -905,17 +912,25 @@ def upsert_batch(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> in
     （只判据同事务还不够：读在提交前、写在提交后，那份陈旧结果会把被删的行写回去，spec §5.4）。
 
     **水位线走全量 rows**：跳过写、不跳过水位线——否则该会话的增量导出会卡在被排除的
-    那一段反复重扫（spec §5.4 第 1 条）。返回值恒等于 `len(rows) - <实际写入的行数>`，
+    那一段反复重扫（spec §5.4 第 1 条）。第一项恒等于 `len(rows) - <未被排除的行数>`，
     调用方据此把「读到的」与「入库的」分开计（计数契约，见 `export.run_export`）。
+
+    第二项只数**新插入**的行（已有 `msg_key` 走 DO UPDATE 或原样不动的都不算）：表重建判据触发的
+    整会话重扫会把旧行原样再读一遍，它们不是「本次新写入」。判据是写锁内 `id` 超过写前
+    `max(id)` 的行数——`id` 是 INTEGER PRIMARY KEY，新行恒取 `max+1`，DO UPDATE 不改 `id`。
     """
     if not con.in_transaction:
         _begin_immediate(con)
     now = int(time.time())
+    inserted = 0
     try:  # 排除库的读也在内：读失败不许裸 sqlite3.Error 穿出 core
         skip = _filter_excluded(con, [r["msg_key"] for r in rows])
         keep = [r for r in rows if r["msg_key"] not in skip]
         if keep:
+            top = con.execute("SELECT coalesce(max(id), 0) FROM messages").fetchone()[0]
             con.executemany(_INSERT_SQL, [{**r, "exported_at": now} for r in keep])
+            inserted = con.execute("SELECT count(*) FROM messages WHERE id > ?",
+                                   (top,)).fetchone()[0]
             _heal_degraded_chat_ids(con, keep)
     except (sqlite3.Error, OSError) as exc:
         raise index_unavailable(exc) from exc
@@ -940,7 +955,7 @@ def upsert_batch(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> in
     except (sqlite3.Error, OSError) as exc:
         # R2-A-004：提交/写入失败此前裸穿（实测 EIO）。这里与 `open()` 的出口同一口径。
         raise index_unavailable(exc) from exc
-    return len(rows) - len(keep)
+    return len(rows) - len(keep), inserted
 
 
 def has_table(con: sqlite3.Connection, name: str) -> bool:
@@ -1244,6 +1259,8 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
     limit = max(1, min(int(limit), 100))
     needle = (query.strip().replace("\\", "\\\\")
               .replace("%", "\\%").replace("_", "\\_"))
+    # 账号没有墓碑就不带墓碑谓词：这条聚合读全行，逐行查排除清单慢一个量级（见 tombstone_filter）
+    tomb = "".join(f" AND {t}" for t in search.tombstone_filter(con, account))
     rows = con.execute(
         "SELECT m.chat_id AS chat_id,"
         " COALESCE(MAX(dn.display_name), m.chat_id) AS display,"
@@ -1251,7 +1268,7 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
         " FROM messages m LEFT JOIN display_names dn"
         "   ON dn.account = m.account AND dn.chat_id = m.chat_id"
         "  AND dn.member_key = m.chat_id"
-        " WHERE m.account = ? AND " + search.not_tombstoned() +
+        " WHERE m.account = ?" + tomb +
         " AND (m.chat_id LIKE ? ESCAPE '\\'"
         "   OR COALESCE(dn.display_name, '') LIKE ? ESCAPE '\\')"
         " GROUP BY m.chat_id ORDER BY last_ts DESC LIMIT ?",
@@ -1269,7 +1286,7 @@ def message_page(con: sqlite3.Connection, account: str, chat_id: str, *,
     """
     from . import search      # 惰性：理由见 `chats_in_index`
     limit = max(1, min(int(limit), 100))
-    where = ["m.account = ?", "m.chat_id = ?", search.not_tombstoned()]
+    where = ["m.account = ?", "m.chat_id = ?", *search.tombstone_filter(con, account)]
     args: list[object] = [account, chat_id]
     if before_ts is not None and before_local_id is not None:
         where.append("(m.ts < ? OR (m.ts = ? AND m.local_id < ?))")
