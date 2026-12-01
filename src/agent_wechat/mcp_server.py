@@ -466,16 +466,18 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
 @_guard
 @_needs_index
 def semantic_search(query: str, contact: str | None = None, limit: int = 10,
-                    offset: int = 0, account: str | None = None) -> dict:
+                    offset: int = 0, account: str | None = None,
+                    max_distance: float | None = None) -> dict:
     """按意思检索（关键词记不清时，如「上次说的那个爬山的安排」），返回命中的完整正文。
 
     需先 build_vector_index，且要可选安装项 [semantic]（fastembed；没装时报错并提示
     uv sync --extra semantic）。hits 含 display、ts、sender、content、distance（cosine 距离，
-    越小越近；没有相关性阈值，恒返回最近的 limit 条）。精确词用 search_history；
-    只要片段用 search_messages(mode="semantic")。
+    越小越近；默认恒返回最近的 limit 条，max_distance（0–2）丢掉更远的）。offset+limit≤4096。
+    精确词用 search_history；只要片段用 search_messages(mode="semantic")。
     """
     res = usecases.semantic_search(query, contact=contact, limit=limit, account=account,
-                                   offset=offset, deny=retrieval.denied_chat_ids())
+                                   offset=offset, deny=retrieval.denied_chat_ids(),
+                                   max_distance=max_distance)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     # 空值不占篇幅（与 search_history 同口径）
@@ -484,10 +486,12 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     res["hits"], res["truncated"], res["untrusted"] = hits[:keep], keep < len(hits), True
     if keep < len(hits):
         res["total"], res["omitted"] = keep, len(hits) - keep
-        if offset + keep <= usecases.retrieve.SEMANTIC_OFFSET_MAX:
+        # 下一页照原 limit 取：offset + keep + limit 越过窗口就会被向量层拒掉，不给 next_offset
+        if (offset + keep + usecases.clamp_limit(limit, usecases.LIMIT_SEMANTIC)
+                <= usecases.retrieve.SEMANTIC_WINDOW):
             res["next_offset"] = offset + keep
             res["hint"] = "结果过大，只给了最相近的部分：传 offset=next_offset 续读，或调小 limit"
-        else:     # 照 offset+keep 续读会被用例以「offset 最大 1000」拒掉
+        else:
             res["hint"] = "已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举"
     return res
 

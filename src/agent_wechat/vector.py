@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import importlib.util
+import json
+import math
 import os
 import pathlib
 import sqlite3
@@ -40,6 +43,18 @@ EMBED_BATCH = 8
 COMMIT_ROWS = 5120                           # 每 ~20 批一个事务：频繁 commit 会让插入掉 ~43%
 K_MAX = 4096                                 # sqlite-vec 硬上限
 DIRTY_BATCH = 64                             # 一轮最多消费多少条脏行
+MAX_DISTANCE = 2.0                           # cosine 距离的取值范围是 [0, 2]（`max_distance` 的上界）
+# 全局语义检索的近似近邻（ANN）候选层：usearch 的 int8 HNSW，每账号一个文件（`ann_files`）。
+# 只负责「看哪些行」，距离一律回 sqlite-vec 精确重算。参数的依据见 scripts/ann_bench.py 的实测。
+ANN_MIN_VECTORS = 50_000                     # 账号向量数达到它才建 / 用 ANN（以下精确 KNN 够快）
+# ANN 取 k × 2 个候选（k 本身已是 limit 的 3 倍），精确重排后留前 k 个。50 万条合成向量上
+# M=16 / ef=128 时取 1 倍已经 recall@10 = 1.000，取 2 倍给真实分布留余量（每多一倍约多 5 ms）。
+ANN_OVERFETCH = 2
+ANN_CONNECTIVITY = 16                        # HNSW 每个节点的边数（M）
+ANN_EXPANSION_ADD = 128                      # 建图时的候选宽度（efConstruction）
+ANN_EXPANSION_SEARCH = 256                   # 查询时的候选宽度（ef；取回条数更多时按取回条数）。真机 63.5 万向量：128 时 recall@10 0.93、256 时 0.985，延迟相当
+ANN_ADD_BATCH = 10_000                       # 建 ANN 时一次从 vec_messages 读、往索引里加的行数
+ANN_FORMAT = 1                               # ANN 元数据格式；改了它旧文件一律按过期处理
 # 哪些类型值得嵌入是**本模块的策略**（不是行的事实），故常量留在这里；
 # 类型本身仍从 messages 的词汇表取，不出现裸数字。
 EMBED_TYPES = (messages.TYPE_TEXT, messages.TYPE_APPMSG)   # appmsg 提示形如 "[appmsg: 标题]"
@@ -527,6 +542,8 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
         alive = {r[0] for r in pending if r[0] in seen_alive}
         con.executemany(_INSERT_VEC, [(r[0], r[1], r[2], acct, r[3], r[4])
                                       for r in pending if r[0] in alive])
+        if alive:
+            store.bump_vector_state(con, acct)      # 同一事务：已有的 ANN 随之过期
         # 扫过之后被删、id 又被新消息**复用**的行：水位线马上要推过这些 id，前向扫描再也看不见
         # 那条新消息（典型：嵌入期间 `purge --chat` 删掉了最高的 id，随后的导出复用了它们——
         # 封顶只看 max(id)，而复用之后 max(id) 又回来了）。投进重嵌队列，由 `apply_dirty` 按
@@ -698,6 +715,8 @@ def _drop_all(con: sqlite3.Connection) -> None:
             # 随之作废（留着只会让下一轮重复嵌入）。
             + "\nDELETE FROM pending_reembed;"
               "\nDELETE FROM reembed_failures;\n"
+            # 向量全没了：各账号的 token 一并作废，已有的 ANN 文件全部过期（重建末尾会重新生成）
+            + "\nDELETE FROM vector_state;\n"
             + "COMMIT;")
         con.executescript(store.VECTOR_SCHEMA)
         migrations.apply(con, scope=migrations.SCOPE_VECTOR, migrations=())
@@ -759,6 +778,7 @@ def _reset_accounts(con: sqlite3.Connection, accounts: Sequence[str]) -> None:
             was_skipped += max(0, seen - con.execute(
                 "SELECT count(*) FROM vec_messages WHERE account=?", (acct,)).fetchone()[0])
             con.execute("DELETE FROM vec_messages WHERE account=?", (acct,))
+            store.bump_vector_state(con, acct)
             con.execute("DELETE FROM vector_watermark WHERE model_id=? AND account=?",
                         (MODEL_ID, acct))
             con.execute("DELETE FROM pending_reembed WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
@@ -828,6 +848,7 @@ def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
         prev_skipped = meta["skipped"] if meta is not None else 0
         total = con.execute("SELECT count(*) FROM vec_messages").fetchone()[0]
         _write_meta(con, embedded=total, skipped=prev_skipped + skipped)
+        _refresh_ann(con, targets, total)
         return {"embedded_this_run": embedded, "skipped_this_run": skipped}
     except sqlite3.Error as exc:
         # 增量段（建 meta、逐批写向量、推水位线）的裸 sqlite3 异常此前直接逃出 core：
@@ -858,8 +879,10 @@ def _is_excluded(con: sqlite3.Connection, msg_key: str) -> bool:
     return exclusions.is_excluded(con, msg_key)
 
 
-def _delete_vec(con: sqlite3.Connection, rowid: int) -> None:
-    con.execute("DELETE FROM vec_messages WHERE msg_rowid=?", (rowid,))
+def _delete_vec(con: sqlite3.Connection, row: Mapping) -> None:
+    """删一行向量；真删到了才换该账号的 token（没向量的行被作废不该让 ANN 过期）。"""
+    if con.execute("DELETE FROM vec_messages WHERE msg_rowid=?", (row["id"],)).rowcount:
+        store.bump_vector_state(con, row["account"])
 
 
 def _write_vec(con: sqlite3.Connection, row: Mapping, vec: Sequence[float], *,
@@ -869,11 +892,12 @@ def _write_vec(con: sqlite3.Connection, row: Mapping, vec: Sequence[float], *,
     `preview` 与全量构建一致——存的是**上文前缀**（`_build_account` 的 `(prev or "")[:80]`），
     不是正文。两处不一致会让调试列给出两种含义。
     """
-    _delete_vec(con, row["id"])
+    _delete_vec(con, row)
     con.execute(_INSERT_VEC, (
         row["id"], _sqlite_vec().serialize_float32(list(vec)),
         messages.acct_chat(row["account"], row["chat_md5"]),
         row["account"], row["ts"], preview[:80]))
+    store.bump_vector_state(con, row["account"])
 
 
 def _prev_text(con: sqlite3.Connection, row: Mapping) -> str | None:
@@ -1034,7 +1058,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
             row = con.execute(_DIRTY_ROW_SQL, (key,)).fetchone()
             if row is None or _is_excluded(con, key):
                 if row is not None:
-                    _delete_vec(con, row["id"])
+                    _delete_vec(con, row)
                 store.dequeue_reembed(con, key)
                 stats["dropped"] += 1
                 continue
@@ -1056,7 +1080,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                 stats["deferred"] += 1
                 continue
             if not should_embed(row):
-                _delete_vec(con, row["id"])
+                _delete_vec(con, row)
                 store.dequeue_reembed(con, key)
                 # 消息变为不可嵌入（如撤回）时同样级联通知后继消息重算上文前缀，避免后继 preview 残留被撤回原文
                 if reasons.get(key) not in _NO_CASCADE_REASONS:
@@ -1113,7 +1137,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                 key, row = item[0], item[1]
                 if row["id"] not in alive or _is_excluded(con, key):
                     if row["id"] in alive:
-                        _delete_vec(con, row["id"])
+                        _delete_vec(con, row)
                     store.dequeue_reembed(con, key)
                     stats["dropped"] += 1
                     continue
@@ -1179,14 +1203,336 @@ _SELECT_MSGS = ("SELECT " + (
     + f" FROM messages m {store._SENDER_JOIN} WHERE m.id IN ({{ph}})")
 
 
+def _check_max_distance(value: object) -> None:
+    """`max_distance` 必须是 cosine 距离取值范围内的有限数；None = 不过滤。"""
+    if value is None:
+        return
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or not 0 <= value <= MAX_DISTANCE):
+        raise SearchInputError(
+            f"max_distance 无效：{value!r}",
+            hint=f"max_distance 是 cosine 距离的上限，取 0–{MAX_DISTANCE:g} 之间的有限数"
+                 "（越小越严格，0 只留与查询完全同向的）；不传则不按距离过滤")
+
+
+def _capped_hint() -> str:
+    return (f"语义检索最多只看最相近的 {K_MAX} 条候选（sqlite-vec 的 k 硬上限），其中大部分被"
+            "时间窗、已销毁消息或拒读会话等条件滤掉了，结果因此不足所要的条数；限定会话（contact）"
+            "或收窄时间窗能让候选落在要找的范围里，找原话可改用关键词检索")
+
+
+def _hits(con: sqlite3.Connection, rows: list[tuple[int, float]], *,
+          after_ts: int | None, before_ts: int | None,
+          max_distance: float | None) -> list[dict]:
+    """候选 (msg_rowid, distance)（按距离升序）→ 命中：回表取正文，剔掉已立碑的、时间窗外的、
+    距离超过 `max_distance` 的。顺序沿用候选的距离序。"""
+    ids = [r[0] for r in rows]
+    msgs: dict = {}
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        msgs.update((m["id"], m) for m in con.execute(
+            _SELECT_MSGS.format(ph=",".join("?" * len(chunk))), chunk))
+    # 回表后剔掉已立碑的消息：purge 的删行事务未提交（或第二段失败）期间行还在、向量还在，
+    # 不剔就会返回 `get_context` 已报「已销毁」的消息。按消息判（同 `search.not_tombstoned`），
+    # 不按会话——purge 之后新到的消息照常可检索。被剔掉的空位由调用方加大 k 补取。
+    tombstoned = exclusions.excluded_keys(con, [m["msg_key"] for m in msgs.values()])
+    hits = []
+    for rowid, distance in rows:
+        m = msgs.get(rowid)
+        if m is None or m["msg_key"] in tombstoned:
+            continue
+        if max_distance is not None and distance > max_distance:
+            continue
+        if after_ts is not None and m["ts"] < after_ts:
+            continue
+        if before_ts is not None and m["ts"] >= before_ts:
+            continue
+        hits.append(messages.take_source_deleted({
+            "chat_id": m["chat_id"], "ts": m["ts"],
+            "sender": m["sender_name"] or m["sender_id"] or "?",
+            "is_self": bool(m["is_self"]), "content": m["content"],
+            "media_hint": m["media_hint"], "msg_key": m["msg_key"],
+            "distance": distance,
+            messages.SOURCE_GONE_COLUMN: m[messages.SOURCE_GONE_COLUMN]}))
+    return hits
+
+
+def _exact_candidates(con: sqlite3.Connection, qvec: bytes, k: int, *, account: str,
+                      chat_id: str | None,
+                      exclude_chats: Collection[str]) -> tuple[list[tuple[int, float]], bool]:
+    """sqlite-vec 精确 KNN 的前 k 个候选。第二个返回值：取满了 k（后面可能还有）。"""
+    sql = ("SELECT msg_rowid, distance FROM vec_messages "
+           "WHERE embedding MATCH ? AND k = ? AND account = ?")
+    args: list = [qvec, k, account]
+    if chat_id:
+        # 特判 reader 的 "md5:<hex>" 退化 id（见 messages.chat_md5），
+        # 否则该会话永远过滤不到任何消息（静默返回空）
+        sql += " AND acct_chat = ?"
+        args.append(messages.acct_chat(account, messages.chat_md5(chat_id)))
+    for denied in exclude_chats:
+        sql += " AND acct_chat != ?"
+        args.append(messages.acct_chat(account, messages.chat_md5(denied)))
+    rows = [(r[0], r[1]) for r in con.execute(sql, args)]
+    return rows, len(rows) == k
+
+
+# ---------- 近似近邻（ANN，usearch）候选层 ----------
+
+ANN_NOTE_CAPABILITY = "semantic_ann"
+_ANN_REBUILD = "重新构建一次向量索引（CLI `vector-build` / MCP `build_vector_index`）"
+ANN_MISSING = f"该账号的近似索引还没建：{_ANN_REBUILD}即会生成"
+
+
+def usearch_installed() -> bool:
+    """usearch 装没装（只查元数据，不导入）。"""
+    return importlib.util.find_spec("usearch") is not None
+
+
+def ann_dir() -> pathlib.Path:
+    """ANN 文件目录，与 index.db 同在数据目录下。**调用时求值**（测试会重定向 HOME_DIR）。"""
+    return paths.HOME_DIR / "vector_ann"
+
+
+def ann_files(account: str) -> tuple[pathlib.Path, pathlib.Path]:
+    """该账号的 (索引文件, 元数据文件)。文件名取账号名的 md5：免去对账号目录名转义。"""
+    h = hashlib.md5(account.encode()).hexdigest()
+    return ann_dir() / f"{h}.usearch", ann_dir() / f"{h}.json"
+
+
+def _ann_all_files(account: str) -> list[pathlib.Path]:
+    """该账号名下的全部 ANN 文件，含写到一半被打断留下的临时文件。"""
+    idx, _ = ann_files(account)
+    return sorted(ann_dir().glob(f"{idx.stem}.*"))
+
+
+def drop_ann(account: str) -> None:
+    """删掉该账号的全部 ANN 文件（不在也算成功）。元数据先删：中途失败时剩下的索引文件没有
+    元数据，读侧按「不存在」处理，不会被当成可用的。"""
+    idx, meta = ann_files(account)
+    meta.unlink(missing_ok=True)
+    idx.unlink(missing_ok=True)
+    for p in _ann_all_files(account):
+        p.unlink(missing_ok=True)
+
+
+def _state_token(con: sqlite3.Connection, account: str) -> str | None:
+    if not store.has_table(con, "vector_state"):
+        return None
+    row = con.execute("SELECT token FROM vector_state WHERE account=?", (account,)).fetchone()
+    return row[0] if row else None
+
+
+def _ann_status(con: sqlite3.Connection, account: str) -> tuple[dict | None, str]:
+    """(元数据, "") = ANN 文件与当前向量状态一致、可用；(None, 原因) = 不能用。不加载索引本身。
+
+    判据：元数据里的模型 / 维度 / 格式与本版本一致，记下的 token 等于 `vector_state` 里该账号的
+    当前 token（向量每增删一次 token 就换，见 `store.bump_vector_state`），索引文件大小与元数据
+    记的一致（写到一半 / 被截断）。"""
+    idx, meta_path = ann_files(account)
+    try:
+        info = json.loads(meta_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, ANN_MISSING
+    except (OSError, ValueError):
+        return None, f"近似索引的元数据读不了：{_ANN_REBUILD}即会重建"
+    if (not isinstance(info, dict) or info.get("format") != ANN_FORMAT
+            or info.get("model") != MODEL_ID or info.get("dim") != DIM):
+        return None, f"近似索引由别的模型或格式建成：{_ANN_REBUILD}即会重建"
+    token = _state_token(con, account)
+    if token is None or info.get("token") != token:
+        return None, f"近似索引已过期（建好之后向量有增删）：{_ANN_REBUILD}即会刷新"
+    try:
+        size = idx.stat().st_size
+    except OSError:
+        size = -1
+    if size != info.get("bytes"):
+        return None, f"近似索引文件不完整：{_ANN_REBUILD}即会重建"
+    return info, ""
+
+
+def ann_residue(con: sqlite3.Connection, account: str) -> list[pathlib.Path]:
+    """可能装着**已删向量**的 ANN 文件：临时残片，以及与当前向量状态对不上的索引 / 元数据。
+    `purge --chat` 的核查用它（ANN 里是 int8 量化后的向量，属于被删内容的派生物）。"""
+    fresh = _ann_status(con, account)[0] is not None
+    keep = set(ann_files(account)) if fresh else set()
+    return [p for p in _ann_all_files(account) if p not in keep]
+
+
+def _ann_note(why: str) -> dict:
+    return {"capability": ANN_NOTE_CAPABILITY,
+            "effect": f"全局语义检索没用上近似索引（{why}）；本次改走精确扫描，结果不变、只是更慢"}
+
+
+def _ann_for(con: sqlite3.Connection, account: str, embedded: int) -> tuple[Any, dict | None]:
+    """全局查询该不该、能不能走 ANN：返回 (已加载的索引, None) 或 (None, 降级说明 | None)。
+
+    向量数取上次刷新 ANN 时数到的（`vector_state.vectors`）；没数过就拿全库总数当上界
+    （多账号时小账号可能因此多得一条「还没建」的说明，跑一次构建后即按实数判断）。"""
+    row = (con.execute("SELECT vectors FROM vector_state WHERE account=?", (account,)).fetchone()
+           if store.has_table(con, "vector_state") else None)
+    n = row[0] if row and row[0] is not None else embedded
+    if n < ANN_MIN_VECTORS:
+        return None, None
+    if not usearch_installed():
+        return None, _ann_note(
+            f"向量数已达 {ANN_MIN_VECTORS} 条，但没装近似索引组件 usearch：`uv sync --extra semantic`"
+            f"（或 `pip install 'agent-wechat[semantic]'`）后{_ANN_REBUILD}")
+    info, why = _ann_status(con, account)
+    if info is None:
+        return None, _ann_note(why)
+    try:
+        from usearch.index import Index
+        # expansion_search 是运行期参数、不随文件保存，载入时显式给
+        ann = Index.restore(str(ann_files(account)[0]), view=True,
+                            expansion_search=ANN_EXPANSION_SEARCH)
+        if ann is None or ann.ndim != DIM:
+            raise ValueError("不是本模型维度的索引")
+    except Exception as exc:                            # noqa: BLE001 — 第三方异常统一降级
+        return None, _ann_note(f"近似索引读取失败：{redact(str(exc))}；{_ANN_REBUILD}即会重建")
+    return ann, None
+
+
+def _ann_candidates(con: sqlite3.Connection, ann: Any, query_vec: Sequence[float], qvec: bytes,
+                    k: int, *, account: str,
+                    exclude_chats: Collection[str]) -> tuple[list[tuple[int, float]], bool]:
+    """ANN 取 k × `ANN_OVERFETCH` 个 rowid，回 `vec_messages` 用 sqlite-vec 的
+    `vec_distance_cosine`（与 KNN 的 `distance` 同一个函数，实测逐位相等）精确重算距离，
+    按账号与拒读会话过滤后取前 k 个。ANN 只决定「看哪些行」，返回的距离与精确路径完全一致；
+    ANN 里有、表里已经没有的行（理论上被 token 挡住了，这里再兜一层）自然被丢掉。
+
+    第二个返回值：加大 k 可能多出候选（ANN 还有没取的，或重排后截掉了一些）。"""
+    import numpy as np
+    want = min(k * ANN_OVERFETCH, len(ann))
+    # 要的就是整个索引时改用暴力扫（`exact=True`）：图搜索不保证走到每个节点，而下面的「取尽了」
+    # 要据此成立。门槛之上 k × ANN_OVERFETCH ≤ 8192 远小于向量数，生产上走不到这一支。
+    keys = [int(x) for x in ann.search(np.asarray(query_vec, dtype=np.float32), want,
+                                       exact=want >= len(ann)).keys]
+    denied = {messages.acct_chat(account, messages.chat_md5(c)) for c in exclude_chats}
+    rows: list[tuple[int, float]] = []
+    # 逐条按主键取，**不能**写成 `msg_rowid IN (...)`：sqlite-vec 0.1.9 对 IN 不下推，规划成整表
+    # 扫描（EXPLAIN：`INDEX 0:1`），50 万向量上取 60 行要 ~280 ms；`=` 是点查（`INDEX 1:2`），
+    # 每行 ~0.35 ms（scripts/ann_bench.py 实测）。
+    for key in keys:
+        r = con.execute("SELECT vec_distance_cosine(embedding, ?), acct_chat, account "
+                        "FROM vec_messages WHERE msg_rowid = ?", (qvec, key)).fetchone()
+        if r is not None and r[2] == account and r[1] not in denied:
+            rows.append((key, r[0]))
+    rows.sort(key=lambda r: (r[1], r[0]))
+    return rows[:k], want < len(ann) or len(rows) > k
+
+
+def _refresh_ann(con: sqlite3.Connection, accounts: Sequence[str], total: int) -> None:
+    """构建末尾刷新这些账号的 ANN（vector-build、sync 的向量阶段、重嵌队列的消费都经这里）。
+
+    **尽力而为**：ANN 只是候选加速层，刷新失败不让整次构建失败——查询侧发现它缺失 / 过期会退回
+    精确检索并在 degraded 里说明。usearch 没装就什么都不做（查询侧按向量数决定要不要提示安装）。
+    """
+    if not usearch_installed():
+        return
+    for acct in accounts:
+        try:
+            _refresh_ann_account(con, acct, total)
+        except Exception:                              # noqa: BLE001 — 见 docstring
+            if con.in_transaction:
+                con.rollback()
+            with contextlib.suppress(OSError):
+                for p in _ann_all_files(acct):
+                    if p.suffix == ".tmp":
+                        p.unlink(missing_ok=True)
+
+
+def build_ann_index(con: sqlite3.Connection, acct: str, *,
+                    connectivity: int | None = None,
+                    expansion_add: int | None = None) -> tuple[str | None, Any]:
+    """在**一个读快照**里读该账号的 token 与全部向量，建出内存里的 ANN。只读，不写任何东西
+    （`scripts/ann_bench.py` 也用它在只读打开的真实索引上量）。
+
+    token 与向量同一快照：读的过程中别处写了向量，token 会变，建出来的文件对不上新 token、
+    读侧按过期处理——宁可多一次精确检索，不拿一份缺行的 ANN 当新鲜的。参数只供基准扫参。"""
+    import numpy as np
+    from usearch.index import Index
+    index = Index(ndim=DIM, metric="cos", dtype="i8",
+                  connectivity=connectivity or ANN_CONNECTIVITY,
+                  expansion_add=expansion_add or ANN_EXPANSION_ADD,
+                  expansion_search=ANN_EXPANSION_SEARCH)
+    con.execute("BEGIN")
+    try:
+        token = _state_token(con, acct)
+        cur = con.execute("SELECT msg_rowid, embedding FROM vec_messages WHERE account=?", (acct,))
+        while batch := cur.fetchmany(ANN_ADD_BATCH):
+            index.add(np.fromiter((r[0] for r in batch), dtype=np.uint64, count=len(batch)),
+                      np.frombuffer(b"".join(r[1] for r in batch),
+                                    dtype=np.float32).reshape(len(batch), DIM))
+    finally:
+        con.commit()                                    # 只读事务：结束快照
+    return token, index
+
+
+def _refresh_ann_account(con: sqlite3.Connection, acct: str, total: int) -> None:
+    if total < ANN_MIN_VECTORS:                         # 全库都不到门槛，这个账号更不到
+        drop_ann(acct)
+        return
+    if _ann_status(con, acct)[0] is not None:           # 自上次建好以来向量没变
+        return
+    if _state_token(con, acct) is None:
+        store.bump_vector_state(con, acct)              # 旧版本建的向量还没有 token：先发一个
+        _commit(con)
+    token, index = build_ann_index(con, acct)
+    n = len(index)
+    con.execute("UPDATE vector_state SET vectors=? WHERE account=? AND token=?", (n, acct, token))
+    _commit(con)
+    if n < ANN_MIN_VECTORS or token is None:
+        drop_ann(acct)
+        return
+    _write_ann(index, acct, token=token, count=n)
+    # 写完再核一次：写文件期间 `purge --chat` 换了 token 并删了文件、而我们的改名落在它之后时，
+    # 留下的就是一份装着已删向量的旧 ANN。对不上就删（purge 的核查同样会报它）。
+    if _state_token(con, acct) != token:
+        drop_ann(acct)
+
+
+def _fsync(p: pathlib.Path) -> None:
+    fd = os.open(p, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_ann(index: Any, acct: str, *, token: str, count: int) -> None:
+    """原子写：索引先存到同目录的临时文件、落盘后改名，元数据走 `paths.atomic_write`。顺序是
+    「撤旧元数据 → 换索引 → 放新元数据」：任何一步中断，读侧看到的要么是没有元数据（按缺失
+    处理），要么是一对匹配的文件。"""
+    idx, meta = ann_files(acct)
+    idx.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = idx.with_name(f"{idx.name}.{os.getpid()}.tmp")
+    try:
+        index.save(str(tmp))
+        tmp.chmod(0o600)
+        _fsync(tmp)
+        size = tmp.stat().st_size
+        meta.unlink(missing_ok=True)
+        os.replace(tmp, idx)
+    finally:
+        tmp.unlink(missing_ok=True)
+    paths.atomic_write(meta, json.dumps({
+        "format": ANN_FORMAT, "model": MODEL_ID, "dim": DIM, "dtype": "i8",
+        "connectivity": ANN_CONNECTIVITY, "token": token, "count": count,
+        "bytes": size, "built_at": int(time.time())}))
+
+
 def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
                     account: str = "", embedder: FastEmbedEmbedder | None = None, *,
                     after_ts: int | None = None,
                     before_ts: int | None = None,
-                    exclude_chats: Collection[str] = (), offset: int = 0) -> dict:
+                    exclude_chats: Collection[str] = (), offset: int = 0,
+                    max_distance: float | None = None) -> dict:
     """KNN 语义检索。account 必传（多账号隔离，与 search.search 规则一致）。
 
     `offset`：跳过按距离排在前面的这么多条，用来续读下一页（同一份索引上结果确定）。
+    `offset + limit` 不得超过 `K_MAX`（sqlite-vec 的 k 硬上限）：更靠后的结果取不到，明确报错。
+
+    `max_distance`：cosine 距离上限（0–2），超过的命中丢掉；None = 不按距离过滤。
 
     `exclude_chats`（`AGENT_WECHAT_DENY`）下推进 KNN：每个会话一条 `acct_chat != ?`。
     **不能写成 `NOT IN`**——实测 sqlite-vec 对分区键的 `NOT IN` 静默返回空集，`!=` 才对。
@@ -1195,8 +1541,14 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     （sqlite-vec issue #96：JOIN 与标准 LIMIT 子句在 KNN 下不兼容）。
 
     `after_ts` 含下界、`before_ts` 不含上界（Phase 05）：时间过滤在**取回候选之后**做
-    （vec0 的 metadata 范围过滤不在我们依赖的契约里），被时间窗筛掉的不会补位，所以
-    时间窗越窄、命中可能越少——调用方要更多结果就自己调大 `limit`。
+    （vec0 的 metadata 范围过滤不在我们依赖的契约里）。候选先取 `(offset + limit) × 3` 个；
+    过滤（时间窗、墓碑、距离上限）之后不够一页、而 KNN 取满了的话，k 翻倍重取，直到够了、
+    取尽了或到 `K_MAX`。到了上限仍不够时结果带 `candidates_capped: true` 与 `capped_hint`。
+
+    **全局**查询（不限会话）且该账号向量数 ≥ `ANN_MIN_VECTORS` 时，候选改由 usearch 的 ANN
+    给出、再回 sqlite-vec 精确重算距离（见 `_ann_candidates`），补取与上限规则相同。ANN 不可用
+    （没装、文件缺失 / 过期 / 读不了）时走精确检索，并在 `degraded` 里说明原因。限定会话的查询
+    恒走精确检索（分区本来就小）。
     """
     if not account:
         raise SearchInputError(
@@ -1213,6 +1565,12 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             raise SearchInputError("limit 必须为正整数", hint="limit 应为 ≥1 的整数")
         if offset < 0:
             raise SearchInputError("offset 不能为负", hint="offset 应为 ≥0 的整数")
+        if offset + limit > K_MAX:
+            raise SearchInputError(
+                f"offset + limit 最大 {K_MAX}（本次 {offset + limit}）",
+                hint=f"语义检索一次最多从 sqlite-vec 取 {K_MAX} 个最相近的候选（它的 k 硬上限），"
+                     "更靠后的结果取不到；要看更多请限定会话或时间窗，要穷举原话请用关键词检索")
+        _check_max_distance(max_distance)
         # 顺序要紧：先判模型是否匹配，再判是否为空——不匹配的索引一律不得查询。
         # 判据必须模型无关（`_meta()` 按 MODEL_ID 过滤，异模型的行对它不可见，
         # 用它会让本分支永不可达），且必须看「是否存在任何异模型行」而非「最新一行」；
@@ -1221,58 +1579,45 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         meta = _meta(con)
         if meta is None or meta["embedded"] == 0:
             raise VectorIndexEmpty("向量索引为空", hint="请先构建向量语义索引")
-        k = min((offset + limit) * 3, K_MAX)   # 多取候选，过滤后再截断
         vec = list((embedder or default_embedder()).embed_query(query_text(query)))
         if len(vec) != store.VECTOR_DIM:
             raise VectorError(
                 f"查询向量维度 {len(vec)} 与索引库的 {store.VECTOR_DIM} 不一致：换模型后必须重建索引",
                 hint="用 rebuild=True 重建向量索引")
         qvec = _sqlite_vec().serialize_float32(vec)
-        sql = ("SELECT msg_rowid, distance FROM vec_messages "
-               "WHERE embedding MATCH ? AND k = ? AND account = ?")
-        args: list = [qvec, k, account]
-        if chat_id:
-            # 特判 reader 的 "md5:<hex>" 退化 id（见 messages.chat_md5），
-            # 否则该会话永远过滤不到任何消息（静默返回空）
-            sql += " AND acct_chat = ?"
-            args.append(messages.acct_chat(account, messages.chat_md5(chat_id)))
-        for denied in exclude_chats:
-            sql += " AND acct_chat != ?"
-            args.append(messages.acct_chat(account, messages.chat_md5(denied)))
-        rows = con.execute(sql, args).fetchall()
-        if not rows:
-            out: dict = {"mode": "semantic", "model": MODEL_ID, "total": 0, "hits": []}
-            if chat_id:
-                # 限定了会话而 KNN 一行都没取回 ⇒ 该会话的分区里**一个向量都没有**（分区非空时
-                # KNN 恒返回最近的那些）。不说的话这与「确实没有命中」长得一样，用户会以为
-                # 那个会话里没聊过这件事。时间窗 / 墓碑把候选全滤掉不走这里（rows 非空）。
-                out["hint"] = SEMANTIC_CHAT_EMPTY_HINT
-            return out
-        ids = [r["msg_rowid"] for r in rows]
-        msgs = {m["id"]: m for m in con.execute(
-            _SELECT_MSGS.format(ph=",".join("?" * len(ids))), ids)}
-        # 回表后剔掉已立碑的消息：purge 的删行事务未提交（或第二段失败）期间行还在、向量还在，
-        # 不剔就会返回 `get_context` 已报「已销毁」的消息。按消息判（同 `search.not_tombstoned`），
-        # 不按会话——purge 之后新到的消息照常可检索；KNN 已多取了余量（`k = … * 3`）。
-        tombstoned = exclusions.excluded_keys(con, [m["msg_key"] for m in msgs.values()])
-        hits = []
-        for r in rows:
-            m = msgs.get(r["msg_rowid"])
-            if m is None or m["msg_key"] in tombstoned:
-                continue
-            hits.append(messages.take_source_deleted({
-                "chat_id": m["chat_id"], "ts": m["ts"],
-                "sender": m["sender_name"] or m["sender_id"] or "?",
-                "is_self": bool(m["is_self"]), "content": m["content"],
-                "media_hint": m["media_hint"], "msg_key": m["msg_key"],
-                "distance": r["distance"],
-                messages.SOURCE_GONE_COLUMN: m[messages.SOURCE_GONE_COLUMN]}))
-        if after_ts is not None:
-            hits = [h for h in hits if h["ts"] >= after_ts]
-        if before_ts is not None:
-            hits = [h for h in hits if h["ts"] < before_ts]
+        ann, note = (None, None) if chat_id else _ann_for(con, account, meta["embedded"])
+
+        def fetch(k: int) -> tuple[list[tuple[int, float]], bool]:
+            if ann is not None:
+                return _ann_candidates(con, ann, vec, qvec, k, account=account,
+                                       exclude_chats=exclude_chats)
+            return _exact_candidates(con, qvec, k, account=account, chat_id=chat_id,
+                                     exclude_chats=exclude_chats)
+
+        need = offset + limit
+        k = min(need * 3, K_MAX)                        # 多取候选，过滤后再截断
+        while True:
+            rows, more = fetch(k)
+            hits = _hits(con, rows, after_ts=after_ts, before_ts=before_ts,
+                         max_distance=max_distance) if rows else []
+            # 候选按距离升序：最远的一个已经超过上限，再多取也只会更远——不是「候选不够」
+            beyond = bool(rows) and max_distance is not None and rows[-1][1] > max_distance
+            if len(hits) >= need or not more or beyond or k >= K_MAX:
+                break
+            k = min(k * 2, K_MAX)
         page = hits[offset:offset + limit]
-        return {"mode": "semantic", "model": MODEL_ID, "total": len(page), "hits": page}
+        out: dict = {"mode": "semantic", "model": MODEL_ID, "total": len(page), "hits": page}
+        if note:
+            out["degraded"] = [note]
+        if not rows and chat_id:
+            # 限定了会话而 KNN 一行都没取回 ⇒ 该会话的分区里**一个向量都没有**（分区非空时
+            # KNN 恒返回最近的那些）。不说的话这与「确实没有命中」长得一样，用户会以为
+            # 那个会话里没聊过这件事。时间窗 / 墓碑把候选全滤掉不走这里（rows 非空）。
+            out["hint"] = SEMANTIC_CHAT_EMPTY_HINT
+        if len(hits) < need and more and not beyond:    # 循环只会因到了 K_MAX 停在这里
+            out["candidates_capped"] = True
+            out["capped_hint"] = _capped_hint()
+        return out
     except sqlite3.Error as exc:
         raise VectorError(
             f"语义检索读取索引失败：{redact(str(exc))}",

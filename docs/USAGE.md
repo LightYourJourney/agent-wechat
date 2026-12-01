@@ -167,6 +167,7 @@ agent-wechat semantic "合同什么时候签" --contact 小李 -n 5
 | `--rebuild` | `vector-build` | 先清空索引再全量重嵌（换模型后必须，或索引异常时重建）；带 `--account` 时只清该账号，**换模型必须不带 `--account`** |
 | `--contact 名字` | `semantic` | 限定单个会话（username 或展示名；重名会提示，不会猜） |
 | `-n N` | `semantic` | 返回条数，默认 10 |
+| `--max-distance D` | `semantic` | cosine 距离上限（0–2），更远的命中不输出；默认不过滤 |
 
 **特性**：
 
@@ -177,11 +178,17 @@ agent-wechat semantic "合同什么时候签" --contact 小李 -n 5
 - **进度**：每约 5120 行打印一次「已嵌入 N 行…」，结束打印本轮嵌入/跳过行数
 - **本机闭环**：嵌入在本机 CPU 完成（fastembed + bge-small-zh-v1.5），聊天内容不外发
 - **可选安装项**：需先 `uv sync --extra semantic`；没装时 `vector-build` / `semantic` 报「未安装语义检索组件」，`retrieve --mode hybrid` 只剩关键词一路（`degraded` 里说明）
+- **近似索引（ANN）**：某账号向量数 ≥ 5 万时，`vector-build` 结束前顺带为它建一份 usearch 近似索引
+  （`~/.agent-wechat/vector_ann/`，int8 量化；同在 `[semantic]` 里），不加 `--contact` 的 `semantic` 先用它
+  挑候选、再回 sqlite-vec 精确算距离，结果与精确检索相同、更快。向量有增删后它按过期处理（退回精确检索，
+  stderr 印一行降级说明），下一次 `vector-build` / `sync` 自动刷新。没有 ANN 时一切照旧
 
 **已知限制**（细节见 TOOLS.md §7–§8）：
 
-- 输出中的 `distance` 越小越相近，但**没有相关性阈值**——即使没有合适的结果也会返回
-  最近的 N 条，需要自己看 `distance` 判断可用性
+- 输出中的 `distance` 越小越相近，但**默认没有相关性阈值**——即使没有合适的结果也会返回
+  最近的 N 条，需要自己看 `distance` 判断可用性（或用 `--max-distance` 丢掉更远的）
+- 一次最多看最相近的 4096 条候选（sqlite-vec 的上限）。已销毁消息等被过滤掉、到了上限仍不够 N 条时，
+  stderr 印「提示：…」——这时限定 `--contact` 能找到更多
 - **增量运行**（不带 `--rebuild`）会自动回查每个会话水位线前的最近一条可嵌入消息作为「上文」前缀
   （不设条数上限，中间隔着多少图片/系统消息都找得到）；仅在旧库同会话真名与 `md5:` 混存时取不到前文
 - `--contact` 传展示名时**重名/未命中会报错**（不猜，也不会静默返回空）；无法确定时先用

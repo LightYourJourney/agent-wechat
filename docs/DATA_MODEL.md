@@ -20,6 +20,7 @@
 ├── media/                  # 媒体导出产物（图片/语音 WAV/视频，0700，明文）
 ├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）
 ├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）
+├── vector_ann/             # 全局语义检索的近似近邻索引（usearch，int8；0700）。每账号两个文件 `<md5(账号)>.usearch` / `.json`（元数据：模型、维度、建成时的向量状态 token、向量数、文件字节数）；向量数 ≥ 5 万的账号才有，由向量构建在末尾建 / 刷新；token 对不上 `vector_state` 即过期不用；`purge --chat` 删该账号的、`purge --index` / `--all` 整个删
 ├── shard_hints.json.lock   # 翻页缓存读-改-写的跨进程锁（空文件；数据目录存在时才建）
 ├── shard_hints.json        # 翻页缓存：「这个分片里没有早于 X 的消息」按分片签名；每条含分片绝对路径、会话 md5、签名摘要与时间界，不存正文（0600；签名一变即作废，不是数据源；purge --chat 剔掉该会话的条目并递增 `epoch`——常驻进程见到 epoch 变了就丢弃自己还没存盘的条目，被删会话不会被写回；文件不在或读不出来时写空表 + 新 `epoch`（纳秒时间戳，任何进程都不可能记着）；数据目录不在或落在微信容器里时不保存、不重建目录；整个文件随 purge --all 删）
 ├── sync.log                # 同步日志（JSONL，只记计数：不写正文、密钥、媒体路径；见 sync.py）
@@ -154,7 +155,11 @@ CREATE TABLE short_backfill (            -- 补建窗口：id ∈ (lo, hi] 的�
 引用原文与合并转发的子消息正文不在 `content` 里，另有一张独立的辅助全文表 `msg_aux_fts`（同一个 trigram
 分词器，schema v13，见下文 `msg_parts` 之后）；关键词检索两张表一起查。
 
-向量表（`vec_messages` / `vector_meta` / `vector_watermark`）见 ARCHITECTURE.md §3.6。
+向量表（`vec_messages` / `vector_meta` / `vector_watermark` / `vector_state`）见 ARCHITECTURE.md §3.6。
+`vector_state(account, token, vectors)` 与其它三张同在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `CREATE … IF
+NOT EXISTS`，不走迁移）：该账号的向量每增删 / 重嵌一次，同一事务里换一个随机 `token`（`store.bump_vector_state`；
+写 `vec_messages` 的地方都调它，`test_review10_semantic.py` 有静态守卫），近似索引据此判过期；整库重建清空它。
+`vectors` 是上次刷新近似索引时数到的向量数（只用来判断够不够门槛）。
 
 `display_names` 与 `roster_meta` 两张表由 `store.SCHEMA` 建
 （`CREATE TABLE IF NOT EXISTS`，每次连接都会跑），无需迁移。

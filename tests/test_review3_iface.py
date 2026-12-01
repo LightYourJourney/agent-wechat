@@ -134,10 +134,11 @@ def _stub_semantic(monkeypatch, n=10):
 
 
 def test_semantic_search_truncation_at_the_offset_ceiling_gives_no_next_offset(monkeypatch):
-    """修前：offset=1000 截断时给 next_offset=1000+keep，照做会被用例以「offset 最大 1000」拒掉。"""
+    """修前：offset 到顶时截断仍给 next_offset=offset+keep，照做会因 offset + limit 越过可翻页的窗口
+    （第十轮起是 sqlite-vec 的 k 上限 4096）被拒掉。"""
     _touch_index()
     _stub_semantic(monkeypatch)
-    res = _call("semantic_search", {"query": "q", "offset": retrieve.SEMANTIC_OFFSET_MAX})
+    res = _call("semantic_search", {"query": "q", "offset": retrieve.SEMANTIC_WINDOW - 10})
     assert res["truncated"] is True
     assert "next_offset" not in res
     assert "search_history" in res["hint"] and "上限" in res["hint"]

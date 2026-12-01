@@ -171,6 +171,7 @@
   "semantic": {
     "account": null,
     "contact": null,
+    "max_distance": null,
     "n": 10
   },
   "status": {

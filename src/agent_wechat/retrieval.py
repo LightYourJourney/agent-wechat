@@ -235,7 +235,8 @@ def _semantic(query: str, *, account: str, chat_id: str | None, limit: int,
                                      account=account,
                                      after_ts=after_ts, before_ts=before_ts,
                                      exclude_chats=exclude_chats)
-        return res.get("hits", []), []
+        # 向量层的降级（ANN 没用上的原因）随语义一路带出来
+        return res.get("hits", []), list(res.get("degraded", []))
     except (errors.VectorError, ImportError) as exc:
         # 可选组件缺失/未安装/未索引：**明确降级**，不把整次检索打挂。
         # ImportError 覆盖「fastembed 没装」——它不经过我们的 VectorError 包装。

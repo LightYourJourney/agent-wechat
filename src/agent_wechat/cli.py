@@ -543,7 +543,7 @@ def cmd_semantic(args: argparse.Namespace) -> int:
     """语义检索。chat_id 原样打印（与 search 子命令一致），展示名只用于 MCP 的返回结构。"""
     from . import usecases
     res = usecases.semantic_search(args.query, contact=args.contact, limit=args.n,
-                                   account=args.account)
+                                   account=args.account, max_distance=args.max_distance)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
     print(f"mode={res['mode']} total={res['total']}")
@@ -555,6 +555,8 @@ def cmd_semantic(args: argparse.Namespace) -> int:
     if res.get("hint"):          # 限定会话却一个向量都没有：与「确实没有命中」分开说
         print(f"下一步：{res['hint']}（CLI：`agent-wechat export --contact …` 后"
               "`agent-wechat vector-build`）", file=sys.stderr)
+    if res.get("capped_hint"):   # 候选到了 sqlite-vec 的上限、过滤后仍不够 -n 条
+        print(f"提示：{res['capped_hint']}", file=sys.stderr)
     return 0
 
 
@@ -1490,6 +1492,8 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--contact", help="仅检索该会话（username 或展示名）")
     sp.add_argument("-n", type=int, default=10)
     sp.add_argument("--account")
+    sp.add_argument("--max-distance", type=float,
+                    help="cosine 距离上限（0–2），更远的命中不输出；默认不过滤")
     sp.set_defaults(fn=cmd_semantic)
 
     sp = sub.add_parser("purge", help="销毁本地产物（默认 dry-run，加 --yes 才真删）")

@@ -114,7 +114,7 @@ def test_semantic_search_on_a_chat_without_vectors_says_so(vcon):
 def test_cli_semantic_prints_the_hint(monkeypatch, capsys):
     monkeypatch.setattr(usecases, "semantic_search", lambda *a, **k: {
         "mode": "semantic", "total": 0, "hits": [], "degraded": [], "hint": "示例提示"})
-    args = argparse.Namespace(query="q", contact=OTHER, n=10, account=None)
+    args = argparse.Namespace(query="q", contact=OTHER, n=10, account=None, max_distance=None)
     assert cli.cmd_semantic(args) == 0
     assert "示例提示" in capsys.readouterr().err
 

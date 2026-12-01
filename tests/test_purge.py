@@ -132,8 +132,10 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 17 → 18（同轮）：`--extras`（msg_extras 表），路径同上。
     # 18 → 19（同轮，schema v13）：`--parts` 多一张表 msg_aux_text（引用原文 / 转发子消息的
     # 检索投影），路径同上（`store.DB_PATH`），落点在 tmp 内。
-    assert len(arts) == 19, \
-        f"红线：清单条目数由 19 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
+    # 19 → 20（第十轮阶段 4）：`--index` 多一个目录 `vector.ann_dir()`（近似近邻索引），
+    # 调用时取被 patch 的 HOME_DIR，落点在 tmp 内。
+    assert len(arts) == 20, \
+        f"红线：清单条目数由 20 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
     for a in arts:
         assert a.path != REAL_HOME and REAL_HOME not in a.path.parents, \
             f"红线：{a.path} 指向真实数据目录"
@@ -173,11 +175,12 @@ def test_plan_marks_missing_artifacts():
 
 
 def test_plan_index_has_three_items():
-    """index 必须是三个独立 Artifact（基库/-wal/-shm），各自一行、各自 stat（spec §4）。"""
+    """index 必须是三个独立 Artifact（基库/-wal/-shm），各自一行、各自 stat（spec §4）。
+    第十轮阶段 4 起另有近似近邻索引目录 `vector_ann/`（装的是 int8 量化后的向量），同一个开关。"""
     p = purge.plan(frozenset({"index"}))
     assert [i.artifact.path.name for i in p.items] == \
-        ["index.db", "index.db-wal", "index.db-shm"]
-    assert all(i.artifact.kind == "file" for i in p.items)
+        ["index.db", "index.db-wal", "index.db-shm", "vector_ann"]
+    assert [i.artifact.kind for i in p.items] == ["file", "file", "file", "dir"]
 
 
 def test_plan_refuses_unknown_scope():

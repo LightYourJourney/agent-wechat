@@ -56,7 +56,9 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
 
 
 LIMIT_RETRIEVAL = (1, retrieval.MAX_LIMIT)
-SEMANTIC_OFFSET_MAX = 1000   # (1000 + 50) × 3 < vector.K_MAX
+# 语义检索可翻到的范围：offset + limit ≤ 它（sqlite-vec 一次 KNN 的 k 硬上限；越界由
+# `vector.semantic_search` 报错）。MCP 截断时据它决定给不给 next_offset。
+SEMANTIC_WINDOW = vector.K_MAX
 
 
 def search_messages(query: str, *, contact: str | None = None,
@@ -97,13 +99,11 @@ def message_context(msg_key: str, *, contact: str | None = None,
 
 def semantic_search(query: str, contact: str | None = None, limit: int = 10,
                     account: str | None = None, offset: int = 0, *,
-                    deny: frozenset[str] = frozenset()) -> dict | NeedConfirm:
+                    deny: frozenset[str] = frozenset(),
+                    max_distance: float | None = None) -> dict | NeedConfirm:
     """同 search_history：hits 的 `display` 也由名册富化（Ruling 13）；`deny` 同 search_history
-    （不限会话时下推进 KNN）。"""
-    if offset > SEMANTIC_OFFSET_MAX:
-        # KNN 一次最多取 vector.K_MAX 个候选（且要多取三倍留给过滤）：再往后的页取不到，明说
-        raise errors.SearchInputError(f"offset 最大 {SEMANTIC_OFFSET_MAX}",
-                                      hint="语义检索只适合看最相近的那些；要穷举请用 search_history")
+    （不限会话时下推进 KNN）。`offset + limit` 的上限与 `max_distance` 的校验在
+    `vector.semantic_search`（与 sqlite-vec 的 k 上限同处）。"""
     ctx = pkg_context(account)
     chat_id = ctx.resolve_optional(contact)
     if isinstance(chat_id, NeedConfirm):
@@ -112,7 +112,8 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     _refresh_roster(ctx)
     res = vector.semantic_search(query, chat_id=chat_id,
                                  limit=pkg_clamp_limit(limit, LIMIT_SEMANTIC),
-                                 account=ctx.account, offset=offset, exclude_chats=deny)
+                                 account=ctx.account, offset=offset, exclude_chats=deny,
+                                 max_distance=max_distance)
     fell_back = False
     for h in res.get("hits", []):
         try:
@@ -127,7 +128,8 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
             # `ctx.degradations()` 里不会有 roster 那条（条目原注释此处被复验证伪）。
             h["display"] = h["chat_id"]
             fell_back = True
-    res["degraded"] = ctx.degradations()
+    # 向量层自己的降级（ANN 没用上的原因）在前，名册的在后
+    res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]
     if fell_back and not any(d["capability"] == "roster" for d in res["degraded"]):
         res["degraded"].append(
             {"capability": "roster", "effect": DEGRADE_EFFECT["roster"]})

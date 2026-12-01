@@ -175,10 +175,19 @@ vector.build_index(accounts, rebuild)       # 长任务，读的是已导出的�
   → 前向扫描之后消费 `pending_reembed` 脏队列（Phase 03）：每条只重嵌改动的那条，
     外加因「上文前缀」依赖而过时的**后继**；向量写与队列删同一事务，失败记账重试
 
-vector.semantic_search(query, chat_id, limit, account)
-  → 模型一致性检查（存在异模型 meta 行 → 报错，要求 rebuild）
-  → query 侧加 BGE s2p 指令 → KNN k≈limit*3（上限 4096；可加 acct_chat partition key 约束）
-  → 按 msg_rowid 回查 messages 取正文 → 截断到 limit，返回 distance（cosine）
+  → 构建末尾（同一把构建锁内）刷新本轮账号的近似索引：该账号向量数 ≥ 5 万、装了 usearch、
+    现有 ANN 文件对不上 `vector_state.token` 时，在一个读快照里读 token 与全部向量，建 int8 HNSW
+    （M=16），临时文件落盘后改名；失败只是没有 ANN（查询侧退回精确检索），不影响构建结果
+
+vector.semantic_search(query, chat_id, limit, account, offset, max_distance)
+  → 模型一致性检查（存在异模型 meta 行 → 报错，要求 rebuild）；offset+limit ≤ 4096、max_distance ∈ [0, 2]
+  → query 侧加 BGE s2p 指令 → 候选：
+      限定会话，或账号向量 < 5 万：sqlite-vec 精确 KNN（acct_chat partition key 约束 / 拒读会话 `!=`）
+      不限会话且 ≥ 5 万：usearch ANN 取 k×2 个 rowid（ef=256） → 按主键逐条 `vec_distance_cosine` 回表精确重算距离（`IN (...)` 在 vec0 上是整表扫描）、
+        按账号与拒读会话过滤、重排取前 k（ANN 缺失 / 过期 / 读不了 → 精确 KNN + degraded 说明）
+  → 按 msg_rowid 回查 messages 取正文，剔墓碑、时间窗、超过 max_distance 的
+  → 不够一页且候选取满了：k 翻倍重取，直到够了 / 取尽 / 4096；到顶仍不够 → candidates_capped
+  → 截断到 offset..offset+limit，返回 distance（cosine）
 ```
 
 嵌入文本里的「上文」前缀解决短消息语义（「好的」「在吗」）；增量续跑时会自动回查水位线前

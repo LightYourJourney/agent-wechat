@@ -216,6 +216,9 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | 模型缓存缺失时构建报错 | 首次使用需要本地模型 | `vector-build` 首次会下载约 95MB；离线环境请先准备好缓存 |
 | 构建报「嵌入模型加载失败（模型缓存可能已损坏）」 | 模型文件损坏（下载中断、磁盘问题） | 删除 `~/.agent-wechat/models/` 后重跑 `vector-build` 重新下载 |
 | 构建报「向量索引正被另一条构建写入，本次未执行」 | MCP、CLI `vector-build` 与 `sync` 的向量阶段同一时刻只允许一个 | 等正在跑的那个结束再重试 |
+| `degraded` 里有 `semantic_ann`：「全局语义检索没用上近似索引（…）」 | 向量数 ≥ 5 万的账号做不限会话的检索，近似索引没装（usearch）/ 还没建 / 已过期（建好之后向量有增删）/ 读不了 | 结果不受影响，只是慢；没装就 `uv sync --extra semantic`，其余跑一次 `vector-build`（增量即可）刷新 |
+| `semantic` 结果少于 N 条，带 `candidates_capped` / stderr「提示：…」 | 最相近的 4096 条候选（sqlite-vec 上限）大多被过滤掉了 | 限定会话（`--contact`）或收窄时间窗；找原话用关键词检索 |
+| `semantic` 报「offset + limit 最大 4096」 | 想翻到 4096 名之后 | 一次 KNN 取不到那么远：限定会话后再翻，或改用关键词检索 |
 
 ## 9. 同步与健康诊断（`sync` / `doctor`）
 

@@ -443,8 +443,9 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `query` | string | **是** | — | 自然语言检索意图（不是关键词） |
 | `contact` | string | 否 | null | 限定会话：username 直接使用；展示名解析出多个联系人时返回 `need_confirm`，未命中返回 `error` |
 | `limit` | int | 否 | 10 | 返回上限（1-50，超出按 50 处理） |
-| `offset` | int | 否 | 0 | 跳过按距离排在前面的这么多条，用来翻页（0–1000；更大时报错：KNN 一次取不到那么远） |
+| `offset` | int | 否 | 0 | 跳过按距离排在前面的这么多条，用来翻页；`offset + limit` 最大 4096（sqlite-vec 一次 KNN 的硬上限），超出报错 |
 | `account` | string | 否 | null | 同通用约定 |
+| `max_distance` | number | 否 | null | cosine 距离上限（0–2 之间的有限数），距离更大的命中不返回；null = 不按距离过滤。越界、NaN、非数字报错 |
 
 ```json
 // 入参
@@ -469,14 +470,31 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   在该行行尾加「（微信里已删除）」。
 - `contact` 指向 `AGENT_WECHAT_DENY` 里的会话时返回 error；不限会话时这些会话在 KNN 里就被排除（见「通用约定」）。
 - `msg_key` 是消息的稳定标识（同 `search_history`），可用于 `get_message_media`。
-- `degraded` 键（§3）在显示名降级时非空——那时 `display` / `sender` 会回落成 wxid。
+- `degraded` 键（§3）在显示名降级时非空——那时 `display` / `sender` 会回落成 wxid。另一种条目是
+  `capability: "semantic_ann"`：全局查询本该走近似索引（见下面「近似索引」）却没用上，`effect` 写明原因
+  （没装 usearch / 还没建 / 已过期 / 读不了）。这一条**不影响结果**：本次走精确检索，只是更慢。
 - 返回带 `truncated`：完整正文超出体积预算（与 §3 同一个预算）时只留最相近的那些，`truncated` 为 `true`，
   `omitted` 是本页丢掉的条数，`next_offset` 是续读用的 `offset`（同一份索引上翻页结果确定），`hint` 说明怎么续读。
-  截断且 `offset + 本页条数` 超过 1000（续读会被 `offset` 上限拒掉）时**不给 `next_offset`**，`hint` 改为
+  照 `next_offset` 续读会让 `offset + limit` 超过 4096（续读会被拒）时**不给 `next_offset`**，`hint` 改为
   「已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举」。
-- **没有相关性阈值**：KNN 恒返回距离最近的 `limit` 条（无论多不相关）；`total` 是本次
+- **默认没有相关性阈值**：不传 `max_distance` 时 KNN 恒返回距离最近的 `limit` 条（无论多不相关）；`total` 是本次
   返回的条数（≤ `limit`），**不代表相关程度**——结果是否可用由调用方按 `distance` 判断，
-  不要把 `hits` 直接当作「相关结果」呈现。
+  不要把 `hits` 直接当作「相关结果」呈现。传了 `max_distance` 时更远的命中被丢掉，`total` 可能小于 `limit`
+  甚至为 0（这时不带 `candidates_capped`：不是候选不够，是没有足够近的）。
+- **4096 条候选的硬上限**：sqlite-vec 一次 KNN 最多取 4096 个最近邻（`k` 的硬上限）。检索先取
+  `(offset + limit) × 3` 个候选，再滤掉已销毁的消息（与 `search_messages` 的语义一路共用时还有时间窗）；
+  滤完不够一页、而 KNN 取满了的话，候选数翻倍重取，直到够了、取尽了或到 4096。
+  - `offset + limit > 4096` 直接报错（`hint` 说明这个上限）：更靠后的结果一次 KNN 取不到。
+  - 到了 4096 仍不够一页时，返回带 `"candidates_capped": true` 与 `capped_hint`（说明候选已到上限、
+    大部分被过滤掉了）。这时结果**不是**「只有这么多」：限定 `contact`（候选集中在该会话）或收窄时间窗
+    （`search_messages`）能找到更多，找原话用 `search_history`。CLI `semantic` 在 stderr 印这句提示。
+- **近似索引（ANN）**：某账号的向量数 ≥ 5 万时，**不限会话**的查询先用 usearch 的 int8 HNSW 索引
+  （`~/.agent-wechat/vector_ann/` 下每账号一个文件）取 `k × 2` 个候选，再回 sqlite-vec 对这些行**精确重算**
+  cosine 距离、按距离重排——返回的 `distance` 与精确检索逐位相同，拒读会话与已销毁消息照样排除，补取与
+  4096 上限规则不变。限定 `contact` 的查询恒走精确检索。ANN 由向量构建（`build_vector_index` / CLI
+  `vector-build` / 同步的向量阶段）在末尾自动建或刷新；它记着建好时的向量状态，之后向量有增删就按过期处理、
+  退回精确检索并在 `degraded` 里说明，直到下一次构建。usearch 属于可选安装项 `[semantic]`；没装且向量数
+  未到 5 万时什么都不提示。
 - **展示名必须经 `contact` 参数解析**（解析发生在算 md5 之前）：未命中返回 `error`、
   命中多个返回 `need_confirm`——**失败是显式的**，不会静默返回空，也不会静默扩大范围。
   CLI 的 `semantic --contact` 同理（无法唯一解析时非零退出）。
@@ -492,7 +510,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   索引由其他模型构建时返回错误并提示重建（`vector-build --rebuild` 或
   `build_vector_index(rebuild=True)`），不会混用不同模型的向量。
 - 检索延迟（2026-09-11 真机实测，68 万向量）：单会话 ~76ms；全局热查询 ~0.6s，
-  冷查询（首次触盘）~2.6s（暴力扫描，无 ANN）。
+  冷查询（首次触盘）~2.6s（暴力扫描，无 ANN）。ANN 的合成基准见 `scripts/ann_bench.py`。
 
 ---
 
@@ -1077,6 +1095,9 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - `hybrid` 还会融合 Phase 06 的本地 OCR/ASR 派生文本（`sources` 里出现 `derived`）。
 - **没有向量索引时**：`hybrid` 退化成关键词并在 `degraded` 说明；`semantic` 返回空结果 +
   `degraded`，不报错。
+- 语义一路与 §8 同一套取数：时间窗滤掉的候选会补取（到 4096 为止）；不限会话且向量数 ≥ 5 万时走近似索引，
+  没用上时的 `semantic_ann` 说明同样出现在本工具的 `degraded` 里。本工具**不接** `max_distance`：融合按名次
+  （RRF）而不按距离，距离阈值只对 §8 有意义；候选到顶也不另报（关键词一路照常补位）。
 - ⚠️ 正文是不可信数据；⚠️ stdio 本地 ≠ 云端安全（返回值会进 Agent 会话）。
 
 ## 15. get_message_context 🆕（Phase 05）

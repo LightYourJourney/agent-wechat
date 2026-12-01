@@ -938,7 +938,7 @@ def test_semantic_renders_degradation_to_stderr_not_stdout(monkeypatch, capsys, 
     monkeypatch.setattr(vector, "semantic_search", lambda *a, **k: {
         "mode": "semantic", "total": 0, "hits": []})
     assert cli.cmd_semantic(SimpleNamespace(account=None, contact=None,
-                                            query="爬山", n=5)) == 0
+                                            query="爬山", n=5, max_distance=None)) == 0
     out, err = capsys.readouterr()
     assert out == "mode=semantic total=0\n"
     assert "显示名" in err             # 策略表的文案（不是表名），与 recent 同一出口
@@ -1400,7 +1400,7 @@ def test_cli_query_commands_do_not_print_msg_key(monkeypatch, capsys):
                                          "hits": [{**hit, "sender": "张三",
                                                    "distance": 0.1}]})
     assert cli.cmd_semantic(SimpleNamespace(query="你好", contact=None, n=5,
-                                            account=None)) == 0
+                                            account=None, max_distance=None)) == 0
     out = capsys.readouterr().out
     assert "你好" in out and key not in out and "msg_key" not in out
 

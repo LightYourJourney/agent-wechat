@@ -13,6 +13,7 @@ import contextlib
 import os
 import pathlib
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -659,6 +660,14 @@ CREATE TABLE IF NOT EXISTS vector_watermark (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (model_id, account)
 );
+-- 近似近邻（ANN）文件据此判过期：该账号的向量每增删一次就换一个随机 token（bump_vector_state），
+-- ANN 文件记下建它时的 token，对不上即过期。用随机值而不是计数：index.db 被删掉重建后计数会
+-- 从头再来，可能恰好撞上旧 ANN 记的那个数。
+CREATE TABLE IF NOT EXISTS vector_state (
+    account    TEXT PRIMARY KEY,
+    token      TEXT NOT NULL,
+    vectors    INTEGER                        -- 上次刷新 ANN 时数到的向量数；NULL = 还没数过
+);
 """
 
 # rebuild 用 DROP 而非 DELETE：vec0 的删除只在整块清空时回收空间，且 DELETE 路径有已知 bug
@@ -671,6 +680,17 @@ VECTOR_DROP = """
 DROP TABLE IF EXISTS vec_messages;
 DROP TABLE IF EXISTS vector_meta;
 """
+
+
+def bump_vector_state(con: sqlite3.Connection, account: str) -> None:
+    """该账号的向量变了（增、删、重嵌）：换一个新 token，让已有的 ANN 文件失效。
+
+    **调用方负责**放进写向量的同一事务。表不在（轻装安装、或这个库还没被 `vector.connect()`
+    打开过）就跳过——那种库上不可能有据它建出来的 ANN。"""
+    if has_table(con, "vector_state"):
+        con.execute("INSERT INTO vector_state(account, token) VALUES (?, ?) "
+                    "ON CONFLICT(account) DO UPDATE SET token = excluded.token",
+                    (account, secrets.token_hex(8)))
 
 
 def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
@@ -1396,6 +1416,8 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
         # 实测（sqlite-vec 0.1.9，两个分区各 100 行）：`DELETE … WHERE acct_chat=?` 成立，
         # 200→100、被删分区残留 0、另一分区完整；`SELECT count(*) … WHERE acct_chat=?` 同样成立。
         _vec_exec(con, "DELETE FROM vec_messages WHERE acct_chat=?", (acct_chat,))
+        # 同一事务里让该账号的 ANN 失效（ANN 文件本身由 purge 删除并核查）
+        bump_vector_state(con, account)
     # `msg_parts` / `media_refs` 按 **`msg_key` 前缀**删，同样为了盖住孤儿行（见 chat_row_counts）。
     # 不能用 LIKE：account 里含 `_` 与 `%`，两个都是通配符。
     con.execute("DELETE FROM msg_parts WHERE substr(msg_key, 1, ?) = ?", (len(p), p))

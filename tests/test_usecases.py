@@ -243,7 +243,8 @@ CLI_AMBIGUOUS = [
     ("export", lambda a: cli.cmd_export(
         SimpleNamespace(account=None, contact="张三", full=False))),
     ("semantic", lambda a: cli.cmd_semantic(
-        SimpleNamespace(account=None, contact="张三", query="爬山", n=5))),
+        SimpleNamespace(account=None, contact="张三", query="爬山", n=5,
+                        max_distance=None))),
 ]
 
 
@@ -294,7 +295,7 @@ def test_cli_semantic_success_output_unchanged(stub, capsys, monkeypatch):
                   "is_self": False, "content": "爬山", "media_hint": None,
                   "distance": 0.5}]})
     assert cli.cmd_semantic(SimpleNamespace(account=None, contact="张三",
-                                            query="爬山", n=5)) == 0
+                                            query="爬山", n=5, max_distance=None)) == 0
     out = capsys.readouterr().out
     assert out.splitlines() == ["mode=semantic total=1",
                                 "  [1] wxid_target 张三: 爬山  distance=0.5000"]

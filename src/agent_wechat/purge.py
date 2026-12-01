@@ -107,6 +107,9 @@ def known_artifacts() -> tuple[Artifact, ...]:
     out += [Artifact("keys", p, "file", True, "无") for p in keys.leftover_tmp_files()]
     out += [Artifact("index", p, "file", True, "重建 ≈2.5–3 小时（68 万向量）")
             for p in store.db_paths()]
+    # 全局语义检索的近似近邻索引（每账号一个文件）：装的是 int8 量化后的向量，与 index.db 里的
+    # 向量同级敏感、随 `--index` 一起删；index.db 没了它也就没了意义（token 对不上）。
+    out += [Artifact("index", vector.ann_dir(), "dir", True, "随下一次向量构建自动重建")]
     # 两张旁路载荷表：住在 index.db 里，此前没有具名范围，只能 `--index`（连 68 万向量一起重建）
     # 或 `--all` 连带删。按行删，库文件不动。删掉之后由各自的回填命令写回来；parts 另外会被
     # 之后的导出逐步写回（第十轮起导出写新到与回看到的 appmsg）。表名的唯一出处是 store 的常量。
@@ -1487,6 +1490,10 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                 # ——那种情况只能等它自己 checkpoint，所以忽略失败，不因此让命令报错。
                 with contextlib.suppress(sqlite3.Error):
                     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            # 该账号的 ANN 文件里有这个会话的向量（int8 量化）：删向量的同时删掉它（token 已在
+            # `store.delete_chat` 里换过，下一次向量构建按删后的向量重建）。删不掉由核查报出。
+            with contextlib.suppress(OSError):
+                vector.drop_ann(e.account)
         except (sqlite3.Error, OSError, errors.IndexUnavailable, errors.SchemaMigrationError) as exc:   # EA-074：connect 段已翻过一次
             # **这一层必须包住 `_open_index()` 本身**，不能只包 `BEGIN IMMEDIATE`——
             # `store.connect()` 每次都跑 `executescript(SCHEMA)`，而那是 DDL、要写锁。
@@ -1616,7 +1623,10 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
                 has_tombstone = exclusions.count_chat(con, e.account, messages.chat_md5(e.chat_id)) > 0
                 counts = store.chat_row_counts(con, e.account, e.chat_id,
                                                only_excluded=has_tombstone)
+                # 与当前向量状态对不上的 ANN 文件（含临时残片）可能还装着被删会话的向量
+                stale_ann = vector.ann_residue(con, e.account)
             leftover += [f"{e.account}/{e.chat_id}:{k}={v}" for k, v in counts.items() if v]
+            leftover += [f"{e.account}: 近似索引 {p}" for p in stale_ann]
         with _open_index() as con:
             # **按会话数，不是全局总数**：全局数会被早先别的会话的排除垫高，于是「本次一条没写成」
             # 也照样 ≥ 期望 → 核查报 ✅ 而不可逆性其实没建立。这条命令最不该有的假象。
