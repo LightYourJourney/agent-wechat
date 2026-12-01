@@ -672,13 +672,18 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool | None:
     全过程一个中间文件都不落——**绝不能**把临时文件写到微信数据目录里（那是本次导出的
     前置红线）。转不了（无 ffmpeg 或其不含 HEVC 解码器 / 找不到 HEVC 起始码 / 超时 / 落盘失败）→ False，调用方退回存
     .wxgf 原容器。**ffmpeg 报了解码错误**（退出码非 0，或 `-loglevel error` 下 stderr 有输出）→ None：
-    调用方计 failed、不落盘、下次重试——流可能是半截的，产出的首帧不可信。实测真机约 1 成 wxgf
-    会带 `missing picture in access unit` 这类 error 级输出（第八轮用户选定照此处理）。
+    调用方计 failed、不落盘、下次重试——流可能是半截的，产出的首帧不可信（第八轮用户选定照此处理）。
+    第八轮实测的「约 1 成带 `missing picture in access unit`」来自从头部的假起始码起读，
+    改从 VPS 起读后真机 317 张全部无报错（第十轮）。
     """
     ff = _find_ffmpeg()
     if ff is None:
         return False
-    i = data.find(b"\x00\x00\x00\x01")
+    # 从 VPS（NAL 头 0x40 0x01）起读：wxgf 头的整数字段里常有 00 00 00 01，从第一个起始码喂
+    # 进去 ffmpeg 会先读到一段假的 access unit 并报 missing picture（第十轮真机实测约两成）。
+    i = data.find(b"\x00\x00\x00\x01\x40\x01")
+    if i < 0:
+        i = data.find(b"\x00\x00\x00\x01")
     if i < 0:
         return False
     try:
@@ -1270,6 +1275,7 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
             st.report.degraded.append(
                 "图片密钥只验了 xorKey（样本里没有 V2 dat，aesKey 未经验证）："
                 "V2 图片可能解不开，失败会计入 image.failed")
+        wxgf_warned = False      # once-flag：一次导出只说一次（此前按月重置，多月份时重复）
         for chat in chat_ids:
             cm = messages.chat_md5(chat)
             base = paths.XWECHAT_FILES / st.account / "msg/attach" / cm
@@ -1284,7 +1290,6 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                 img_dir = month_dir / "Img"
                 if not img_dir.is_dir():
                     continue
-                wxgf_warned = False
                 for dat in _safe_iter(img_dir, "*.dat"):
                     if st.already(cm, "image", mon, dat.stem):
                         st.report.image.skipped += 1

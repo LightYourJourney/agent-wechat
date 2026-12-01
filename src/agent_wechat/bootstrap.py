@@ -189,12 +189,15 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
             ["bash", "-c", f"TERM=dumb lldb -x < <(cat {shlex.quote(sp)}; sleep {timeout})"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             start_new_session=True)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        # A 矩阵 141/155：起不了 lldb 此前裸穿（找不到 bash / ENOSPC / EACCES / 超时）。
+    except BaseException as exc:
+        # 任何异常（含 Ctrl-C）都先删脚本，否则 $TMPDIR 里留下 awcap_*.lldb。
         try:
             os.unlink(sp)
         except OSError:
             pass
+        if not isinstance(exc, (OSError, subprocess.TimeoutExpired)):
+            raise
+        # A 矩阵 141/155：起不了 lldb 此前裸穿（找不到 bash / ENOSPC / EACCES / 超时）。
         raise CaptureError(
             f"无法启动 lldb 捕获进程：{exc}",
             hint="确认已安装 Xcode 命令行工具、且磁盘有空间后重试") from exc

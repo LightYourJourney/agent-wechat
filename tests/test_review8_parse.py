@@ -105,12 +105,14 @@ def test_lldb_runs_without_lldbinit_and_without_hardcoded_breakpoint_id(monkeypa
     def fake_popen(argv, **kw):
         seen["argv"] = argv
         script = argv[2].split("cat ", 1)[1].split(";", 1)[0].strip("'")
+        seen["path"] = script
         seen["script"] = open(script).read()
         raise Stop
 
     monkeypatch.setattr(bootstrap.subprocess, "Popen", fake_popen)
     with pytest.raises(Stop):
         bootstrap.capture_passphrase_lldb(timeout=1)
+    assert not os.path.exists(seen["path"])        # 非 OSError 的异常也不留 lldb 脚本
     assert "lldb -x " in seen["argv"][2]
     lines = seen["script"].splitlines()
     assert "breakpoint command add" in lines
