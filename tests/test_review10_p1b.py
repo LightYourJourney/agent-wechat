@@ -162,7 +162,7 @@ def test_sync_reports_a_persistently_skipped_shard_in_json(tmp_path, monkeypatch
     _fail_open(monkeypatch, "message_1.db",
                lambda: errors.SourceUnreadable("读取微信库时页校验失败（页无法解密或已损坏）"))
     res = sync.run_sync(ACCT, skip_vector=True)
-    assert (res.status, res.exported, len(attempts)) == ("ok", 2, 2)
+    assert (res.status, res.exported, len(attempts)) == ("partial", 2, 2)
     assert any("message/message_1.db" in d["effect"] for d in res.to_dict()["degraded"])
 
 
@@ -172,7 +172,7 @@ def test_sync_does_not_retry_a_key_shaped_single_shard_failure(tmp_path, monkeyp
     _fail_open(monkeypatch, "message_1.db",
                lambda: errors.DecryptError("message_1.db: 解密失败（DatabaseError）"))
     res = sync.run_sync(ACCT, skip_vector=True)
-    assert (res.status, res.exported, len(attempts)) == ("ok", 2, 1)
+    assert (res.status, res.exported, len(attempts)) == ("partial", 2, 1)
     assert any("message/message_1.db" in d["effect"] for d in res.degraded)
 
 

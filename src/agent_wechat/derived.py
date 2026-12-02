@@ -575,6 +575,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
         raise errors.DerivedInputError("检索串不能为空")
     if "\x00" in query:
         raise errors.DerivedInputError("检索串不能包含 NUL 字符")
+    search.check_text(query)                  # 孤立代理字符：同 `check_ts`，借 search 的闸
     search.check_ts("after_ts", after_ts)
     search.check_ts("before_ts", before_ts)
     limit = max(1, min(int(limit), 100))

@@ -345,10 +345,11 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
         # 一模一样。每批都可能带同一条，按值去重保序。
         media_degraded: dict[Degradation, None] = {}
         batch = LIMIT_MEDIA[1]
+        voice_memo: dict = {}     # 语音本体集合整次导出只取一次（每批重开全部 media_*.db 是白付的）
         for i in range(0, len(keys), batch):
             chunk = keys[i:i + batch]
             mm = pkg_call("message_media", contact, keys=chunk, out_dir=str(out_root),
-                          limit=len(chunk), _ctx=ctx)
+                          limit=len(chunk), _ctx=ctx, _voice_memo=voice_memo)
             states.update((s.msg_key, s) for s in mm.states)
             media_degraded.update(dict.fromkeys(mm.degraded))
 

@@ -6,8 +6,9 @@
 写库既没有收益又制造锁竞争，所以同一时刻只允许一个同步。
 
 **日志只记计数**：`sync.log` 是 JSONL，每行
-`{ts, account, status, exported, skipped, vector, duration_ms}`——**不写消息正文、
-密钥、媒体路径**。清理用 CLI `agent-wechat logs clean --yes`（连 launchd 的 out/err 一起）。
+`{ts, account, status, exported, skipped, vector, duration_ms}`（有分片被跳过时另带
+`skipped_shards`：库的相对路径）——**不写消息正文、密钥、媒体路径**。
+清理用 CLI `agent-wechat logs clean --yes`（连 launchd 的 out/err 一起）。
 
 **调度只写文件**：`schedule install` 生成 launchd plist 并落在真实家目录的
 `~/Library/LaunchAgents/`，**从不调用 launchctl**；启用/停用命令打印给用户自己执行。
@@ -48,11 +49,14 @@ INDEX_UNAVAILABLE = "index_unavailable"
 VECTOR_UNAVAILABLE = "vector_unavailable"
 # 另一个向量构建正持有构建锁：消息已同步、本轮跳过向量，**不算失败**（下一轮会补上）
 VECTOR_BUSY = "vector_busy"
+# 有消息分片读不了、被跳过（其余照常同步）：**算成功**（退出码 0），但终态、日志与 doctor 都点名
+# 是哪个库——此前记成 ok / no_new，只有那一次的 JSON 里提一句，持续坏着的库从此无声无息
+PARTIAL = "partial"
 DISK_LOW = "disk_low"
 DISK_ERROR = "disk_error"
 CONCURRENT = "concurrent"
 FAILED = "failed"
-_OK_STATUSES = frozenset({OK, NO_NEW, VECTOR_BUSY})
+_OK_STATUSES = frozenset({OK, NO_NEW, VECTOR_BUSY, PARTIAL})
 
 
 @dataclasses.dataclass
@@ -66,6 +70,7 @@ class SyncResult:
     vector: dict | None = None
     health: dict | None = None
     degraded: list = dataclasses.field(default_factory=list)
+    skipped_shards: list = dataclasses.field(default_factory=list)   # 被跳过的分片（相对路径）
     detail: str | None = None
     hint: str | None = None
 
@@ -83,6 +88,8 @@ class SyncResult:
             out["health"] = self.health
         if self.degraded:
             out["degraded"] = self.degraded
+        if self.skipped_shards:
+            out["skipped_shards"] = self.skipped_shards
         if self.detail:
             out["detail"] = self.detail
         if self.hint:
@@ -342,6 +349,9 @@ def diagnose(account: str | None = None) -> dict:
                                            "（`uv sync --extra semantic`）")
             if has("sync_state") and account:
                 out["sync_state"] = store.load_sync_state(con, account)
+                last = out["sync_state"] or {}
+                if last.get("status") == PARTIAL:
+                    out["problems"].append(f"上次同步不完整：{last.get('error') or '有消息库被跳过'}")
     except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
         out["problems"].append(f"索引库读取出错：{exc}")
     return out
@@ -484,6 +494,11 @@ def run_sync(account: str | None = None, *, full: bool = False,
                     time.sleep(SOURCE_RETRY_DELAY)
                 res.skipped = skipped_rows["n"]
                 stats.update(exported=res.exported, skipped=res.skipped)
+                # 最后一次尝试仍被跳过的库（重试补上了的不算）：本轮记 `partial`，并落进终态与日志
+                res.skipped_shards = [rel for r in readers
+                                      for rel, _exc in getattr(r, "skipped_shards", ())]
+                if res.skipped_shards:
+                    stats["skipped_shards"] = res.skipped_shards
             except errors.KeyNotFound as exc:
                 raise _Abort(KEY_MISSING, str(exc), "重新引导") from exc
             except errors.DecryptError as exc:
@@ -516,11 +531,19 @@ def run_sync(account: str | None = None, *, full: bool = False,
             res.status = (NO_NEW if res.exported == 0 and res.skipped == 0
                           and (res.vector or {}).get("embedded", 0) == 0
                           else OK)
+            if res.skipped_shards:
+                # 排在向量两态之前：`vector_unavailable` 更重（退出码 1）会盖掉状态，但跳过的库
+                # 仍拼进 detail、留在 stats / 日志里；`vector_busy` 是瞬态，不盖 `partial`
+                res.status = PARTIAL
+                res.detail = (f"跳过了 {len(res.skipped_shards)} 个读不了的消息库："
+                              f"{'、'.join(res.skipped_shards)}（其余照常同步，这些库的新消息本轮没进索引）")
+                res.hint = ("页校验失败多是微信正在写，下一轮会再试；每轮都出现就看 doctor，"
+                            "若是「解不开」检查该库是否损坏，或重新 bootstrap")
             if (res.vector or {}).get("error"):
                 res.status = VECTOR_UNAVAILABLE
-                res.detail = res.vector["error"]
+                res.detail = "；".join(x for x in (res.vector["error"], res.detail) if x)
                 res.hint = "消息已同步；向量索引失败见 doctor 的 vector/dirty 段"
-            elif (res.vector or {}).get("reason") == VECTOR_BUSY:
+            elif res.status != PARTIAL and (res.vector or {}).get("reason") == VECTOR_BUSY:
                 res.status = VECTOR_BUSY
                 res.detail = res.vector.get("detail")
                 res.hint = "消息已同步；另一个向量构建正在进行，本轮跳过向量，下一轮会补上"
@@ -550,7 +573,8 @@ def run_sync(account: str | None = None, *, full: bool = False,
                          "status": res.status, "exported": res.exported,
                          "skipped": res.skipped,
                          "vector": stats.get("vector", {}),
-                         "duration_ms": max(0, (res.finished_at - res.started_at) * 1000)})
+                         "duration_ms": max(0, (res.finished_at - res.started_at) * 1000)}
+                        | ({"skipped_shards": res.skipped_shards} if res.skipped_shards else {}))
     return res
 
 

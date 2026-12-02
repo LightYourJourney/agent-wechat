@@ -16,11 +16,17 @@
 「取候选 + 精确重排」，不含嵌入）、recall@10 / recall@50（ANN+重排的前 k 与精确 KNN 前 k 的交集比例）。
 `--overfetch` 与 `--ef` 各给一组值，逐组合报告；`--connectivity` 给几个就建几次。
 
+`--incremental N`（只限合成模式）：改量 ANN 的刷新代价——用生产代码（`vector._refresh_ann_account`）
+先整份建一次并写文件，再经 `store.record_vector_changes`（与生产写向量同一条路）加 N 条新向量、
+刷新一次（走增量），报告两次的耗时、文件大小，以及首次载入时 sha256 校验的耗时；跑完把这 N 条
+删掉、再增量刷新一次（合成库保持 `-n` 条，下次可复用）。
+
 用法（在仓库根目录）：
 
     .venv/bin/python scripts/ann_bench.py                          # 合成 50 万、100 条查询
     .venv/bin/python scripts/ann_bench.py -n 100000 -q 50          # 小规模试跑
     .venv/bin/python scripts/ann_bench.py --workdir /tmp/annbench --keep   # 留下合成库，下次复用
+    .venv/bin/python scripts/ann_bench.py --workdir /tmp/annbench --keep --incremental 1000
     AGENT_WECHAT_HOME=<数据目录> .venv/bin/python scripts/ann_bench.py --real --account <账号目录名>
 """
 from __future__ import annotations
@@ -55,6 +61,8 @@ def _args() -> argparse.Namespace:
     ap.add_argument("--workdir", help="合成库所在目录（默认临时目录）")
     ap.add_argument("--keep", action="store_true", help="跑完保留合成库")
     ap.add_argument("--json", help="另把结果写成 JSON 到这个路径")
+    ap.add_argument("--incremental", type=int, metavar="N",
+                    help="合成模式：量整份建 ANN 与增量补 N 条新向量的刷新耗时（不跑召回扫参）")
     return ap.parse_args()
 
 
@@ -148,7 +156,73 @@ def _pct(xs: list[float], p: float) -> float:
     return float(np.percentile(np.array(xs) * 1000, p))
 
 
+def _timed(fn) -> float:
+    t = time.perf_counter()
+    fn()
+    return time.perf_counter() - t
+
+
+def _incremental(con: sqlite3.Connection, acct: str) -> dict:
+    """整份建 vs 增量补 `ARGS.incremental` 条：都走生产的 `_refresh_ann_account`。"""
+    from agent_wechat import store
+    n_new = ARGS.incremental
+    vector.drop_ann(acct)
+    con.execute("DELETE FROM vector_ann")
+    con.commit()
+    total = con.execute("SELECT count(*) FROM vec_messages").fetchone()[0]
+    counts = vector._recount_vectors(con, [acct], total)
+    full_s = _timed(lambda: vector._refresh_ann_account(con, acct, counts[acct]))
+    idx, meta_path = vector.ann_files(acct)
+    meta = json.loads(meta_path.read_text("utf-8"))
+    assert meta["mode"] == "full", meta
+    size = idx.stat().st_size
+    vector._ANN_VERIFIED.clear()
+    hash_s = _timed(lambda: vector._file_sha256(idx))
+    base = con.execute("SELECT COALESCE(max(msg_rowid), 0) FROM vec_messages").fetchone()[0]
+    rng = np.random.default_rng(ARGS.seed + 1)
+    v = _unit(rng.standard_normal((n_new, D)).astype(np.float32))
+    ids = list(range(base + 1, base + 1 + n_new))
+    con.execute("BEGIN IMMEDIATE")
+    con.executemany(
+        "INSERT INTO vec_messages(msg_rowid, embedding, acct_chat, account, ts, preview) "
+        "VALUES (?,?,?,?,?,?)",
+        [(i, v[j].tobytes(), messages.acct_chat(acct, f"{j % ARGS.chats:032x}"), acct, i, "")
+         for j, i in enumerate(ids)])
+    store.record_vector_changes(con, acct, "add", ids)
+    con.commit()
+    inc_s = _timed(lambda: vector._refresh_ann_account(con, acct, counts[acct] + n_new))
+    meta = json.loads(meta_path.read_text("utf-8"))
+    assert meta["mode"] == "incremental" and meta["count"] == counts[acct] + n_new, meta
+    # 收尾：删掉加的这些（同样走变更日志），合成库回到 -n 条
+    con.execute("BEGIN IMMEDIATE")
+    con.executemany("DELETE FROM vec_messages WHERE msg_rowid = ?", [(i,) for i in ids])
+    store.record_vector_changes(con, acct, "del", ids)
+    con.commit()
+    del_s = _timed(lambda: vector._refresh_ann_account(con, acct, counts[acct]))
+    out = {"vectors": counts[acct], "new": n_new, "file_mb": round(size / 2**20, 1),
+           "full_refresh_s": round(full_s, 2), "incremental_add_s": round(inc_s, 2),
+           "incremental_del_s": round(del_s, 2), "sha256_s": round(hash_s, 3)}
+    print(f"{counts[acct]} 条向量，ANN 文件 {size / 2**20:.1f} MB")
+    print(f"  整份建 + 写文件：{full_s:.2f}s")
+    print(f"  增量补 {n_new} 条 + 写文件：{inc_s:.2f}s（再删掉这 {n_new} 条：{del_s:.2f}s）")
+    print(f"  首次载入的 sha256 校验：{hash_s * 1000:.0f} ms")
+    return out
+
+
 def main() -> int:
+    if ARGS.incremental:
+        if ARGS.real:
+            sys.exit("--incremental 会写库，只能在合成模式下跑")
+        con, acct, _ = _synthetic()
+        try:
+            out = {"mode": "incremental", **_incremental(con, acct)}
+        finally:
+            con.close()
+            if not ARGS.keep:
+                shutil.rmtree(WORK, ignore_errors=True)
+        if ARGS.json:
+            pathlib.Path(ARGS.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), "utf-8")
+        return 0
     con, acct, queries = _real() if ARGS.real else _synthetic()
     out: dict = {"mode": "real" if ARGS.real else "synthetic", "dim": D, "queries": None,
                  "builds": []}
@@ -157,7 +231,7 @@ def main() -> int:
         exact_lat: dict[int, list[float]] = {}
         for m in ARGS.connectivity or [vector.ANN_CONNECTIVITY]:
             t = time.perf_counter()
-            _, ann = vector.build_ann_index(con, acct, connectivity=m)
+            _, ann, _ = vector.build_ann_index(con, acct, connectivity=m)
             build_s = time.perf_counter() - t
             n = len(ann)
             path = WORK / f"bench-M{m}.usearch"

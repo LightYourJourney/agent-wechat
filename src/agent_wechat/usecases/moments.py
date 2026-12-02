@@ -58,6 +58,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     out_root = media.ensure_tree(
         _resolve_out(out_dir) if out_dir else moments.export_root())
     report = moments.MomentsReport()
+    emoji_seen: dict[str, _EmojiOutcome] = {}     # 本次导出里各表情地址的取件结果（见 `_comment_emoji`）
     kept: list[moments.SnsPost] = []
     lo: int | None = None
     hi: int | None = None
@@ -75,7 +76,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         report.likes += sum(1 for c in p.comments if c.kind == moments.CMT_LIKE)
         kept.append(_resolve_comment_media(
             _resolve_media(p, out_root, report, with_media, do_fetch),
-            out_root, report, with_media, do_fetch))
+            out_root, report, with_media, do_fetch, emoji_seen))
     # 解析失败此前是**无声**的：`parse_post` 返回 None、`iter_posts` 直接 continue，既没有
     # 计数也没有说明。最坏情况下微信改了 XML 形状 → 每条动态都被丢掉 → 退出码 0、信封
     # `{"posts": 0, "degraded": []}`、HTML 写着「没有匹配的动态」，与「这个账号没有朋友圈」
@@ -228,7 +229,8 @@ _IMG_EXTS = ("jpg", "png", "gif", "webp")        # `_sniff_ext` 去掉 mp4：评
 
 def _resolve_comment_media(p: "moments.SnsPost", out_root: pathlib.Path,
                            report: "moments.MomentsReport", with_media: bool,
-                           do_fetch: Callable[[moments.SnsMedia], bytes]) -> "moments.SnsPost":
+                           do_fetch: Callable[[moments.SnsMedia], bytes],
+                           emoji_seen: "dict[str, _EmojiOutcome]") -> "moments.SnsPost":
     """评论里的表情与图片：逐件「下载并落盘」或「标注未下载」，计进 `comment_media_*` 三桶
     （口径同正文媒体）。单件失败只计数、不外抛；没下到的由渲染层回落成占位。
 
@@ -244,19 +246,35 @@ def _resolve_comment_media(p: "moments.SnsPost", out_root: pathlib.Path,
         if c.emojis or c.images:
             c = dataclasses.replace(
                 c,
-                emojis=tuple(_comment_emoji(e, p.tid, out_root, mon, report, with_media)
-                             for e in c.emojis),
+                emojis=tuple(_comment_emoji(e, p.tid, out_root, mon, report, with_media,
+                                            emoji_seen) for e in c.emojis),
                 images=tuple(_comment_image(m, p.tid, out_root, mon, report, with_media,
                                             do_fetch) for m in c.images))
         out.append(c)
     return dataclasses.replace(p, comments=tuple(out))
 
 
+@dataclasses.dataclass(frozen=True)
+class _EmojiOutcome:
+    """一个表情地址在本次导出里的结局。`why`：`ok`（`saved` 是落盘的产物）/ `refused` / `garbage` /
+    `failed`。只在内存里、随本次导出结束（地址里有 `filekey`，不落盘）。"""
+    md5: str
+    saved: pathlib.Path | None
+    why: str
+
+
 def _comment_emoji(e: "moments.SnsCommentEmoji", tid: str, out_root: pathlib.Path, mon: str,
-                   report: "moments.MomentsReport",
-                   with_media: bool) -> "moments.SnsCommentEmoji":
+                   report: "moments.MomentsReport", with_media: bool,
+                   seen: "dict[str, _EmojiOutcome]") -> "moments.SnsCommentEmoji":
     """表情：走贴纸 CDN 同一个取件函数（`media._fetch_cdn_bytes`：同一白名单、直连、跨跳复查、
-    200 MB 上限、按 md5 校验明文后才返回）。`url` 是明文图地址，不需要也不发送 `aes_key`。"""
+    200 MB 上限、按 md5 校验明文后才返回）。`url` 是明文图地址，不需要也不发送 `aes_key`。
+
+    **同一地址一次导出只取一次件**（含重试，即至多 `_EMOJI_ATTEMPTS` 个请求）：地址明文带
+    `filekey`（SECURITY.md），同一表情出现在几条评论 / 几条动态下时此前每次都重取（含重试）。
+    `seen` 按地址记下本次的结局：成功的后来者从那份产物复制一份到自己的文件名（本地读写，不联网；
+    落盘名仍含帖子主键，各落一份），失败 / 拒取的直接按同样的结局计数。地址相同而 md5 不同的
+    （好友可控的 XML）不复用：那份内容已按前一个 md5 校验过，与这个 md5 必然不符——计失败、不请求。
+    """
     if not with_media:
         report.comment_media_not_downloaded += 1
         return e
@@ -267,9 +285,15 @@ def _comment_emoji(e: "moments.SnsCommentEmoji", tid: str, out_root: pathlib.Pat
         return e
     stem = hashlib.md5(f"{tid}\0emoji\0{e.md5}".encode()).hexdigest()
     saved = _existing_artifact(out_root, _CMT_EMOJI, mon, stem, _IMG_EXTS)
-    if saved is None:
+    prior = seen.get(e.url)
+    if saved is None and prior is not None:
+        saved = _reuse_emoji(prior, e, out_root, mon, stem, report)
+        if saved is None:
+            return e
+    elif saved is None:
         data, why = _fetch_emoji(e.url, e.md5)
         if data is None:
+            seen[e.url] = _EmojiOutcome(e.md5, None, why)
             if why == "refused":          # 白名单外 / 畸形：一次请求都没发，「不去取」
                 report.comment_media_not_downloaded += 1
             else:
@@ -278,19 +302,48 @@ def _comment_emoji(e: "moments.SnsCommentEmoji", tid: str, out_root: pathlib.Pat
         ext = _sniff_ext(data)
         if ext not in _IMG_EXTS:
             # md5 对上了但不是图（如 wxgf 封装）：浏览器显示不了，不落盘
+            seen[e.url] = _EmojiOutcome(e.md5, None, "garbage")
             report.comment_media_failed += 1
             report.comment_media_garbage += 1     # 降级说明在收尾处统一写一条
             return e
         saved = media.save_artifact(out_root, "media", _CMT_EMOJI, mon, stem, ext, data)
         if saved is None:
+            seen[e.url] = _EmojiOutcome(e.md5, None, "failed")
             report.comment_media_failed += 1
             return e
+    if prior is None or prior.saved is None:
+        seen[e.url] = _EmojiOutcome(e.md5, saved, "ok")
     report.comment_media_downloaded += 1
     return dataclasses.replace(e, local=str(saved.relative_to(out_root)))
 
 
+def _reuse_emoji(prior: _EmojiOutcome, e: "moments.SnsCommentEmoji", out_root: pathlib.Path,
+                 mon: str, stem: str, report: "moments.MomentsReport") -> pathlib.Path | None:
+    """同一地址本次已经有过结局：照它计数，**不再请求**。成功的从那份产物复制到 `stem`；
+    返回落盘路径，计不成的（失败 / 拒取 / md5 不同 / 复制失败）计数后返回 None。"""
+    if prior.why == "refused":
+        report.comment_media_not_downloaded += 1
+        return None
+    if prior.saved is None or prior.md5 != e.md5:
+        report.comment_media_failed += 1
+        if prior.why == "garbage" and prior.md5 == e.md5:
+            report.comment_media_garbage += 1
+        return None
+    try:
+        data = prior.saved.read_bytes()
+    except OSError:
+        report.comment_media_failed += 1
+        return None
+    saved = media.save_artifact(out_root, "media", _CMT_EMOJI, mon, stem,
+                                prior.saved.suffix.lstrip("."), data)
+    if saved is None:
+        report.comment_media_failed += 1
+    return saved
+
+
 # 表情取件的重试口径对齐 `sns_media.fetch` 的默认值（3 次、间隔 2 秒、单次超时 20 秒），
-# 两种评论媒体的失败率才可比。`_fetch_cdn_bytes` 本身只取一次。
+# 两种评论媒体的失败率才可比。`_fetch_cdn_bytes` 本身只取一次。同一地址一次导出只走一遍这个
+# 重试循环（`_comment_emoji` 的 `seen`），所以「同一 `filekey` 每次导出至多明文出网 3 次」。
 _EMOJI_ATTEMPTS, _EMOJI_SLEEP, _EMOJI_TIMEOUT = 3, 2.0, 20.0
 
 

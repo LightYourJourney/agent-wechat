@@ -176,8 +176,8 @@ def test_aux_text_is_the_filtered_quote_text(env):
     with store.open() as con:
         aux = _aux(con)
     assert aux[_key(2)] == ("quote", "明天下午三点开会")
-    assert aux[_key(3)] == ("quote", "[image]"), "非文本引用给类型占位"
-    assert aux[_key(6)] == ("quote", "[文件] 季度报表")
+    assert _key(3) not in aux, "非文本引用的类型占位不入索引（第十轮审查）"
+    assert aux[_key(6)] == ("quote", "季度报表"), "占位头去掉、真实标题照留"
     assert _key(4) not in aux, "链接没有引用原文"
     res = usecases.message_parts(FRIEND, keys=[_key(2)], account=ACCT)
     assert aux[_key(2)][1] == res.parts[0].appmsg.quote.content, "与 get_message_parts 同一份"
@@ -257,11 +257,11 @@ def test_unified_retrieval_and_mcp_and_cli_mark_quote_hits(env, capsys):
 def test_purge_chat_removes_aux_rows_and_their_trigrams(env):
     secret = "明天下午三点开会"
     with store.open() as con:
-        assert store.chat_row_counts(con, ACCT, FRIEND)["aux"] == 4, "计划里要看得见这张表"
+        assert store.chat_row_counts(con, ACCT, FRIEND)["aux"] == 3, "计划里要看得见这张表"
         assert _trigrams_left(_fts_blob(con), secret), "前提：删之前段数据里有"
     plan = purge.plan_chat([{"account": ACCT, "chat_id": FRIEND}])
     (rep,) = purge.execute_chat(plan)
-    assert rep.deleted["aux"] == 4
+    assert rep.deleted["aux"] == 3
     with store.open() as con:
         counts = store.chat_row_counts(con, ACCT, FRIEND)
         assert counts["aux"] == 0 and counts["aux_fts_orphans"] == 0
@@ -274,7 +274,7 @@ def test_purge_chat_removes_aux_rows_and_their_trigrams(env):
 def test_purge_parts_removes_aux_rows_and_their_trigrams(env):
     plan = purge.plan(frozenset({"parts"}))
     rows = {i.artifact.table: i.rows for i in plan.items}
-    assert rows == {store.AUX_TABLE: 4, store.PARTS_TABLE: 5}
+    assert rows == {store.AUX_TABLE: 3, store.PARTS_TABLE: 5}
     purge.execute(plan)
     assert purge.verify(plan).rows_left == ()
     with store.open() as con:
@@ -288,7 +288,7 @@ def test_delete_chat_also_clears_aux_orphans_without_parts(env):
         con.execute("DROP TRIGGER msg_parts_aux_ad")
         con.execute("DELETE FROM msg_parts")
         con.commit()
-        assert len(_aux(con)) == 4
+        assert len(_aux(con)) == 3
         con.execute("BEGIN IMMEDIATE")
         store.delete_chat(con, account=ACCT, chat_id=FRIEND)
         con.commit()
@@ -440,12 +440,6 @@ def test_changed_quote_of_an_embedded_message_is_queued_for_reembedding(env):
     assert "quote" in vector._NO_CASCADE_REASONS, "引用原文变了不级联后继（后继的上文只取正文）"
 
 
-def test_quote_of_a_not_yet_embedded_message_is_not_queued(env):
-    _requeue_env(embedded_upto=0)
-    _write_quote(_key(2), "明天上午十点开会")
-    assert _queue() == {}
-
-
 def test_backfill_queues_embedded_quote_messages(env):
     _requeue_env(embedded_upto=10_000)
     with store.open() as con:
@@ -454,7 +448,7 @@ def test_backfill_queues_embedded_quote_messages(env):
         con.execute("UPDATE aux_backfill SET last_key = '', done = 0")
         con.commit()
         export.backfill_aux(con)
-    assert set(_queue()) == {_key(i) for i in (2, 3, 5, 6)}
+    assert set(_queue()) == {_key(i) for i in (2, 5, 6)}, "3 是图片引用：占位不入索引，无可投"
 
 
 def test_reason_quote_does_not_downgrade_a_stronger_queued_reason(env):

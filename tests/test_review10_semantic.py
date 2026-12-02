@@ -239,8 +239,8 @@ def test_hybrid_semantic_leg_relays_vector_degradations(monkeypatch):
     note = {"capability": "semantic_ann", "effect": "近似索引说明"}
     monkeypatch.setattr(vector, "semantic_search",
                         lambda *a, **k: {"hits": [], "degraded": [note]})
-    hits, notes = retrieval._semantic("q", account=ACCT, chat_id=None, limit=5,
-                                      after_ts=None, before_ts=None, exclude_chats=frozenset())
+    hits, notes, _ = retrieval._semantic("q", account=ACCT, chat_id=None, limit=5,
+                                         after_ts=None, before_ts=None, exclude_chats=frozenset())
     assert hits == [] and notes == [note]
 
 
@@ -428,11 +428,11 @@ def test_missing_ann_falls_back_with_a_note(ann_env, ann_calls):
 
 def test_corrupt_ann_falls_back_with_a_note(ann_env, ann_calls):
     idx, _ = vector.ann_files(ACCT)
-    idx.write_bytes(os.urandom(idx.stat().st_size))  # 大小不变：只能靠加载失败发现
+    idx.write_bytes(os.urandom(idx.stat().st_size))  # 大小不变：由 sha256 校验发现（复审修复后先于载入）
     res = vector.semantic_search("第3条消息正文", account=ACCT, embedder=ann_env.emb)
     assert ann_calls == [] and res["hits"][0]["content"] == "第3条消息正文"
     notes = _ann_notes(res)
-    assert notes and "读取失败" in notes[0]
+    assert notes and "校验" in notes[0]
 
 
 def test_truncated_or_garbled_meta_falls_back(ann_env, ann_calls):
@@ -513,10 +513,14 @@ def test_purge_index_scope_covers_the_ann_dir(ann_env):
     assert purge.verify(p).not_removed == ()
 
 
-# ================================================================ 6. 写向量的地方都换 token
+# ================================================================ 6. 写向量的地方都换 token、记变更日志
 
 _WRITE_NAMES = ("_INSERT_VEC", "VECTOR_DROP")
 _STATE_TABLE = re.compile(r"(?<![A-Za-z0-9_])vector_state(?![A-Za-z0-9_])")
+_LOG_TABLE = re.compile(r"(?<![A-Za-z0-9_])vector_changes(?![A-Za-z0-9_])")
+# `record_vector_changes` 记日志的同时换 token（store 里它调 bump_vector_state）
+_STATE_CALLS = ("bump_vector_state", "record_vector_changes")
+_LOG_CALLS = ("record_vector_changes", "reset_vector_changes")
 
 
 def _code_tokens(fn: ast.AST) -> list[str]:
@@ -542,9 +546,10 @@ def _code_tokens(fn: ast.AST) -> list[str]:
 
 def test_every_vec_messages_writer_bumps_the_vector_state():
     """静态守卫：src 里每个会写 `vec_messages` 的函数都必须同时动 `vector_state`
-    （换 token 或清表）——漏一处，ANN 就会在向量变了之后仍被当成新鲜的。"""
+    （换 token 或清表）——漏一处，ANN 就会在向量变了之后仍被当成新鲜的；**并且**动变更日志
+    `vector_changes`（逐行记、或整段作废）——漏一处，增量刷新出来的 ANN 就会缺行或多行。"""
     src = pathlib.Path(vector.__file__).parent
-    writers, missing = [], []
+    writers, missing, no_log = [], [], []
     for f in sorted(src.rglob("*.py")):
         tree = ast.parse(f.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -553,7 +558,10 @@ def test_every_vec_messages_writer_bumps_the_vector_state():
             toks = _code_tokens(node)
             if any(t in _WRITE_NAMES or "DELETE FROM vec_messages" in t for t in toks):
                 writers.append(f"{f.name}:{node.name}")
-                if not any(t == "bump_vector_state" or _STATE_TABLE.search(t) for t in toks):
+                if not any(t in _STATE_CALLS or _STATE_TABLE.search(t) for t in toks):
                     missing.append(f"{f.name}:{node.name}")
+                if not any(t in _LOG_CALLS or _LOG_TABLE.search(t) for t in toks):
+                    no_log.append(f"{f.name}:{node.name}")
     assert len(writers) >= 6, writers
     assert missing == [], missing
+    assert no_log == [], no_log

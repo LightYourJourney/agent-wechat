@@ -225,9 +225,16 @@ def _keyword(query: str, *, account: str, chat_id: str | None, limit: int,
     return res.get("hits", []), res.get("degraded", [])
 
 
+# 语义一路结果里要原样带到统一检索顶层的键：候选上限标记与说明（`candidates_capped` /
+# `capped_hint`），以及「限定的会话一个向量都没有」的 `hint`（`vector.SEMANTIC_CHAT_EMPTY_HINT`）。
+# 不带的话，混合 / 语义模式下这两种情况都与「确实没有更多命中」长得一样。
+_SEMANTIC_RELAY = ("candidates_capped", "capped_hint", "hint")
+
+
 def _semantic(query: str, *, account: str, chat_id: str | None, limit: int,
               after_ts: int | None, before_ts: int | None,
-              exclude_chats: frozenset[str]) -> tuple[list[dict], list[dict]]:
+              exclude_chats: frozenset[str]) -> tuple[list[dict], list[dict], dict]:
+    """语义一路：(命中, 降级说明, 要带到顶层的键（见 `_SEMANTIC_RELAY`）)。"""
     # 向量路按 `acct_chat`（= account|chat_md5）分区，`exclude_chats` 进去就是按 md5 排的，
     # 已覆盖真名与退化 id 两种形态，所以不需要额外的 md5 集合。
     try:
@@ -236,17 +243,18 @@ def _semantic(query: str, *, account: str, chat_id: str | None, limit: int,
                                      after_ts=after_ts, before_ts=before_ts,
                                      exclude_chats=exclude_chats)
         # 向量层的降级（ANN 没用上的原因）随语义一路带出来
-        return res.get("hits", []), list(res.get("degraded", []))
+        return (res.get("hits", []), list(res.get("degraded", [])),
+                {k: res[k] for k in _SEMANTIC_RELAY if k in res})
     except (errors.VectorError, ImportError) as exc:
         # 可选组件缺失/未安装/未索引：**明确降级**，不把整次检索打挂。
         # ImportError 覆盖「fastembed 没装」——它不经过我们的 VectorError 包装。
         return [], [{"capability": "semantic",
-                     "effect": f"语义检索不可用（{exc}）；结果只来自关键词"}]
+                     "effect": f"语义检索不可用（{exc}）；结果只来自关键词"}], {}
     except (errors.SchemaMigrationError, errors.IndexUnavailable) as exc:
         # `vector.connect()` 的开库失败（库版本太新 / 锁 / 损坏）：语义路是可选的一路，
         # 同派生路一样降级成只有其余几路，不让整次检索失败（模块 docstring 的边界）。
         return [], [{"capability": "semantic",
-                     "effect": f"语义检索不可用（{exc}）；结果只来自其余检索路"}]
+                     "effect": f"语义检索不可用（{exc}）；结果只来自其余检索路"}], {}
 
 
 def search_messages(query: str, *, account: str, chat_id: str | None = None,
@@ -263,6 +271,7 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
             hint="给一个非空查询；多段文本请拆成多次检索")
     if "\x00" in query:
         raise errors.SearchInputError("检索串不能包含 NUL 字符")
+    search.check_text(query)                 # 孤立代理字符：semantic 模式不经关键词一路的闸
     search.check_ts("after_ts", after_ts)     # 语义一路也要绑定它，不能只靠关键词一路的闸
     search.check_ts("before_ts", before_ts)
     if len(query) > MAX_QUERY_CHARS:
@@ -282,6 +291,7 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
 
     keyword_hits: list[dict] = []
     semantic_hits: list[dict] = []
+    semantic_extra: dict = {}
     degraded: list[dict] = []
     if mode in ("keyword", "hybrid"):
         keyword_hits, notes = _keyword(query, account=account, chat_id=chat_id,
@@ -289,9 +299,9 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
                                        before_ts=before_ts, exclude_chats=denied)
         degraded.extend(notes)
     if mode in ("semantic", "hybrid"):
-        semantic_hits, notes = _semantic(query, account=account, chat_id=chat_id,
-                                         limit=candidates, after_ts=after_ts,
-                                         before_ts=before_ts, exclude_chats=denied)
+        semantic_hits, notes, semantic_extra = _semantic(
+            query, account=account, chat_id=chat_id, limit=candidates, after_ts=after_ts,
+            before_ts=before_ts, exclude_chats=denied)
         degraded.extend(notes)
     derived_hits: list[dict] = []
     if mode == "hybrid":
@@ -367,6 +377,8 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
                    "token_basis": f"1 token ≈ {CHARS_PER_TOKEN} 字符（粗估，无分词器）"},
         "degraded": degraded, "hits": hits,
         "untrusted": True,
+        # 语义一路的候选上限标记 / 「会话没有向量」提示，有才出键（见 `_SEMANTIC_RELAY`）
+        **semantic_extra,
     }
 
 

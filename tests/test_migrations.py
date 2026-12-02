@@ -344,7 +344,8 @@ def test_main_scope_works_without_the_vector_component(tmp_path, monkeypatch):
 def test_vector_scope_is_stamped_only_after_the_extension_loads(tmp_path):
     con = vector.connect()
     try:
-        assert migrations.stored_version(con, migrations.SCOPE_VECTOR) == 1
+        # 基线 v1 + 第十轮复审的 v2（ANN 变更日志）
+        assert migrations.stored_version(con, migrations.SCOPE_VECTOR) == vector.VECTOR_SCOPE_VERSION
         assert con.execute(
             "SELECT count(*) FROM sqlite_master WHERE name='vec_messages'").fetchone()[0] == 1
     finally:
@@ -368,7 +369,7 @@ def test_vector_rebuild_restamps_the_vector_scope(tmp_path):
         "embedded_this_run": 0, "skipped_this_run": 0}
     con = vector.connect()
     try:
-        assert migrations.stored_version(con, migrations.SCOPE_VECTOR) == 1
+        assert migrations.stored_version(con, migrations.SCOPE_VECTOR) == vector.VECTOR_SCOPE_VERSION
     finally:
         con.close()
 

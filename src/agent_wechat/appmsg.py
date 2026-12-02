@@ -343,6 +343,9 @@ class ForwardItem:
     不做值过滤）；其余给类型占位 `[图片]` / `[datatype:N]`，带标题的（链接 / 文件 / 嵌套的
     聊天记录）在占位后接标题。超过 `_FORWARD_TEXT_MAX` 字的截断并以 `…` 收尾（计数见
     `AppMsg.children_clipped`）。
+
+    `sender` / `time` 同样对手可控：过一道与标题相同的凭据形态过滤（命中即为 None），超过
+    `_FORWARD_META_MAX` 字的截断并以 `…` 收尾，同样计进 `children_clipped`。
     """
 
     sender: str | None      # <sourcename>：发送人的显示名（转发那一刻的快照）
@@ -361,7 +364,7 @@ class AppMsg:
     file: FileRef | None                     # 仅 6
     transfer: Transfer | None                # 仅 2000
     # 仅 19：子消息列表（上限 `_FORWARD_MAX_ITEMS` 条，超出的条数记 `children_omitted`；
-    # 正文被截断的条数记 `children_clipped`）。内层解不开 / 被守卫拒绝时为空——外层照常可读。
+    # 正文 / 发送人 / 时间任一被截断的条数记 `children_clipped`）。内层解不开 / 被守卫拒绝时为空——外层照常可读。
     children: tuple[ForwardItem, ...] = ()
     children_omitted: int = 0
     children_clipped: int = 0
@@ -582,12 +585,21 @@ _FORWARD_TYPE_NAMES = {2: "图片", 3: "语音", 4: "视频", 5: "链接", 6: "�
 # 条数与字数超出的部分**计数**（`children_omitted` / `children_clipped`），不静默丢。
 _FORWARD_MAX_ITEMS = 200
 _FORWARD_TEXT_MAX = 500
+# 发送人显示名与时间串的字数上限：真实的显示名十几个字、时间串二十来个字，对手可控的那一份
+# 可以有几万字（会原样进 `get_message_parts` 与 HTML / Markdown 产物）
+_FORWARD_META_MAX = 64
 _FORWARD_MAX_XML = 1_000_000
 
 
+def _credential_shaped(value: str) -> bool:
+    """转发子项里对手可控的短字段（标题、发送人、时间）带不带凭据形态：查询串凭据参数
+    （`?token=` / `&aeskey=` 一类，与 `Link.url` 同判据）或内层 XML / 凭据标记（同引用原文）。"""
+    return _has_credential_param(value) or _xml_like(value)
+
+
 def _forward_item(el: ET.Element) -> ForwardItem:
-    """一条 `<dataitem>` → 白名单四项。非文本子项的标题过一道凭据值过滤（链接标题、文件名
-    是用户可见的文字，但对手可控、可能带 `?token=` 一类，与 `Link.url` 的值过滤同一判据）。"""
+    """一条 `<dataitem>` → 白名单四项。非文本子项的标题、以及发送人 / 时间过一道凭据值过滤
+    （用户可见的文字，但对手可控、可能带 `?token=` 一类），命中即丢（标题为空、另两项为 None）。"""
     dt = _to_int(el.get("datatype"))
     if dt == _FORWARD_TYPE_TEXT:
         text = el.findtext("datadesc")
@@ -595,11 +607,20 @@ def _forward_item(el: ET.Element) -> ForwardItem:
         head = f"[{_FORWARD_TYPE_NAMES.get(dt, f'datatype:{dt}')}]" if dt is not None \
             else "[datatype:?]"
         title = (el.findtext("datatitle") or "").strip()
-        if title and (_has_credential_param(title) or _xml_like(title)):
+        if title and _credential_shaped(title):
             title = ""
         text = f"{head} {title}" if title else head
-    return ForwardItem(sender=el.findtext("sourcename"), time=el.findtext("sourcetime"),
+    sender, when = el.findtext("sourcename"), el.findtext("sourcetime")
+    return ForwardItem(sender=None if sender and _credential_shaped(sender) else sender,
+                       time=None if when and _credential_shaped(when) else when,
                        datatype=dt, text=text)
+
+
+def _clip(value: str | None, cap: int) -> tuple[str | None, bool]:
+    """超过 `cap` 字的截到 `cap` 字（末字换成 `…`），并报告截没截。"""
+    if value is not None and len(value) > cap:
+        return value[:cap - 1] + "…", True
+    return value, False
 
 
 def _forward_children(appmsg_el: ET.Element) -> tuple[tuple[ForwardItem, ...], int, int]:
@@ -627,9 +648,11 @@ def _forward_children(appmsg_el: ET.Element) -> tuple[tuple[ForwardItem, ...], i
             omitted += 1
             continue
         item = _forward_item(el)
-        if item.text and len(item.text) > _FORWARD_TEXT_MAX:
-            item = ForwardItem(item.sender, item.time, item.datatype,
-                               item.text[:_FORWARD_TEXT_MAX - 1] + "…")
+        text, cut_text = _clip(item.text, _FORWARD_TEXT_MAX)
+        sender, cut_sender = _clip(item.sender, _FORWARD_META_MAX)
+        when, cut_time = _clip(item.time, _FORWARD_META_MAX)
+        if cut_text or cut_sender or cut_time:
+            item = ForwardItem(sender, when, item.datatype, text)
             clipped += 1
         items.append(item)
     return tuple(items), omitted, clipped
@@ -729,22 +752,48 @@ def parse_stored(raw_xml: bytes) -> ParseResult:
 #
 # 引用原文（57）与合并转发的子消息正文（19）不在 `messages.content` 里，关键词检索靠
 # `msg_aux_text` / `msg_aux_fts` 这张独立的表补上。**入索引的只有下面这份文本**：
-#   · 引用：`Quote.content`——即 `get_message_parts` 已经对外给出的那份（非文本引用已换成类型
-#     占位、凭据形态的内层 XML 一字不进，见 `_quote_content` / `_xml_like`）；
+#   · 引用：`Quote.content`——即 `get_message_parts` 已经对外给出的那份（凭据形态的内层 XML
+#     一字不进，见 `_quote_content` / `_xml_like`）；
 #   · 合并转发：`ForwardItem.text` 逐条换行拼接（白名单四项里的正文那一项，见 `ForwardItem`）。
 # 两者都从 `parse` 的结果取，所以与信封、HTML / Markdown 产物**同一个口径**：过滤改了，三处同变。
+# **唯一的差别**：本模块合成的类型占位（非文本引用的 `[image]` / `[链接] 标题`，转发子项的
+# `[图片]` / `[datatype:9]`）只是显示用的，不是谁写的字——不进索引（`strip_placeholder`）。否则搜
+# `image` / `链接` 会命中每一条回复图片 / 链接的消息。占位后面接的**真实标题**（链接标题、文件名）
+# 照留。产物与信封里照旧显示占位。
 AUX_QUOTE = "quote"
 AUX_FORWARDED = "forwarded"
 # 单条辅助文本的总长上限（字）：子消息 200 条 × 500 字的极端形态也不让一行 FTS 无限长。
 AUX_TEXT_MAX = 20_000
 
+# 本模块（及它借用的 `messages.TYPE_NAMES`）合成的类型占位头：`_quote_content` 的
+# `[image]` / `[type10002]` / `[unknown]` / `[appmsg]` / `[链接]` / `[appmsg:62]`，`_forward_item` 的
+# `[图片]` / `[datatype:9]` / `[datatype:?]`。名字表改了这里跟着变（从同几张表拼出来）。
+_PLACEHOLDER = re.compile(
+    r"\[(?:" + "|".join(map(re.escape, sorted(
+        {*messages.TYPE_NAMES.values(), "unknown", "appmsg", *KIND_NAMES.values(),
+         *_FORWARD_TYPE_NAMES.values()})))
+    + r"|type-?\d+|appmsg:-?\d+|datatype:(?:-?\d+|\?))\](?: (?P<title>.*))?", re.S)
+
+
+def strip_placeholder(text: str) -> str:
+    """去掉合成的类型占位头：纯占位（`[image]` / `[图片]`）→ `''`；「占位头 + 一个空格 + 标题」
+    （`[链接] 一篇文章`）→ 标题；其余原样返回。
+
+    只按**形状**认，所以被引用的文本消息若一字不差就是 `[image]` 也会被当成占位（极少见，
+    代价只是那条引用原文搜不到；被引用的那条消息本身照常可搜）。辅助检索文本与向量文档共用。
+    """
+    m = _PLACEHOLDER.fullmatch(text)
+    return text if m is None else (m["title"] or "").strip()
+
 
 def aux_text(a: AppMsg) -> tuple[str, str] | None:
-    """一条 appmsg 的辅助检索文本 `(kind, text)`；没有可索引的文字时 `None`。"""
-    quoted = a.quote.content if a.quote is not None else None
+    """一条 appmsg 的辅助检索文本 `(kind, text)`；没有可索引的文字时 `None`。合成占位不算文字
+    （见上面的模块注释），带标题的只留标题。"""
+    quoted = strip_placeholder(a.quote.content) if a.quote and a.quote.content else None
     if quoted and quoted.strip():
         return AUX_QUOTE, quoted[:AUX_TEXT_MAX]
-    body = "\n".join(c.text for c in a.children if c.text)
+    body = "\n".join(t for c in a.children
+                     if c.text and (t := strip_placeholder(c.text)).strip())
     if body.strip():
         return AUX_FORWARDED, body[:AUX_TEXT_MAX]
     return None

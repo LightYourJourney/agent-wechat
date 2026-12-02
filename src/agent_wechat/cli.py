@@ -355,7 +355,8 @@ def cmd_vector_build(args: argparse.Namespace) -> int:
 
 
 def cmd_vector_status(args: argparse.Namespace) -> int:
-    """向量索引新鲜度：模型、水位线、重嵌队列深度与失败次数。只读，不建库、不加载扩展。"""
+    """向量索引新鲜度：模型、水位线、重嵌队列深度与失败次数，以及每个账号的近似索引（ANN）状态。
+    只读，不建库、不加载扩展。"""
     import json
 
     from . import store, vector
@@ -363,7 +364,9 @@ def cmd_vector_status(args: argparse.Namespace) -> int:
         # 只读诊断不许「看一次就建库」（与 `status` 同一条规矩）：没有索引就答零。
         info = {"model": vector.MODEL_ID, "embedded": 0, "skipped": 0,
                 "watermark": {}, "pending": 0, "failed": 0, "max_attempts": 0,
-                "by_reason": {}}    # 键集与 `vector.freshness` 一致：有没有索引，形状不变
+                "by_reason": {},    # 键集与 `vector.freshness` 一致：有没有索引，形状不变
+                "ann": {"usearch_installed": vector.usearch_installed(),
+                        "min_vectors": vector.ANN_MIN_VECTORS, "accounts": {}}}
     else:
         with store.open_readonly() as con:
             try:
@@ -1364,7 +1367,7 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--account", help="仅索引该账号；省略则索引全部账号")
     sp.set_defaults(fn=cmd_vector_build)
 
-    sp = sub.add_parser("vector-status", help="向量索引新鲜度：水位线 / 重嵌队列 / 失败次数")
+    sp = sub.add_parser("vector-status", help="向量索引新鲜度：水位线 / 重嵌队列 / 失败次数 / 近似索引状态")
     sp.add_argument("--account", help="只看该账号；省略则全部账号")
     sp.set_defaults(fn=cmd_vector_status)
 

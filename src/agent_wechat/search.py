@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import string
 from collections.abc import Collection
 
 from . import errors, messages, store
@@ -132,6 +133,18 @@ def check_ts(name: str, value: int | None) -> None:
                                hint="时间窗参数是 unix 秒")
 
 
+def check_text(query: str) -> None:
+    """检索串能不能编码成 UTF-8。孤立的 UTF-16 代理字符（被截断的 emoji 如 `"\\ud83d"`；非 UTF-8 的
+    命令行参数也会被 Python 解成 `\\udcXX`）在绑定 SQL 参数时抛裸 `UnicodeEncodeError`，穿出 core 层
+    （MCP 报「内部错误」）。按入参拒。"""
+    try:
+        query.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SearchInputError(
+            "检索串含无法编码的字符（孤立的代理字符，常见于被截断的 emoji 或非 UTF-8 的输入）",
+            hint="去掉这个字符后重试；命令行请在 UTF-8 终端里输入") from exc
+
+
 def search(query: str, chat_id: str | None = None, limit: int = 20,
            account: str | None = None, *,
            after_ts: int | None = None, before_ts: int | None = None,
@@ -165,6 +178,7 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
     if "\x00" in query:
         # F6：NUL 是**入参**问题（FTS 的 MATCH 会拒它）——按入参拒，不混进「库侧失败」。
         raise SearchInputError("检索串不能包含 NUL 字符")
+    check_text(query)
     check_ts("after_ts", after_ts)
     check_ts("before_ts", before_ts)
     where: list[str] = ["m.account = ?"]
@@ -284,8 +298,15 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
     hits = [messages.take_source_deleted(dict(r)) for r in rows]
     if aux_rows:
         seen = {h["msg_key"] for h in hits}
-        hits += [messages.take_source_deleted(dict(r)) for r in aux_rows
-                 if r["msg_key"] not in seen]
+        for r in aux_rows:
+            if r["msg_key"] in seen:
+                continue
+            h = messages.take_source_deleted(dict(r))
+            if h.get("snip") is None and h.get("matched_text"):
+                # 1–2 字走 LIKE，没有 FTS 的 `snippet()`：照同一形状在辅助文本里截一段。否则 MCP 去掉
+                # `matched_text` 之后，这条命中只剩一份不含查询词的 `content`，看不出命中在哪
+                h["snip"] = _like_snippet(h["matched_text"], query.strip())
+            hits.append(h)
         # 稳定排序：同一秒里正文命中排在前面（与各自 SQL 的 `ORDER BY m.ts DESC` 同向）
         hits = sorted(hits, key=lambda h: -int(h.get("ts") or 0))[:limit]
     return {"hits": hits, "mode": mode, "total": len(hits), "degraded": notes}
@@ -301,6 +322,23 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
 #   扫描，即 v14 之前的代价。
 _SHORT_FEW = 2000
 _SHORT_DENSE = 20000
+
+
+_ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+_LIKE_SNIP_CONTEXT = 10         # 命中处前后各留的字数（与 FTS 片段的 12 个词元大致同长）
+
+
+def _like_snippet(text: str, q: str) -> str | None:
+    """LIKE 命中的片段：`…前文【命中】后文…`，形状同 FTS 的 `snippet(…, '【', '】', '…', …)`。
+    大小写口径同 LIKE（只折叠 ASCII；逐字映射，下标不错位）。找不到时 None（LIKE 在 NUL 处截断
+    比较，理论上会有这种差异）。"""
+    i = text.translate(_ASCII_FOLD).find(q.translate(_ASCII_FOLD))
+    if i < 0:
+        return None
+    j = i + len(q)
+    lo, hi = max(0, i - _LIKE_SNIP_CONTEXT), min(len(text), j + _LIKE_SNIP_CONTEXT)
+    return (("…" if lo else "") + text[lo:i] + "【" + text[i:j] + "】" + text[j:hi]
+            + ("…" if hi < len(text) else ""))
 
 
 def _like_pattern(q: str) -> str:

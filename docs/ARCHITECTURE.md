@@ -168,25 +168,36 @@ vector.build_index(accounts, rebuild)       # 长任务，读的是已导出的�
   → 先拿数据目录下 vector_build.lock 的非阻塞 flock（MCP / CLI / sync 三个入口互斥；拿不到即抛 VectorBusy）
   → 按账号水位线（vector_watermark.last_rowid）续扫 messages
   → 逐条构造嵌入文本：`[日期 发送者] 上文: <上一条入索引消息的前 30 字>… | 正文`（确定性前缀）；
-    回复消息的正文前拼 `回复「<引用原文前 60 字>」：`（LEFT JOIN msg_aux_text 的 quote；转发子消息不进）
+    回复消息的正文前拼 `回复「<引用原文前 60 字>」：`（LEFT JOIN msg_aux_text 的 quote；转发子消息不进；
+    合成的类型占位 `[image]` / `[链接]`… 不进，纯占位整段不拼，带标题的只留标题——`appmsg.strip_placeholder`）
   → fastembed（ONNX，CPU）批量嵌入 → vec0 虚表 vec_messages（cosine，512 维）
   → 每 COMMIT_ROWS 行提交（数据+水位线同事务）；rebuild 时先 DROP 再重建（指定账号时只删该账号的行；覆盖全部账号时照样 DROP）
+  → 每处写 vec_messages 都在同一事务里经 `store.record_vector_changes`：记变更日志 vector_changes（增 / 删了
+    哪些 rowid）、换 vector_state.token、调 vector_state.vectors（vector scope v2；静态测试守着）
   → 乱序入库的行（比本会话已见消息更早）按时间回查上文，并把时间上已嵌入的后继投进脏队列
   → 前向扫描之后消费 `pending_reembed` 脏队列（Phase 03）：每条只重嵌改动的那条，
     外加因「上文前缀」依赖而过时的**后继**；向量写与队列删同一事务，失败记账重试
 
-  → 构建末尾（同一把构建锁内）刷新本轮账号的近似索引：该账号向量数 ≥ 5 万、装了 usearch、
-    现有 ANN 文件对不上 `vector_state.token` 时，在一个读快照里读 token 与全部向量，建 int8 HNSW
-    （M=16），临时文件落盘后改名；失败只是没有 ANN（查询侧退回精确检索），不影响构建结果
+  → 构建末尾（同一把构建锁内）核对各账号向量数（各账号之和 = 全表行数就信维护值，否则整表 GROUP BY 重数），
+    再刷新本轮账号的近似索引：低于 5 万删掉不建（不再先建后扔）；装了 usearch、现有 ANN 对不上
+    `vector_state.token` 时——文件完好且 gen / seq 与 vector_ann 登记的一致、之后变过的向量 ≤ 两成：整份
+    载入内存（mmap 的只读），按变更日志就地 remove / add，条数须等于 vectors；否则在一个读快照里读 token、
+    日志位置与全部向量，整份建 int8 HNSW（M=16）。临时文件落盘、算 sha256 后改名，元数据记 token / sha256 /
+    条数 / gen / seq；写锁下核对 token 未变（变了 = purge 插进来，删掉文件）再登记 vector_ann 并裁掉已并入的
+    日志。开头清掉死 pid 留下的临时文件。失败只是没有 ANN（原因脱敏记进 vector_ann.error，查询与
+    vector-status 显示），不影响构建结果
 
 vector.semantic_search(query, chat_id, limit, account, offset, max_distance)
   → 模型一致性检查（存在异模型 meta 行 → 报错，要求 rebuild）；offset+limit ≤ 4096、max_distance ∈ [0, 2]
   → query 侧加 BGE s2p 指令 → 候选：
       限定会话，或账号向量 < 5 万：sqlite-vec 精确 KNN（acct_chat partition key 约束 / 拒读会话 `!=`）
-      不限会话且 ≥ 5 万：usearch ANN 取 k×2 个 rowid（ef=256） → 按主键逐条 `vec_distance_cosine` 回表精确重算距离（`IN (...)` 在 vec0 上是整表扫描）、
-        按账号与拒读会话过滤、重排取前 k（ANN 缺失 / 过期 / 读不了 → 精确 KNN + degraded 说明）
-  → 按 msg_rowid 回查 messages 取正文，剔墓碑、时间窗、超过 max_distance 的
-  → 不够一页且候选取满了：k 翻倍重取，直到够了 / 取尽 / 4096；到顶仍不够 → candidates_capped
+      不限会话且 ≥ 5 万：首次载入时核对 sha256（每进程每份文件一次）与条数 → usearch ANN 取 k×2 个 rowid
+        （ef=256；k 从 30 起翻倍，与 offset / limit 无关） → 按主键逐条 `vec_distance_cosine` 回表精确重算距离
+        （`IN (...)` 在 vec0 上是整表扫描；点查结果跨轮缓存）、按账号与拒读会话过滤、按距离排序
+        （ANN 缺失 / 过期 / 校验不符 / 读不了 → 精确 KNN + degraded 说明）
+  → 本轮**新出现**的候选按 msg_rowid 回查 messages 取正文，剔墓碑、时间窗、超过 max_distance 的，接在已有结果
+    之后（前面的位置不动 ⇒ 翻页一致；精确 KNN 与第 k 名等距的几条留到下一轮整批进）
+  → 不够一页且候选取满了：k 翻倍补取，直到够了 / 取尽 / 4096 / 补取用满 0.5 s；后两种仍不够 → candidates_capped
   → 截断到 offset..offset+limit，返回 distance（cosine）
 ```
 
@@ -344,8 +355,10 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
 - **源库删除：标记，不删**（schema v12）：微信里删掉或被缓存淘汰的消息**留在索引里、照样被检索出来**，
   但带上 `messages.source_gone_at`（首次发现的时间），读路径据此标「微信里已删除」（MCP 的
   `source_deleted: true`，只在为真时出现）。排序与是否返回都不因它改变。判据是保守的（宁漏不错）：
-  - **只在确实读过的那段 local_id 区间里核对**：前向扫描读的 `(水位线, 表尾)`（`--full`、表重建、首次
-    导出时就是整张表）、回看读的 `(游标, 本段最后一行]`（本段不足回看行数 = 读到了表尾，区间开到表尾）。
+  - **只在确实读过的那段 local_id 区间里核对**：前向扫描读的 `(水位线, 表尾]`（`--full`、表重建、首次
+    导出时就是整张表）、回看读的 `(游标, 本段最后一行]`（本段不足回看行数 = 读到了表尾，上界取表尾）。
+    「表尾」是**这一轮的分片快照**里该表的最大 local_id（与本轮开始时的水位线取大），不是索引里的：
+    导出与 sync 互不排斥，别的导出从更新的快照写进来的行不在这份快照里，不核对（第十轮审查）。
     区间内索引里有、源表按 `(local_id, create_time)` 回查不到的才标；区间外一律不动——回看绕圈，
     删除最晚在 `ceil(行数/回看行数)` 轮后被发现，要立即核对用 `export --full`；
   - **只核对打开成功的分片里存在的那张会话表**：分片文件不在、会话表不在（分不清被删还是分片
@@ -357,8 +370,9 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
     新键是一条未标记的新行——两条都在索引里。
 - **语义检索没有相关性阈值**：KNN 恒返回最近的 `k` 条（无论距离多远），`distance`（cosine，
   越小越近）原样返回，由调用方判断可用性——不要直接把结果当作「相关结果」
-- **全局检索无 ANN**：不限会话的 KNN 是暴力扫描（68 万行实测：热 ~0.6s / 冷 ~2.6s）；单会话靠 `acct_chat`
-  partition key 收窄扫描面
+- **全局检索：5 万向量以下暴力扫描**：不限会话的 KNN 在向量数 < 5 万的账号上是暴力扫描（68 万行实测：热 ~0.6s /
+  冷 ~2.6s，所以门槛以上改走 usearch ANN 取候选、精确重排）；ANN 缺失 / 过期 / 坏了时同样退回暴力扫描。
+  单会话靠 `acct_chat` partition key 收窄扫描面
 - **会话过滤按 `md5(chat_id)`**：只有 canonical 用户名（`wxid_*` / `*@chatroom` / `gh_*` /
   `filehelper`）能命中；能解析、但该会话分区里一个向量都没有（未导出 / 未构建 / 消息全被跳过）时
   返回 0 命中并带 `hint`（KNN 在非空分区上恒有结果，故「分区为空」可判），与「确实没有命中」

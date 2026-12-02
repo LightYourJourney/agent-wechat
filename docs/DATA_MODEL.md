@@ -20,7 +20,7 @@
 ├── media/                  # 媒体导出产物（图片/语音 WAV/视频，0700，明文）
 ├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）
 ├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）
-├── vector_ann/             # 全局语义检索的近似近邻索引（usearch，int8；0700）。每账号两个文件 `<md5(账号)>.usearch` / `.json`（元数据：模型、维度、建成时的向量状态 token、向量数、文件字节数）；向量数 ≥ 5 万的账号才有，由向量构建在末尾建 / 刷新；token 对不上 `vector_state` 即过期不用；`purge --chat` 删该账号的、`purge --index` / `--all` 整个删
+├── vector_ann/             # 全局语义检索的近似近邻索引（usearch，int8；0700）。每账号两个文件 `<md5(账号)>.usearch` / `.json`（元数据：格式 2、模型、维度、建成时的向量状态 token、向量数、文件字节数、sha256、gen / seq（增量刷新的底子）、上次写入方式 full / incremental 与时间）；向量数 ≥ 5 万的账号才有，由向量构建在末尾建 / 增量刷新；token 对不上 `vector_state` 即过期不用，sha256 或条数对不上即作废；写到一半被杀留下的 `<md5>.usearch.<pid>.tmp` 由下一次构建清掉（只清死 pid 的）；`purge --chat` 删该账号的、`purge --index` / `--all` 整个删
 ├── shard_hints.json.lock   # 翻页缓存读-改-写的跨进程锁（空文件；数据目录存在时才建）
 ├── shard_hints.json        # 翻页缓存：「这个分片里没有早于 X 的消息」按分片签名；每条含分片绝对路径、会话 md5、签名摘要与时间界，不存正文（0600；签名一变即作废，不是数据源；purge --chat 剔掉该会话的条目并递增 `epoch`——常驻进程见到 epoch 变了就丢弃自己还没存盘的条目，被删会话不会被写回；文件不在或读不出来时写空表 + 新 `epoch`（纳秒时间戳，任何进程都不可能记着）；数据目录不在或落在微信容器里时不保存、不重建目录；整个文件随 purge --all 删）
 ├── sync.log                # 同步日志（JSONL，只记计数：不写正文、密钥、媒体路径；见 sync.py）
@@ -63,11 +63,12 @@ CREATE TABLE messages (
 **`source_gone_at`（源库删除：标记，不删）**：微信里删掉或被缓存淘汰的消息**留在索引里**，照样被检索，
 只是读路径据此标「微信里已删除」（MCP / JSON 里是 `source_deleted: true`，只在为真时出现）。
 - **谁写**：导出管道（`reader.MessageReader.iter_all` → `store.mark_source_gone`）。每读完一段**完整的**
-  local_id 区间——前向扫描的 `(水位线, 表尾)`（`--full`、表重建、首次时即整表）、回看的
-  `(游标, 本段最后一行]`（本段不足回看行数即读到表尾，开到表尾）——就取索引里这段区间内尚未标记的行
+  local_id 区间——前向扫描的 `(水位线, 表尾]`（`--full`、表重建、首次时即整表）、回看的
+  `(游标, 本段最后一行]`（本段不足回看行数即读到表尾）——就取索引里这段区间内尚未标记的行
   （`store.vanished_candidates`，走 `idx_msg_src`），按 `(local_id, create_time)` 回源表逐条查，查不到的标上。
 - **不标**：分片文件不在、该会话表在这个分片里不在（分不清删了还是搬走了）、分片解不开或读到一半
-  失败（那个分片本轮核对出的结果整批丢掉）。区间外的行不动。
+  失败（那个分片本轮核对出的结果整批丢掉）。区间外的行不动。「表尾」是本轮分片快照里该表的最大
+  local_id（与本轮开始时的水位线取大）：并发的另一个导出从更新的快照写进来的行在快照之外，不核对。
 - **清**：之后任何一次写入（前向或回看）又在源里读到同一 `msg_key`，`upsert_batch_counted` 当场置回 NULL。
 - **只动这一列**：FTS 与重嵌触发器都不监听它，正文、向量、检索排序一概不变；已标记的行再被发现不刷新时间。
 - 表重建时旧一代的键确实不在源里了，标上；新一代是另一批键，不标（判据详见 ARCHITECTURE.md §7）。
@@ -155,11 +156,25 @@ CREATE TABLE short_backfill (            -- 补建窗口：id ∈ (lo, hi] 的�
 引用原文与合并转发的子消息正文不在 `content` 里，另有一张独立的辅助全文表 `msg_aux_fts`（同一个 trigram
 分词器，schema v13，见下文 `msg_parts` 之后）；关键词检索两张表一起查。
 
-向量表（`vec_messages` / `vector_meta` / `vector_watermark` / `vector_state`）见 ARCHITECTURE.md §3.6。
-`vector_state(account, token, vectors)` 与其它三张同在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `CREATE … IF
-NOT EXISTS`，不走迁移）：该账号的向量每增删 / 重嵌一次，同一事务里换一个随机 `token`（`store.bump_vector_state`；
-写 `vec_messages` 的地方都调它，`test_review10_semantic.py` 有静态守卫），近似索引据此判过期；整库重建清空它。
-`vectors` 是上次刷新近似索引时数到的向量数（只用来判断够不够门槛）。
+向量表（`vec_messages` / `vector_meta` / `vector_watermark` / `vector_state` / `vector_changes` / `vector_ann`）见
+ARCHITECTURE.md §3.6，全在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `CREATE … IF NOT EXISTS`）。
+`vector_state(account, token, vectors)`：该账号的向量每增删 / 重嵌一次，同一事务里换一个随机 `token`，近似索引据此
+判过期；`vectors` 是该账号当前的向量数（写向量时随增减、`purge --chat` 时扣掉删的，构建末尾核对：各账号之和
+不等于全表行数就整表重数），查询据它判断够不够 ANN 门槛；整库重建清空它。
+**vector scope v2**（第十轮复审，`vector.py` 的迁移，只补下面两张表、不动已有向量；v1 的索引在下一次
+`vector.connect()` 时升级）：
+
+- `vector_changes(seq AUTOINCREMENT, account, msg_rowid, op)`：向量变更日志（`op` = `add` / `del`；重嵌是先删后插，
+  记两行）。写 `vec_messages` 的地方都在同一事务里经 `store.record_vector_changes`（它同时换 token、调
+  `vectors`），一次删掉大批向量的地方（`purge --chat`、按账号 / 整表重建）改用 `store.reset_vector_changes`
+  整段作废；`test_review10_semantic.py` 的静态守卫两样都查。近似索引刷新成功后删掉已并入的那段
+  （`seq ≤` 该代的 seq）；低于门槛、或没装 usearch 而积压已超出增量上限的账号整段清掉。
+- `vector_ann(account, gen, seq, built_at, error, error_at)`：每账号 ANN 文件的「代」——`gen` 与文件元数据里的
+  一致时，`seq` 之前的变更都在文件里、之后的在日志里，两者合起来才能增量；日志被整段作废时同一事务把
+  `gen` 置空（下一次只能整份重建）。`error` 是上次刷新失败的原因（已脱敏，≤300 字），成功即清。
+
+版本过新即拒：vector v2 起每处写向量都必须记日志，不记的旧版本程序打开 v2 的索引时向量功能直接报
+「索引库版本过新」（关键词检索不受影响，main scope 另算）。
 
 `display_names` 与 `roster_meta` 两张表由 `store.SCHEMA` 建
 （`CREATE TABLE IF NOT EXISTS`，每次连接都会跑），无需迁移。
@@ -291,11 +306,14 @@ CREATE TABLE IF NOT EXISTS aux_backfill (id INTEGER PRIMARY KEY CHECK (id = 1),
 
 - **是 `msg_parts.raw_xml` 的检索投影**：引用（57）存 `Quote.content`，合并转发（19）存子消息正文逐条
   换行拼接（`ForwardItem.text`），单条上限 20,000 字。文本取自解析结果（`appmsg.aux_text`），与
-  `get_message_parts` 对外给出的**是同一份过滤后的文字**——非文本引用只有类型占位，内层 XML 与其中的
-  密钥 / CDN / 上传凭据一字不进（口径见 SECURITY.md §1）。没有可索引文字的 appmsg（链接、转账…）没有行。
+  `get_message_parts` 对外给出的**是同一份过滤后的文字**——内层 XML 与其中的密钥 / CDN / 上传凭据一字
+  不进（口径见 SECURITY.md §1）；唯一的差别是工具合成的类型占位（非文本引用的 `[image]`、`[链接] 标题`，
+  转发子项的 `[图片]`）不入表，带标题的只留标题（`appmsg.strip_placeholder`，第十轮审查）。没有可索引
+  文字的 appmsg（链接、转账、引用了一张图…）没有行。
 - **写入**跟着 `store.upsert_msg_parts` 走（`aux=` 参数，导出与回填都传），与载荷**同一事务**；只改真的变了的行。
-  引用原文变了、且这条消息已经嵌过向量（id 不高于该账号的向量水位线）时，同一事务里投递一条
-  `pending_reembed`（原因 `quote`；已在队列里的不改原因）。
+  引用原文变了、且这条消息已在 `messages` 里时，同一事务里投递一条 `pending_reembed`（原因 `quote`；已在
+  队列里的不改原因）——不看向量水位线（与正文的 `msg_reembed_au` 同口径）：在途的构建可能已读过这一行、
+  水位线还没走过它，只投水位线以内的会让它的旧引用向量永远留着。
 - **删除**由 `msg_parts` 上的触发器连带：`purge --chat` / `purge --parts` / 任何删 `msg_parts` 的路径都不会
   漏掉它；`delete_chat` 另按 `msg_key` 前缀再删一遍（盖住触发器之外的孤儿），`chat_row_counts` 计 `aux` 与
   全局不变量 `aux_fts_orphans`（计划与核查都看得见）。`purge --parts` 的计划多一行这张表。迁移 v13 给
@@ -305,7 +323,10 @@ CREATE TABLE IF NOT EXISTS aux_backfill (id INTEGER PRIMARY KEY CHECK (id = 1),
 - **存量补建**：迁移 v13 只建表并插一行进度（`done=0`），**不在迁移里逐行解析**（几万行解压 + 解析会长时间
   持写锁，而每次 `connect()` 都可能撞上迁移）。补建由 `export.backfill_aux` 在每次导出开始时做：按主键序
   每页 2000 行，解析在锁外、写入一页一个短写事务（写之前在锁内复查这一页的 key 还在 `msg_parts`、没立碑），
-  进度与那一页同一笔提交；补完置 `done=1` 不再扫。中途被杀从断点续。
+  进度与那一页同一笔提交；补完不再扫。中途被杀从断点续。`done` 记的是**推导口径的版本**
+  （`store.AUX_BACKFILL_VERSION`）：`done = 版本` 补完、`done = -版本` 补到一半，其余（v13 写的 `0` / `1`、
+  进度行不在）按旧口径从头重推一遍——口径变了（如第十轮审查去掉合成占位）不必加迁移，升级后第一次
+  导出就把存量重推成新口径，只改真的变了的行、只为引用原文变了的投递重嵌。
 
 **排除清单表 `excluded`**——**它在另一个库文件里**（`exclusions.db`，不是 `index.db`），
 DDL 归 `exclusions.py` 的 `exclusions.SCHEMA`，由 `store.connect()` 把它 `ATTACH` 成
@@ -554,7 +575,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
 ) WITHOUT ROWID;
 ```
 
-- **三个 scope**：`main`（`index.db` 主表，当前 **12**）、`vector`（vec0 三表，当前 **1**）、
+- **三个 scope**：`main`（`index.db` 主表，当前 **14**）、`vector`（向量表，当前 **2**：v2 补了 ANN 变更日志 `vector_changes` 与 `vector_ann`）、
   `exclusions`（在 `exclusions.db` 里，SQL 写作 `exclusions.schema_version`，当前 **1**）。
 - **ensure 与 migrate 分工**：`CREATE … IF NOT EXISTS` 每次连接照跑（缺对象就补建的自愈）；
   迁移只处理 `IF NOT EXISTS` **表达不了**的变更（改触发器体、加列、重建表），每条只跑一次。
@@ -593,7 +614,7 @@ CREATE TABLE IF NOT EXISTS audit_cursor (
 走到表尾绕回 0——`ceil(行数 / 100)` 轮覆盖整段历史。游标**只在数据提交之后**才落盘
 （先游标后数据会丢历史；反过来最坏只是重看一遍，upsert 幂等）。
 回看读过的那段区间同时用来核对源库删除（`messages.source_gone_at`，见 §2）：区间是
-`(游标, 本段最后一行]`，本段不足回看行数时开到表尾。
+`(游标, 本段最后一行]`，本段不足回看行数时上界取本轮分片快照的表尾。
 
 **`pending_reembed`**——内容/发送者/类型被改写、等待重嵌的消息：
 
@@ -644,7 +665,7 @@ CREATE TABLE IF NOT EXISTS sync_state (
     account          TEXT PRIMARY KEY,
     last_started_at  INTEGER,
     last_finished_at INTEGER,
-    last_status      TEXT,        -- ok|no_new|wechat_not_running|key_missing|…
+    last_status      TEXT,        -- ok|no_new|partial|wechat_not_running|key_missing|…
     last_error       TEXT,
     stats_json       TEXT         -- 只含计数，不含正文/密钥/媒体路径
 ) WITHOUT ROWID;
@@ -652,6 +673,9 @@ CREATE TABLE IF NOT EXISTS sync_state (
 
 由 `sync` 在终态写入（upsert），`doctor` 只读展示。它记录的是**最近一次**同步，不是历史；
 日志（`sync.log`，JSONL）才保留多条。`purge --all` 会随整个数据目录一起清掉。
+`partial`（有消息分片读不了、被跳过）时 `last_error` 点名是哪几个库、`stats_json` 带 `skipped_shards`
+（库的相对路径），日志那一行同样带 `skipped_shards`；`doctor` 见到最近一次是 `partial` 就在 `problems`
+里报一条，下一次完整的同步之后消失。
 
 
 ## 13. 派生文本（Phase 06）

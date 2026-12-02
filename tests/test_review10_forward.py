@@ -129,7 +129,8 @@ def test_only_kind_19_gets_children():
 def test_aux_text_of_a_forward_is_its_children_bodies_and_never_enters_doc_text():
     a = appmsg.parse(BASIC).appmsg
     kind, text = appmsg.aux_text(a)
-    assert kind == "forwarded" and text.split("\n")[:2] == ["周五下午团建", "[图片]"]
+    # 合成的类型占位（`[图片]` / `[datatype:99]`）不入索引，带标题的只留标题（第十轮审查）
+    assert kind == "forwarded" and text.split("\n") == ["周五下午团建", "一篇攻略", "名单.xlsx"]
     assert SECRET not in text
     # 向量文档只拼引用原文（kind=quote 的 LEFT JOIN），转发的子消息不进
     assert "q.kind = 'quote'" in vector._SELECT_PAGE and "q.kind = 'quote'" in vector._DIRTY_ROW_SQL

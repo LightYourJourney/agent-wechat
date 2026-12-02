@@ -1352,8 +1352,9 @@ def _count_missing_images(st: _ExportState, chat_ids: list[str],
     图片导出按**目录枚举**（`_export_images`）：它只看得见盘上有的文件，「微信已清理掉的那些」
     从来不进任何一个桶，于是 `image.missing` 恒为 0——用户看到「ok=12」读不出还有几百张已不在
     本机。这一趟只补这个数，不碰导出：本机有的（`resolve_image` 找得到，含相邻月）已由枚举
-    那一趟计过 ok / failed / skipped；本机没有、但上一轮的产物还在的算 skipped（同视频）；
-    其余计 missing。同一张图被多条消息引用只计一次（产物按文件名落盘，同视频的 `seen`）。
+    那一趟计过 ok / failed / skipped；本机没有、但上一轮的产物还在的算 skipped（同视频）——
+    产物按 `exported_path` 探（与写盘同源：源文件名带 `_t` / `_h` / `_hd` / `_b` 后缀、或落在相邻月
+    目录的都认）；其余计 missing。同一张图被多条消息引用只计一次（产物按文件名落盘，同视频的 `seen`）。
     月份过滤同枚举。没有索引（`con=None`）就数不出来，保持 0——那时视频也无从归属。
     """
     if con is None:
@@ -1376,7 +1377,10 @@ def _count_missing_images(st: _ExportState, chat_ids: list[str],
             seen.add((cm, mon, file_key))
             if resolve_image(st.account, cm, ts, file_key) is not None:
                 continue
-            if st.already(cm, "image", mon, file_key):
+            # 不用 `st.already(cm, "image", mon, file_key)`：它只探消息月 + 裸 `file_key`，而图片产物名
+            # 取源文件的 stem（`K_hd` 之类）、月份取源目录（可能差一个月），重跑时会把在盘上的产物报成 missing
+            if not st.force and exported_path(st.out_root, chat_md5=cm, kind="image", ts=ts,
+                                              file_key=file_key) is not None:
                 st.report.image.skipped += 1
             else:
                 st.report.image.missing += 1

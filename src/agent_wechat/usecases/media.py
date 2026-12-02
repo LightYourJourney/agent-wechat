@@ -287,6 +287,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                   out_dir: str | None = None, account: str | None = None,
                   _ctx: ChatContext | None = None,
                   _con: sqlite3.Connection | None = None,
+                  _voice_memo: dict | None = None,
                   deny: frozenset[str] = frozenset()) -> MessageMediaResult | NeedConfirm:
     """消息 → 媒体状态（spec §4.1 的四态）。
 
@@ -295,6 +296,8 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     按 ref 筛会把它们谎报成「没有媒体」。给了 keys → 只答这些，查不到的列在 `unanswered`。
     months 在 SQL 里筛（不是取回后再滤）：limit 卡的必须是**命中月份**的条数。
     truncated=True 表示 limit 截断了答案，别把它当成「那个月没有媒体」。
+    `_voice_memo`：调用方给一个空 dict，同一个 dict 跨多次调用复用语音本体集合（会话导出按 500
+    条一批调本函数：每批都去快照、打开全部 `media_*.db` 是白付的）。只在第一次真的需要时取。
     """
     ctx = _ctx or pkg_context(account)
     chat_id = ctx.resolve(contact)
@@ -380,7 +383,12 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     # 语音本体集合**按需**取：这个会话一条语音都没有时，不值得去开 media_*.db
     voice_keys = None
     if any(r["msg_type"] == _VOICE_TYPE for r in rows):
-        voice_keys = pkg_call("_voice_keys_for", ctx.account)
+        if _voice_memo is not None and "keys" in _voice_memo:
+            voice_keys = _voice_memo["keys"]
+        else:
+            voice_keys = pkg_call("_voice_keys_for", ctx.account)
+            if _voice_memo is not None:
+                _voice_memo["keys"] = voice_keys
         if voice_keys is None:
             degraded.append(Degradation(
                 capability="msg_media", db="message/media_*.db", table="VoiceInfo",

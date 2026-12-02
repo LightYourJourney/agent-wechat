@@ -189,7 +189,8 @@ END;""",
 END;""",
 )
 # 存量补建的进度：v13 之前写下的 `msg_parts` 行还没有辅助文本。一行（id=1）：`last_key` 是已补到
-# 的 msg_key（按主键序），`done=1` 后不再扫。迁移插入这一行；行不在按「已完成」处理（不补）。
+# 的 msg_key（按主键序），`done` 记推导口径的版本与完成与否（见 `AUX_BACKFILL_VERSION`）。迁移插入
+# 这一行；行不在按「旧口径」处理（从头补一遍，补完写入这一行）。
 AUX_BACKFILL_DDL = (
     "CREATE TABLE IF NOT EXISTS aux_backfill ("
     " id INTEGER PRIMARY KEY CHECK (id = 1),"
@@ -637,6 +638,32 @@ MIGRATIONS: tuple[migrations.Migration, ...] = (
 # 向量维度的单一真值：本 DDL 的列宽与 vector.DIM 都从这里取，不再各写一个字面量
 VECTOR_DIM = 512
 
+# vector scope v2：ANN 增量刷新的变更日志与「代」。单列出来，`vector.py` 的 v2 迁移原样复用这几句
+# （CREATE … IF NOT EXISTS，对已由上面 ensure 建过的新库是空操作）。
+VECTOR_V2_STATEMENTS = (
+    # 向量变更日志：写 `vec_messages` 的每一处在同一事务里记下增删了哪些行（`record_vector_changes`），
+    # ANN 刷新按 seq 之后的这几行就地增删，不必整份重建；刷新成功后删掉已并入的那段。
+    """CREATE TABLE IF NOT EXISTS vector_changes (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    account    TEXT NOT NULL,
+    msg_rowid  INTEGER NOT NULL,
+    op         TEXT NOT NULL                  -- 'add' | 'del'（先删后插的重嵌记两行）
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_vector_changes_acct ON vector_changes(account, seq)",
+    # 每账号 ANN 文件的「代」：`gen` 与文件元数据里的 gen 相同时，`seq` 之前的变更都已在文件里，
+    # 之后的在 `vector_changes` 里——两者合起来才能增量。日志被整段清掉（purge、按账号重建、整表重建）
+    # 时同一事务把 gen 置空，下一次刷新只能整份重建。`error` 是上次刷新失败的原因（已脱敏），成功即清。
+    """CREATE TABLE IF NOT EXISTS vector_ann (
+    account    TEXT PRIMARY KEY,
+    gen        TEXT,
+    seq        INTEGER,
+    built_at   INTEGER,
+    error      TEXT,
+    error_at   INTEGER
+)""",
+)
+VECTOR_V2_DDL = "".join(s + ";\n" for s in VECTOR_V2_STATEMENTS)
+
 VECTOR_SCHEMA = f"""
 CREATE VIRTUAL TABLE IF NOT EXISTS vec_messages USING vec0(
     msg_rowid   INTEGER PRIMARY KEY,          -- = messages.id，查回原表取正文
@@ -666,9 +693,9 @@ CREATE TABLE IF NOT EXISTS vector_watermark (
 CREATE TABLE IF NOT EXISTS vector_state (
     account    TEXT PRIMARY KEY,
     token      TEXT NOT NULL,
-    vectors    INTEGER                        -- 上次刷新 ANN 时数到的向量数；NULL = 还没数过
+    vectors    INTEGER                        -- 该账号当前的向量数（每次构建末尾重数、写向量时随增减）；NULL = 还没数过
 );
-"""
+{VECTOR_V2_DDL}"""
 
 # rebuild 用 DROP 而非 DELETE：vec0 的删除只在整块清空时回收空间，且 DELETE 路径有已知 bug
 # EA-043：**不含 `vector_watermark`**。「清表」与「重置进度指针」是两件事——水位线记录
@@ -682,15 +709,43 @@ DROP TABLE IF EXISTS vector_meta;
 """
 
 
-def bump_vector_state(con: sqlite3.Connection, account: str) -> None:
-    """该账号的向量变了（增、删、重嵌）：换一个新 token，让已有的 ANN 文件失效。
+def bump_vector_state(con: sqlite3.Connection, account: str, delta: int = 0) -> None:
+    """该账号的向量变了（增、删、重嵌）：换一个新 token，让已有的 ANN 文件失效。`delta` 是向量数
+    的增减（`vectors` 还没数过、为 NULL 时保持 NULL，等构建末尾重数）。
 
     **调用方负责**放进写向量的同一事务。表不在（轻装安装、或这个库还没被 `vector.connect()`
     打开过）就跳过——那种库上不可能有据它建出来的 ANN。"""
     if has_table(con, "vector_state"):
         con.execute("INSERT INTO vector_state(account, token) VALUES (?, ?) "
-                    "ON CONFLICT(account) DO UPDATE SET token = excluded.token",
-                    (account, secrets.token_hex(8)))
+                    "ON CONFLICT(account) DO UPDATE SET token = excluded.token, "
+                    "vectors = max(0, vectors + ?)",
+                    (account, secrets.token_hex(8), delta))
+
+
+def record_vector_changes(con: sqlite3.Connection, account: str, op: str,
+                          rowids: Iterable[int]) -> None:
+    """写 `vec_messages` 的地方**都经这里**：把增（`add`）/删（`del`）了哪些行记进变更日志
+    （ANN 增量刷新按它就地增删），并换 token、调向量数（`bump_vector_state`）。
+
+    **调用方负责**放进写向量的同一事务——日志与向量不同步，增量刷新出来的 ANN 就会缺行或多行。
+    没有行就什么都不做（没删到向量的作废不该让 ANN 过期）。"""
+    rows = [(account, int(r), op) for r in rowids]
+    if not rows:
+        return
+    if has_table(con, "vector_changes"):
+        con.executemany("INSERT INTO vector_changes(account, msg_rowid, op) VALUES (?,?,?)", rows)
+    bump_vector_state(con, account, len(rows) if op == "add" else -len(rows))
+
+
+def reset_vector_changes(con: sqlite3.Connection, account: str | None = None) -> None:
+    """该账号（None = 全部）的变更日志整段作废：删日志、把 ANN 的「代」置空，下一次刷新只能
+    整份重建。用在一次删掉大批向量、不值得逐条记的地方（purge、按账号 / 整表重建）。
+    调用方负责事务；表不在就跳过。"""
+    where, args = ("", ()) if account is None else (" WHERE account=?", (account,))
+    if has_table(con, "vector_changes"):
+        con.execute("DELETE FROM vector_changes" + where, args)
+    if has_table(con, "vector_ann"):
+        con.execute("UPDATE vector_ann SET gen=NULL, seq=NULL" + where, args)
 
 
 def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
@@ -1416,8 +1471,11 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
         # 实测（sqlite-vec 0.1.9，两个分区各 100 行）：`DELETE … WHERE acct_chat=?` 成立，
         # 200→100、被删分区残留 0、另一分区完整；`SELECT count(*) … WHERE acct_chat=?` 同样成立。
         _vec_exec(con, "DELETE FROM vec_messages WHERE acct_chat=?", (acct_chat,))
-        # 同一事务里让该账号的 ANN 失效（ANN 文件本身由 purge 删除并核查）
-        bump_vector_state(con, account)
+        # 同一事务里让该账号的 ANN 失效（ANN 文件本身由 purge 删除并核查）、向量数扣掉删的这些；
+        # 变更日志整段作废而不是逐条记删：ANN 文件反正要删（int8 向量是被删内容的派生物，增量
+        # remove 只是打删除标记、数据还在文件里），下一次构建整份重建。
+        bump_vector_state(con, account, -before["vectors"])
+        reset_vector_changes(con, account)
     # `msg_parts` / `media_refs` 按 **`msg_key` 前缀**删，同样为了盖住孤儿行（见 chat_row_counts）。
     # 不能用 LIKE：account 里含 `_` 与 `%`，两个都是通配符。
     con.execute("DELETE FROM msg_parts WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
@@ -1758,8 +1816,8 @@ def upsert_msg_parts(con: sqlite3.Connection,
 
     `aux`（v13）：`{msg_key: (kind, text) 或 None}`——辅助检索文本，**与载荷同一事务**替换
     （None = 这条没有可索引的文字，旧的删掉）；被排除的 key 两样都不写。不给（None）时不碰
-    辅助文本（只有测试夹具这样调）。引用原文真的变了、且这条消息已经嵌过向量时投递重嵌
-    （`doc_text` 含引用原文，见 `vector.doc_text`）。
+    辅助文本（只有测试夹具这样调）。引用原文真的变了就投递重嵌（不看向量水位线：在飞的构建可能已读过旧文本，
+    与正文触发器同口径；`doc_text` 含引用原文，见 `vector.doc_text`）。
     """
     if not rows:
         return 0
@@ -1808,32 +1866,51 @@ def _replace_aux(con: sqlite3.Connection, want: Mapping[str, tuple[str, str] | N
         return v[1] if v is not None and v[0] == "quote" else None
     # 只有**引用原文**进向量文本（合并转发的子消息不进，见 `vector.doc_text`）
     changed = [k for k, v in want.items() if quoted(v) != quoted(old.get(k))]
-    if changed and has_table(con, "vector_watermark"):
-        # 只投递**已经嵌过**的消息（id 不高于该账号的向量水位线）：还没嵌的由前向扫描按当前
-        # 内容嵌，投进去也只是被 `apply_dirty` 作废。消息还没进索引（导出时载荷先于消息行写）
-        # 的自然查不到。已在队列里的行**不改原因**：`quote` 不级联后继，别降掉更强的原因。
+    if changed:
+        # 消息在索引里就投递，**不看向量水位线**（与正文的 `msg_reembed_au` 触发器同口径）：此前只投
+        # `last_rowid >= id` 的行，而在途的构建可能已经读过这一行、水位线还没走过它——那条消息的
+        # 旧引用向量就永远留着。还没嵌的投进去只是被 `apply_dirty` 作废，队列按 msg_key 去重。
+        # 消息还没进索引（导出时载荷先于消息行写）的自然查不到，由之后的前向构建按当前内容嵌。
+        # 已在队列里的行**不改原因**：`quote` 不级联后继，别降掉更强的原因。
         con.executemany(
             "INSERT INTO pending_reembed(msg_key, changed_at, reason) "
             "SELECT m.msg_key, CAST(strftime('%s','now') AS INTEGER), 'quote' FROM messages m "
-            "WHERE m.msg_key = ? AND EXISTS (SELECT 1 FROM vector_watermark w "
-            "  WHERE w.account = m.account AND w.last_rowid >= m.id) "
+            "WHERE m.msg_key = ? "
             "ON CONFLICT(msg_key) DO UPDATE SET changed_at=excluded.changed_at",
             [(k,) for k in changed])
 
 
+# 辅助文本的**推导口径**版本（`appmsg.aux_text`）。口径变了就加一：存量按新口径从头重推一遍，
+# 不必为此加迁移。记在进度行的 `done` 里：`done = 版本` 是按这一版补完了，`done = -版本` 是这一版
+# 补到一半；其余（v13 的 `0` / `1`、进度行不在）都按「旧口径」从头重推。v13 的旧代码只认
+# 「`done` 非零 = 补完」，降级回去也不会重扫。
+# 2：合成的类型占位（`[image]`、`[链接]` 这类方括号头）不再入索引（第十轮审查）。
+AUX_BACKFILL_VERSION = 2
+
+
 def aux_backfill_cursor(con: sqlite3.Connection) -> str | None:
-    """存量补建的进度：还没补完时返回已补到的 msg_key（`''` = 从头），补完了（或进度行不在）
-    返回 None。"""
-    row = con.execute("SELECT last_key, done FROM aux_backfill WHERE id = 1").fetchone()
-    return None if row is None or row[1] else row[0]
+    """存量补建的进度：按当前口径还没补完时返回已补到的 msg_key（`''` = 从头），补完了返回 None。
+    旧口径补完的（或进度行不在）从头重推（见 `AUX_BACKFILL_VERSION`）。"""
+    try:
+        row = con.execute("SELECT last_key, done FROM aux_backfill WHERE id = 1").fetchone()
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
+    if row is not None and row[1] == AUX_BACKFILL_VERSION:
+        return None
+    if row is not None and row[1] == -AUX_BACKFILL_VERSION:
+        return row[0]
+    return ""
 
 
 def aux_backfill_page(con: sqlite3.Connection, after: str,
                       n: int) -> list[tuple[str, bytes]]:
     """按主键序取 `after` 之后的 n 行 `(msg_key, raw_xml)`：存量补建的一页（只读）。"""
-    return [(k, b) for k, b in con.execute(
-        "SELECT msg_key, raw_xml FROM msg_parts WHERE msg_key > ? ORDER BY msg_key LIMIT ?",
-        (after, int(n)))]
+    try:
+        return [(k, b) for k, b in con.execute(
+            "SELECT msg_key, raw_xml FROM msg_parts WHERE msg_key > ? ORDER BY msg_key LIMIT ?",
+            (after, int(n)))]
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
 
 
 def aux_backfill_apply(con: sqlite3.Connection,
@@ -1856,8 +1933,11 @@ def aux_backfill_apply(con: sqlite3.Connection,
                 chunk))
         alive -= _filter_excluded(con, sorted(alive))
         _replace_aux(con, {k: v for k, v in want.items() if k in alive})
-        con.execute("UPDATE aux_backfill SET last_key = ?, done = ? WHERE id = 1",
-                    (last_key or "", 0 if last_key is not None else 1))
+        # upsert：进度行不在（v13 起新建的库）时也要记下「按当前口径补完了」，否则每次都从头重推
+        con.execute("INSERT INTO aux_backfill(id, last_key, done) VALUES (1, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET last_key=excluded.last_key, done=excluded.done",
+                    (last_key or "", -AUX_BACKFILL_VERSION if last_key is not None
+                     else AUX_BACKFILL_VERSION))
         con.commit()
     except (sqlite3.Error, OSError) as exc:
         if con.in_transaction:
