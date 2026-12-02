@@ -388,7 +388,8 @@ def _sync_vector(acct: str) -> dict:
             return {"skipped": True, "reason": "index_not_built"}
         res = vector.build_index(
             accounts=[acct],
-            embedder=vector.FastEmbedEmbedder(local_files_only=True))
+            embedder=vector.FastEmbedEmbedder(local_files_only=True),
+            dirty_budget_s=vector.DIRTY_SYNC_BUDGET_S)    # 重嵌队列限时消费，剩下的下一轮
         return {"embedded": res["embedded_this_run"],
                 "skipped_rows": res["skipped_this_run"]}
     except errors.VectorBusy as exc:

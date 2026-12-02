@@ -43,6 +43,7 @@
 - `vector-status` 新增 `ann`：每账号的近似索引状态（present / stale / missing / below_threshold / invalid）、向量数、文件大小、上次写入的时间与方式、上次失败的原因。
 - `search_messages` 的语义一路把 `candidates_capped` / `capped_hint` 与「该会话一个向量都没有」的 `hint` 带到顶层（`semantic` 与 `hybrid` 都带），不再与「没有更多命中」混同。
 - 回复消息的向量文档不再拼本工具合成的引用占位：被引用的是图片等时（`[image]`）整段「回复「…」：」不拼，链接 / 文件只留标题，与关键词检索的辅助文本同一判据（`appmsg.strip_placeholder`）。
+- 重嵌队列：手动 `vector-build` / `build_vector_index` 一次清空，`sync` 的向量阶段改为限时 60 秒（此前每轮固定最多 256 条，升级后约 4.3 万条引用重嵌要约 170 次同步才消化完）。真机副本：近似索引首次整建后，再同步 5 条新消息的构建走增量，全程 21 秒。
 
 **媒体与朋友圈**
 

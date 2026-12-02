@@ -174,7 +174,7 @@ agent-wechat semantic "合同什么时候签" --contact 小李 -n 5
 
 - **断点续传**：中断 / 崩溃后直接重跑 `vector-build`（**不带 `--rebuild`**），从水位线继续
   （不重复嵌入）；`--rebuild` 会重置进度，中断后重跑要从头。**内容被改写（撤回/编辑）由
-  `pending_reembed` 脏队列处理**——每轮构建消费最多 4 批，之后到的留给下一轮（见本节开头），
+  `pending_reembed` 脏队列处理**——手动 `vector-build` 一次清空，`sync` 的向量阶段限时 60 秒（剩下的留给下一轮，见本节开头），
   不需要 `--rebuild`
 - **进度**：每约 5120 行打印一次「已嵌入 N 行…」，结束打印本轮嵌入/跳过行数
 - **本机闭环**：嵌入在本机 CPU 完成（fastembed + bge-small-zh-v1.5），聊天内容不外发

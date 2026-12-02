@@ -44,6 +44,9 @@ EMBED_BATCH = 8
 COMMIT_ROWS = 5120                           # 每 ~20 批一个事务：频繁 commit 会让插入掉 ~43%
 K_MAX = 4096                                 # sqlite-vec 硬上限
 DIRTY_BATCH = 64                             # 一轮最多消费多少条脏行
+# 同步的向量阶段消费重嵌队列的时间预算（秒）：手动构建清空队列，按小时跑的同步只花这么久，
+# 剩下的留给下一轮。此前固定 4 批 × 64 = 256 条，升级后约 4.3 万条引用重嵌要约 170 轮才消化完。
+DIRTY_SYNC_BUDGET_S = 60.0
 MAX_DISTANCE = 2.0                           # cosine 距离的取值范围是 [0, 2]（`max_distance` 的上界）
 # 全局语义检索的近似近邻（ANN）候选层：usearch 的 int8 HNSW，每账号一个文件（`ann_files`）。
 # 只负责「看哪些行」，距离一律回 sqlite-vec 精确重算。参数的依据见 scripts/ann_bench.py 的实测。
@@ -650,7 +653,8 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
 def build_index(accounts: Sequence[str] | None = None, rebuild: bool = False,
                 embedder: FastEmbedEmbedder | None = None,
                 progress: Callable[[int], None] | None = None, *,
-                batch: int = BATCH, commit_rows: int = COMMIT_ROWS) -> dict:
+                batch: int = BATCH, commit_rows: int = COMMIT_ROWS,
+                dirty_budget_s: float | None = None) -> dict:
     """全量/增量构建向量索引。返回**本轮**进度 {"embedded_this_run": n, "skipped_this_run": n}。
 
     返回键刻意带 `_this_run` 后缀：`vector_meta.embedded` 是索引内当前总行数（累计），
@@ -660,6 +664,9 @@ def build_index(accounts: Sequence[str] | None = None, rebuild: bool = False,
     列表则只索引列表内的账号（[] = 不索引任何账号，而非「全部」）。
 
     batch / commit_rows 默认取模块常量，仅供测试经接口注入（生产调用不传）。
+
+    `dirty_budget_s`：消费重嵌队列的时间预算。None（手动构建）= 清空为止；同步传
+    `DIRTY_SYNC_BUDGET_S`，用完就停（至少消费一批），剩下的留给下一轮。
 
     `rebuild=True` 会清空索引**并重置本模型的水位线**（EA-043：重置是显式的一步，
     不靠 `VECTOR_DROP` 顺手做）——中断后重跑同一条 rebuild 命令要从头；续跑走不带 rebuild 的那条。
@@ -675,7 +682,8 @@ def build_index(accounts: Sequence[str] | None = None, rebuild: bool = False,
         raise VectorError(SEMANTIC_MISSING, hint=SEMANTIC_HINT)
     with _build_lock():
         return _build_index_locked(accounts, rebuild, embedder, progress,
-                                   batch=batch, commit_rows=commit_rows)
+                                   batch=batch, commit_rows=commit_rows,
+                                   dirty_budget_s=dirty_budget_s)
 
 
 def lock_file() -> pathlib.Path:
@@ -831,7 +839,8 @@ def _reset_accounts(con: sqlite3.Connection, accounts: Sequence[str]) -> None:
 def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
                         embedder: FastEmbedEmbedder,
                         progress: Callable[[int], None] | None, *,
-                        batch: int, commit_rows: int) -> dict:
+                        batch: int, commit_rows: int,
+                        dirty_budget_s: float | None = None) -> dict:
     """`build_index` 的本体（已持构建锁）。"""
     con = connect()
     try:
@@ -868,15 +877,18 @@ def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
             embedded += e
             skipped += s
         # 消费 Phase 02 投递的脏队列：历史改写只重嵌**改动的那几条**（外加后继一条
-        # 因前缀依赖而过时的）。有界：一轮最多 4 批，剩下的留给下一次构建。
+        # 因前缀依赖而过时的）。手动构建清空为止；同步按 `dirty_budget_s` 限时（至少一批）。
         if targets:
-            for _ in range(4):
+            started = time.monotonic()
+            while True:
                 dirty = apply_dirty(con, accounts=targets, embedder=embedder,
                                     covered_above=wm_before, scanned_texts=scanned_texts)
                 embedded += dirty["embedded"]
                 if dirty["embedded"] == 0 and dirty["dropped"] == 0 \
                         and dirty["deferred"] == 0:
-                    break          # 队列已空（或只剩失败，留给下一轮/诊断）
+                    break          # 队列已空（或只剩失败 / 嵌入期间又被改的，留给下一轮）
+                if dirty_budget_s is not None and time.monotonic() - started >= dirty_budget_s:
+                    break
         meta = _meta(con)       # 恒非空（开头 `_ensure_meta` 写过）；None 分支只为类型收窄
         prev_skipped = meta["skipped"] if meta is not None else 0
         total = con.execute("SELECT count(*) FROM vec_messages").fetchone()[0]

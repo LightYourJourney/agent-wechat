@@ -434,3 +434,70 @@ def test_doc_text_drops_the_placeholder_head_but_keeps_a_real_title(quote, title
 @pytest.mark.parametrize("quote", ["明天去爬山吗", "[微笑] 明天见", "[图片]看到了吗"])
 def test_doc_text_keeps_text_quotes(quote):
     assert f"回复「{quote}」" in _doc(quote)
+
+
+# ---------------------------------------------------------------- 重嵌队列：手动构建清空、同步限时
+
+def _seed_queue(tmp_path, monkeypatch, n):
+    import hashlib
+
+    from agent_wechat import messages, paths, store
+    from test_vector import FakeEmbedder
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
+    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    md5 = hashlib.md5(b"other@chatroom").hexdigest()
+    rows = [messages.make_row(account="acct_q", chat_md5=md5, chat_id="other@chatroom",
+                              shard="message_0.db", local_id=i, ts=1700000000 + i, msg_type=1,
+                              sender_id=None, sender_name=None, is_self=0,
+                              content=f"第 {i} 条正文内容", media_hint=None)
+            for i in range(1, n + 1)]
+    c = vector.connect()
+    store.upsert_batch(c, rows)
+    c.commit()
+    c.close()
+    vector.build_index(accounts=["acct_q"], embedder=FakeEmbedder())
+    c = vector.connect()
+    for r in rows:      # 「引用原文」类重嵌不级联后继，便于精确计数
+        store.enqueue_reembed(c, r["msg_key"], reason="quote")
+    c.commit()
+    c.close()
+    return FakeEmbedder
+
+
+def _pending(tmp_path):
+    import sqlite3
+    with sqlite3.connect(tmp_path / "index.db") as c:
+        return c.execute("SELECT count(*) FROM pending_reembed").fetchone()[0]
+
+
+def test_manual_build_drains_the_whole_reembed_queue(tmp_path, monkeypatch):
+    """手动构建（CLI vector-build / MCP build_vector_index）一次清空重嵌队列：此前一轮最多
+    4 批 × 64 = 256 条，升级后约 4.3 万条引用重嵌要按小时同步约 170 次才消化完。"""
+    fake = _seed_queue(tmp_path, monkeypatch, 300)
+    vector.build_index(accounts=["acct_q"], embedder=fake())
+    assert _pending(tmp_path) == 0
+
+
+def test_sync_build_drains_within_a_time_budget(tmp_path, monkeypatch):
+    """同步的向量阶段按时间预算消化：预算用完就停，剩下的留给下一轮。"""
+    fake = _seed_queue(tmp_path, monkeypatch, 300)
+    vector.build_index(accounts=["acct_q"], embedder=fake(), dirty_budget_s=0.0)
+    left = _pending(tmp_path)
+    assert 0 < left < 300            # 至少消化一批（不因预算为 0 卡死），但没清空
+    vector.build_index(accounts=["acct_q"], embedder=fake(), dirty_budget_s=None)
+    assert _pending(tmp_path) == 0
+
+
+def test_sync_vector_phase_passes_the_budget(monkeypatch):
+    from agent_wechat import store, sync
+    seen = {}
+    monkeypatch.setattr(sync, "_vector_ready", lambda con: True)
+    monkeypatch.setattr(store, "open", lambda: __import__("contextlib").nullcontext(None))
+    monkeypatch.setattr(vector, "FastEmbedEmbedder", lambda **kw: None)
+
+    def fake_build(**kw):
+        seen.update(kw)
+        return {"embedded_this_run": 0, "skipped_this_run": 0}
+    monkeypatch.setattr(vector, "build_index", fake_build)
+    sync._sync_vector("acct_q")
+    assert seen["dirty_budget_s"] == vector.DIRTY_SYNC_BUDGET_S
