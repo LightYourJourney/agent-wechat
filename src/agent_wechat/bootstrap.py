@@ -5,12 +5,16 @@
 - 该符号是苹果公开系统函数，无需逆向微信二进制
 - 在其上断点（条件：passwordLen == 32），从 password 指针寄存器读 32 字节
 - passphrase 只在登录时计算一次 → 捕获期间用户需退出登录再重新登录
+- 登录过程会接连派生好几次，**第一次命中的不一定是数据库口令**（真机上拿它校验当前账号的
+  全部库都不过）：每次命中读完内存就 continue，把所有不同的 32 字节值依次交给校验，
+  通过的那个才落缓存
 
 风险与代价：
 - 需先对微信 ad-hoc 重签名去掉 Hardened Runtime（否则 task_for_pid 被内核拒绝）：
       killall WeChat && sudo codesign --force --deep --sign - /Applications/WeChat.app
   微信每次升级都会还原签名，需重做。
-- lldb 只在断点命中瞬间读一次内存即 detach，不修改微信行为、不碰网络。
+- lldb 只在断点命中瞬间读内存并 continue，不修改微信行为、不碰网络；拿到匹配的口令（或
+  超时 / 静默窗口到了）就结束 lldb（与超时路径同一条收尾，只向本次的进程组发信号）。
 """
 from __future__ import annotations
 
@@ -34,6 +38,10 @@ from .errors import CaptureError
 TMP_PREFIX = "awcap_"
 
 DEFAULT_TIMEOUT = 300
+# 收到过候选之后，这么久（秒）再没有新命中就收手，不等满 `--timeout`
+SETTLE_SECONDS = 20.0
+# 最多收这么多个不同的候选：每个都要做一轮 HMAC 校验（每个库一次 PBKDF2）
+MAX_CANDIDATES = 12
 
 _MIN_HEXDUMP_LINE = re.compile(r"\s*0x[0-9a-f]+:\s+((?:0x[0-9a-f]{2}\s*)+)$")
 
@@ -48,9 +56,10 @@ class BootstrapProgress:
     指引；「同序」也要求 account 行先于 ✅ 行。
     """
 
-    kind: str                       # "account" | "attach" | "verified" | "warn"
+    kind: str                       # "account" | "attach" | "hit" | "verified" | "warn"
     bare: str | None = None         # kind="account"
     pid: int | None = None          # kind="account"
+    candidates: int = 0             # kind="hit"：这是第几个候选值（正在校验）
     ok_libs: int = 0                # kind="verified"
     total_libs: int = 0             # kind="verified"
     warning: str | None = None      # kind="warn"（EA-005：属主未归还等非致命降级）
@@ -88,8 +97,14 @@ def _terminate_capture(proc: subprocess.Popen) -> None:
     _killpg_quiet(pgid, signal.SIGKILL)
 
 
-def _read_capture(proc: subprocess.Popen, deadline: float) -> str:
-    """读 lldb 的输出直到 deadline 或捕获到 passphrase（EA-052）。
+def _read_capture(proc: subprocess.Popen, deadline: float,
+                  on_hit: Callable[[str], bool] | None = None,
+                  settle: float = SETTLE_SECONDS) -> tuple[list[str], str]:
+    """读 lldb 的输出，边读边收集候选口令；返回 (候选, 原始输出)。
+
+    `on_hit(候选)` 在每个**新**候选出现时调用，返回 True 表示「就是它」→ 立刻返回；
+    返回 False（或没给回调）继续等后面的命中，直到 deadline、静默窗口 `settle` 秒内再没有
+    新命中、或已收满 `MAX_CANDIDATES` 个（EA-052 的 deadline 语义不变）。
 
     用 `select` + `os.read` 而不是 `readline`：**半行**输入（lldb 的输出没有换行就停住）
     会让 `readline` 无限阻塞——deadline 只在两次 readline 之间被检查，整个引导因此可能
@@ -100,12 +115,15 @@ def _read_capture(proc: subprocess.Popen, deadline: float) -> str:
     stderr——所以读不到新数据时还要看进程是否已退出，退出了就立刻返回，不等满 deadline。
     """
     buf = ""
+    hits: list[str] = []
     out = proc.stdout
     if out is None:                   # 只有不带 stdout=PIPE 起的进程才会这样：读不到就是没捕获
-        return buf
+        return hits, buf
+    last_hit = time.time()
     while time.time() < deadline:
         # 超时不许越过 deadline：固定 3.0 会让「300s 的 timeout」实际超到 303s，
         # 而按秒计的 deadline 承诺在这里就该是准的（EA-052 的测试钉住了这条）。
+        new: list[str] = []
         try:
             r, _, _ = select.select([out], [], [], max(0.0, min(3.0, deadline - time.time())))
             if r:
@@ -114,27 +132,56 @@ def _read_capture(proc: subprocess.Popen, deadline: float) -> str:
                     # 管道 EOF 后不可能再有数据，立即退出，避免 proc.poll() 暂未回收时 100% CPU 忙等
                     break
                 buf += chunk.decode("utf-8", "replace")
+                new = [h for h in _parse_passphrases(buf) if h not in hits]
             elif proc.poll() is not None:
                 break                     # lldb 已退出且输出已读尽
         except OSError:
             break
-        if _parse_passphrase(buf):
+        # 回调放在 try 之外：它要做 HMAC 校验，里面的 OSError 不该被读循环当成「管道断了」吞掉
+        for hexstr in new:
+            hits.append(hexstr)
+            if on_hit is not None and on_hit(hexstr):
+                return hits, buf
+            last_hit = time.time()        # 校验是秒级的，不算进静默窗口
+            if len(hits) >= MAX_CANDIDATES:
+                return hits, buf
+        if hits and time.time() - last_hit >= settle:
             break
-    return buf
+    return hits, buf
 
 
-def _parse_passphrase(out: str) -> str | None:
-    """从 lldb `memory read --format x` 的 hexdump 中提取 32 字节（64 hex 字符）。"""
-    by: list[str] = []
+def _parse_passphrases(out: str) -> list[str]:
+    """从 lldb `memory read --format x` 的 hexdump 里按出现顺序取出所有 32 字节候选（64 hex 字符）。
+
+    连续的 hexdump 行算一段，每满 32 字节切一个（断点连续命中、输出紧挨着时也能分开）；
+    不足 32 字节的尾巴不要（输出还没写完，等下一批补齐）；相同的值只算一次。
+    """
+    runs: list[list[str]] = []
+    cur: list[str] = []
     for line in out.splitlines():
         m = _MIN_HEXDUMP_LINE.match(line)
         if m:
-            by += re.findall(r"0x([0-9a-f]{2})", m.group(1))
-    return "".join(by[:32]) if len(by) >= 32 else None
+            cur += re.findall(r"0x([0-9a-f]{2})", m.group(1))
+        elif cur:
+            runs.append(cur)
+            cur = []
+    if cur:
+        runs.append(cur)
+    found: list[str] = []
+    for run in runs:
+        for i in range(0, len(run) - 31, 32):
+            hexstr = "".join(run[i:i + 32])
+            if hexstr not in found:
+                found.append(hexstr)
+    return found
 
 
-def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
-    """attach 微信并在 CCKeyDerivationPBKDF 断点等待重新登录触发。返回 64 hex 字符。"""
+def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT,
+                            on_hit: Callable[[str], bool] | None = None) -> list[str]:
+    """attach 微信并在 CCKeyDerivationPBKDF 断点等待重新登录触发。
+
+    返回捕获到的**全部不同**候选（各 64 hex 字符，按出现顺序）。`on_hit` 见 `_read_capture`：
+    调用方边收边校验，认出正确的就返回 True 提前收手。一个候选都没有就抛 CaptureError。"""
     if not shutil.which("lldb"):
         raise CaptureError("未检测到 lldb，请先: xcode-select --install")
     pid = account.wechat_pid()
@@ -153,8 +200,8 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
         # 登录卡住、超时后误报「未捕获到 passphrase」。
         "breakpoint command add\n"
         f"memory read --size 1 --count 32 --format x ${pw_reg}\n"
-        "detach\n"
-        "quit\n"
+        # 命中后继续跑：第一次命中的不一定是数据库口令，后面的命中也要收（结束由 Python 侧决定）
+        "continue\n"
         "DONE\n"
         "process continue\n"
     )
@@ -203,7 +250,7 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
             hint="确认已安装 Xcode 命令行工具、且磁盘有空间后重试") from exc
     deadline = time.time() + timeout
     try:
-        buf = _read_capture(proc, deadline)
+        hits, buf = _read_capture(proc, deadline, on_hit)
     finally:
         _terminate_capture(proc)
         out_pipe = getattr(proc, "stdout", None)
@@ -217,25 +264,25 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
         except OSError:
             pass
 
-    ph = _parse_passphrase(buf)
-    if not ph and time.time() < deadline:
-        # `_read_capture` 只在解析出 passphrase 或 lldb 已退出时提前返回：这是 lldb 自己退了。
+    if not hits and time.time() < deadline:
+        # `_read_capture` 没有候选时只在 lldb 已退出（或管道 EOF）时提前返回：这是 lldb 自己退了。
         # 只回显 lldb 的 error 行（attach 失败的原因），hexdump 片段不进消息。
         err = next((ln.strip() for ln in buf.splitlines() if ln.strip().startswith("error:")), "")
         raise CaptureError(f"lldb 在捕获完成前就退出了（多半是 attach 微信失败）{'：' + err if err else ''}。"
                            "请确认：以 sudo 运行；微信已重签名"
                            "（sudo codesign --force --deep --sign - /Applications/WeChat.app）")
-    if not ph:
+    if not hits:
         raise CaptureError("未捕获到 passphrase。请确认：捕获期间已在微信内退出登录并重新登录；"
                            "微信已重签名（sudo codesign --force --deep --sign - /Applications/WeChat.app）")
-    return ph
+    return hits
 
 
 def bootstrap(timeout: int = DEFAULT_TIMEOUT,
               progress: Callable[[BootstrapProgress], None] | None = None) -> str:
     """完整引导：捕获 → 用账号的库做 HMAC 校验 → 通过才落缓存。返回裸 wxid。
 
-    进度经 progress 回调外发；本层不打印（用户可见输出归入口层）。
+    捕获到的每个候选都立刻对当前账号的库校验（见模块说明：第一个不一定对），通过的那个
+    才落缓存，并在通过时停止捕获。进度经 progress 回调外发；本层不打印（用户可见输出归入口层）。
     """
     emit = progress or (lambda _ev: None)
     st = account.status()
@@ -245,13 +292,30 @@ def bootstrap(timeout: int = DEFAULT_TIMEOUT,
 
     emit(BootstrapProgress("account", bare=bare, pid=st.pid))
     emit(BootstrapProgress("attach"))
-    hexstr = capture_passphrase_lldb(timeout)
 
-    passphrase = bytes.fromhex(hexstr)
-    results, unreadable = keys.verify_passphrase(st.current, passphrase)  # type: ignore[arg-type]
-    ok = [name for name, good in results if good]
-    total = len(results)
-    if not ok:
+    won: dict = {}                                   # 通过校验的候选：{"hex", "results"}
+    first: list[tuple[list[tuple[str, bool]], int]] = []   # 第一个候选的校验结果（失败时给诊断用）
+    seen = 0
+
+    def check(hexstr: str) -> bool:
+        """True = 不必再等更多候选：这个通过了，或者**一个库都读不到**（换哪个候选都一样）。"""
+        nonlocal seen
+        seen += 1
+        emit(BootstrapProgress("hit", candidates=seen))
+        results, unreadable = keys.verify_passphrase(
+            st.current, bytes.fromhex(hexstr))  # type: ignore[arg-type]
+        if not first:
+            first.append((results, unreadable))
+        if any(good for _, good in results):
+            won.update(hex=hexstr, results=results)
+            return True
+        return not results
+
+    capture_passphrase_lldb(timeout, check)
+
+    if not won:
+        results, unreadable = first[0]
+        total = len(results)
         if total == 0 and unreadable == 0:
             # F9（T9 复审）：库在盘上而一个 .db 都没有（账号刚登录还没同步过 / 目录刚迁移）
             # ——这不是权限问题，说成「（0 个不可读）」自相矛盾，还会把用户送去改系统设置。
@@ -264,10 +328,16 @@ def bootstrap(timeout: int = DEFAULT_TIMEOUT,
             raise CaptureError(
                 f"一个库都没能读到（{unreadable} 个不可读）——这通常是权限问题："
                 "请给终端「完全磁盘访问权限」（见 INSTALL.md §3.3）后重试。")
+        if seen > 1:
+            raise CaptureError(
+                f"捕获到 {seen} 个不同的候选值，均未通过任何库的 HMAC 校验（{total} 个库），"
+                f"拒绝落缓存。请确认退出登录后重新登录的是账号 {bare}，然后重试。")
         raise CaptureError(f"捕获值未通过任何库的 HMAC 校验（{total} 个库），拒绝落缓存。"
                            "可能捕获了错误时刻的派生值，请重试。")
-    warn = keys.save_cached_hex(bare, hexstr)
-    emit(BootstrapProgress("verified", ok_libs=len(ok), total_libs=total))
+    results = won["results"]
+    ok = [name for name, good in results if good]
+    warn = keys.save_cached_hex(bare, won["hex"])
+    emit(BootstrapProgress("verified", ok_libs=len(ok), total_libs=len(results)))
     if warn:
         # EA-005：属主未归还这类**非致命**降级——缓存已落盘（verified 行照报），
         # 但要让用户知道 sudo 之外可能读不到，而不是把整次引导判负。

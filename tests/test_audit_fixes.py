@@ -345,7 +345,8 @@ def test_bootstrap_read_capture_exits_immediately_on_eof():
     fake_proc = SimpleNamespace(stdout=os.fdopen(r_fd, "rb"), poll=lambda: None)
     try:
         t0 = time.monotonic()
-        assert bootstrap._read_capture(fake_proc, time.time() + 10) == ""  # type: ignore[arg-type]
+        hits, buf = bootstrap._read_capture(fake_proc, time.time() + 10)  # type: ignore[arg-type]
+        assert (hits, buf) == ([], "")
         assert time.monotonic() - t0 < 1.0
     finally:
         fake_proc.stdout.close()

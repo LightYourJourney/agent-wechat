@@ -172,6 +172,13 @@ def test_cli_index_unavailable_names_the_cli_rebuild_command(tmp_path, monkeypat
 
 # ---------- C8：bootstrap 的 print 迁到 CLI，四处输出逐字（同序/同流向 stdout） ----------
 
+def _one_hit_capture(timeout, on_hit=None):
+    """`capture_passphrase_lldb` 的桩：只有一个候选，按真实现的约定交给回调。"""
+    if on_hit is not None:
+        on_hit("ab" * 32)
+    return ["ab" * 32]
+
+
 def test_cmd_bootstrap_renders_the_ownership_warning(monkeypatch, capsys):
     """F6（T9 复审，P3）：EA-005 的用户可见半边（属主未归还的 `⚠️` 行）在 CLI **渲染层**
     零覆盖——`tests/test_bootstrap.py` 那条只断言**事件**存在，于是删掉 `_render_bootstrap`
@@ -185,7 +192,7 @@ def test_cmd_bootstrap_renders_the_ownership_warning(monkeypatch, capsys):
     monkeypatch.setattr(
         bootstrap.account, "status",
         lambda: SimpleNamespace(logged_in=True, current="wxid_testacct01_ab12", pid=999))
-    monkeypatch.setattr(bootstrap, "capture_passphrase_lldb", lambda timeout: "ab" * 32)
+    monkeypatch.setattr(bootstrap, "capture_passphrase_lldb", _one_hit_capture)
     monkeypatch.setattr(bootstrap.keys, "verify_passphrase", lambda a, p: ([("m/a.db", True)], 0))
     monkeypatch.setattr(bootstrap.keys, "save_cached_hex",
                         lambda bare, h: "属主未归还（桩）：sudo 之外的用户可能读不到密钥缓存")
@@ -203,7 +210,7 @@ def test_cmd_bootstrap_output_is_verbatim(monkeypatch, capsys):
     monkeypatch.setattr(
         bootstrap.account, "status",
         lambda: SimpleNamespace(logged_in=True, current="wxid_testacct01_ab12", pid=999))
-    monkeypatch.setattr(bootstrap, "capture_passphrase_lldb", lambda timeout: "ab" * 32)
+    monkeypatch.setattr(bootstrap, "capture_passphrase_lldb", _one_hit_capture)
     monkeypatch.setattr(
         bootstrap.keys, "verify_passphrase",
         lambda acct, pw: ([("m/message_0.db", True)] * 3 + [("m/message_1.db", False)] * 2, 0))
@@ -220,6 +227,7 @@ def test_cmd_bootstrap_output_is_verbatim(monkeypatch, capsys):
     assert out.out == (
         "当前登录账号: wxid_testacct01 (pid=999)\n"
         "正在 attach lldb… 请在微信内【退出登录 → 重新登录】以触发密钥派生。\n"
+        "捕获到第 1 个候选值，校验中…\n"
         f"✅ HMAC 校验通过 3/5 个库，passphrase 已缓存到 {keys.CACHE_FILE}\n"
         "账号 wxid_testacct01 引导完成。之后所有操作均无需 sudo。\n"
     )

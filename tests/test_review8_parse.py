@@ -117,6 +117,9 @@ def test_lldb_runs_without_lldbinit_and_without_hardcoded_breakpoint_id(monkeypa
     lines = seen["script"].splitlines()
     assert "breakpoint command add" in lines
     assert not any(ln.startswith("breakpoint command add ") for ln in lines)
+    # 第十轮：命中后读完内存就 continue，让后面的命中也能收集；不再命中即 detach / quit
+    body = lines[lines.index("breakpoint command add") + 1:lines.index("DONE")]
+    assert body[-1] == "continue" and "detach" not in body and "quit" not in body, body
 
 
 # ---------- F5：只在 root 下采用 SUDO_UID ----------
