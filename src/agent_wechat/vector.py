@@ -1164,6 +1164,9 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
         # 推理，并发的导出 / purge 就要等满 busy timeout（同 `_build_account` 的「嵌入在任何事务之外」）。
         if con.in_transaction:
             _commit(con)
+        # 按文档长度排序后再送进嵌入器（同 `_build_account.flush`）：推理批内 padding 到最长那条，
+        # 合并转发整批重投时长短混杂，不排序实测多花约两成 CPU。`todo` 本身随之重排，向量按位置配对。
+        todo.sort(key=lambda item: len(item[2]))
         try:
             vecs = embedder.embed([t for _, _, t, _ in todo])
         except Exception as exc:                       # noqa: BLE001 — 出口统一翻译
