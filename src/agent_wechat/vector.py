@@ -86,10 +86,14 @@ ANN_K_BASE = 30
 # 旧版本程序再写会让增量刷新出来的 ANN 缺行，所以借「版本过新即拒」挡住它们。
 # v3：合并转发的子消息进向量文档，升级时把存量转发消息投进重嵌队列一次（纯数据，见
 # `store.VECTOR_V3_STATEMENTS`）。代价：只认 v2 的上一版程序遇到它会拒绝向量操作（关键词检索不受影响）。
-VECTOR_SCOPE_VERSION = 3
+# v4：长合并转发的分段向量表 `vec_chunks`（见 `doc_texts` / `chunk_key`），升级时把存量的长转发投进重嵌
+# 队列一次（`store.VECTOR_V4_STATEMENTS`）。只认 v3 的上一版程序重嵌 / 删除时不管分段，会留下过时的分段
+# 向量，所以同样借「版本过新即拒」挡住它们。
+VECTOR_SCOPE_VERSION = 4
 _VECTOR_MIGRATIONS = (
     migrations.Migration(2, "ann_change_log", store.VECTOR_V2_STATEMENTS),
     migrations.Migration(3, "requeue_forwards", store.VECTOR_V3_STATEMENTS),
+    migrations.Migration(4, "forward_chunks", store.VECTOR_V4_STATEMENTS),
 )
 # 哪些类型值得嵌入是**本模块的策略**（不是行的事实），故常量留在这里；
 # 类型本身仍从 messages 的词汇表取，不出现裸数字。
@@ -200,8 +204,22 @@ def _date(ts: int) -> str:
 # 回复本身（bge-small 只看前 512 token）。与「上文」前缀的 30 字同一思路，给得稍宽。
 QUOTE_DOC_MAX = 60
 # 合并转发的子消息进文档文本的长度上限（字）：转发消息自己的正文只有一个标题，语义全在子消息里，
-# 所以给得比引用宽；再长就超出 bge-small 的 512 token、尾部本来也看不到。
-FORWARD_DOC_MAX = 200
+# 所以给得比引用宽；再长的部分另切成分段向量（`doc_texts`）。单一真值在 store（v4 迁移要用它）。
+FORWARD_DOC_MAX = store.FORWARD_DOC_MAX
+# 长合并转发的分段（vector scope v4）：主向量装不下的子消息按子消息边界切成每段 ≤ 这么多字，各嵌一个
+# 向量（`vec_chunks`）。连同日期 / 发送人 / 标题约 450 字，仍在 bge-small 的 512 token 之内。
+FORWARD_CHUNK_MAX = 400
+# 分段向量的键：`CHUNK_KEY_BASE + msg_rowid × CHUNK_SLOTS + n`（n = 1…CHUNK_SLOTS-1）。落在 [2^62, 2^63)：
+# 消息 rowid 到不了 2^62，ANN 合并补零的临时键从 2^63 起（`_SCRUB_KEY_BASE`），三段互不相交，所以分段的
+# `chunk_rowid` 可以直接当 ANN 与变更日志的键。每条消息最多 CHUNK_SLOTS-1 段：辅助文本本身封顶 2 万字
+# （`appmsg.AUX_TEXT_MAX`），约 100 段，远够不着。
+CHUNK_KEY_BASE = 1 << 62
+CHUNK_SLOTS = 1 << 10
+
+
+def chunk_key(msg_rowid: int, n: int) -> int:
+    """消息 `msg_rowid` 的第 n 段（n ≥ 1）分段向量的键（`vec_chunks.chunk_rowid`）。"""
+    return CHUNK_KEY_BASE + msg_rowid * CHUNK_SLOTS + n
 
 
 def _clip_doc(text: str, cap: int) -> str:
@@ -240,12 +258,61 @@ def doc_text(row: sqlite3.Row | messages.MessageRow, prev: str | None) -> str:
     if quoted:
         body = f"回复「{_clip_doc(quoted, QUOTE_DOC_MAX)}」：{body}"
     # 子消息在辅助文本里一行一条：这里换成「 / 」分隔再截
-    forwarded = " / ".join(t for t in (appmsg.strip_placeholder(x.strip())
-                                       for x in _aux_col(row, "forward_text").split("\n")) if t)
+    forwarded = " / ".join(_forward_items(row))
     if forwarded:
         body = f"{body} 转发内容「{_clip_doc(forwarded, FORWARD_DOC_MAX)}」"
     parts.append(f"| {body}")
     return " ".join(parts)
+
+
+def _forward_items(row: sqlite3.Row | Mapping) -> list[str]:
+    """合并转发的子消息文字（辅助文本一行一条，合成占位去掉、空行不要）；不是转发时为空。"""
+    return [t for t in (appmsg.strip_placeholder(x.strip())
+                        for x in _aux_col(row, "forward_text").split("\n")) if t]
+
+
+def _forward_chunks(items: list[str]) -> list[str]:
+    """主向量装不下的子消息，按子消息边界拼成每段 ≤ `FORWARD_CHUNK_MAX` 字（「 / 」相接）。
+
+    主向量取的是「 / 」相接后的开头 `FORWARD_DOC_MAX` 字：整条落在那一段里的子消息跳过，被截断的那条
+    从头进第一段（与主向量略有重叠，无妨）。单条就超过一段的硬切成几段，一个字不丢。拼起来不超过
+    `FORWARD_DOC_MAX` 字时返回空表——「有分段」与「主向量截断了」是同一个条件。"""
+    pos = i = 0
+    while i < len(items) and pos + len(items[i]) <= FORWARD_DOC_MAX:
+        pos += len(items[i]) + 3                  # 3 = len(" / ")
+        i += 1
+    chunks: list[str] = []
+    cur = ""
+    for t in items[i:]:
+        while len(t) > FORWARD_CHUNK_MAX:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(t[:FORWARD_CHUNK_MAX])
+            t = t[FORWARD_CHUNK_MAX:]
+        if cur and len(cur) + 3 + len(t) > FORWARD_CHUNK_MAX:
+            chunks.append(cur)
+            cur = t
+        else:
+            cur = f"{cur} / {t}" if cur else t
+    if cur:
+        chunks.append(cur)
+    return chunks[:CHUNK_SLOTS - 1]
+
+
+def doc_texts(row: sqlite3.Row | messages.MessageRow, prev: str | None) -> list[str]:
+    """一条消息的**全部**向量文档：`[doc_text(row, prev), 分段 1, 分段 2, …]`（vector scope v4）。
+
+    只有长合并转发（子消息文字超出主向量那 `FORWARD_DOC_MAX` 字）才有分段；其余消息恒为一项，与
+    `doc_text` 完全相同。分段文档是「[日期 发送人] | 标题 转发内容「这一段」」：带日期 / 发送人与标题给
+    子消息补语境，**不带上文前缀**（分段只取决于本行，上一条变了不必重切）。向量的全部输入就是这张表，
+    所以「是否已按当前内容嵌过」一律比整张表（`_doc_changed`、`apply_dirty` 的 `scanned_texts`）。"""
+    first = doc_text(row, prev)
+    chunks = _forward_chunks(_forward_items(row))
+    if not chunks:
+        return [first]
+    head = f"[{_date(row['ts'])} {_who(row)}] | {(row['content'] or '').strip()}"
+    return [first, *(f"{head} 转发内容「{c}」" for c in chunks)]
 
 
 def query_text(q: str) -> str:
@@ -511,6 +578,8 @@ _SELECT_PAGE = (
 
 _INSERT_VEC = ("INSERT INTO vec_messages(msg_rowid, embedding, acct_chat, account, ts, preview) "
                "VALUES (?,?,?,?,?,?)")
+_INSERT_CHUNK = ("INSERT INTO vec_chunks(chunk_rowid, embedding, acct_chat, account, msg_rowid, ts) "
+                 "VALUES (?,?,?,?,?,?)")
 
 
 def _alive_ids(con: sqlite3.Connection, pairs: list[tuple[int, str]]) -> set[int]:
@@ -529,7 +598,7 @@ def _alive_ids(con: sqlite3.Connection, pairs: list[tuple[int, str]]) -> set[int
 def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedder,
                    progress: Callable[[int], None] | None, *,
                    batch: int, commit_rows: int,
-                   scanned_texts: dict[str, str | None] | None = None) -> tuple[int, int]:
+                   scanned_texts: dict[str, tuple[str, ...] | None] | None = None) -> tuple[int, int]:
     """单账号增量嵌入。返回 (embedded, skipped)。
 
     **嵌入在任何事务之外**：每批向量先攒在内存里（`commit_rows` 行约 10 MB），攒够了再开
@@ -537,8 +606,11 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
     此前事务从第一次 INSERT 开到 `commit_rows` 行之后才提交，中间约 20 批 CPU 推理（按
     「68 万行 2.5–3 小时」折算每段约 70s）全程持写锁，并发的导出 / sync 等满 5s 就报
     `database is locked`。
-    batch 同时是分页步长与单次嵌入的行数上限（默认取模块常量，由 build_index 注入）。
-    `scanned_texts`：已含的键（重嵌队列快照）被嵌入时，把嵌入用的 `doc_text` 填进去。
+    batch 同时是分页步长与单次嵌入的行数上限（默认取模块常量，由 build_index 注入；长转发的分段跟着
+    它的主向量进同一批，一批可能略多于 batch 条文本）。
+    `scanned_texts`：已含的键（重嵌队列快照）被嵌入时，把嵌入用的全部文档（`doc_texts`）填进去。
+    计数（`embedded` 与 `vector_meta.embedded`）按消息，分段向量不另计；`vector_state.vectors` 按向量
+    （`store.record_vector_changes` 逐个键记）。
     """
     last_id = _vector_watermark(con, acct)
     # 续跑（水位线 > 0）时，每个会话本轮第一条的上文在水位线之下、不在内存里：回查一次，
@@ -553,7 +625,7 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
     late_succ: list[str] = []          # 乱序行在时间上的后继（已嵌过的）：write 时以 prefix 投进重嵌队列
     buf_texts: list[str] = []
     buf_rows: list[tuple] = []
-    pending: list[tuple] = []          # (msg_rowid, blob, acct_chat, ts, preview, msg_key)
+    pending: list[tuple] = []          # (msg_rowid, blob, acct_chat, ts, preview, msg_key, 段号)；段号 0 = 主向量
     scanned: list[tuple[int, str]] = []   # 上次 write 之后扫过的**全部**行（含跳过的）：(id, msg_key)
     embedded = skipped = 0
 
@@ -602,9 +674,14 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
         seen_alive = _alive_ids(con, scanned)
         alive = {r[0] for r in pending if r[0] in seen_alive}
         con.executemany(_INSERT_VEC, [(r[0], r[1], r[2], acct, r[3], r[4])
-                                      for r in pending if r[0] in alive])
+                                      for r in pending if r[0] in alive and r[6] == 0])
+        # 长转发的分段与主向量同批嵌入、同批写（flush 只在一行的全部文档都进了缓冲之后才做）
+        chunks = [(chunk_key(r[0], r[6]), r[1], r[2], acct, r[0], r[3])
+                  for r in pending if r[0] in alive and r[6] > 0]
+        con.executemany(_INSERT_CHUNK, chunks)
         # 同一事务：记进变更日志（ANN 增量刷新用）、已有的 ANN 随之过期
-        store.record_vector_changes(con, acct, store.VECTOR_ADD, sorted(alive))
+        store.record_vector_changes(con, acct, store.VECTOR_ADD,
+                                    sorted(alive) + sorted(c[0] for c in chunks))
         # 扫过之后被删、id 又被新消息**复用**的行：水位线马上要推过这些 id，前向扫描再也看不见
         # 那条新消息（典型：嵌入期间 `purge --chat` 删掉了最高的 id，随后的导出复用了它们——
         # 封顶只看 max(id)，而复用之后 max(id) 又回来了）。投进重嵌队列，由 `apply_dirty` 按
@@ -665,11 +742,13 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
                     # 只有「有意义的消息」才作为后一条的上文：否则媒体占位（[image] 之类）
                     # 会污染前缀，让所有短消息都带上「上文: [image]…」的噪声
                     prev_by_chat[chat_key] = display_text(row)
-                buf_texts.append(doc_text(row, prev))
+                texts = doc_texts(row, prev)
                 if scanned_texts is not None and row["msg_key"] in scanned_texts:
-                    scanned_texts[row["msg_key"]] = buf_texts[-1]
-                buf_rows.append((row["id"], chat_key, row["ts"], (prev or "")[:80],
-                                 row["msg_key"]))
+                    scanned_texts[row["msg_key"]] = tuple(texts)
+                for n, text in enumerate(texts):
+                    buf_texts.append(text)
+                    buf_rows.append((row["id"], chat_key, row["ts"], (prev or "")[:80],
+                                     row["msg_key"], n))
                 if len(buf_rows) >= batch:
                     flush()
                     if len(pending) >= commit_rows:
@@ -806,6 +885,7 @@ def _accounts_in_vector_state(con: sqlite3.Connection) -> set[str]:
     水位线（消息全不可嵌入）或只有队列行的账号，整表 DROP 会把它们一起清掉。
     """
     found = {r[0] for r in con.execute("SELECT DISTINCT account FROM vec_messages")}
+    found.update(r[0] for r in con.execute("SELECT DISTINCT account FROM vec_chunks"))
     found.update(r[0] for r in con.execute("SELECT DISTINCT account FROM vector_watermark"))
     for table in ("pending_reembed", "reembed_failures"):
         found.update(r[0] for r in con.execute(
@@ -847,6 +927,7 @@ def _reset_accounts(con: sqlite3.Connection, accounts: Sequence[str]) -> None:
             was_skipped += max(0, seen - con.execute(
                 "SELECT count(*) FROM vec_messages WHERE account=?", (acct,)).fetchone()[0])
             con.execute("DELETE FROM vec_messages WHERE account=?", (acct,))
+            con.execute("DELETE FROM vec_chunks WHERE account=?", (acct,))
             # 该账号的向量全删了：换 token、计数归零，变更日志整段作废（ANN 只能整份重建）
             store.bump_vector_state(con, acct)
             con.execute("UPDATE vector_state SET vectors=0 WHERE account=?", (acct,))
@@ -893,7 +974,7 @@ def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
         # `scanned_texts`），drain 据此判「本轮已按当前正文嵌过」。此前比的是 `changed_at`——它只到秒，
         # 扫描期间同一秒内的第二次改写 `changed_at` 不变，被误判成已嵌过，向量停在旧正文上。
         # 只记快照里的键（内存有界）；扫描开始之后才进队列的行不记，照常重嵌。
-        scanned_texts: dict[str, str | None] = dict.fromkeys(
+        scanned_texts: dict[str, tuple[str, ...] | None] = dict.fromkeys(
             k for (k,) in con.execute("SELECT msg_key FROM pending_reembed"))
         embedded = skipped = 0
         for acct in targets:
@@ -924,7 +1005,9 @@ def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
         prev_skipped = meta["skipped"] if meta is not None else 0
         total = con.execute("SELECT count(*) FROM vec_messages").fetchone()[0]
         _write_meta(con, embedded=total, skipped=prev_skipped + skipped)
-        _refresh_ann(con, targets, total)
+        # ANN 的条数是全部向量：主向量 + 长转发的分段
+        _refresh_ann(con, targets,
+                     total + con.execute("SELECT count(*) FROM vec_chunks").fetchone()[0])
         return {"embedded_this_run": embedded, "skipped_this_run": skipped}
     except sqlite3.Error as exc:
         # 增量段（建 meta、逐批写向量、推水位线）的裸 sqlite3 异常此前直接逃出 core：
@@ -955,25 +1038,47 @@ def _is_excluded(con: sqlite3.Connection, msg_key: str) -> bool:
     return exclusions.is_excluded(con, msg_key)
 
 
+def _chunk_keys(con: sqlite3.Connection, msg_rowid: int) -> list[int]:
+    """这条消息现有的分段向量的键。分段恒是 1…N 连号整组写、整组删，所以按主键逐个点查到第一个缺口
+    为止——不是转发的消息只花一次点查（vec0 对主键之外的条件要整表扫）。"""
+    keys: list[int] = []
+    for n in range(1, CHUNK_SLOTS):
+        key = chunk_key(msg_rowid, n)
+        if con.execute("SELECT 1 FROM vec_chunks WHERE chunk_rowid=?", (key,)).fetchone() is None:
+            break
+        keys.append(key)
+    return keys
+
+
 def _delete_vec(con: sqlite3.Connection, row: Mapping) -> None:
-    """删一行向量；真删到了才记变更日志、换该账号的 token（没向量的行被作废不该让 ANN 过期）。"""
-    if con.execute("DELETE FROM vec_messages WHERE msg_rowid=?", (row["id"],)).rowcount:
-        store.record_vector_changes(con, row["account"], store.VECTOR_DEL, [row["id"]])
+    """删一条消息的全部向量（主向量与长转发的分段）；真删到了才记变更日志、换该账号的 token（没向量的
+    行被作废不该让 ANN 过期）。"""
+    gone = [row["id"]] if con.execute("DELETE FROM vec_messages WHERE msg_rowid=?",
+                                      (row["id"],)).rowcount else []
+    for key in _chunk_keys(con, row["id"]):
+        con.execute("DELETE FROM vec_chunks WHERE chunk_rowid=?", (key,))
+        gone.append(key)
+    store.record_vector_changes(con, row["account"], store.VECTOR_DEL, gone)
 
 
 def _write_vec(con: sqlite3.Connection, row: Mapping, vec: Sequence[float], *,
-               preview: str) -> None:
-    """单行向量写入：先删后插（vec0 的 UPDATE 语义不在我们依赖的契约里）。
+               preview: str, chunk_vecs: Sequence[Sequence[float]] = ()) -> None:
+    """一条消息的向量写入：先删后插（vec0 的 UPDATE 语义不在我们依赖的契约里）。`chunk_vecs` 是长转发的
+    分段向量（`doc_texts` 第 2 项起的顺序）：旧的分段无论几段一律先删，所以段数变少不会留下过时的分段。
 
     `preview` 与全量构建一致——存的是**上文前缀**（`_build_account` 的 `(prev or "")[:80]`），
     不是正文。两处不一致会让调试列给出两种含义。
     """
     _delete_vec(con, row)
+    acct_chat = messages.acct_chat(row["account"], row["chat_md5"])
     con.execute(_INSERT_VEC, (
-        row["id"], _sqlite_vec().serialize_float32(list(vec)),
-        messages.acct_chat(row["account"], row["chat_md5"]),
+        row["id"], _sqlite_vec().serialize_float32(list(vec)), acct_chat,
         row["account"], row["ts"], preview[:80]))
-    store.record_vector_changes(con, row["account"], store.VECTOR_ADD, [row["id"]])
+    keys = [chunk_key(row["id"], n) for n in range(1, len(chunk_vecs) + 1)]
+    con.executemany(_INSERT_CHUNK, [
+        (k, _sqlite_vec().serialize_float32(list(v)), acct_chat, row["account"], row["id"], row["ts"])
+        for k, v in zip(keys, chunk_vecs)])
+    store.record_vector_changes(con, row["account"], store.VECTOR_ADD, [row["id"], *keys])
 
 
 def _chat_ids(con: sqlite3.Connection, row: sqlite3.Row | Mapping) -> tuple[str, ...]:
@@ -1071,17 +1176,19 @@ def _next_embed_row(con: sqlite3.Connection,
 
 
 def _doc_changed(con: sqlite3.Connection, key: str,
-                 embedded_text: str) -> tuple[bool, sqlite3.Row | None]:
-    """这条消息**现在**的 `doc_text` 是否已不是刚嵌入的那份（或已不再可嵌入）；连同重读的行返回。
+                 embedded_texts: tuple[str, ...]) -> tuple[bool, sqlite3.Row | None]:
+    """这条消息**现在**的文档（`doc_texts`：主向量 + 长转发的分段）是否已不是刚嵌入的那份（或已不再
+    可嵌入）；连同重读的行返回。
 
-    正文、发送者、时间、上一条的上文前缀任何一项变了都算——`doc_text` 就是向量的全部输入。
+    正文、发送者、时间、上一条的上文前缀、转发记录任何一项变了都算——`doc_texts` 就是向量的全部输入
+    （转发记录在主向量那 200 字之后的变化只体现在分段上，所以比整张表而不只是 `doc_text`）。
     必须在写事务（`BEGIN IMMEDIATE`）里调用，这样读到的就是写之前最后一刻的状态。
     重读的行交给调用方查后继：嵌入窗口内并发导出可能把会话名从 `md5:<hex>` 修成真名
     （不进 `doc_text`，也不进队列），按嵌入前读的旧 `chat_id` 查不到后继。
     """
     cur = con.execute(_DIRTY_ROW_SQL, (key,)).fetchone()
     return (cur is None or not should_embed(cur)
-            or doc_text(cur, _prev_text(con, cur)) != embedded_text), cur
+            or tuple(doc_texts(cur, _prev_text(con, cur))) != embedded_texts), cur
 
 
 def _queued(con: sqlite3.Connection, key: str) -> tuple[int | None, str | None]:
@@ -1119,7 +1226,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                 limit: int | None = None,
                 embedder: FastEmbedEmbedder | None = None,
                 covered_above: Mapping[str, int] | None = None,
-                scanned_texts: Mapping[str, str | None] | None = None) -> dict:
+                scanned_texts: Mapping[str, tuple[str, ...] | None] | None = None) -> dict:
     """消费最多 `limit` 条重嵌队列，返回 `{embedded, dropped, deferred, failed, changed}`。
 
     判定顺序（每一支都决定「这条队列行还要不要」）：
@@ -1130,15 +1237,15 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
     3. **`id` 高于向量水位线** → 还没被嵌入过，下一次前向扫描会按当前正文嵌入；
        只作废队列行（`deferred`），不重复嵌入。
     4. **不再可嵌入**（类型变成图片、正文过短）→ 删向量、作废（`dropped`）。
-    5. 其余：按**当前**内容重算 `doc_text`（含回查的上文前缀），批量嵌入一次，
-       逐条「先删后插」并在**同一事务**里完成队列行删除；同时把**后继消息**入队
-       （它的前缀依赖这一条）。
+    5. 其余：按**当前**内容重算 `doc_texts`（含回查的上文前缀；长转发另有分段），批量嵌入一次，
+       逐条「先删后插」（一条消息的主向量与全部分段一起换）并在**同一事务**里完成队列行删除；
+       同时把**后继消息**入队（它的前缀依赖这一条）。
 
     `covered_above`：调用方（`build_index`）在**前向扫描之前**记下的水位线。给了它时，
     `id` 高于该值的行算「本轮前向扫描已经按当前正文嵌过」——只作废队列行、不再嵌一次。
     不给则按当前水位线判（独立调用/测试的语义）。`scanned_texts`：同一时刻的队列快照
-    `{msg_key: 前向扫描实际嵌入的 doc_text 或 None}`；给了它时，只有扫描嵌入的文本与**当前**
-    `doc_text` 相同的行才算嵌过——扫描开始之后才进队列、或扫描读到之后又被改过（哪怕同一秒）
+    `{msg_key: 前向扫描实际嵌入的 doc_texts 或 None}`；给了它时，只有扫描嵌入的文档与**当前**
+    `doc_texts` 相同的行才算嵌过——扫描开始之后才进队列、或扫描读到之后又被改过（哪怕同一秒）
     的行照常重嵌。
 
     **嵌入期间又被改**（`changed`）：嵌入在锁外要几秒，写之前在写锁下按当前数据重算一遍
@@ -1152,7 +1259,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
     limit = DIRTY_BATCH if limit is None else limit
     embedder = embedder or default_embedder()
     stats = {"embedded": 0, "dropped": 0, "deferred": 0, "failed": 0, "changed": 0}
-    todo: list[tuple[str, Mapping, str, str]] = []     # (key, row, text, preview)
+    todo: list[tuple[str, Mapping, tuple[str, ...], str]] = []     # (key, row, doc_texts, preview)
     reasons: dict[str, str | None] = {}
 
     try:
@@ -1181,7 +1288,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                      and row["id"] > covered_above[row["account"]]
                      and (scanned_texts is None
                           or (scanned_texts.get(key) is not None and should_embed(row)
-                              and scanned_texts[key] == doc_text(row, _prev_text(con, row)))))
+                              and scanned_texts[key] == tuple(doc_texts(row, _prev_text(con, row))))))
             if row["id"] > cur_wm or fresh:
                 store.dequeue_reembed(con, key)
                 stats["deferred"] += 1
@@ -1197,7 +1304,7 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                 stats["dropped"] += 1
                 continue
             prev = _prev_text(con, row)
-            todo.append((key, row, doc_text(row, prev), prev or ""))
+            todo.append((key, row, tuple(doc_texts(row, prev)), prev or ""))
     except (sqlite3.Error, OSError) as exc:
         if con.in_transaction:
             con.rollback()
@@ -1209,10 +1316,12 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
         if con.in_transaction:
             _commit(con)
         # 按文档长度排序后再送进嵌入器（同 `_build_account.flush`）：推理批内 padding 到最长那条，
-        # 合并转发整批重投时长短混杂，不排序实测多花约两成 CPU。`todo` 本身随之重排，向量按位置配对。
-        todo.sort(key=lambda item: len(item[2]))
+        # 合并转发整批重投时长短混杂，不排序实测多花约两成 CPU。长转发的分段与主向量摊平成一串文档一起
+        # 排（`flat` 记每份文档属于第几条、第几段），嵌完按位置配回各条消息。
+        flat = sorted(((i, j) for i, item in enumerate(todo) for j in range(len(item[2]))),
+                      key=lambda ij: len(todo[ij[0]][2][ij[1]]))
         try:
-            vecs = embedder.embed([t for _, _, t, _ in todo])
+            flat_vecs = embedder.embed([todo[i][2][j] for i, j in flat])
         except Exception as exc:                       # noqa: BLE001 — 出口统一翻译
             reason = redact(str(exc))[:300]
             for key, _, _, _ in todo:
@@ -1223,16 +1332,20 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                 f"重嵌失败（{len(todo)} 条已记录，队列保留）：{reason}",
                 hint="确认模型可加载后重跑；失败次数见 CLI `agent-wechat vector-status`"
             ) from exc
-        if len(vecs) != len(todo):
+        if len(flat_vecs) != len(flat):
             for key, _, _, _ in todo:
                 store.record_reembed_failure(con, key, "嵌入返回的向量数不足")
             _commit(con)
             raise VectorError(
-                f"嵌入返回的向量数不足（{len(vecs)} != {len(todo)}）：本批未写入",
+                f"嵌入返回的向量数不足（{len(flat_vecs)} != {len(flat)}）：本批未写入",
                 hint="重跑一次即可（队列行还在）；反复出现请检查 embedder")
-        if vecs and len(vecs[0]) != store.VECTOR_DIM:
+        per: list[list[Sequence[float]]] = [[] for _ in todo]
+        for (i, j), v in sorted(zip(flat, flat_vecs), key=lambda p: p[0]):
+            per[i].append(v)
+        vecs = per                                     # vecs[i] = 第 i 条的 [主向量, 分段 1, …]
+        if flat_vecs and len(flat_vecs[0]) != store.VECTOR_DIM:
             raise VectorError(
-                f"嵌入模型维度 {len(vecs[0])} 与索引库的 {store.VECTOR_DIM} 不一致："
+                f"嵌入模型维度 {len(flat_vecs[0])} 与索引库的 {store.VECTOR_DIM} 不一致："
                 "换模型后必须重建索引",
                 hint="用 rebuild=True 重建（DDL 会按新维度建表）")
         try:
@@ -1242,7 +1355,8 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
             # 消息没了的 id 可能已被新消息复用，所以只作废队列行、不碰那个 id 的向量。
             con.execute("BEGIN IMMEDIATE")
             alive = _alive_ids(con, [(row["id"], key) for key, row, _, _ in todo])
-            live: list[tuple[tuple[str, Mapping, str, str], Sequence[float], sqlite3.Row]] = []
+            live: list[tuple[tuple[str, Mapping, tuple[str, ...], str], list[Sequence[float]],
+                             sqlite3.Row]] = []
             for item, v in zip(todo, vecs):
                 key, row = item[0], item[1]
                 if row["id"] not in alive or _is_excluded(con, key):
@@ -1256,8 +1370,8 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
                     stats["changed"] += 1          # 队列行原样保留：下一轮重嵌
                 else:
                     live.append((item, v, cur))
-            for (key, row, _text, preview), v, cur in live:
-                _write_vec(con, row, v, preview=preview)
+            for (key, row, _texts, preview), v, cur in live:
+                _write_vec(con, row, v[0], preview=preview, chunk_vecs=v[1:])
                 store.dequeue_reembed(con, key)
                 nxt = (_next_embed_key(con, cur)       # 按写锁下重读的行查（见 `_doc_changed`）
                        if reasons.get(key) not in _NO_CASCADE_REASONS else None)
@@ -1380,23 +1494,45 @@ def _hits(con: sqlite3.Connection, rows: list[tuple[int, float]], *,
     return hits
 
 
+def _vec_tables(con: sqlite3.Connection) -> tuple[str, ...]:
+    """存向量的表：主向量，加上（有的话）长转发的分段。`vector.connect()` 的连接上分段表恒在；只读打开、
+    还没升到 vector scope v4 的真实库（`scripts/ann_bench.py`）上没有它，按没有分段处理。"""
+    return ("vec_messages", "vec_chunks") if store.has_table(con, "vec_chunks") else ("vec_messages",)
+
+
 def _exact_candidates(con: sqlite3.Connection, qvec: bytes, k: int, *, account: str,
                       chat_id: str | None,
                       exclude_chats: Collection[str]) -> tuple[list[tuple[int, float]], bool]:
-    """sqlite-vec 精确 KNN 的前 k 个候选，按 (距离, rowid) 升序。第二个返回值：取满了 k（后面可能还有）。"""
-    sql = ("SELECT msg_rowid, distance FROM vec_messages "
-           "WHERE embedding MATCH ? AND k = ? AND account = ?")
-    args: list = [qvec, k, account]
+    """sqlite-vec 精确 KNN 的候选 (msg_rowid, 距离)，按 (距离, rowid) 升序、每条消息一次（取它最近的那个
+    向量）。第二个返回值：有一张表取满了 k（加大 k 后面可能还有）。
+
+    主向量（`vec_messages`）与长转发的分段（`vec_chunks`）各取前 k 个。分段表的前 k 名可能被一条长转发
+    的几十段占满，所以两边直接合并并不是「前若干条消息」：取满了 k 的那张表，没取到的向量距离都不小于
+    它的第 k 名。于是只返回距离**不超过**两张表里取满了的那几个第 k 名中最小的那个（`edge`）的消息——
+    严格小于 `edge` 的那些就是全部向量里离得最近的消息、距离也是各自最近的那个，与 k 无关；恰好等于
+    `edge` 的交给 `semantic_search` 的同距规则（留到下一轮整批进）。两张表都没取满时全部返回。"""
+    where = " AND account = ?"
+    args: list = [account]
     if chat_id:
         # 特判 reader 的 "md5:<hex>" 退化 id（见 messages.chat_md5），
         # 否则该会话永远过滤不到任何消息（静默返回空）
-        sql += " AND acct_chat = ?"
+        where += " AND acct_chat = ?"
         args.append(messages.acct_chat(account, messages.chat_md5(chat_id)))
     for denied in exclude_chats:
-        sql += " AND acct_chat != ?"
+        where += " AND acct_chat != ?"
         args.append(messages.acct_chat(account, messages.chat_md5(denied)))
-    rows = sorted(((r[0], r[1]) for r in con.execute(sql, args)), key=lambda r: (r[1], r[0]))
-    return rows, len(rows) == k
+    best: dict[int, float] = {}
+    edge = math.inf
+    for table in _vec_tables(con):
+        got = con.execute(f"SELECT msg_rowid, distance FROM {table} WHERE embedding MATCH ? AND k = ?"
+                          + where, [qvec, k, *args]).fetchall()
+        for mid, d in got:
+            if d < best.get(mid, math.inf):
+                best[mid] = d
+        if len(got) == k:
+            edge = min(edge, max(r[1] for r in got))
+    rows = sorted(((m, d) for m, d in best.items() if d <= edge), key=lambda r: (r[1], r[0]))
+    return rows, edge != math.inf
 
 
 # ---------- 近似近邻（ANN，usearch）候选层 ----------
@@ -1726,7 +1862,7 @@ def _ann_for(con: sqlite3.Connection, account: str, embedded: int) -> tuple[Any,
     return AnnSet(main, delta, st.delta["tombstones"] if st.delta is not None else ()), None
 
 
-AnnCache = dict[int, "tuple[float, str, str] | None"]
+AnnCache = dict[int, "tuple[float, str, str, int] | None"]
 
 
 def _ann_candidates(con: sqlite3.Connection, ann: AnnSet, query_vec: Sequence[float], qvec: bytes,
@@ -1737,41 +1873,51 @@ def _ann_candidates(con: sqlite3.Connection, ann: AnnSet, query_vec: Sequence[fl
     相等）精确重算距离，按账号与拒读会话过滤，按 (距离, rowid) 升序返回**全部**取到的候选。ANN 只决定
     「看哪些行」，返回的距离与精确路径完全一致；ANN 里有、表里已经没有的行自然被丢掉。
 
-    `cache`（rowid → (距离, acct_chat, account) 或 None）跨轮复用：补取时 k 翻倍，前一轮点查过的
-    行不再查一遍（此前每轮从头查，窄时间窗的全局检索要查上万次、2–5 s）。
+    `cache`（ANN 键 → (距离, acct_chat, account, msg_rowid) 或 None）跨轮复用：补取时 k 翻倍，前一轮
+    点查过的行不再查一遍（此前每轮从头查，窄时间窗的全局检索要查上万次、2–5 s）。
+
+    长转发的分段向量也在 ANN 里（键 ≥ `CHUNK_KEY_BASE`，回 `vec_chunks` 点查），命中归到它的消息：每条
+    消息只出现一次，取这一轮取到的它的向量里最近的那个。
 
     第二个返回值：加大 k 可能多出候选（ANN 还有没取的）。"""
     import numpy as np
     cache = {} if cache is None else cache
     keys, more = ann.candidates(np.asarray(query_vec, dtype=np.float32), k * ANN_OVERFETCH)
     denied = {messages.acct_chat(account, messages.chat_md5(c)) for c in exclude_chats}
-    rows: list[tuple[int, float]] = []
+    best: dict[int, float] = {}
     for key in keys:
         if key not in cache:
             # 逐条按主键取，**不能**写成 `msg_rowid IN (...)`：sqlite-vec 0.1.9 对 IN 不下推，规划成
             # 整表扫描（EXPLAIN：`INDEX 0:1`），50 万向量上取 60 行要 ~280 ms；`=` 是点查（`INDEX 1:2`），
             # 每行 ~0.35 ms（scripts/ann_bench.py 实测）。
-            r = con.execute("SELECT vec_distance_cosine(embedding, ?), acct_chat, account "
-                            "FROM vec_messages WHERE msg_rowid = ?", (qvec, key)).fetchone()
-            cache[key] = (r[0], r[1], r[2]) if r is not None else None
+            if key >= CHUNK_KEY_BASE:
+                r = con.execute("SELECT vec_distance_cosine(embedding, ?), acct_chat, account, msg_rowid "
+                                "FROM vec_chunks WHERE chunk_rowid = ?", (qvec, key)).fetchone()
+            else:
+                r = con.execute("SELECT vec_distance_cosine(embedding, ?), acct_chat, account, msg_rowid "
+                                "FROM vec_messages WHERE msg_rowid = ?", (qvec, key)).fetchone()
+            cache[key] = (r[0], r[1], r[2], r[3]) if r is not None else None
         c = cache[key]
-        if c is not None and c[2] == account and c[1] not in denied:
-            rows.append((key, c[0]))
-    rows.sort(key=lambda r: (r[1], r[0]))
+        if c is not None and c[2] == account and c[1] not in denied and c[0] < best.get(c[3], math.inf):
+            best[c[3]] = c[0]
+    rows = sorted(best.items(), key=lambda r: (r[1], r[0]))
     return rows, more
 
 
 def _recount_vectors(con: sqlite3.Connection, accounts: Sequence[str], total: int) -> dict[str, int]:
     """构建末尾核对各账号的向量数（`vector_state.vectors`），返回 {账号: 向量数}（含 `accounts`）。
 
-    平时靠写向量时的增减维护（`store.record_vector_changes`），这里只核对：各账号之和等于全表行数
-    （`total`，构建本来就要数）且没有没数过的（NULL）就直接用；否则整表按账号重数一遍（vec0 上按
+    平时靠写向量时的增减维护（`store.record_vector_changes`），这里只核对：各账号之和等于两张向量表的
+    总行数（`total`，构建本来就要数）且没有没数过的（NULL）就直接用；否则整表按账号重数一遍（vec0 上按
     account 过滤的 count 是整表扫描，50 万向量约 1.6 s，所以不每个账号各数一次）。此前只有刷新 ANN
     时才记、低于门槛的那一支还直接返回——跌破门槛后计数停在旧值，查询侧永远说「近似索引还没建」。"""
     known = dict(con.execute("SELECT account, vectors FROM vector_state").fetchall())
     if None not in known.values() and sum(known.values()) == total:
         return {a: known.get(a, 0) for a in {*known, *accounts}}
-    counts = dict(con.execute("SELECT account, count(*) FROM vec_messages GROUP BY account").fetchall())
+    counts: dict[str, int] = {}
+    for t in ("vec_messages", "vec_chunks"):                # 向量数 = 主向量 + 长转发的分段
+        for a, n in con.execute(f"SELECT account, count(*) FROM {t} GROUP BY account"):
+            counts[a] = counts.get(a, 0) + n
     for acct in {*known, *accounts, *counts}:
         con.execute("INSERT INTO vector_state(account, token, vectors) VALUES (?, ?, ?) "
                     "ON CONFLICT(account) DO UPDATE SET vectors = excluded.vectors",
@@ -1843,11 +1989,14 @@ def build_ann_index(con: sqlite3.Connection, acct: str, *,
     try:
         token = _state_token(con, acct)
         seq = _log_head(con)
-        cur = con.execute("SELECT msg_rowid, embedding FROM vec_messages WHERE account=?", (acct,))
-        while batch := cur.fetchmany(ANN_ADD_BATCH):
-            index.add(np.fromiter((r[0] for r in batch), dtype=np.uint64, count=len(batch)),
-                      np.frombuffer(b"".join(r[1] for r in batch),
-                                    dtype=np.float32).reshape(len(batch), DIM))
+        # 主向量与长转发的分段：键分别是 msg_rowid 与 chunk_rowid（区间不相交，见 `chunk_key`）
+        for table in _vec_tables(con):
+            pk = "chunk_rowid" if table == "vec_chunks" else "msg_rowid"
+            cur = con.execute(f"SELECT {pk}, embedding FROM {table} WHERE account=?", (acct,))
+            while batch := cur.fetchmany(ANN_ADD_BATCH):
+                index.add(np.fromiter((r[0] for r in batch), dtype=np.uint64, count=len(batch)),
+                          np.frombuffer(b"".join(r[1] for r in batch),
+                                        dtype=np.float32).reshape(len(batch), DIM))
     finally:
         con.commit()                                    # 只读事务：结束快照
     return token, index, seq
@@ -1903,21 +2052,23 @@ def _ann_base(con: sqlite3.Connection, acct: str, st: AnnState) -> tuple[int, se
 
 
 def _fetch_vectors(con: sqlite3.Connection, acct: str, ids: list[int]) -> dict[int, bytes]:
-    """这些 rowid 里**仍属于该账号**的向量（float32 blob）。少量逐条点查，多了按 IN 分块
-    （理由见 `ANN_POINT_LOOKUP_MAX`）。"""
+    """这些 ANN 键里**仍属于该账号**的向量（float32 blob）：消息 rowid 回 `vec_messages`、分段的键
+    （≥ `CHUNK_KEY_BASE`）回 `vec_chunks`。少量逐条点查，多了按 IN 分块（理由见 `ANN_POINT_LOOKUP_MAX`）。"""
     out: dict[int, bytes] = {}
-    if len(ids) <= ANN_POINT_LOOKUP_MAX:
-        for i in ids:
-            r = con.execute("SELECT embedding, account FROM vec_messages WHERE msg_rowid = ?",
-                            (i,)).fetchone()
-            if r is not None and r[1] == acct:
-                out[i] = r[0]
-        return out
-    for s in range(0, len(ids), ANN_IN_CHUNK):
-        chunk = ids[s:s + ANN_IN_CHUNK]
-        out.update((r[0], r[1]) for r in con.execute(
-            f"SELECT msg_rowid, embedding, account FROM vec_messages "
-            f"WHERE msg_rowid IN ({','.join('?' * len(chunk))})", chunk) if r[2] == acct)
+    for table, pk, keys in (("vec_messages", "msg_rowid", [i for i in ids if i < CHUNK_KEY_BASE]),
+                            ("vec_chunks", "chunk_rowid", [i for i in ids if i >= CHUNK_KEY_BASE])):
+        if len(keys) <= ANN_POINT_LOOKUP_MAX:
+            for i in keys:
+                r = con.execute(f"SELECT embedding, account FROM {table} WHERE {pk} = ?",
+                                (i,)).fetchone()
+                if r is not None and r[1] == acct:
+                    out[i] = r[0]
+            continue
+        for s in range(0, len(keys), ANN_IN_CHUNK):
+            chunk = keys[s:s + ANN_IN_CHUNK]
+            out.update((r[0], r[1]) for r in con.execute(
+                f"SELECT {pk}, embedding, account FROM {table} "
+                f"WHERE {pk} IN ({','.join('?' * len(chunk))})", chunk) if r[2] == acct)
     return out
 
 
@@ -1949,7 +2100,7 @@ def _read_changes(con: sqlite3.Connection, acct: str, base_seq: int, tomb: set[i
     return _Changes(token, seq, expected, changed, len(new), vectors)
 
 
-# 合并时补零用的临时键：消息 rowid 是正的 int64，到不了 2^63 这一段，不会与真实行撞键
+# 合并时补零用的临时键：消息 rowid 到不了 2^62、分段的键在 [2^62, 2^63)（`chunk_key`），都不会撞上
 _SCRUB_KEY_BASE = 1 << 63
 
 
@@ -2296,6 +2447,11 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     从固定的 `ANN_K_BASE` 起翻倍（与 offset / limit 无关，各页走同一串批次）。ANN 不可用
     （没装、文件缺失 / 过期 / 校验不符 / 读不了）时走精确检索，并在 `degraded` 里说明原因。
     限定会话的查询恒走精确检索（分区本来就小）。
+
+    长合并转发另有分段向量（`vec_chunks`，见 `doc_texts`）：精确与 ANN 两条路径都把命中归到消息，**每条
+    消息只出现一次**、距离取它最近的那个向量，过滤（时间窗、墓碑、拒读会话、距离上限）与翻页按消息算。
+    精确路径上两张表各取前 k 名、只收不超过两边第 k 名的那段（`_exact_candidates`），上面的翻页一致照旧
+    成立；ANN 路径上一条消息在前一批出现之后，后一批才取到它更近的分段时不再挪位（同上，近似检索的代价）。
     """
     if not account:
         raise SearchInputError(

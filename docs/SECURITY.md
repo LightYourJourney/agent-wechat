@@ -62,8 +62,10 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 
 删除：`purge --chat` / `purge --parts` 连带删（`msg_parts` 上的触发器 + 按前缀再删一遍），`msg_aux_fts` 开了
 `secure-delete`；核查计 `aux` 与全局不变量 `aux_fts_orphans`。墓碑、`AGENT_WECHAT_DENY`、时间窗与会话
-过滤在关键词检索里与正文那一路同一组 WHERE。语义检索的文档文本另拼了引用原文（≤60 字，同一份过滤后的文字），
-它只参与算向量，不以文本落盘——`vec_messages.preview` 列仍只存上文前缀。
+过滤在关键词检索里与正文那一路同一组 WHERE。语义检索的文档文本另拼了引用原文（≤60 字，同一份过滤后的文字）
+与转发子消息（长转发另切成几段、各一个向量，存 `vec_chunks`），它们只参与算向量，不以文本落盘——
+`vec_messages.preview` 列仍只存上文前缀，`vec_chunks` 没有文本列。`purge --chat` 按会话分区键连带删分段向量，
+核查的 `vectors` 两张表合计（含消息已不在的孤儿分段）。
 
 **这条出口的落点，过去没有被文档化**
 

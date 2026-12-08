@@ -517,7 +517,8 @@ def test_purge_index_scope_covers_the_ann_dir(ann_env):
 
 # ================================================================ 6. 写向量的地方都换 token、记变更日志
 
-_WRITE_NAMES = ("_INSERT_VEC", "VECTOR_DROP")
+_WRITE_NAMES = ("_INSERT_VEC", "_INSERT_CHUNK", "VECTOR_DROP")
+_DELETE_SQL = ("DELETE FROM vec_messages", "DELETE FROM vec_chunks")   # 主向量与长转发的分段（v4）
 _STATE_TABLE = re.compile(r"(?<![A-Za-z0-9_])vector_state(?![A-Za-z0-9_])")
 _LOG_TABLE = re.compile(r"(?<![A-Za-z0-9_])vector_changes(?![A-Za-z0-9_])")
 # `record_vector_changes` 记日志的同时换 token（store 里它调 bump_vector_state）
@@ -547,7 +548,7 @@ def _code_tokens(fn: ast.AST) -> list[str]:
 
 
 def test_every_vec_messages_writer_bumps_the_vector_state():
-    """静态守卫：src 里每个会写 `vec_messages` 的函数都必须同时动 `vector_state`
+    """静态守卫：src 里每个会写 `vec_messages` / `vec_chunks` 的函数都必须同时动 `vector_state`
     （换 token 或清表）——漏一处，ANN 就会在向量变了之后仍被当成新鲜的；**并且**动变更日志
     `vector_changes`（逐行记、或整段作废）——漏一处，增量刷新出来的 ANN 就会缺行或多行。"""
     src = pathlib.Path(vector.__file__).parent
@@ -558,7 +559,7 @@ def test_every_vec_messages_writer_bumps_the_vector_state():
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             toks = _code_tokens(node)
-            if any(t in _WRITE_NAMES or "DELETE FROM vec_messages" in t for t in toks):
+            if any(t in _WRITE_NAMES or any(d in t for d in _DELETE_SQL) for t in toks):
                 writers.append(f"{f.name}:{node.name}")
                 if not any(t in _STATE_CALLS or _STATE_TABLE.search(t) for t in toks):
                     missing.append(f"{f.name}:{node.name}")

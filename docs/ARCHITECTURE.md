@@ -168,18 +168,23 @@ vector.build_index(accounts, rebuild)       # 长任务，读的是已导出的�
   → 先拿数据目录下 vector_build.lock 的非阻塞 flock（MCP / CLI / sync 三个入口互斥；拿不到即抛 VectorBusy）
   → 按账号水位线（vector_watermark.last_rowid）续扫 messages
   → 逐条构造嵌入文本：`[日期 发送者] 上文: <上一条入索引消息的前 30 字>… | 正文`（确定性前缀）；
-    回复消息的正文前拼 `回复「<引用原文前 60 字>」：`（LEFT JOIN msg_aux_text 的 quote；转发子消息不进；
-    合成的类型占位 `[image]` / `[链接]`… 不进，纯占位整段不拼，带标题的只留标题——`appmsg.strip_placeholder`）
-  → fastembed（ONNX，CPU）批量嵌入 → vec0 虚表 vec_messages（cosine，512 维）
+    回复消息的正文前拼 `回复「<引用原文前 60 字>」：`（LEFT JOIN msg_aux_text 的 quote；
+    合成的类型占位 `[image]` / `[链接]`… 不进，纯占位整段不拼，带标题的只留标题——`appmsg.strip_placeholder`）；
+    合并转发在标题后接 `转发内容「<子消息前 200 字>」`（同一个 LEFT JOIN 的 forwarded）
+  → 长合并转发（子消息拼起来超过 200 字）另按子消息边界切成每段 ≤ 400 字的分段文档（`vector.doc_texts`），
+    与主文档同批嵌入（vector scope v4）
+  → fastembed（ONNX，CPU）批量嵌入 → vec0 虚表 vec_messages（cosine，512 维；`msg_rowid = messages.id`）；
+    分段进另一张 vec0 表 vec_chunks（自己的 `chunk_rowid` ∈ [2^62, 2^63)，`msg_rowid` 列指回消息）
   → 每 COMMIT_ROWS 行提交（数据+水位线同事务）；rebuild 时先 DROP 再重建（指定账号时只删该账号的行；覆盖全部账号时照样 DROP）
-  → 每处写 vec_messages 都在同一事务里经 `store.record_vector_changes`：记变更日志 vector_changes（增 / 删了
-    哪些 rowid）、换 vector_state.token、调 vector_state.vectors（vector scope v2；静态测试守着）
+  → 每处写 vec_messages / vec_chunks 都在同一事务里经 `store.record_vector_changes`：记变更日志 vector_changes
+    （增 / 删了哪些键：主向量的 msg_rowid、分段的 chunk_rowid）、换 vector_state.token、调 vector_state.vectors
+    （vector scope v2；静态测试守着）。重嵌 / 删除一条消息时它的主向量与全部分段一起换 / 删
   → 乱序入库的行（比本会话已见消息更早）按时间回查上文，并把时间上已嵌入的后继投进脏队列
   → 前向扫描之后消费 `pending_reembed` 脏队列（Phase 03）：每条只重嵌改动的那条，
     外加因「上文前缀」依赖而过时的**后继**；向量写与队列删同一事务，失败记账重试；
     手动构建清空队列，sync 按 `DIRTY_SYNC_BUDGET_S`（60 s）限时、至少消费一批
 
-  → 构建末尾（同一把构建锁内）核对各账号向量数（各账号之和 = 全表行数就信维护值，否则整表 GROUP BY 重数），
+  → 构建末尾（同一把构建锁内）核对各账号向量数（含分段；各账号之和 = 两张向量表的总行数就信维护值，否则整表 GROUP BY 重数），
     再刷新本轮账号的近似索引（每账号「主文件 + 小增量 + 墓碑」）：低于 5 万删掉不建（不再先建后扔）；
     装了 usearch、文件完好、gen / seq 与 vector_ann 登记的一致时，在一个读快照里读 token、日志位置、
     「主文件写成之后变过的全部 rowid」（旧墓碑 ∪ 新日志，去重）与它们的当前向量，然后：
@@ -269,7 +274,7 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
 回滚、版本停在升级前、下次连接重做；已是最新时只读版本行、不拿写锁；库的版本**高于**
 程序已知最新版时在 ensure 之前拒绝（一个对象都不写）。
 
-**向量单独一个 scope**：`vec_messages` 依赖 sqlite-vec 扩展，没装扩展的机器上 `main` /
+**向量单独一个 scope**：`vec_messages` / `vec_chunks` 依赖 sqlite-vec 扩展，没装扩展的机器上 `main` /
 `exclusions` 必须照常、基础检索必须可用。三个 scope 各自版本化，**不假设跨库原子**
 （`index.db` 与 `exclusions.db` 是两个文件、主库是 WAL）。
 

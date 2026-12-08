@@ -61,8 +61,14 @@ MCP 与 CLI 两个入口共享的一层：参数归一化、账号/会话解析�
 出处：`vector.doc_text`、`vector._prev_text`、[docs/TOOLS.md](docs/TOOLS.md) §7。
 
 ## 分区键（partition key）
-`vec_messages` 的 `acct_chat` 列，`"{account}|{chat_md5}"`——把 KNN 扫描面缩到单会话；
-构建与查询两侧共用。出处：`messages.acct_chat`、`store.VECTOR_SCHEMA`。
+`vec_messages`（与 `vec_chunks`）的 `acct_chat` 列，`"{account}|{chat_md5}"`——把 KNN 扫描面缩到单会话；
+构建与查询两侧共用，`purge --chat` 也按它删。出处：`messages.acct_chat`、`store.VECTOR_SCHEMA`。
+
+## 分段向量（vec_chunks）
+长合并转发在主向量（前缀 + 标题 + 子消息开头 200 字）之外多出的向量：其余子消息按子消息边界切成每段
+≤ 400 字，每段一行（vector scope v4）。键 `chunk_rowid = vector.chunk_key(msg_rowid, n)` 落在 [2^62, 2^63)，
+与消息 rowid 不相交，ANN 与变更日志直接用它；检索命中归到消息、每条只出现一次。出处：`vector.doc_texts` /
+`vector.chunk_key`、`store.VEC_CHUNKS_DDL`。
 
 ## 媒体提示（appmsg 哨兵）
 非文本消息的正文占位；appmsg 带标题时形如 `[appmsg: 标题]`，无标题为 `[appmsg]`。
@@ -107,7 +113,7 @@ core 管道只负责执行。同步执行的写盘工作（`media_export` / `cha
 ## 近似索引（ANN）
 全局语义检索的候选层：usearch 的 int8 HNSW，放在 `vector_ann/` 下，每账号一份**主文件**（平时只读 mmap）
 加可选的**增量**（主文件写成之后变过的行的当前向量）与**墓碑**（这些行的 rowid：主文件里它们的旧向量不再算数）；
-增量超过主文件的 5% 或每天第一次构建时**合并**回主文件（被删的槽位清零）。只在该账号向量数 ≥ 5 万
+增量超过主文件的 5% 或每天第一次构建时**合并**回主文件（被删的槽位清零）。只在该账号向量数（含分段向量）≥ 5 万
 （`ANN_MIN_VECTORS`）时建 / 用，距离仍回 sqlite-vec 精确重算。按 `vector_changes` 变更日志刷新，载入前核对
 sha256 与向量条数；不可用时回落精确扫描，并带 `semantic_ann` 降级说明。出处：`vector.py`（`AnnSet`）。
 

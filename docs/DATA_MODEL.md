@@ -159,16 +159,18 @@ CREATE TABLE short_backfill (            -- 补建窗口：id ∈ (lo, hi] 的�
 引用原文与合并转发的子消息正文不在 `content` 里，另有一张独立的辅助全文表 `msg_aux_fts`（同一个 trigram
 分词器，schema v13，见下文 `msg_parts` 之后）；关键词检索两张表一起查。
 
-向量表（`vec_messages` / `vector_meta` / `vector_watermark` / `vector_state` / `vector_changes` / `vector_ann`）见
+向量表（`vec_messages` / `vec_chunks` / `vector_meta` / `vector_watermark` / `vector_state` / `vector_changes` / `vector_ann`）见
 ARCHITECTURE.md §3.6，全在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `CREATE … IF NOT EXISTS`）。
 `vector_state(account, token, vectors)`：该账号的向量每增删 / 重嵌一次，同一事务里换一个随机 `token`，近似索引据此
-判过期；`vectors` 是该账号当前的向量数（写向量时随增减、`purge --chat` 时扣掉删的，构建末尾核对：各账号之和
-不等于全表行数就整表重数），查询据它判断够不够 ANN 门槛；整库重建清空它。
+判过期；`vectors` 是该账号当前的向量数（**含长转发的分段**，即 ANN 的条数；写向量时随增减、`purge --chat` 时扣掉
+删的，构建末尾核对：各账号之和不等于两张向量表的总行数就整表重数），查询据它判断够不够 ANN 门槛；整库重建清空它。
+`vector_meta.embedded` 仍是有向量的**消息**数（= `vec_messages` 的行数，空索引判据），分段不计入。
 **vector scope v2**（第十轮复审，`vector.py` 的迁移，只补下面两张表、不动已有向量；v1 的索引在下一次
 `vector.connect()` 时升级）：
 
 - `vector_changes(seq AUTOINCREMENT, account, msg_rowid, op)`：向量变更日志（`op` = `add` / `del`；重嵌是先删后插，
-  记两行）。写 `vec_messages` 的地方都在同一事务里经 `store.record_vector_changes`（它同时换 token、调
+  记两行）。`msg_rowid` 列存的是 ANN 的键：主向量是消息 rowid，长转发的分段是 `chunk_rowid`（v4，区间不相交）。
+  写 `vec_messages` / `vec_chunks` 的地方都在同一事务里经 `store.record_vector_changes`（它同时换 token、调
   `vectors`），一次删掉大批向量的地方（`purge --chat`、按账号 / 整表重建）改用 `store.reset_vector_changes`
   整段作废；`test_review10_semantic.py` 的静态守卫两样都查。近似索引刷新成功后删掉已并入的那段
   （`seq ≤` 该代的 seq）；低于门槛、或没装 usearch 而积压已超出增量上限的账号整段清掉。
@@ -183,6 +185,19 @@ ARCHITECTURE.md §3.6，全在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `
 **vector scope v3**（第十轮 code review，纯数据、不改表）：合并转发的子消息进向量文档，升级时把
 `msg_aux_text` 里 `kind = 'forwarded'` 且消息还在索引里的 key 以 `aux` 原因投进 `pending_reembed` 一次
 （已在队列里的不动）。只认 v2 的上一版程序打开 v3 的索引时向量功能报「版本过新」。
+
+**vector scope v4**（第十轮 code review 收尾）：长合并转发的分段向量。
+
+- `vec_chunks(chunk_rowid PK, embedding, acct_chat partition key, account, msg_rowid, ts)`（vec0，DDL 在
+  `store.VEC_CHUNKS_DDL`，`VECTOR_SCHEMA` 每次连接也建）：子消息拼起来（「 / 」相接）超过主向量那 200 字的转发，
+  其余部分按子消息边界切成每段 ≤ 400 字（单条更长的硬切），每段一行。**不与 `vec_messages` 混存**——那边
+  `msg_rowid = messages.id` 是回表、存活复查、孤儿核查共同依赖的不变量。`chunk_rowid = 2^62 + msg_rowid × 1024 + n`
+  （`vector.chunk_key`，n ≥ 1）：确定性、与消息 rowid 和 ANN 合并补零的临时键（2^63 起）都不相交，所以直接当
+  ANN 与变更日志的键；一条消息的分段恒是 1…N 连号整组写、整组删。不存 preview（分段文本只参与算向量）。
+- 升级时把 `msg_aux_text` 里 `kind = 'forwarded'`、「原文长度 + 每个换行多 2 字」超过 200 的 key 以 `aux` 原因投进
+  `pending_reembed` 一次（拼接后长度的上界，宽口径；已在队列里的不动）。只认 v3 的上一版程序重嵌 / 删除时不管分段，
+  所以同样借「版本过新」挡住它们。
+- `purge --chat` 按 `acct_chat` 分区键连带删分段，核查的 `vectors` 计数（含孤儿）两张表合计；按账号 / 整表重建一并清。
 
 `display_names` 与 `roster_meta` 两张表由 `store.SCHEMA` 建
 （`CREATE TABLE IF NOT EXISTS`，每次连接都会跑），无需迁移。

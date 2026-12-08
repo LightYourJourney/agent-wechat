@@ -676,6 +676,38 @@ VECTOR_V3_STATEMENTS = (
     f"WHERE a.kind = '{appmsg.AUX_FORWARDED}' ON CONFLICT(msg_key) DO NOTHING",
 )
 
+# 合并转发的子消息进主向量文档的长度上限（字）；单一真值在这里（v4 迁移按它挑「超出一段」的存量转发），
+# `vector.FORWARD_DOC_MAX` 是它的短别名。
+FORWARD_DOC_MAX = 200
+
+# 长合并转发的分段向量（vector scope v4）：子消息文字超出主向量那一段（`FORWARD_DOC_MAX`）的转发，其余
+# 部分按子消息边界切成几段、每段一个向量。**单独一张表**，不与 `vec_messages` 混存：那边 `msg_rowid =
+# messages.id` 是全仓库依赖的不变量（回表、存活复查、孤儿核查都按它 JOIN）。`chunk_rowid` 由
+# `vector.chunk_key(msg_rowid, n)` 确定性算出，落在 [2^62, 2^63)：与消息 rowid、ANN 合并补零的临时键
+# （2^63 起）都不相交，所以 ANN 与变更日志可以直接拿它当键。不存 preview：分段文本只参与算向量。
+VEC_CHUNKS_DDL = f"""CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
+    chunk_rowid INTEGER PRIMARY KEY,          -- vector.chunk_key(msg_rowid, n)，n ≥ 1
+    embedding   float[{VECTOR_DIM}] distance_metric=cosine,
+    acct_chat   TEXT partition key,           -- 同 vec_messages
+    account     TEXT,                         -- metadata：全局检索的账号隔离
+    msg_rowid   INTEGER,                      -- metadata：= messages.id（命中回到这条消息）
+    ts          INTEGER                       -- metadata：同 vec_messages
+)"""
+
+VECTOR_V4_STATEMENTS = (
+    VEC_CHUNKS_DDL,
+    # 存量的长转发（子消息拼起来超出主向量那一段）投进重嵌队列一次，让它们长出分段向量。辅助文本一行
+    # 一条（换行 1 字），进文档时换成「 / 」（3 字），所以按「原文长度 + 每个换行多 2 字」挑——这是拼接后
+    # 长度的上界（占位与空行去掉只会更短）：宽口径，多投的只是按同一份文档重嵌一遍主向量。只按原文长度
+    # 挑会漏（真机 963 条转发里 39 条）。已在队列里的不动。
+    f"INSERT INTO pending_reembed(msg_key, changed_at, reason) "
+    f"SELECT a.msg_key, CAST(strftime('%s','now') AS INTEGER), '{REASON_AUX}' "
+    f"FROM {AUX_TABLE} a JOIN messages m ON m.msg_key = a.msg_key "
+    f"WHERE a.kind = '{appmsg.AUX_FORWARDED}' "
+    f"AND length(a.text) + 2 * (length(a.text) - length(replace(a.text, char(10), ''))) > {FORWARD_DOC_MAX} "
+    f"ON CONFLICT(msg_key) DO NOTHING",
+)
+
 VECTOR_SCHEMA = f"""
 CREATE VIRTUAL TABLE IF NOT EXISTS vec_messages USING vec0(
     msg_rowid   INTEGER PRIMARY KEY,          -- = messages.id，查回原表取正文
@@ -705,8 +737,9 @@ CREATE TABLE IF NOT EXISTS vector_watermark (
 CREATE TABLE IF NOT EXISTS vector_state (
     account    TEXT PRIMARY KEY,
     token      TEXT NOT NULL,
-    vectors    INTEGER                        -- 该账号当前的向量数（每次构建末尾重数、写向量时随增减）；NULL = 还没数过
+    vectors    INTEGER                        -- 该账号当前的向量数（含分段；每次构建末尾重数、写向量时随增减）；NULL = 还没数过
 );
+{VEC_CHUNKS_DDL};
 {VECTOR_V2_DDL}"""
 
 # rebuild 用 DROP 而非 DELETE：vec0 的删除只在整块清空时回收空间，且 DELETE 路径有已知 bug
@@ -717,6 +750,7 @@ CREATE TABLE IF NOT EXISTS vector_state (
 #  只有 `vector.py` 一处；`purge --index` 删的是 `index.db` 整文件。）
 VECTOR_DROP = """
 DROP TABLE IF EXISTS vec_messages;
+DROP TABLE IF EXISTS vec_chunks;
 DROP TABLE IF EXISTS vector_meta;
 """
 
@@ -741,8 +775,9 @@ VECTOR_DEL = "del"
 
 def record_vector_changes(con: sqlite3.Connection, account: str, op: str,
                           rowids: Iterable[int]) -> None:
-    """写 `vec_messages` 的地方**都经这里**：把增（`add`）/删（`del`）了哪些行记进变更日志
-    （ANN 增量刷新按它就地增删），并换 token、调向量数（`bump_vector_state`）。
+    """写 `vec_messages` / `vec_chunks` 的地方**都经这里**：把增（`add`）/删（`del`）了哪些行记进变更日志
+    （ANN 增量刷新按它就地增删），并换 token、调向量数（`bump_vector_state`）。`rowids` 是 ANN 的键：
+    主向量是 `msg_rowid`，分段是 `chunk_rowid`（两段区间不相交，见 `VEC_CHUNKS_DDL`）。
 
     **调用方负责**放进写向量的同一事务——日志与向量不同步，增量刷新出来的 ANN 就会缺行或多行。
     没有行就什么都不做（没删到向量的作废不该让 ANN 过期）。"""
@@ -1322,9 +1357,10 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
         return {
             "messages": n(f"SELECT count(*) FROM messages WHERE account=? AND {ident.messages_where}",
                           ident.messages_args),
-            "vectors": (_vec_exec(con, "SELECT count(*) FROM vec_messages WHERE acct_chat=?",
-                                  (acct_chat,)).fetchone()[0]
-                        if has_table(con, "vec_messages") else 0),
+            # 主向量与长转发的分段向量（vector scope v4）合计：两者都是这个会话正文的嵌入
+            "vectors": sum(_vec_exec(con, f"SELECT count(*) FROM {t} WHERE acct_chat=?",
+                                     (acct_chat,)).fetchone()[0]
+                           for t in _VEC_TABLES if has_table(con, t)),
             "parts": n("SELECT count(*) FROM msg_parts WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
             # v13：引用原文 / 转发子消息正文的检索投影（随 msg_parts 的触发器连带删，这里照样单数）
             "aux": n(f"SELECT count(*) FROM {AUX_TABLE} WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
@@ -1362,14 +1398,12 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
     has_fresh = n(
         f"SELECT count(*) FROM messages t WHERE t.account=? AND {ident.messages_where} "
         f"AND NOT {ex_pred_msg}", ident.messages_args) > 0
-    if has_table(con, "vec_messages"):
-        vec_cnt = _vec_exec(
-            con,
-            "SELECT count(*) FROM vec_messages v LEFT JOIN messages t ON t.id = v.msg_rowid "
-            f"WHERE v.acct_chat=? AND (t.id IS NULL OR {ex_pred_msg})",
-            (acct_chat,)).fetchone()[0]
-    else:
-        vec_cnt = 0
+    # 两张向量表都有 `msg_rowid` 列（分段的指回消息）：消息在墓碑里或已不在的都算残留
+    vec_cnt = sum(_vec_exec(
+        con,
+        f"SELECT count(*) FROM {t} v LEFT JOIN messages t ON t.id = v.msg_rowid "
+        f"WHERE v.acct_chat=? AND (t.id IS NULL OR {ex_pred_msg})",
+        (acct_chat,)).fetchone()[0] for t in _VEC_TABLES if has_table(con, t))
     return {
         "messages": n(
             f"SELECT count(*) FROM messages t WHERE t.account=? AND {ident.messages_where} "
@@ -1403,6 +1437,9 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
         "short_fts_orphans": n(_SHORT_FTS_ORPHANS, ()),
     }
 
+
+# 按 `acct_chat` 分区、存会话正文嵌入的两张 vec0 表：主向量与长转发的分段（vector scope v4）
+_VEC_TABLES = ("vec_messages", "vec_chunks")
 
 _AUX_FTS_ORPHANS = (f"SELECT count(*) FROM msg_aux_fts_content c"
                     f" LEFT JOIN {AUX_TABLE} a ON a.id = c.id WHERE a.id IS NULL")
@@ -1439,8 +1476,10 @@ def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
     for t in ("display_names", "fact_claim"):
         parts.append(f"SELECT account FROM {t} WHERE {ident.chat_id_where}")
         args += [ident.chat_id, ident.degraded_id]
-    if has_table(con, "vec_messages"):
-        # 孤儿向量也可能只留在 vec_messages 里（仅当连接加载了 sqlite-vec 时可读）。调用方
+    for vt in _VEC_TABLES:
+        if not has_table(con, vt):
+            continue
+        # 孤儿向量也可能只留在向量表里（仅当连接加载了 sqlite-vec 时可读）。调用方
         # （purge --chat / --undo 解析目标）用不加载扩展的 `store.open()`：`_vec_exec` 此时抛
         # `PurgeRefused`，接不到扩展就跳过这一支，别的来源照常。
         with contextlib.suppress(sqlite3.Error, errors.IndexUnavailable, errors.PurgeRefused):
@@ -1448,7 +1487,7 @@ def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
             for (acct,) in _vec_exec(
                     con,
                     "SELECT DISTINCT substr(acct_chat, 1, length(acct_chat) - ?) "
-                    "FROM vec_messages WHERE substr(acct_chat, -?) = ?",
+                    f"FROM {vt} WHERE substr(acct_chat, -?) = ?",
                     (len(suffix), len(suffix), suffix)):
                 if acct:
                     parts.append("SELECT ?")
@@ -1472,7 +1511,8 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     - **墓碑必须先落**（由调用方在本函数之前写，同一事务）：先删后挡的话，崩在中间就是
       「删了但没挡」，那批东西会复活；先挡后删最坏只是「挡住了但没删掉」，核查看得见、重跑能收口。
 
-    另**十**处**按宽谓词删**（`vec_messages` 用 `acct_chat` 分区键，其余九张用 `msg_key` 前缀：
+    另**十**处**按宽谓词删**（`vec_messages` 与长转发的分段 `vec_chunks`（vector scope v4）用 `acct_chat`
+    分区键，其余九张用 `msg_key` 前缀：
     见 `_MSG_KEY_TABLES`），不是经 `messages` 子查询删——所以它们与 `messages` 的先后不再有约束，
     而且消息行早就不在了的**孤儿行照样盖得住**（子查询版会漏掉孤儿，见 `chat_row_counts`）。
     """
@@ -1488,6 +1528,8 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
         # 实测（sqlite-vec 0.1.9，两个分区各 100 行）：`DELETE … WHERE acct_chat=?` 成立，
         # 200→100、被删分区残留 0、另一分区完整；`SELECT count(*) … WHERE acct_chat=?` 同样成立。
         _vec_exec(con, "DELETE FROM vec_messages WHERE acct_chat=?", (acct_chat,))
+        if has_table(con, "vec_chunks"):              # 长转发的分段向量（vector scope v4）同一分区键
+            _vec_exec(con, "DELETE FROM vec_chunks WHERE acct_chat=?", (acct_chat,))
         # 同一事务里让该账号的 ANN 失效（ANN 文件本身由 purge 删除并核查）、向量数扣掉删的这些；
         # 变更日志整段作废而不是逐条记删：ANN 文件反正要删（int8 向量是被删内容的派生物，增量
         # remove 只是打删除标记、数据还在文件里），下一次构建整份重建。
