@@ -2246,10 +2246,26 @@ def save_audit_cursors(con: sqlite3.Connection, account: str,
 
 # ---------- 源库删除的标记（v12） ----------
 
+def max_message_id(con: sqlite3.Connection) -> int:
+    """messages 当前最大的 `id`（空表 0）。`id` 是 INTEGER PRIMARY KEY，新行恒取 `max+1`：
+    导出在取任何分片快照**之前**读它，`id` 不超过它的行就一定提交在这些快照之前
+    （见 `source_gone_candidates` 的 `max_id`）。"""
+    try:
+        return int(con.execute("SELECT coalesce(max(id), 0) FROM messages").fetchone()[0])
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
+
+
 def source_gone_candidates(con: sqlite3.Connection, account: str, shard: str, chat_md5: str,
-                           lo: int, hi: int | None) -> Iterator[tuple[int, int]]:
+                           lo: int, hi: int | None, *,
+                           max_id: int | None = None) -> Iterator[tuple[int, int]]:
     """索引里该 `(分片, 会话)` 在 local_id 区间 `(lo, hi]`（`hi=None` = 到表尾）内、**尚未标记**的
     行：`(local_id, ts)`。reader 拿它们去源表逐条核对（`reader.MessageReader._source_gone`）。
+
+    `max_id`：只给 `id <= max_id` 的行——调用方在取分片快照之前读的 `max_message_id`。拿一份快照
+    判「不在了」，前提是被判的行来自**更早**的源状态；并发的另一个导出在本轮开始之后提交的行
+    可能来自更新的快照（典型是微信删表重建后的新一代：同一个 local_id、不同的 create_time），
+    旧快照里对不上不等于删了。它们留给下一轮（宁漏不错）。
 
     生成器、按游标流式给出：`--full` 时区间是整张表，一次装进列表就是 O(会话行数) 的内存。
     调用方必须**一口气取完**再写库（reader 在核对完、yield 下一批之前就取完了）。
@@ -2257,6 +2273,9 @@ def source_gone_candidates(con: sqlite3.Connection, account: str, shard: str, ch
     sql = ("SELECT local_id, ts FROM messages WHERE account=? AND chat_md5=? AND shard=?"
            " AND local_id > ? AND source_gone_at IS NULL")
     args: list[object] = [account, chat_md5, shard, int(lo)]
+    if max_id is not None:
+        sql += " AND id <= ?"
+        args.append(int(max_id))
     if hi is not None:
         sql += " AND local_id <= ?"
         args.append(int(hi))

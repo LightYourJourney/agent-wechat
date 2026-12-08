@@ -24,7 +24,7 @@ import test_review10_moments as mom
 import test_review10_p1b as p1b
 from moments_fixtures import build_env
 from test_chat_export import _MSG_SQL, chat_env, con  # noqa: F401  （夹具）
-from test_reader_export_pipeline import ACCT, FRIEND, build_shard
+from test_reader_export_pipeline import ACCT, FRIEND, T0, build_shard
 from test_review10_quote import (_aux, _key, _queue, _requeue_env, _write_quote,  # noqa: F401
                                  env)
 from test_review10_vanished import _marks
@@ -58,6 +58,56 @@ def test_concurrent_export_never_marks_rows_beyond_its_own_snapshot(tmp_path, mo
     with store.open() as con_:
         assert con_.execute("SELECT count(*) FROM messages").fetchone()[0] == 5
         assert _marks(con_) == set()
+
+
+def _second_generation(n: int) -> list[tuple]:
+    """删表重建后的新一代：local_id 从 1 重来，create_time 与旧一代（`T0 + i`）错开。"""
+    return [(i, 1, 1, T0 + 100 + i, f"二代{i}", 0) for i in range(1, n + 1)]
+
+
+def _marked_ts(con_) -> set[int]:
+    return {r[0] for r in con_.execute(
+        "SELECT ts FROM messages WHERE source_gone_at IS NOT NULL")}
+
+
+@pytest.mark.parametrize(("a_rows", "new_gen", "audit_rows"),
+                         [(5, 5, 0), (3, 2, 10)], ids=["forward", "lookback"])
+def test_a_rebuild_seen_by_a_concurrent_export_is_not_marked_from_the_old_snapshot(
+        tmp_path, monkeypatch, a_rows, new_gen, audit_rows):
+    """A 取快照时表还是旧一代；随后微信删表重建，B 从新快照导出（识别重建、标旧一代、写进新一代）。
+    A 接着核对：索引里 B 刚写的新一代行与 A 快照里同号的旧行 create_time 对不上，改前被当成
+    「源里已没有」标上——活着的消息被标成已删除。前向（新一代编号落在 A 的 `(水位线, 快照表尾]`
+    里）与回看（新一代编号落在回看段里）两条路都会中。"""
+    wx_root, _ = _base(tmp_path, monkeypatch, _rows(3))
+    assert export.run_export(ACCT, audit_rows=0) == 3
+    build_shard(wx_root, ACCT, SHARD, {FRIEND: _rows(a_rows)}, [FRIEND])   # A 将看到的旧一代
+    real = reader.MessageReader._shard_tables
+    nested = {"done": False}
+
+    def racing(self, con, want):
+        tables = real(self, con, want)
+        if not nested["done"]:
+            nested["done"] = True
+            build_shard(wx_root, ACCT, SHARD, {FRIEND: _second_generation(new_gen)}, [FRIEND])
+            assert export.run_export(ACCT, audit_rows=0) == new_gen      # B：重建 → 写新一代
+        return tables
+
+    monkeypatch.setattr(reader.MessageReader, "_shard_tables", racing)
+    export.run_export(ACCT, audit_rows=audit_rows)                       # A（旧快照）
+    assert nested["done"]
+    live = {T0 + 100 + i for i in range(1, new_gen + 1)}
+    with store.open() as con_:
+        assert _marked_ts(con_) & live == set(), "新一代是活消息，不得被旧快照标成已删除"
+
+
+def test_a_rebuild_inside_one_snapshot_still_marks_the_old_generation(tmp_path, monkeypatch):
+    """收紧候选之后，一致快照里的重建照标：上一轮写下的旧一代在新快照里没有了。"""
+    wx_root, _ = _base(tmp_path, monkeypatch, _rows(3))
+    assert export.run_export(ACCT, audit_rows=10) == 3
+    build_shard(wx_root, ACCT, SHARD, {FRIEND: _second_generation(2)}, [FRIEND])
+    assert export.run_export(ACCT, audit_rows=10) == 2
+    with store.open() as con_:
+        assert _marked_ts(con_) == {T0 + 1, T0 + 2, T0 + 3}
 
 
 def test_snapshot_bound_still_marks_a_deleted_row_inside_it(tmp_path, monkeypatch):

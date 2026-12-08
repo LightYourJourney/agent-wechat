@@ -1108,6 +1108,9 @@ class MessageReader:
         - 表重建（水位线归零重扫）：旧一代的键确实不在源里了，标上；新一代照常写入、不标；
         - 「表尾」是**这份快照**里该表的最大 local_id（与本轮开始时的水位线取大），不是索引里的：
           并发的另一个导出 / sync 从更新的快照写进来的行在快照之外，不核对。
+        - 候选只该是本轮取快照之前就已提交的行（调用方的 `indexed_in` 负责，见
+          `store.source_gone_candidates` 的 `max_id`）：并发的导出写进来的新一代（删表重建后
+          local_id 从 1 重来）与这份旧快照里的同号行 create_time 对不上，同样不是删了。
 
         yield (rows, refs, parts)：rows 是 list[dict]，字段与 store.upsert_batch 对齐；refs 是
         [(msg_key, media_kind, file_key, xml_md5)]，与 store.upsert_media_refs 对齐——

@@ -96,6 +96,10 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
             # v14 之前的消息还没进短词索引（1–2 字查询）：同样分批补完，补完前检索退回 LIKE
             backfill_short(con)
 
+            # 源库删除的候选只取**本轮取任何分片快照之前**就已提交的行（`id` 不超过此刻的 max）：
+            # 并发的导出在这之后写进来的行可能来自更新的快照——表被删除重建时，新一代与本轮
+            # 旧快照里的同号行 create_time 对不上，不收紧就会把活消息标成已删除。
+            gone_max_id = store.max_message_id(con)
             last_reported = 0
             # 消息表为空（首次导出）时走 FTS 批量路径：拆触发器灌库、退出时一次 rebuild（成败都收口；
             # 进程被杀则由下次 `store.connect()` 按中断标记补做）。
@@ -108,7 +112,8 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                                              on_rebuilt=lambda shard, md5: store.reset_export_watermark(
                                                  con, acct, shard, md5),
                                              indexed_in=lambda shard, md5, lo, hi:
-                                                 store.source_gone_candidates(con, acct, shard, md5, lo, hi),
+                                                 store.source_gone_candidates(con, acct, shard, md5, lo, hi,
+                                                                              max_id=gone_max_id),
                                              on_source_gone=lambda shard, md5, gone: store.mark_source_gone(
                                                  con, acct, shard, md5, gone)):
                     if refs:
