@@ -2123,7 +2123,7 @@ def _one_sticker_index(ts, md5, chat_id="wxid_x", account="wxid_testacct01_ab12"
 def test_sticker_export_sends_no_request_without_the_flag(tmp_path, monkeypatch):
     """**默认零网络**：不加 `with_cdn`，导出流程一次 CDN 取件都不调，且如实计 missing。
 
-    与下面那条正向用例是**一对**。**打桩的是取件那一步（`_fetch_one` → `_fetch_cdn_bytes`）而不是
+    与下面那条正向用例是**一对**。**打桩的是取件那一步（`_fetch_one` → `fetch_cdn_bytes`）而不是
     `_cdn_opener`**：要钉的是「导出流程会不会走到联网那一步」。打更底层只能证明
     「这次没发请求」，证明不了「没走那条分支」——分支被误接通时它照样绿。
     """
@@ -2133,7 +2133,7 @@ def test_sticker_export_sends_no_request_without_the_flag(tmp_path, monkeypatch)
     called = []
     monkeypatch.setattr(media, "sticker_cdn_urls",
                         lambda *a, **k: called.append("urls") or ({}, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda *a, **k: called.append("bytes") or (None, "failed"))
     con = _one_sticker_index(ts, md5)
     try:
@@ -2160,7 +2160,7 @@ def test_sticker_export_calls_cdn_only_with_the_flag(tmp_path, monkeypatch):
                         lambda acct, items, **k: (asked.append((acct, list(items)))
                                                   or {(cm_, "message_0.db", 7):
                                                       ("http://wxapp.tc.qq.com/x", md5)}, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda url, expect, **k: fetched.append((url, expect)) or (None, "failed"))
     con = _one_sticker_index(ts, md5)
     try:
@@ -2219,7 +2219,7 @@ def _fetch_one(account, cm, shard, lid):
     """EA-088：原 `fetch_sticker_from_cdn`（已删的零生产调用包装）的**等价两步**。
 
     断言面与实现面都不变：URL 构造（白名单 / 两种写法 / 空白容忍）在 `sticker_cdn_urls`，
-    取件与异常吞并在 `_fetch_cdn_bytes`——包装删掉后直接打这两处。
+    取件与异常吞并在 `fetch_cdn_bytes`——包装删掉后直接打这两处。
     """
     from agent_wechat import media as m
 
@@ -2228,7 +2228,7 @@ def _fetch_one(account, cm, shard, lid):
     if loc not in urls:
         return None
     url, expect_md5 = urls[loc]
-    data, _why = m._fetch_cdn_bytes(url, expect_md5)   # (bytes|None, reason)
+    data, _why = m.fetch_cdn_bytes(url, expect_md5)   # (bytes|None, reason)
     return data
 
 
@@ -2411,7 +2411,7 @@ def test_sticker_export_fetches_a_repeated_sticker_only_once(tmp_path, monkeypat
     monkeypatch.setattr(media, "sticker_cdn_urls",
                         lambda acct, items, **k: ({
         (cm, "message_0.db", 7 + i): ("http://wxapp.tc.qq.com/x", md5) for i in range(3)}, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda url, expect, **k: fetched.append(url) or (None, "failed"))
     try:
         rep = media.export_media(account, ["wxid_x"], kinds=["sticker"],
@@ -2474,7 +2474,7 @@ def test_sticker_without_any_credential_counts_missing_not_failed(tmp_path, monk
     """EA-022：`counts.sticker.failed` 此前把「一次请求都没发」也算成失败——`got is None`
     的两种成因（行不在分片里 / XML 无凭据）都进 failed，而文档口径写的是「联网了但没取到」。
     两类用户动作完全不同（前者重试无用、要查数据形态），故并入 `missing`；`failed` 只留
-    真正联网失败的（`_fetch_cdn_bytes` 返回 None）。
+    真正联网失败的（`fetch_cdn_bytes` 返回 None）。
 
     把 `got is None` 那条改回 `failed += 1` 本测试必红。
     """
@@ -2497,7 +2497,7 @@ def test_sticker_without_any_credential_counts_missing_not_failed(tmp_path, monk
 
     def _no_fetch(*a, **k):
         raise AssertionError("没有凭据时一个请求都不该发")
-    monkeypatch.setattr(media, "_fetch_cdn_bytes", _no_fetch)
+    monkeypatch.setattr(media, "fetch_cdn_bytes", _no_fetch)
     try:
         rep = media.export_media(account, ["wxid_x"], kinds=["sticker"],
                                  out_dir=tmp_path / "media", con=con, with_cdn=True)
@@ -2534,7 +2534,7 @@ def test_sticker_export_tries_other_messages_of_the_same_sticker(tmp_path, monke
     monkeypatch.setattr(media, "sticker_cdn_urls",
                         lambda acct, items, **k: ({
         (cm, "message_0.db", 8): ("http://wxapp.tc.qq.com/x", md5)}, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda url, expect, **k: fetched.append(url) or (None, "failed"))
     try:
         rep = media.export_media(account, ["wxid_x"], kinds=["sticker"],
@@ -2588,7 +2588,7 @@ def test_sticker_export_sources_credentials_from_another_month(tmp_path, monkeyp
         return {(cm, "message_0.db", 8): ("http://wxapp.tc.qq.com/x", md5)}, None
 
     monkeypatch.setattr(media, "sticker_cdn_urls", _fake_urls)
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda url, expect, **k: fetched.append(url) or (png, "ok"))
     out = tmp_path / "media"
     try:
@@ -2631,7 +2631,7 @@ def test_fetch_sticker_allows_every_observed_cdn_host(monkeypatch, host):
             return _R()
 
     monkeypatch.setattr(media, "_cdn_opener", lambda: _Rec())
-    media._fetch_cdn_bytes(f"http://{host}/x?filekey=deadbeef", "0" * 32)
+    media.fetch_cdn_bytes(f"http://{host}/x?filekey=deadbeef", "0" * 32)
     assert seen == [f"http://{host}/x?filekey=deadbeef"], f"{host} 被白名单挡了"
 
 
@@ -2669,7 +2669,7 @@ def test_sticker_wxgf_transcodes_to_jpeg(tmp_path, monkeypatch):
     monkeypatch.setattr(media, "sticker_cdn_urls",
                         lambda acct, items, **k: ({(cm, "message_0.db", 7):
                                                    ("http://wxapp.tc.qq.com/x", md5)}, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda url, expect, **k: (WXGF_BLOB, "ok"))
 
     def _fake_transcode(data, dest):
@@ -2703,7 +2703,7 @@ def test_sticker_wxgf_without_transcode_saves_container_and_says_so(tmp_path, mo
     monkeypatch.setattr(media, "sticker_cdn_urls",
                         lambda acct, items, **k: ({(cm, "message_0.db", 7):
                                                    ("http://wxapp.tc.qq.com/x", md5)}, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda url, expect, **k: (WXGF_BLOB, "ok"))
     monkeypatch.setattr(media, "_wxgf_to_jpeg", lambda data, dest: False)   # 无 ffmpeg / 转码失败
     out = tmp_path / "media"
@@ -2934,7 +2934,7 @@ def test_cdn_fetch_refuses_non_http_schemes_on_an_allowlisted_host(url, monkeypa
     opened = []
     monkeypatch.setattr(media, "_cdn_opener",
                         lambda: type("O", (), {"open": lambda self, *a, **k: opened.append(a)})())
-    assert media._fetch_cdn_bytes(url, "0" * 32) == (None, "refused")
+    assert media.fetch_cdn_bytes(url, "0" * 32) == (None, "refused")
     assert opened == []
     req = urllib.request.Request("http://vweixinf.tc.qq.com/a")
     assert media._AllowlistedRedirect().redirect_request(req, None, 302, "", {}, url) is None
@@ -2971,7 +2971,7 @@ def test_cdn_opener_forces_a_direct_connection(monkeypatch):
 
 def test_fetch_cdn_bytes_refuses_a_malformed_url_and_a_non_200(monkeypatch):
     """`urlsplit` 的 ValueError 也要落在「返回 None、不抛」这道网里；非 200 同理。"""
-    assert media._fetch_cdn_bytes("http://[", "0" * 32) == (None, "refused")
+    assert media.fetch_cdn_bytes("http://[", "0" * 32) == (None, "refused")
 
     class _Resp:
         status = 500
@@ -2993,7 +2993,7 @@ def test_fetch_cdn_bytes_refuses_a_malformed_url_and_a_non_200(monkeypatch):
             return _Resp()
 
     monkeypatch.setattr(media, "_cdn_opener", lambda: _Opener())
-    assert media._fetch_cdn_bytes("http://vweixinf.tc.qq.com/x", good_md5) == (None, "failed")
+    assert media.fetch_cdn_bytes("http://vweixinf.tc.qq.com/x", good_md5) == (None, "failed")
 
 
 # ---------- §5.5 第二批：export_media 的降级/进度/上限分支 ----------
@@ -3170,7 +3170,7 @@ def test_sticker_rerun_counts_skipped(tmp_path, monkeypatch):
     monkeypatch.setattr(media, "sticker_cdn_urls",
                         lambda *a, **k: ({(messages.md5_of("wxid_x"), "message_0.db", 7):
                                           ("http://wxapp.tc.qq.com/x", md5)}, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda *a, **k: (b"\x89PNG\r\n\x1a\n" + b"x" * 8, "ok"))
     out = tmp_path / "media"
     con = _one_sticker_index(ts, md5)
@@ -3248,7 +3248,7 @@ def test_sticker_truncated_failed_and_progress(tmp_path, monkeypatch):
 
     # ① 上限：max_files=0 → truncated/remaining
     con = _one_sticker_index(ts, md5)
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda *a, **k: (b"\x89PNG\r\n\x1a\n", "ok"))
     try:
         rep = media.export_media(account, ["wxid_x"], kinds=["sticker"],
@@ -3259,7 +3259,7 @@ def test_sticker_truncated_failed_and_progress(tmp_path, monkeypatch):
 
     # ② 取件失败 → failed
     con = _one_sticker_index(ts, md5)
-    monkeypatch.setattr(media, "_fetch_cdn_bytes", lambda *a, **k: (None, "failed"))
+    monkeypatch.setattr(media, "fetch_cdn_bytes", lambda *a, **k: (None, "failed"))
     try:
         rep = media.export_media(account, ["wxid_x"], kinds=["sticker"],
                                  out_dir=tmp_path / "m2", con=con, with_cdn=True)
@@ -3269,7 +3269,7 @@ def test_sticker_truncated_failed_and_progress(tmp_path, monkeypatch):
 
     # ③ 未知格式 → failed
     con = _one_sticker_index(ts, md5)
-    monkeypatch.setattr(media, "_fetch_cdn_bytes", lambda *a, **k: (b"garbage", "ok"))
+    monkeypatch.setattr(media, "fetch_cdn_bytes", lambda *a, **k: (b"garbage", "ok"))
     try:
         rep = media.export_media(account, ["wxid_x"], kinds=["sticker"],
                                  out_dir=tmp_path / "m3", con=con, with_cdn=True)
@@ -3280,7 +3280,7 @@ def test_sticker_truncated_failed_and_progress(tmp_path, monkeypatch):
     # ④ 落盘失败 → failed
     con = _one_sticker_index(ts, md5)
     real_save = media.save_artifact
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda *a, **k: (b"\x89PNG\r\n\x1a\n", "ok"))
     monkeypatch.setattr(media, "save_artifact", lambda *a: None)
     try:
@@ -3454,7 +3454,7 @@ def test_a_refused_host_counts_as_missing_not_failed(tmp_path, monkeypatch):
     # 白名单外的主机
     urls = {(cm, "message_0.db", 7): ("http://evil.example.com/x?filekey=deadbeef", md5)}
     monkeypatch.setattr(media, "sticker_cdn_urls", lambda *a, **k: (urls, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda *a, **k: (None, "refused"))
 
     con = _one_sticker_index(ts, md5)
@@ -3504,7 +3504,7 @@ def test_the_voice_workspace_is_recognizable_by_the_sweeper(tmp_path, monkeypatc
 def test_fetch_cdn_bytes_marks_a_non_allowlisted_host_as_refused(monkeypatch):
     """白名单外的 host 必须返回 `"refused"` 而不是 `"failed"`——**直接断言**，不经上层计数。
 
-    上层那条用例（`test_a_refused_host_counts_as_missing_not_failed`）把 `_fetch_cdn_bytes`
+    上层那条用例（`test_a_refused_host_counts_as_missing_not_failed`）把 `fetch_cdn_bytes`
     整体桩掉了，所以它只证明「`refused` 会被记进 `missing`」，不证明「白名单真的返回
     `refused`」。把白名单分支改回 `"failed"`，那条照样全绿（实测）。本用例补上这一环。
     """
@@ -3516,7 +3516,7 @@ def test_fetch_cdn_bytes_marks_a_non_allowlisted_host_as_refused(monkeypatch):
             raise AssertionError("白名单外的 host 不该发起任何请求")
 
     monkeypatch.setattr(media, "_cdn_opener", lambda: _Opener())
-    assert media._fetch_cdn_bytes("http://evil.example.com/x?filekey=d", "0" * 32) \
+    assert media.fetch_cdn_bytes("http://evil.example.com/x?filekey=d", "0" * 32) \
         == (None, "refused")
     assert opened == [], "一次请求都不该发"
 

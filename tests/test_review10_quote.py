@@ -436,8 +436,8 @@ def test_changed_quote_of_an_embedded_message_is_queued_for_reembedding(env):
     _write_quote(_key(2), "明天下午三点开会")              # 原样写回：不投递
     assert _queue() == {}
     _write_quote(_key(2), "明天上午十点开会")
-    assert _queue() == {_key(2): "quote"}
-    assert "quote" in vector._NO_CASCADE_REASONS, "引用原文变了不级联后继（后继的上文只取正文）"
+    assert _queue() == {_key(2): "aux"}
+    assert "aux" in vector._NO_CASCADE_REASONS, "引用原文变了不级联后继（后继的上文只取正文）"
 
 
 def test_backfill_queues_embedded_quote_messages(env):

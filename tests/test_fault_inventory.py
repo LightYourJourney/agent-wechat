@@ -17,7 +17,7 @@ ALL_KINDS_MEDIA = '''
 import os, pathlib, shutil, sqlite3, subprocess
 from urllib.request import urlopen
 
-def _fetch_cdn_bytes(url):
+def fetch_cdn_bytes(url):
     return None
 
 def in_wechat_container(p):
@@ -97,12 +97,12 @@ def test_iter_sites_follows_popen_alias(tmp_path):
 def test_iter_sites_finds_cdn_fetch_def_and_fdopen(tmp_path):
     (tmp_path / "media.py").write_text(
         "import os\n"
-        "def _fetch_cdn_bytes(url):\n"
+        "def fetch_cdn_bytes(url):\n"
         "    return None\n"
         "def dump(fd):\n"
         "    f = os.fdopen(fd, 'w')\n")
     got = {(s.api, s.kind) for s in iter_sites(tmp_path)}
-    assert got == {("_fetch_cdn_bytes", "network"), ("os.fdopen", "file_write")}
+    assert got == {("fetch_cdn_bytes", "network"), ("os.fdopen", "file_write")}
 
 
 def test_iter_sites_covers_every_enumerable_kind(tmp_path):
@@ -121,7 +121,7 @@ def test_iter_sites_covers_every_enumerable_kind(tmp_path):
         ("subprocess.call", "subprocess"), ("subprocess.check_output", "subprocess"),
         ("os.fdopen", "file_write"), ("open", "file_write"),
         ("urlopen", "network"),
-        ("fetch", "network"), ("_fetch_cdn_bytes", "network"),
+        ("fetch", "network"), ("fetch_cdn_bytes", "network"),
         ("resolve", "gate"), ("samefile", "gate"), ("exists", "gate"),
     }
 

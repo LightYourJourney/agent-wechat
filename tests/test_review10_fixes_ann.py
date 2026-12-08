@@ -330,7 +330,7 @@ def test_vector_scope_v2_migration_on_an_existing_v1_index(env):
     env.commit()
     con = vector.connect()
     try:
-        assert migrations.stored_version(con, migrations.SCOPE_VECTOR) == 2
+        assert migrations.stored_version(con, migrations.SCOPE_VECTOR) == vector.VECTOR_SCOPE_VERSION
         assert store.has_table(con, "vector_changes") and store.has_table(con, "vector_ann")
     finally:
         con.close()

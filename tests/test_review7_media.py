@@ -95,7 +95,7 @@ def test_v2_truncated_in_raw_segment_is_failed_not_exported(tmp_path, monkeypatc
     full = _v2_with_raw(plain, 1024, 1024)
     cut = full[:-3000]                               # 截在中段：剩余仍 ≥ xor_size
     buf = media.decrypt_dat(cut, _fake_keys(None))   # 前提：解密不报错、魔数对、但没收尾
-    assert media.detect_ext(buf) == "jpg" and not media._image_complete(buf, "jpg")
+    assert media.detect_ext(buf) == "jpg" and not media.image_complete(buf, "jpg")
 
     monkeypatch.setattr(media, "derive_keys", _fake_keys)
     rep, d = r3._export_one(tmp_path, monkeypatch, cut)

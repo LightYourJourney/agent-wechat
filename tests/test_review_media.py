@@ -172,7 +172,7 @@ def _wxgf_sticker_env(tmp_path, monkeypatch):
     monkeypatch.setattr(media, "sticker_cdn_urls",
                         lambda acct, items, **k: ({(cm, "message_0.db", 7):
                                                    ("http://wxapp.tc.qq.com/x", md5)}, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes", lambda url, expect, **k: (tm.WXGF_BLOB, "ok"))
+    monkeypatch.setattr(media, "fetch_cdn_bytes", lambda url, expect, **k: (tm.WXGF_BLOB, "ok"))
     return account, con, cm, md5, ts
 
 
@@ -348,12 +348,12 @@ def test_cdn_sticker_download_is_capped(monkeypatch):
     body = b"\x89PNG" + b"x" * 13                                   # 17 字节：超上限
     monkeypatch.setattr(media, "_cdn_opener", lambda: type(
         "Op", (), {"open": lambda self, url, timeout=None: _BodyResp(body)})())
-    assert media._fetch_cdn_bytes("http://wxapp.tc.qq.com/x",
+    assert media.fetch_cdn_bytes("http://wxapp.tc.qq.com/x",
                                   hashlib.md5(body).hexdigest()) == (None, "too_large")
     ok = body[:16]
     monkeypatch.setattr(media, "_cdn_opener", lambda: type(
         "Op", (), {"open": lambda self, url, timeout=None: _BodyResp(ok)})())
-    assert media._fetch_cdn_bytes("http://wxapp.tc.qq.com/x",
+    assert media.fetch_cdn_bytes("http://wxapp.tc.qq.com/x",
                                   hashlib.md5(ok).hexdigest()) == (ok, "ok")
 
 
@@ -365,7 +365,7 @@ def test_cdn_sticker_too_large_is_reported_and_not_written(tmp_path, monkeypatch
     monkeypatch.setattr(media, "sticker_cdn_urls",
                         lambda acct, items, **k: ({(cm, "message_0.db", 7):
                                                    ("http://wxapp.tc.qq.com/x", md5)}, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes", lambda url, expect, **k: (None, "too_large"))
+    monkeypatch.setattr(media, "fetch_cdn_bytes", lambda url, expect, **k: (None, "too_large"))
     out = tmp_path / "media"
     try:
         rep = media.export_media(account, ["wxid_x"], kinds=["sticker"], out_dir=out,

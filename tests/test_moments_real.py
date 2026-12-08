@@ -7,7 +7,7 @@
 """
 import pytest
 
-from agent_wechat import account, errors, moments, sns_media, usecases
+from agent_wechat import account, errors, moments, sns_media
 
 # slow：默认 deselect 由 addopts 的 -m 'not slow' 负责（与 test_media_real 同一机制）；
 # real：真机冒烟的统一入口标记，`-m real` 只跑真实数据路径的用例。
@@ -70,7 +70,7 @@ def test_real_media_download_decrypts_one_image():
     · `fetch` **抛异常** = 服务端对象已被清理（实测约三成带 token 仍返回 404）→ skip；
     · `fetch` **返回了字节**却认不出任何已知魔数 = **解密链路回归** → fail。
 
-    魔数判定复用 `usecases._sniff_ext`（导出编排自己用的那一份，含 jpg/png/gif/webp/mp4），
+    魔数判定复用 `sns_media.sniff_ext`（导出编排自己用的那一份，含 jpg/png/gif/webp/mp4），
     不在这里另写一份只看 JPEG 的检查——索引到 PNG/GIF/WebP 时会静默 skip。
     """
     try:
@@ -90,7 +90,7 @@ def test_real_media_download_decrypts_one_image():
         data = sns_media.fetch(cands[1])
     except _UNAVAILABLE as e:      # 404（对象已清理）/ 网络失败 → skip
         pytest.skip(f"该媒体在服务端已被清理或不可达：{type(e).__name__}")
-    ext = usecases._sniff_ext(data)
+    ext = sns_media.sniff_ext(data)
     assert ext is not None, (
         f"下载成功（{len(data)} 字节）但魔数不匹配任何已知媒体格式——这是解密链路回归，"
         "不是服务端数据问题")

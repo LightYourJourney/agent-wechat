@@ -86,3 +86,29 @@ MCP 与 CLI 两个入口共享的一层：参数归一化、账号/会话解析�
 core 管道只负责执行。同步执行的写盘工作（`media_export` / `chat_export` / `moments_export` / `chat_index` /
 `cli_export` / `cli_vector` / `rebuild` / `sync` / `derived_ingest`）经 `tasks.claim` 登记在飞记录，每 10 分钟自刷心跳；销毁类（`purge` /
 `purge_chat`）与它们**双向互斥**——一方在跑时另一方拒绝开始。出处：`tasks.py`、`usecases/chat.py`、`usecases/retrieve.py`。
+
+## 源库删除标记（source_gone）
+索引里还留着、微信源库里已经找不到的消息。磁盘列 `messages.source_gone_at`（首次发现的时间，
+`messages.SOURCE_GONE_COLUMN`），代码内部一律叫 `source_gone`（`store.source_gone_candidates` /
+`store.mark_source_gone`、`reader.MessageReader._source_gone`、`on_source_gone`）；对外 JSON 键是
+`source_deleted`（只在为真时出现，公开 API，不改名），显示文案「微信里已删除」。**只标记、不删**：
+正文、FTS、向量、检索结果一概不变。出处：`messages.py` / `store.py` / `reader.py`、[docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
+
+## 短词索引（msg_short_fts）
+1–2 字查询用的 FTS5 表（schema v14）：正文切成「每个单字 + 每对相邻双字」入索引，trigram 管不了
+<3 字时不必再整表 LIKE；结果与 `content LIKE '%q%'` 相同。出处：`store.SHORT_FTS`。
+
+## 辅助文本（msg_aux_text / msg_aux_fts）
+不在 `messages.content` 里、但应能被关键词搜到的文字（schema v13）：`kind` 为 `quote`（引用原文）
+或 `forwarded`（转发记录，合并转发的子消息正文）。合成的类型占位（如 `[image]` / `[图片]`）只作
+显示、不进索引。出处：`store.AUX_TABLE`、`appmsg.AUX_LABEL` / `appmsg.strip_placeholder`。
+
+## 近似索引（ANN）
+全局语义检索的候选层：usearch 的 int8 HNSW，每账号一个文件，放在 `vector_ann/` 下；只在该账号向量数
+≥ 5 万（`ANN_MIN_VECTORS`）时建 / 用，距离仍回 sqlite-vec 精确重算。按 `vector_changes` 变更日志增量刷新，
+载入前核对 sha256 与向量条数；不可用时回落精确扫描，并带 `semantic_ann` 降级说明。出处：`vector.py`。
+
+## 重嵌队列（pending_reembed）
+正文 / 发送者 / 类型变了、或上文前缀过时、需要重新嵌入的消息（`msg_key` 集合，触发器写入）。手动
+向量构建一次清空；同步只花 `vector.DIRTY_SYNC_BUDGET_S`（60 秒）消费，剩下的留给下一轮。出处：
+`store.PENDING_REEMBED_DDL` / `store.REEMBED_TRIGGER`、`vector.py`。

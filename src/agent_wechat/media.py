@@ -89,7 +89,7 @@ def decrypt_dat(data: bytes, keys: MediaKeys) -> bytes:
     V1 = 剥 6B 明文魔数后余下单字节 XOR；V0 = 全文件单字节 XOR。布局与恒等式见 spec §2.1。
 
     V2 的长度校验只覆盖 AES 段与 XOR 尾：中段直通部分没有长度字段，文件在中段被截断时这里
-    **不会**抛（完整性由调用方 `_image_complete` 验）。"""
+    **不会**抛（完整性由调用方 `image_complete` 验）。"""
     if data[:6] != V2_SIG:
         if data[:6] == V1_SIG:
             data = data[6:]        # V1 魔数明文存储：剥掉再 XOR，输出才是图片本体（乱前缀过不了 detect_ext）
@@ -862,7 +862,7 @@ def save_artifact(out_root: pathlib.Path, rel_dir: str, kind: str, mon: str,
 
 
 # 导出产物的扩展名白名单，**从 MAGICS 派生**而不是另抄一份——
-# 本仓库已经有过 `_sniff_ext` 与 MAGICS 重复的账（终审 Minor），不再添第二份。
+# 本仓库已经有过 `sniff_ext` 与 MAGICS 重复的账（终审 Minor），不再添第二份。
 _EXPORT_EXTS: tuple[str, ...] = tuple(dict.fromkeys(ext for _, ext in MAGICS))
 
 
@@ -1246,7 +1246,7 @@ def _png_walk(buf: bytes) -> bool | None:
     return False
 
 
-def _image_complete(buf: bytes, ext: str) -> bool:
+def image_complete(buf: bytes, ext: str) -> bool:
     """解出的图是否收了尾。**只对 JPEG/PNG 校验**，其它格式（gif/webp/wxgf）一律放行。
 
     结构化判定（D2）：JPEG 逐段走到主图 EOI、PNG 逐 chunk 走到 IEND，**之后跟什么不管**——
@@ -1310,7 +1310,7 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                     if ext is None:
                         st.report.image.failed += 1
                         continue
-                    if not _image_complete(buf, ext):
+                    if not image_complete(buf, ext):
                         # 微信还在下载的半截图魔数照样对：当成功导出会被 `already()` 永久跳过。
                         # 算 failed、不落盘，下次重试。V0/V1（纯 XOR）没有长度字段可校验；
                         # V2 的头也只记 AES 段与 XOR 尾的长度，**中段直通部分被截断时
@@ -1731,7 +1731,7 @@ def sticker_cdn_urls(account: str, items: Sequence[tuple[str, str, int]]
     for shard, wanted in by_shard.items():
         try:
             rows_by_group = [MessageReader(account).raw_contents(shard, wanted)]
-        except Exception:                    # noqa: BLE001 —— 见 `_fetch_cdn_bytes` 的说明（core 层只抛项目异常）
+        except Exception:                    # noqa: BLE001 —— 见 `fetch_cdn_bytes` 的说明（core 层只抛项目异常）
             # 整片读不出来，**也可能只是其中一个 `Msg_<md5>` 表不存在**（`raw_contents` 对缺表照抛）。
             # 为了不让一张坏表带走同一分片里所有会话的贴纸，退到按会话分组、逐组再取；常态（全部
             # 正常）仍是整片一次打开，批量的前提不变。逐组也全失败才按「整片读不出来」记账。
@@ -1784,11 +1784,16 @@ def sticker_cdn_urls(account: str, items: Sequence[tuple[str, str, int]]
 # 超了**整件作废**（`too_large`）：不截断、不落盘。朋友圈媒体的同款上限见 `sns_media.MAX_FETCH_BYTES`。
 CDN_MAX_BYTES = 200 * 1024 * 1024
 
+# `fetch_cdn_bytes` 第二项（`why`）的取值。评论表情在本次导出里的结局（`sns_media.EmojiOutcome.why`）
+# 沿用同一套，外加 `FETCH_GARBAGE`（md5 对上了但内容不是图）。只在这里定义一次，各处按名比较。
+FETCH_OK, FETCH_REFUSED, FETCH_FAILED, FETCH_TOO_LARGE, FETCH_GARBAGE = (
+    "ok", "refused", "failed", "too_large", "garbage")
 
-def _fetch_cdn_bytes(url: str, expect_md5: str, *, timeout: float = 15.0
+
+def fetch_cdn_bytes(url: str, expect_md5: str, *, timeout: float = 15.0
                      ) -> tuple[bytes | None, str]:
-    """取一次并校验。→ `(字节, "ok")` / `(None, "refused")` / `(None, "failed")` /
-    `(None, "too_large")`（超 `CDN_MAX_BYTES`），**不抛**。
+    """取一次并校验。→ `(字节, FETCH_OK)` / `(None, FETCH_REFUSED)` / `(None, FETCH_FAILED)` /
+    `(None, FETCH_TOO_LARGE)`（超 `CDN_MAX_BYTES`），**不抛**。
 
     第二项把「**不会去取**」与「联网了但没取到」分开：前者是白名单外或 URL 畸形，发请求之前
     就返回，重试**永远无效**；后者是网络/状态码/md5 不符，重试可能有用。两者混在一起记
@@ -1801,21 +1806,21 @@ def _fetch_cdn_bytes(url: str, expect_md5: str, *, timeout: float = 15.0
     """
     if not _cdn_url_allowed(url):
         # 白名单外 / 非 http(s) / 畸形 URL：一次请求都不发（跨跳由 handler 复查）
-        return None, "refused"
+        return None, FETCH_REFUSED
     try:
         with _cdn_opener().open(url, timeout=timeout) as resp:
             if resp.status != 200:
-                return None, "failed"
+                return None, FETCH_FAILED
             body = resp.read(CDN_MAX_BYTES + 1)     # 多读 1 字节才分得出「正好上限」与「超了」
     except Exception:                    # noqa: BLE001 —— 见下
         # **必须宽到 `Exception`**：`http.client.HTTPException`（`BadStatusLine` 等）与
         # `ssl.SSLError` 不是 `OSError` 的子类，按类型列举会漏；漏出去的异常违反
         # 「core 层只抛项目异常」的契约（`sns_media.fetch` 对网络调用同样是宽接）。
         # **不回显任何内容**：错误消息里可能带 `filekey`，连类型名都不带出去。
-        return None, "failed"
+        return None, FETCH_FAILED
     if len(body) > CDN_MAX_BYTES:
-        return None, "too_large"
-    return (body, "ok") if hashlib.md5(body).hexdigest() == expect_md5 else (None, "failed")
+        return None, FETCH_TOO_LARGE
+    return (body, FETCH_OK) if hashlib.md5(body).hexdigest() == expect_md5 else (None, FETCH_FAILED)
 
 
 def _export_stickers(st: _ExportState, chat_ids: list[str],
@@ -1953,13 +1958,13 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
             # 前者重试无用、要查数据形态。文档口径（TOOLS §9）已同批改为与本行一致。
             st.report.sticker.missing += 1
             continue
-        data, why = _fetch_cdn_bytes(got[0], got[1])
+        data, why = fetch_cdn_bytes(got[0], got[1])
         if data is None:
-            if why == "refused":
+            if why == FETCH_REFUSED:
                 # 白名单外 / URL 畸形：**一次请求都没发**，重试永远无效。归 `missing`
                 # （EA-022 那一族「不会去取」），而不是 `failed`（「联网了但没取到」）。
                 st.report.sticker.missing += 1
-            elif why == "too_large":
+            elif why == FETCH_TOO_LARGE:
                 st.report.sticker.failed += 1
                 too_large += 1
             else:

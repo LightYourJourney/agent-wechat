@@ -108,8 +108,8 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                                              on_rebuilt=lambda shard, md5: store.reset_export_watermark(
                                                  con, acct, shard, md5),
                                              indexed_in=lambda shard, md5, lo, hi:
-                                                 store.vanished_candidates(con, acct, shard, md5, lo, hi),
-                                             on_vanished=lambda shard, md5, gone: store.mark_source_gone(
+                                                 store.source_gone_candidates(con, acct, shard, md5, lo, hi),
+                                             on_source_gone=lambda shard, md5, gone: store.mark_source_gone(
                                                  con, acct, shard, md5, gone)):
                     if refs:
                         # 先写 refs，再 upsert_batch。refs 自己 BEGIN IMMEDIATE（判据的读也因此落在

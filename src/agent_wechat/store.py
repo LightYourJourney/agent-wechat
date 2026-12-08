@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
-from . import errors, exclusions, messages, migrations, paths
+from . import appmsg, errors, exclusions, messages, migrations, paths
 
 DB_PATH = paths.HOME_DIR / "index.db"
 
@@ -306,7 +306,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_msg_chat_ts ON messages(account, chat_id, ts);
 CREATE INDEX IF NOT EXISTS idx_msg_ts      ON messages(account, ts);
--- v12：按 (分片, 会话, local_id) 区间取索引里的行，与源表逐条核对「还在不在」（`vanished_candidates`）
+-- v12：按 (分片, 会话, local_id) 区间取索引里的行，与源表逐条核对「还在不在」（`source_gone_candidates`）
 {MSG_SRC_INDEX};
 -- EA-076：**预留、零消费者**（照 `server_id` 的先例标注）。删除它需要动既有库（IF NOT EXISTS
 -- 只挡创建）；在「按发送者筛」真被实现前先留着，别让一处 DDL 与一处注释各说各话。
@@ -664,6 +664,18 @@ VECTOR_V2_STATEMENTS = (
 )
 VECTOR_V2_DDL = "".join(s + ";\n" for s in VECTOR_V2_STATEMENTS)
 
+# 辅助文本变了的重嵌原因（引用原文或转发记录）：不级联后继，见 `vector._NO_CASCADE_REASONS`
+REASON_AUX = "aux"
+
+VECTOR_V3_STATEMENTS = (
+    # 合并转发的子消息进向量文档（第十轮 code review）：存量转发消息的向量是按旧文档（只有标题）嵌的，
+    # 升级时投进重嵌队列一次。已在队列里的不动（原因可能更强）；还没嵌的投进去只是被作废。
+    f"INSERT INTO pending_reembed(msg_key, changed_at, reason) "
+    f"SELECT a.msg_key, CAST(strftime('%s','now') AS INTEGER), '{REASON_AUX}' "
+    f"FROM {AUX_TABLE} a JOIN messages m ON m.msg_key = a.msg_key "
+    f"WHERE a.kind = '{appmsg.AUX_FORWARDED}' ON CONFLICT(msg_key) DO NOTHING",
+)
+
 VECTOR_SCHEMA = f"""
 CREATE VIRTUAL TABLE IF NOT EXISTS vec_messages USING vec0(
     msg_rowid   INTEGER PRIMARY KEY,          -- = messages.id，查回原表取正文
@@ -722,6 +734,11 @@ def bump_vector_state(con: sqlite3.Connection, account: str, delta: int = 0) -> 
                     (account, secrets.token_hex(8), delta))
 
 
+# `vector_changes.op` 的取值。放在 store 而不是 vector：写日志的入口在这里（vector 导入 store，反过来会成环）
+VECTOR_ADD = "add"
+VECTOR_DEL = "del"
+
+
 def record_vector_changes(con: sqlite3.Connection, account: str, op: str,
                           rowids: Iterable[int]) -> None:
     """写 `vec_messages` 的地方**都经这里**：把增（`add`）/删（`del`）了哪些行记进变更日志
@@ -734,7 +751,7 @@ def record_vector_changes(con: sqlite3.Connection, account: str, op: str,
         return
     if has_table(con, "vector_changes"):
         con.executemany("INSERT INTO vector_changes(account, msg_rowid, op) VALUES (?,?,?)", rows)
-    bump_vector_state(con, account, len(rows) if op == "add" else -len(rows))
+    bump_vector_state(con, account, len(rows) if op == VECTOR_ADD else -len(rows))
 
 
 def reset_vector_changes(con: sqlite3.Connection, account: str | None = None) -> None:
@@ -1862,19 +1879,17 @@ def _replace_aux(con: sqlite3.Connection, want: Mapping[str, tuple[str, str] | N
             f"INSERT INTO {AUX_TABLE}(msg_key, kind, text) VALUES (?,?,?) "
             "ON CONFLICT(msg_key) DO UPDATE SET kind=excluded.kind, text=excluded.text", put)
 
-    def quoted(v: tuple[str, str] | None) -> str | None:
-        return v[1] if v is not None and v[0] == "quote" else None
-    # 只有**引用原文**进向量文本（合并转发的子消息不进，见 `vector.doc_text`）
-    changed = [k for k, v in want.items() if quoted(v) != quoted(old.get(k))]
+    # 引用原文与转发记录都进向量文本（见 `vector.doc_text`）：任一真的变了（含换了 kind）就投递
+    changed = [k for k, v in want.items() if v != old.get(k)]
     if changed:
         # 消息在索引里就投递，**不看向量水位线**（与正文的 `msg_reembed_au` 触发器同口径）：此前只投
         # `last_rowid >= id` 的行，而在途的构建可能已经读过这一行、水位线还没走过它——那条消息的
         # 旧引用向量就永远留着。还没嵌的投进去只是被 `apply_dirty` 作废，队列按 msg_key 去重。
         # 消息还没进索引（导出时载荷先于消息行写）的自然查不到，由之后的前向构建按当前内容嵌。
-        # 已在队列里的行**不改原因**：`quote` 不级联后继，别降掉更强的原因。
+        # 已在队列里的行**不改原因**：`aux` 不级联后继，别降掉更强的原因。
         con.executemany(
             "INSERT INTO pending_reembed(msg_key, changed_at, reason) "
-            "SELECT m.msg_key, CAST(strftime('%s','now') AS INTEGER), 'quote' FROM messages m "
+            f"SELECT m.msg_key, CAST(strftime('%s','now') AS INTEGER), '{REASON_AUX}' FROM messages m "
             "WHERE m.msg_key = ? "
             "ON CONFLICT(msg_key) DO UPDATE SET changed_at=excluded.changed_at",
             [(k,) for k in changed])
@@ -2231,10 +2246,10 @@ def save_audit_cursors(con: sqlite3.Connection, account: str,
 
 # ---------- 源库删除的标记（v12） ----------
 
-def vanished_candidates(con: sqlite3.Connection, account: str, shard: str, chat_md5: str,
-                        lo: int, hi: int | None) -> Iterator[tuple[int, int]]:
+def source_gone_candidates(con: sqlite3.Connection, account: str, shard: str, chat_md5: str,
+                           lo: int, hi: int | None) -> Iterator[tuple[int, int]]:
     """索引里该 `(分片, 会话)` 在 local_id 区间 `(lo, hi]`（`hi=None` = 到表尾）内、**尚未标记**的
-    行：`(local_id, ts)`。reader 拿它们去源表逐条核对（`reader.MessageReader._vanished`）。
+    行：`(local_id, ts)`。reader 拿它们去源表逐条核对（`reader.MessageReader._source_gone`）。
 
     生成器、按游标流式给出：`--full` 时区间是整张表，一次装进列表就是 O(会话行数) 的内存。
     调用方必须**一口气取完**再写库（reader 在核对完、yield 下一批之前就取完了）。

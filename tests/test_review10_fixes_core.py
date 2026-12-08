@@ -16,8 +16,7 @@ import sqlite3
 import pytest
 
 from agent_wechat import (appmsg, cli, decrypt, errors, export, mcp_server, media, messages, paths,
-                          reader, search, store, sync, usecases)
-from agent_wechat.usecases import moments as uc_moments
+                          reader, search, sns_media, store, sync, usecases)
 
 import test_media as tm
 import test_review10_forward as fwd
@@ -132,7 +131,7 @@ def test_quote_changed_above_the_vector_watermark_is_still_queued(env):
     _requeue_env(embedded_upto=0)
     _write_quote(_key(2), "明天上午十点开会")
     _write_quote(_key(2), "后天上午十点开会")
-    assert _queue() == {_key(2): "quote"}
+    assert _queue() == {_key(2): "aux"}
 
 
 def test_quote_change_without_any_vector_table_is_queued_like_body_edits(env):
@@ -141,7 +140,7 @@ def test_quote_change_without_any_vector_table_is_queued_like_body_edits(env):
         con_.execute("DELETE FROM pending_reembed")
         con_.commit()
     _write_quote(_key(2), "明天上午十点开会")
-    assert _queue() == {_key(2): "quote"}
+    assert _queue() == {_key(2): "aux"}
 
 
 # ---------------------------------------------------------------- 4. 合成占位不进辅助索引
@@ -349,10 +348,10 @@ def _three_posts_with_the_same_emoji() -> None:
 
 def test_a_failing_emoji_is_requested_at_most_three_times_per_run(moments_env, monkeypatch):
     _three_posts_with_the_same_emoji()
-    monkeypatch.setattr(uc_moments.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sns_media.time, "sleep", lambda s: None)
     calls = mom._stub_emoji(monkeypatch, (None, "failed"))
     res = mom._run(account=mom.ACCT, with_media=True, fetch=lambda m: mom.JPEG)
-    assert len(calls) == uc_moments._EMOJI_ATTEMPTS == 3, calls       # 改前 9 次
+    assert len(calls) == sns_media._EMOJI_ATTEMPTS == 3, calls       # 改前 9 次
     assert res.report.comment_media_failed == 3                         # 每次出现照计
 
 

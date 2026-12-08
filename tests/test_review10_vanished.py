@@ -142,7 +142,7 @@ def test_a_shard_that_fails_midway_discards_its_marks(tmp_path, monkeypatch):
     build_shard(wx_root, ACCT, SHARD, {FRIEND: _without(_rows(3), 2), other: other_rows},
                 [FRIEND])
 
-    real = reader.MessageReader._vanished
+    real = reader.MessageReader._source_gone
     probed: list[str] = []
 
     def flaky(self, con, table, candidates):
@@ -151,13 +151,13 @@ def test_a_shard_that_fails_midway_discards_its_marks(tmp_path, monkeypatch):
             raise errors.SourceUnreadable("模拟读到一半页校验失败")
         return real(self, con, table, candidates)
 
-    monkeypatch.setattr(reader.MessageReader, "_vanished", flaky)
+    monkeypatch.setattr(reader.MessageReader, "_source_gone", flaky)
     export.run_export(ACCT, audit_rows=10)
     assert f"Msg_{md5(FRIEND)}" in probed, "FRIEND 那张表确实先核对过（否则本用例是空转）"
     with store.open() as con:
         assert _marks(con) == set()
 
-    monkeypatch.setattr(reader.MessageReader, "_vanished", real)
+    monkeypatch.setattr(reader.MessageReader, "_source_gone", real)
     export.run_export(ACCT, audit_rows=10)
     with store.open() as con:
         assert _marks(con) == {2}

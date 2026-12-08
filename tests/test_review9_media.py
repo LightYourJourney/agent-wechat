@@ -36,14 +36,14 @@ def test_jpeg_segment_length_past_eof_falls_back_to_tail_rule():
     被永久判失败。"""
     buf = _jpeg_with_bogus_marker()
     assert media._jpeg_walk(buf) is None
-    assert media._image_complete(buf, "jpg")
+    assert media.image_complete(buf, "jpg")
 
 
 def test_png_chunk_length_past_eof_falls_back_to_tail_iend():
     """越界时看末尾有没有完整的 IEND chunk（长度 + 类型 + CRC），不只看 `IEND` 四个字节。"""
     buf = _png_with_bad_idat_len()
     assert media._png_walk(buf) is True
-    assert media._image_complete(buf, "png")
+    assert media.image_complete(buf, "png")
     assert media._png_walk(buf[:-12]) is False
 
 
@@ -52,14 +52,14 @@ def test_truncated_jpeg_is_still_incomplete(build):
     """放宽只针对「越界」：截断的图末尾没有 EOI，退回尾部判据照样判不完整；截在文件头
     （含 EXIF 缩略图之后）的仍由结构判定直接判截断。"""
     full = build()
-    bad = [n for n in range(3, len(full) - 1, 7) if media._image_complete(full[:n], "jpg")]
+    bad = [n for n in range(3, len(full) - 1, 7) if media.image_complete(full[:n], "jpg")]
     assert bad == []
 
 
 @pytest.mark.parametrize("build", [r8._png, _png_with_bad_idat_len])
 def test_truncated_png_is_still_incomplete(build):
     full = build()
-    bad = [n for n in range(9, len(full) - 11, 5) if media._image_complete(full[:n], "png")]
+    bad = [n for n in range(9, len(full) - 11, 5) if media.image_complete(full[:n], "png")]
     assert bad == []
 
 
@@ -76,7 +76,7 @@ _SOS = b"\xff\xda\x00\x08" + b"\x01\x01\x00\x00\x3f\x00"
 def test_crafted_10mb_jpeg_is_judged_fast(buf):
     """修前：熵编码数据里逐个 FF 回到 Python 判断，10 MB 全 FF 要 ~12 s、5 MB FF00 要 ~4.5 s。"""
     t0 = time.monotonic()
-    assert media._image_complete(buf, "jpg")
+    assert media.image_complete(buf, "jpg")
     assert time.monotonic() - t0 < 2
 
 

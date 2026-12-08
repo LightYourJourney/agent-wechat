@@ -294,7 +294,7 @@ def test_moments_fetch_network_failure_is_project_error():
 
 
 def test_sticker_cdn_fetch_network_failure_returns_none(monkeypatch):
-    """网络面 B（贴纸 `--with-cdn`）：`_fetch_cdn_bytes` 的契约是**不抛**、失败返回 None。
+    """网络面 B（贴纸 `--with-cdn`）：`fetch_cdn_bytes` 的契约是**不抛**、失败返回 None。
 
     URL 用**白名单内**的主机（贴纸 CDN）：用 example.invalid 会在 host 判据处早退，
     `_cdn_opener` 一次都不调用——那样这条用例对「网络失败」是空转。
@@ -311,7 +311,7 @@ def test_sticker_cdn_fetch_network_failure_returns_none(monkeypatch):
 
     op = _BadOpener()
     monkeypatch.setattr(media, "_cdn_opener", lambda: op)
-    assert media._fetch_cdn_bytes("http://vweixinf.tc.qq.com/x", "0" * 32) == (None, "failed")
+    assert media.fetch_cdn_bytes("http://vweixinf.tc.qq.com/x", "0" * 32) == (None, "failed")
     assert op.calls == 1, "必须真的走到网络调用（否则测的不是这条分支）"
 
 

@@ -48,7 +48,6 @@ from .retrieve import (LIMIT_RETRIEVAL, build_vector_index, index_ready, message
 # 对外仍算私有，只是让 `usecases._xxx` 这条路继续可用。
 # （`_decode_part` / `_refresh_roster` 不在此列：只有 docstring 提到它们，没有调用点。）
 from .media import _decode_extra, _state_of, _voice_keys_for  # noqa: E402
-from .moments import _sniff_ext  # noqa: E402
 
 # 这几个 core 模块对象继续挂在 `usecases` 名下：测试用 `monkeypatch.setattr(usecases.tasks,
 # "start", …)` 钉住真身（不是替身），拆包后必须仍然可达，否则那些用例会静默 patch 到

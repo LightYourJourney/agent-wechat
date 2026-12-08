@@ -65,9 +65,9 @@ class _V(ast.NodeVisitor):
         self.stack.append(n.name)
         if n.name == "fetch" and self.rel == "sns_media.py":
             self.out.append(Site(self.rel, n.lineno, "fetch", "network", "fetch"))
-        if n.name == "_fetch_cdn_bytes" and self.rel == "media.py":
-            self.out.append(Site(self.rel, n.lineno, "_fetch_cdn_bytes", "network",
-                                 "_fetch_cdn_bytes"))
+        if n.name == "fetch_cdn_bytes" and self.rel == "media.py":
+            self.out.append(Site(self.rel, n.lineno, "fetch_cdn_bytes", "network",
+                                 "fetch_cdn_bytes"))
         self.generic_visit(n)
         self.stack.pop()
     visit_AsyncFunctionDef = visit_FunctionDef

@@ -69,13 +69,13 @@ def _png(tail: bytes = b"", idat: bytes = bytes(300)) -> bytes:
 def test_jpeg_with_trailing_data_after_eoi_is_complete(build):
     """修前：只看末 64 字节里有没有 FFD9——主图 EOI 之后带附加数据（真机 V2 样本里有 3 张，
     附加的是另一张 JPEG）的完整图被判失败，之后每轮都失败、永远导不出来。"""
-    assert media._image_complete(build(_TRAILER), "jpg")
-    assert media._image_complete(build(), "jpg")
+    assert media.image_complete(build(_TRAILER), "jpg")
+    assert media.image_complete(build(), "jpg")
 
 
 def test_jpeg_truncated_in_entropy_data_is_incomplete():
     full = _baseline()
-    assert not media._image_complete(full[:-50], "jpg")
+    assert not media.image_complete(full[:-50], "jpg")
 
 
 def test_jpeg_truncated_after_exif_thumbnail_is_incomplete():
@@ -83,18 +83,18 @@ def test_jpeg_truncated_after_exif_thumbnail_is_incomplete():
     缩略图的 FFD9，半截图被判完整、之后永久跳过。"""
     cut = _baseline()[:2 + len(_APP1)]
     assert b"\xff\xd9" in cut[-64:]                  # 前提：旧判据会被它骗过
-    assert not media._image_complete(cut, "jpg")
+    assert not media.image_complete(cut, "jpg")
 
 
 def test_progressive_jpeg_truncated_between_scans_is_incomplete():
     full = _progressive()
     cut = full[:full.index(_ENT) + len(_ENT)]        # 第一段扫描结束、第二个 DHT 之前
-    assert not media._image_complete(cut, "jpg")
+    assert not media.image_complete(cut, "jpg")
 
 
 def test_png_with_trailing_data_after_iend_is_complete():
-    assert media._image_complete(_png(bytes(200)), "png")
-    assert media._image_complete(_png(), "png")
+    assert media.image_complete(_png(bytes(200)), "png")
+    assert media.image_complete(_png(), "png")
 
 
 def test_png_truncated_with_iend_bytes_inside_idat_is_incomplete():
@@ -102,8 +102,8 @@ def test_png_truncated_with_iend_bytes_inside_idat_is_incomplete():
     full = _png(idat=bytes(250) + b"IEND" + bytes(46))
     cut = full[:len(_PNG_SIG) + 25 + 8 + 260]
     assert b"IEND" in cut[-64:]
-    assert not media._image_complete(cut, "png")
-    assert not media._image_complete(full[:100], "png")
+    assert not media.image_complete(cut, "png")
+    assert not media.image_complete(full[:100], "png")
 
 
 def test_v2_jpeg_with_trailing_data_exports(tmp_path, monkeypatch):

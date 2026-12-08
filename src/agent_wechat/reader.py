@@ -1079,7 +1079,7 @@ class MessageReader:
                  on_rebuilt: Callable[[str, str], None] | None = None,
                  indexed_in: Callable[[str, str, int, int | None],
                                       Iterable[tuple[int, int]]] | None = None,
-                 on_vanished: Callable[[str, str, list[tuple[int, int]]], None] | None = None
+                 on_source_gone: Callable[[str, str, list[tuple[int, int]]], None] | None = None
                  ) -> Iterator[Batch]:
         """全量流式导出（生成器）。逐分片→逐表→按批 yield。
 
@@ -1095,11 +1095,11 @@ class MessageReader:
         或最新那条被删了：该会话从 0 重扫（键含 create_time，重扫幂等），并先调
         `on_rebuilt(shard, chat_md5)` 让调用方把旧水位线清掉——否则它按 max 单调不降，
         下一轮还会再判一次。锚点为 None（v10 之前的水位线）不判。
-        `indexed_in` / `on_vanished`（schema v12，两个都给才启用）：源库删除的标记。每读完一段
+        `indexed_in` / `on_source_gone`（schema v12，两个都给才启用）：源库删除的标记。每读完一段
         **完整的** local_id 区间——前向扫描的 `(起点, 表尾]`、回看的 `(游标, 本段最后一行]`
         （本段不足 `audit_rows` 行即读到了表尾）——就向调用方要索引里这段区间
         内尚未标记的行 `indexed_in(shard, chat_md5, lo, hi)`，逐条回源表核对，源表里按
-        `(local_id, create_time)` 找不到的经 `on_vanished(shard, chat_md5, [(local_id, ts)])`
+        `(local_id, create_time)` 找不到的经 `on_source_gone(shard, chat_md5, [(local_id, ts)])`
         交回去标记。保守判据（宁漏不错）：
         - 只核对**这个分片里存在的那张会话表**：分片文件不在、会话表不在（分不清被删还是分片
           轮换 / 搬迁）都不核对；
@@ -1131,12 +1131,12 @@ class MessageReader:
         # **全部**分片都失败（典型是密钥失效）时按第一个错误原样抛：那不是「少了一个库」，
         # 而是什么都读不了——吞掉就成了「成功导出 0 条」。
         self.skipped_shards = []
-        probe = indexed_in if on_vanished is not None else None    # 两个都给才启用
+        probe = indexed_in if on_source_gone is not None else None    # 两个都给才启用
         shards = paths.message_shards(self.acct)
         for shard in shards:
             rel = f"message/{shard.name}"
             # 本分片核对出的「源里已没有」：分片整个读完才交出去（见 docstring 的保守判据）
-            vanished: list[tuple[str, list[tuple[int, int]]]] = []
+            source_gone: list[tuple[str, list[tuple[int, int]]]] = []
             try:
                 with self._open(rel) as con:
                     tables = self._shard_tables(con, want_md5)
@@ -1167,10 +1167,10 @@ class MessageReader:
                             # 前向扫描接下来读的是 `(start, 表尾]` 整段。核对放在扫描**之前**：同一份
                             # 快照，先后结果一样；放在之后的话，本轮刚写进去的行（首次导出就是整张表）
                             # 也成了候选，白做一遍逐条回查。
-                            gone = self._vanished(con, table,
-                                                  probe(shard.name, md5hex, start, tail))
+                            gone = self._source_gone(con, table,
+                                                     probe(shard.name, md5hex, start, tail))
                             if gone:
-                                vanished.append((md5hex, gone))
+                                source_gone.append((md5hex, gone))
                         cur = con.execute(
                             f"SELECT {_EXPORT_COLUMNS} FROM '{table}' "
                             f"WHERE local_id > ? ORDER BY local_id", (start,))
@@ -1205,17 +1205,17 @@ class MessageReader:
                             # 前向扫描从 0 读过整表时（全量 / 重建 / 首次）上面已经核对过整段。
                             if probe is not None and start > 0:
                                 hi = int(got[-1][0]) if len(got) >= audit_rows else tail
-                                gone = self._vanished(con, table,
-                                                      probe(shard.name, md5hex, a_start, hi))
+                                gone = self._source_gone(con, table,
+                                                         probe(shard.name, md5hex, a_start, hi))
                                 if gone:
-                                    vanished.append((md5hex, gone))
+                                    source_gone.append((md5hex, gone))
             except errors.DecryptError as exc:
                 self.skipped_shards.append((rel, exc))
                 self._record_source_degrade("message_shard", rel)
                 continue
-            if on_vanished is not None:
-                for md5hex, gone in vanished:
-                    on_vanished(shard.name, md5hex, gone)
+            if on_source_gone is not None:
+                for md5hex, gone in source_gone:
+                    on_source_gone(shard.name, md5hex, gone)
         if shards and len(self.skipped_shards) == len(shards):
             raise self.skipped_shards[0][1]
 
@@ -1231,8 +1231,8 @@ class MessageReader:
                           (local_id,)).fetchone()
         return row is None or int(row[0] or 0) != anchor
 
-    def _vanished(self, con: decrypt.ReadConnection, table: str,
-                  candidates: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    def _source_gone(self, con: decrypt.ReadConnection, table: str,
+                     candidates: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
         """候选 `(local_id, ts)` 里源表已经没有的那些。按主键逐条回查而不是拿「本段读到的行」
         做集合差：前向扫描是流式的，攒下整表的键就破了恒定内存；回查只碰候选行。
 

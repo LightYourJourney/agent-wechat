@@ -312,7 +312,7 @@ def test_sticker_candidate_whose_row_now_holds_another_sticker_is_not_used(tmp_p
             (cm, "message_0.db", 9): ("http://wxapp.tc.qq.com/fresh", want)}
     fetched = []
     monkeypatch.setattr(media, "sticker_cdn_urls", lambda *a, **k: (urls, None))
-    monkeypatch.setattr(media, "_fetch_cdn_bytes",
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
                         lambda url, expect, **k: fetched.append((url, expect)) or (None, "failed"))
     try:
         media.export_media(account, [chat], kinds=["sticker"], out_dir=tmp_path / "media",
@@ -399,7 +399,7 @@ def test_a_redirect_to_another_port_is_not_followed():
 def test_a_non_default_port_is_refused_before_any_request(monkeypatch):
     monkeypatch.setattr(media, "_cdn_opener",
                         lambda: pytest.fail("端口不在放行范围内却发了请求"))
-    assert media._fetch_cdn_bytes("http://vweixinf.tc.qq.com:22/x", "0" * 32) \
+    assert media.fetch_cdn_bytes("http://vweixinf.tc.qq.com:22/x", "0" * 32) \
         == (None, "refused")
 
 

@@ -156,7 +156,7 @@ SUPPORTED_APIS = frozenset({
     "commit", "executescript", "attach", "sqlite3.connect",       # sqlite
     "samefile",                                                   # os.path.samefile（gate）
     "open",                                                       # 内建 open（写模式）
-    "fetch", "_fetch_cdn_bytes",                                  # 网络（**按定义行**记账）
+    "fetch", "fetch_cdn_bytes",                                  # 网络（**按定义行**记账）
 })
 
 
@@ -300,8 +300,8 @@ def install(faults):
     mp.setattr(sns_media, "fetch",
                _wrap(sns_media.fetch, inj, "fetch", _none))
     from agent_wechat import media
-    mp.setattr(media, "_fetch_cdn_bytes",
-               _wrap(media._fetch_cdn_bytes, inj, "_fetch_cdn_bytes", _none))
+    mp.setattr(media, "fetch_cdn_bytes",
+               _wrap(media.fetch_cdn_bytes, inj, "fetch_cdn_bytes", _none))
     return inj
 
 

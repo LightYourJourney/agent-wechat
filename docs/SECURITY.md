@@ -134,7 +134,7 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
   - **图片评论**：与正文图片**同一条路径**（`sns_media.fetch`）——上面的白名单、https、跨跳复查、
     直连、200 MB 上限、只认 200 与长度校验全部照旧；请求同样只携带微信签发的媒体 `token`，
     解密密钥 `key` 只在本机用、**不出网**。
-  - **评论表情**：走第 3 条贴纸 CDN 的**同一个取件函数**（`media._fetch_cdn_bytes`），因此适用
+  - **评论表情**：走第 3 条贴纸 CDN 的**同一个取件函数**（`media.fetch_cdn_bytes`），因此适用
     **第 3 条的白名单**（`*.tc.qq.com` / `*.qpic.cn` / `*.wechat.com`，实测主机
     `vweixinf.tc.qq.com` / `wxapp.tc.qq.com` / `snsvideo.c2c.wechat.com`）、跨跳复查、端口判据、
     直连与 200 MB 上限，而**不是**上面朋友圈那份白名单。

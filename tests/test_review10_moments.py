@@ -1,6 +1,6 @@
 """第十轮：朋友圈评论里的表情与图片——解析、下载落盘、渲染、计数、凭据不外泄。
 
-全程离线：表情的 `media._fetch_cdn_bytes` 与图片的 `fetch` 一律打桩。XML 是合成的，
+全程离线：表情的 `media.fetch_cdn_bytes` 与图片的 `fetch` 一律打桩。XML 是合成的，
 凭据字面量用一眼可辨的占位（`FILEKEY_SECRET` / `AESKEY_SECRET` / `TOKEN_SECRET`），
 断言它们不出现在任何对外产物里。
 """
@@ -13,7 +13,6 @@ import sqlite3
 import pytest
 
 from agent_wechat import mcp_server, media, moments, moments_html, paths, sns_media, usecases
-from agent_wechat.usecases import moments as uc_moments
 from moments_fixtures import ACCT, env  # noqa: F401  (EA-117 共享夹具)
 
 GIF = b"GIF89a" + bytes(32)
@@ -83,14 +82,14 @@ def _stub_emoji(monkeypatch, result=(GIF, "ok")):
     def fake(url, expect_md5, **kw):
         calls.append((url, expect_md5))
         return result
-    monkeypatch.setattr(media, "_fetch_cdn_bytes", fake)
+    monkeypatch.setattr(media, "fetch_cdn_bytes", fake)
     return calls
 
 
 def _no_net(monkeypatch):
     def boom(*a, **k):
         raise AssertionError("不应发起网络请求")
-    monkeypatch.setattr(media, "_fetch_cdn_bytes", boom)
+    monkeypatch.setattr(media, "fetch_cdn_bytes", boom)
     monkeypatch.setattr(sns_media, "fetch", boom)
 
 
@@ -181,7 +180,7 @@ def test_mcp_and_cli_expose_comment_media_counts(env, monkeypatch, capsys):
 
 
 def test_download_failure_falls_back_to_placeholder_and_counts(env, monkeypatch):
-    monkeypatch.setattr(uc_moments.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sns_media.time, "sleep", lambda s: None)
     _stub_emoji(monkeypatch, (None, "failed"))
 
     def bad_fetch(m):
@@ -283,21 +282,21 @@ def test_render_mixed_content_and_placeholders():
 def test_emoji_retry_matches_sns_fetch(env, monkeypatch):
     """`failed` 重试到 3 次（间隔 2 秒、超时 20 秒，同 `sns_media.fetch` 默认）；第三次成功即成功。"""
     sleeps: list[float] = []
-    monkeypatch.setattr(uc_moments.time, "sleep", sleeps.append)
+    monkeypatch.setattr(sns_media.time, "sleep", sleeps.append)
     seq = [(None, "failed"), (None, "failed"), (GIF, "ok")]
     seen: list[float] = []
 
     def fake(url, expect_md5, *, timeout=15.0):
         seen.append(timeout)
         return seq.pop(0)
-    monkeypatch.setattr(media, "_fetch_cdn_bytes", fake)
+    monkeypatch.setattr(media, "fetch_cdn_bytes", fake)
     res = _run(account=ACCT, with_media=True, fetch=lambda m: JPEG)
     assert res.report.comment_media_downloaded == 2 and res.report.comment_media_failed == 0
     assert seen == [20.0, 20.0, 20.0] and sleeps == [2.0, 2.0]
 
 
 def test_emoji_gives_up_after_three_and_deterministic_not_retried(env, monkeypatch):
-    monkeypatch.setattr(uc_moments.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sns_media.time, "sleep", lambda s: None)
     calls = _stub_emoji(monkeypatch, (None, "failed"))
     res = _run(account=ACCT, with_media=True, fetch=lambda m: JPEG)
     assert len(calls) == 3 and res.report.comment_media_failed == 1

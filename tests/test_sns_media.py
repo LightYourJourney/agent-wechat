@@ -323,7 +323,7 @@ def test_fetch_rejects_plaintext_url_without_request():
 def test_fetch_rejects_encrypted_without_key_before_request():
     """`<enc>` 文本 '1' 却没有 `enc@key`：XML 自相矛盾，必须**在发请求之前**出声。
 
-    不能放行——放行会靠 `if m.key and (...)` 短路成「返回密文」，落盘后 `_sniff_ext`
+    不能放行——放行会靠 `if m.key and (...)` 短路成「返回密文」，落盘后 `sniff_ext`
     判不出来，最终报成「解密后不是已知图片格式」，与「密钥错」混为一谈。
 
     断言的是**早退身份**（那条具体消息）而非仅异常类型：删掉这条早退后，

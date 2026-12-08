@@ -319,7 +319,7 @@ def test_export_survives_malformed_create_time_offline(env, monkeypatch):
 
 def test_export_garbage_media_is_counted_and_never_written(env):
     """密钥错时 `decrypt_stream` 静默产出乱码而不抛错（见 sns_media.fetch 文档），
-    故本层必须嗅探。乱码**绝不落盘**——把 _sniff_ext 写死成 "jpg" 会让这条红。"""
+    故本层必须嗅探。乱码**绝不落盘**——把 sniff_ext 写死成 "jpg" 会让这条红。"""
     res = usecases.moments_export(account=ACCT, with_media=True,
                                   fetch=lambda m, **k: b"\x00" * 64)
     assert res.report.media_failed == 1
@@ -599,7 +599,7 @@ def test_cover_with_non_jpeg_magic_is_failed_but_not_garbage(env):
 
 
 def test_cover_garbage_counts_both_failed_and_garbage(env):
-    """封面是乱码（`_sniff_ext` 返回 None）：failed 与 garbage 各 +1。"""
+    """封面是乱码（`sniff_ext` 返回 None）：failed 与 garbage 各 +1。"""
     _add_post(VIDEO15_XML)
 
     def fetch(m, **kw):

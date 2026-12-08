@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_wechat import (account, cli, errors, keys, mcp_server, messages, paths, reader,
-                          search, store, tasks, usecases, vector)
+                          search, sns_media, store, tasks, usecases, vector)
 # 合成微信目录（真实 sqlcipher 解密链路；路径全部指向 tmp_path，绝不碰真实数据）
 from test_reader_export_pipeline import ACCT, FRIEND, env, wechat  # noqa: F401
 
@@ -726,16 +726,16 @@ def test_a_degradation_defaults_to_drift():
 
 
 def test_sniff_ext_reads_the_magic_bytes():
-    """`_sniff_ext` 的每条魔数分支都要钉住：删掉某个 `return` 会一路落到函数末尾的
+    """`sns_media.sniff_ext` 的每条魔数分支都要钉住：删掉某个 `return` 会一路落到函数末尾的
     `return None`，于是内容明明是 PNG/GIF/WebP 却被判成「不是图片」，导出侧把它记成
     `media_garbage` 并丢掉（`test_moments_usecases` 只覆盖了乱码那一边）。"""
-    assert usecases._sniff_ext(b"\x89PNG\r\n\x1a\n" + b"x") == "png"
-    assert usecases._sniff_ext(b"GIF87a" + b"x") == "gif"
-    assert usecases._sniff_ext(b"GIF89a" + b"x") == "gif"
-    assert usecases._sniff_ext(b"RIFF" + b"\x00" * 4 + b"WEBP" + b"x") == "webp"
-    assert usecases._sniff_ext(b"\xff\xd8\xff" + b"x") == "jpg"
-    assert usecases._sniff_ext(b"\x00" * 4 + b"ftyp" + b"x") == "mp4"
-    assert usecases._sniff_ext(b"not an image") is None
+    assert sns_media.sniff_ext(b"\x89PNG\r\n\x1a\n" + b"x") == "png"
+    assert sns_media.sniff_ext(b"GIF87a" + b"x") == "gif"
+    assert sns_media.sniff_ext(b"GIF89a" + b"x") == "gif"
+    assert sns_media.sniff_ext(b"RIFF" + b"\x00" * 4 + b"WEBP" + b"x") == "webp"
+    assert sns_media.sniff_ext(b"\xff\xd8\xff" + b"x") == "jpg"
+    assert sns_media.sniff_ext(b"\x00" * 4 + b"ftyp" + b"x") == "mp4"
+    assert sns_media.sniff_ext(b"not an image") is None
 
 
 def test_index_ready_reports_false_when_the_index_cannot_be_opened(monkeypatch):

@@ -65,7 +65,7 @@ CREATE TABLE messages (
 - **谁写**：导出管道（`reader.MessageReader.iter_all` → `store.mark_source_gone`）。每读完一段**完整的**
   local_id 区间——前向扫描的 `(水位线, 表尾]`（`--full`、表重建、首次时即整表）、回看的
   `(游标, 本段最后一行]`（本段不足回看行数即读到表尾）——就取索引里这段区间内尚未标记的行
-  （`store.vanished_candidates`，走 `idx_msg_src`），按 `(local_id, create_time)` 回源表逐条查，查不到的标上。
+  （`store.source_gone_candidates`，走 `idx_msg_src`），按 `(local_id, create_time)` 回源表逐条查，查不到的标上。
 - **不标**：分片文件不在、该会话表在这个分片里不在（分不清删了还是搬走了）、分片解不开或读到一半
   失败（那个分片本轮核对出的结果整批丢掉）。区间外的行不动。「表尾」是本轮分片快照里该表的最大
   local_id（与本轮开始时的水位线取大）：并发的另一个导出从更新的快照写进来的行在快照之外，不核对。
@@ -175,6 +175,10 @@ ARCHITECTURE.md §3.6，全在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `
 
 版本过新即拒：vector v2 起每处写向量都必须记日志，不记的旧版本程序打开 v2 的索引时向量功能直接报
 「索引库版本过新」（关键词检索不受影响，main scope 另算）。
+
+**vector scope v3**（第十轮 code review，纯数据、不改表）：合并转发的子消息进向量文档，升级时把
+`msg_aux_text` 里 `kind = 'forwarded'` 且消息还在索引里的 key 以 `aux` 原因投进 `pending_reembed` 一次
+（已在队列里的不动）。只认 v2 的上一版程序打开 v3 的索引时向量功能报「版本过新」。
 
 `display_names` 与 `roster_meta` 两张表由 `store.SCHEMA` 建
 （`CREATE TABLE IF NOT EXISTS`，每次连接都会跑），无需迁移。
