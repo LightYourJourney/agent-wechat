@@ -93,6 +93,18 @@ def test_a_persistently_skipped_shard_makes_sync_partial_and_is_persisted(tmp_pa
     assert last["status"] == "partial" and last["skipped_shards"] == ["message/message_1.db"]
 
 
+def test_skipped_shard_still_reaches_doctor_when_the_vector_phase_also_fails(tmp_path, monkeypatch):
+    """同一轮向量阶段也失败时状态被 `vector_unavailable` 盖掉（退出码 1 更重），但被跳过的库
+    不能因此从 doctor 里消失：改前 doctor 只认 `status == partial`。"""
+    p1b._two_shard_sync_env(tmp_path, monkeypatch)
+    p1b._fail_open(monkeypatch, "message_1.db", lambda: errors.SourceUnreadable(TORN))
+    monkeypatch.setattr(sync, "_sync_vector", lambda acct: {"error": "向量构建失败（测试）"})
+    res = sync.run_sync(ACCT)
+    assert res.status == sync.VECTOR_UNAVAILABLE
+    info = sync.diagnose(ACCT)
+    assert any("message/message_1.db" in p for p in info["problems"]), info["problems"]
+
+
 def test_partial_sync_exits_zero(tmp_path, monkeypatch, capsys):
     p1b._two_shard_sync_env(tmp_path, monkeypatch)
     p1b._fail_open(monkeypatch, "message_1.db",

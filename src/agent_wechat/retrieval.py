@@ -22,7 +22,7 @@ import re
 import sqlite3
 from collections.abc import Mapping
 
-from . import derived, errors, exclusions, messages, paths, search, store, vector
+from . import appmsg, derived, errors, exclusions, messages, paths, search, store, vector
 
 RRF_K = 60                     # RRF 常数：k 越大，头部排名差的影响越小
 DEFAULT_LIMIT = 20
@@ -155,10 +155,6 @@ def _hit_snippet(content: str, snip: str, custom_ids: re.Pattern[str] | None) ->
     if 0 <= k < start:            # 别把占位符切成半个（不涉泄漏，只为可读）
         start = k
     return ("…" if start else "") + masked[start:]
-
-
-# 非正文命中时片段前的标注（`matched_in` 的取值见 `appmsg.AUX_QUOTE` / `AUX_FORWARDED`）
-_MATCHED_LABEL = {"quote": "引用原文", "forwarded": "转发记录"}
 
 
 def _clip(flat: str, limit: int) -> tuple[str, bool]:
@@ -341,7 +337,7 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         if hit.get("matched_in"):
             # 只命中了辅助文本（引用原文 / 转发子消息）：片段取自那段文字——正文里没有这个词，
             # 拿正文定位只会给出一段看不出为什么命中的开头。同样先遮整段再切（`_hit_snippet`）。
-            label = _MATCHED_LABEL.get(hit["matched_in"], hit["matched_in"])
+            label = appmsg.AUX_LABEL.get(hit["matched_in"], hit["matched_in"])
             flat = f"[{label}] " + (_hit_snippet(hit["matched_text"], hit["snip"], custom_ids)
                                     if hit.get("snip") else
                                     mask_snippet(hit.get("matched_text"), custom_ids))

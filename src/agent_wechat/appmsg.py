@@ -762,6 +762,8 @@ def parse_stored(raw_xml: bytes) -> ParseResult:
 # 照留。产物与信封里照旧显示占位。
 AUX_QUOTE = "quote"
 AUX_FORWARDED = "forwarded"
+# `matched_in` 取值的显示名（检索片段与 CLI 行尾标注共用）
+AUX_LABEL = {AUX_QUOTE: "引用原文", AUX_FORWARDED: "转发记录"}
 # 单条辅助文本的总长上限（字）：子消息 200 条 × 500 字的极端形态也不让一行 FTS 无限长。
 AUX_TEXT_MAX = 20_000
 

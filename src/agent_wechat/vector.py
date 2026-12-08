@@ -1769,6 +1769,10 @@ def _refresh_ann_account(con: sqlite3.Connection, acct: str, n: int | None) -> N
     # 被 SIGKILL 的构建留下的 `<md5>.usearch.<pid>.tmp` / 元数据的 atomic_write 残片：只清死 pid 的
     paths.sweep_stale_tmp(idx)
     paths.sweep_stale_tmp(meta)
+    if state == "present" and info is not None and _verify_ann_file(idx, info):
+        # 同样大小、内容坏了、向量没增删：token 对得上、`_ann_status` 不验 sha256 仍判 present。
+        # 不在这里验，查询侧「重新构建一次即会重建」就永远不成立。坏底子不能增量，整份重建。
+        info, state = None, "invalid"
     if state == "present":
         row = _ann_row(con, acct)
         if row is not None and row[3]:

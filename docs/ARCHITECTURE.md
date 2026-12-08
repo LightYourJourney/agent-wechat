@@ -46,7 +46,7 @@ src/agent_wechat/
 ├── migrations.py   版本化 schema 迁移：版本表、按 scope 顺序执行、未来版本拒绝、失败回滚
 │                   （只认 scope 与版本，不认识任何业务表——DDL 仍归各 owner）
 ├── search.py       检索路由：trigram FTS / 短词索引（1-2 字）/ LIKE 兜底
-├── vector.py       向量索引与语义检索（唯一接触 fastembed 与 sqlite-vec 的隔离带；fastembed 是可选安装项 [semantic]）
+├── vector.py       向量索引与语义检索（唯一接触 fastembed、sqlite-vec 与 usearch 近似索引的隔离带；fastembed 与 usearch 是可选安装项 [semantic]）
 ├── tasks.py        长任务注册表：后台线程 + 进度落盘 + 中断回收（不认识任何具体任务）
 ├── usecases/       用例层（包）：两个入口共享的入口策略（参数归一化、账号/会话解析、结果形状）
 │   ├── _core.py    共享底座：limit 归一化、结果类型、ChatContext、降级收集

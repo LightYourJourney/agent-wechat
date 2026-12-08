@@ -317,7 +317,8 @@ def _gone_suffix(hit: dict) -> str:
 
 def _matched_suffix(hit: dict) -> str:
     """只在引用原文 / 转发子消息里命中时（`matched_in`）：行尾带上命中的那段，正文里没有这个词。"""
-    where = {"quote": "引用原文", "forwarded": "转发记录"}.get(hit.get("matched_in") or "")
+    from .appmsg import AUX_LABEL
+    where = AUX_LABEL.get(hit.get("matched_in") or "")
     if not where:
         return ""
     text = (hit.get("matched_text") or "").replace("\n", " ")

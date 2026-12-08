@@ -298,6 +298,16 @@ def test_unusable_base_falls_back_to_a_full_rebuild(ann_env, full_builds, damage
     assert meta["count"] == N_ANN + 1 and meta["sha256"] == _file_sha(idx)
 
 
+def test_corrupt_file_with_no_vector_changes_is_rebuilt_by_the_next_build(ann_env, full_builds):
+    """文件同样大小、中段被改坏、向量没有增删：token 没变，`_ann_status` 不验 sha256 仍判 present。
+    改前构建直接跳过它，查询侧的「重新构建一次即会重建」永远不成立。"""
+    idx, _ = vector.ann_files(ACCT)
+    _flip_middle(idx)
+    vector.build_index(embedder=ann_env.emb)
+    assert full_builds == [ACCT]
+    assert _ann_meta()["sha256"] == _file_sha(idx)
+
+
 def test_purge_clears_the_change_log_and_generation(ann_env):
     con = ann_env.con
     row = con.execute("SELECT id, account FROM messages WHERE account=? LIMIT 1", (ACCT,)).fetchone()

@@ -350,7 +350,12 @@ def diagnose(account: str | None = None) -> dict:
             if has("sync_state") and account:
                 out["sync_state"] = store.load_sync_state(con, account)
                 last = out["sync_state"] or {}
-                if last.get("status") == PARTIAL:
+                try:
+                    skipped = (json.loads(last.get("stats") or "{}") or {}).get("skipped_shards")
+                except (ValueError, AttributeError):
+                    skipped = None
+                # 同一轮向量阶段也失败时状态被 `vector_unavailable` 盖掉，跳过的库仍在 stats 里
+                if last.get("status") == PARTIAL or skipped:
                     out["problems"].append(f"上次同步不完整：{last.get('error') or '有消息库被跳过'}")
     except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
         out["problems"].append(f"索引库读取出错：{exc}")
