@@ -297,6 +297,9 @@ class _FtsBroken:
             raise sqlite3.OperationalError(self._msg)
         return self._con.execute(sql, *a)
 
+    def __getattr__(self, name):          # 其余（如兜底注册的折叠函数）照转给真连接
+        return getattr(self._con, name)
+
 
 def _break_derived_fts(monkeypatch, msg):
     real_open = store.open

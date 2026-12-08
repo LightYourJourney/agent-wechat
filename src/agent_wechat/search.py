@@ -1,9 +1,15 @@
 """关键词检索：FTS5 trigram（≥3 字精确子串）+ 短词索引（1-2 字，v14）+ LIKE 兜底。
 
+大小写口径按查询长度分两种（用户决定）：
+- ≥3 字：trigram 的 Unicode 简单折叠（Ä/ä、Σ/σ/ς、全角 Ａ/ａ 互配；ß 不等于 ss）。FTS 用不了时的
+  逐行兜底按同一口径折叠（`fts_fold` / `folded_contains`），结果与 FTS 逐条一致；
+- 1–2 字：短词索引与 LIKE 都**只折叠 ASCII**（`ä` 不命中 `Ä`），两者逐条相同。
+
 语义检索在 `vector.py`，三路融合（关键词 / 语义 / 派生文本）在 `retrieval.py`。
 """
 from __future__ import annotations
 
+import functools
 import re
 import sqlite3
 import string
@@ -252,14 +258,19 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
         if short is None and not rows and (mode == "like" or len(query.strip()) <= 2 or bulk):
             # trigram 无法匹配 <3 字符 → LIKE 兜底（有 chat 过滤则快，无过滤为全表扫）
             mode = "like"
-            like = _like_pattern(query.strip())
-            sql = (f"SELECT {_HIT_COLUMNS}, "
-                   f"NULL AS snip FROM messages m {store._SENDER_JOIN} "
-                   f"WHERE m.content LIKE ? ESCAPE '\\' AND {w} "
-                   f"ORDER BY m.ts DESC LIMIT ?")
-            args2 = [like, *args, limit]
+            q = query.strip()
             try:
-                rows = con.execute(sql, args2).fetchall()
+                if len(q) >= 3:
+                    # ≥3 字本该走 FTS（这里是结构不完整 / 批量灌库中的逐行兜底）：大小写折叠与
+                    # trigram 一致（`fts_fold`），否则同一个词换条路命中就不同。1–2 字仍是 LIKE
+                    # 的「只折叠 ASCII」，与短词索引逐条相同（用户决定，见模块头）。
+                    match, needle = folded_contains(con, "m.content"), fts_fold(q)
+                else:
+                    match, needle = "m.content LIKE ? ESCAPE '\\'", _like_pattern(q)
+                rows = con.execute(f"SELECT {_HIT_COLUMNS}, "
+                                   f"NULL AS snip FROM messages m {store._SENDER_JOIN} "
+                                   f"WHERE {match} AND {w} "
+                                   f"ORDER BY m.ts DESC LIMIT ?", [needle, *args, limit]).fetchall()
             except sqlite3.DatabaseError as exc:      # 损坏也要分类，理由同 FTS 支路
                 # F2（T6 复审）：这条 execute 此前在守卫**之外**——裸 sqlite3 穿出 core 层。
                 # 两条 SQL 共用同一组列清单（_HIT_COLUMNS）：FTS 结构不完整时这里必然也撞
@@ -325,6 +336,54 @@ _SHORT_DENSE = 20000
 
 
 _ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+_FOLD_FN = "aw_fts_fold"        # 查询连接上临时注册的函数名；**不进触发器与 schema**（见 folded_contains）
+
+
+@functools.cache
+def _fts_fold_table() -> dict[int, str]:
+    """trigram 分词器（case_sensitive 0）的逐码位折叠表：`{码位: 折叠后的字符}`，只含会变的。
+
+    **向链接的 SQLite 现问**，不手抄：它做的是 Unicode「简单折叠」，但码表停在较老的 Unicode 版本
+    （Python 的 `lower` / `casefold` 都对不上：词尾 ς → σ、ẞ → ß、ß 不展开、İ 不动、新版才有大小写的
+    文字不动）。候选是 Python 认为有大小写的码位（都在前两个平面）加上 U+FFFE / U+FFFF（SQLite 读
+    UTF-8 时换成 U+FFFD）——FTS 会折叠的码位不出这个集合（`test_review10_casefold` 逐码位核对）。
+    每个进程首次用到时建一次（约 60 ms，几乎全花在枚举候选上）。
+    """
+    cps = [i for i in range(1, 0x20000) if not 0xD800 <= i <= 0xDFFF
+           and (chr(i).lower() != chr(i) or chr(i).casefold() != chr(i))] + [0xFFFE, 0xFFFF]
+    con = sqlite3.connect(":memory:")
+    try:
+        con.execute("CREATE VIRTUAL TABLE t USING fts5(c, tokenize='trigram')")
+        con.execute("CREATE VIRTUAL TABLE v USING fts5vocab(t, 'instance')")
+        con.executemany("INSERT INTO t(rowid, c) VALUES (?, ?)", [(i, chr(i) * 3) for i in cps])
+        return {doc: term[0] for term, doc in con.execute("SELECT term, doc FROM v")
+                if term[0] != chr(doc)}
+    finally:
+        con.close()
+
+
+def fts_fold(text: str) -> str:
+    """按 trigram FTS 的口径折叠大小写（逐码位、长度不变）。≥3 字的逐行兜底用它代替 LIKE 的
+    「只折叠 ASCII」，与 FTS 命中逐条一致。"""
+    return text.translate(_fts_fold_table())
+
+
+def _fold_sql(text: object) -> object:
+    return fts_fold(text) if isinstance(text, str) else text      # NULL 原样（不命中，同 LIKE）
+
+
+def folded_contains(con: sqlite3.Connection, column: str) -> str:
+    """≥3 字逐行兜底的 WHERE 片段：`column` 按 FTS 口径折叠后含查询串（参数 `fts_fold(查询)`）。
+
+    函数只注册在**这条查询连接**上（deterministic），不进触发器、索引表达式或 schema：没有它的
+    连接（sqlite3 命令行、旧版本程序）照样能写这个库。用 `instr` 而不是 LIKE：两边都已折叠，
+    再让 LIKE 折一遍 ASCII 是多余的，也省掉通配符转义。`derived.search_derived` 的兜底同样走它。
+    """
+    con.create_function(_FOLD_FN, 1, _fold_sql, deterministic=True)
+    return f"instr({_FOLD_FN}({column}), ?) > 0"
+
+
 _LIKE_SNIP_CONTEXT = 10         # 命中处前后各留的字数（与 FTS 片段的 12 个词元大致同长）
 
 

@@ -632,13 +632,18 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                 rows = []
                 fts_failed = True
         if not rows and (len(q_stripped) <= 2 or fts_failed):
-            # 转义 `%`/`_`：与 search.py 同立场——查询里的通配符不该被当语法。
-            needle = (q_stripped.replace("\\", "\\\\")
-                      .replace("%", "\\%").replace("_", "\\_"))
             try:
+                if len(q_stripped) >= 3:
+                    # FTS 用不了时的逐行兜底：大小写折叠与 trigram 一致（同 `search.search`）
+                    match, needle = search.folded_contains(con, "d.text"), search.fts_fold(q_stripped)
+                else:
+                    # 转义 `%`/`_`：与 search.py 同立场——查询里的通配符不该被当语法。
+                    match = "d.text LIKE ? ESCAPE '\\'"
+                    needle = "%" + (q_stripped.replace("\\", "\\\\")
+                                    .replace("%", "\\%").replace("_", "\\_")) + "%"
                 rows = con.execute(
-                    base + " AND d.text LIKE ? ESCAPE '\\' ORDER BY m.ts DESC LIMIT ?",
-                    (*args, f"%{needle}%", limit)).fetchall()
+                    base + f" AND {match} ORDER BY m.ts DESC LIMIT ?",
+                    (*args, needle, limit)).fetchall()
             except (sqlite3.Error, OSError) as exc:
                 raise errors.IndexUnavailable(
                     f"派生文本检索失败：{exc}",
