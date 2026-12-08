@@ -3,7 +3,7 @@
 白名单四项（发送人显示名 / 可读时间 / 子项类型 / 正文），凭据 / CDN / 文件路径 / 链接 URL
 一个都不往外走；条数与正文长度设上限并计数；内层走同一个安全解析（拒 DTD / 实体），解不开
 不影响外层。`get_message_parts` 出 `children`，会话导出渲染子消息，子消息正文进辅助 FTS
-（`matched_in: "forwarded"`），也进向量文档（见 test_review10_forward_vector.py）。
+（`matched_in: "forwarded"`），也进向量文档（见 test_forward_vector_doc.py）。
 """
 from __future__ import annotations
 
@@ -132,7 +132,7 @@ def test_aux_text_of_a_forward_is_its_children_bodies():
     # 合成的类型占位（`[图片]` / `[datatype:99]`）不入索引，带标题的只留标题（第十轮审查）
     assert kind == "forwarded" and text.split("\n") == ["周五下午团建", "一篇攻略", "名单.xlsx"]
     assert SECRET not in text
-    # 子消息也进向量文档（第十轮 code review）：见 test_review10_forward_vector.py
+    # 子消息也进向量文档（第十轮 code review）：见 test_forward_vector_doc.py
 
 
 # ================================================================ 检索

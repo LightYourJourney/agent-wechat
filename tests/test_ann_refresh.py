@@ -1,7 +1,7 @@
 """第十轮阶段 4 复审修复：补取复用候选与耗时预算、ANN 计数 / 校验 / 残片 / 小账号 / 增量刷新、
 混合检索与 vector-status 的补漏、检索层透传「会话没有向量」、向量文档跳过引用占位。
 
-与 test_review10_semantic.py 同一套夹具（真实 sqlite-vec + 真实 usearch + 假 embedder，全在 tmp）。
+与 test_semantic_search_ann.py 同一套夹具（真实 sqlite-vec + 真实 usearch + 假 embedder，全在 tmp）。
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import pytest
 from agent_wechat import migrations, paths, purge, retrieval, store, vector
 
 from helpers import mk_row
-from test_review10_semantic import (ACCT, CHAT_A, CHAT_B, E0, N_ANN, T0, T1, MapEmbedder,  # noqa: F401
+from test_semantic_search_ann import (ACCT, CHAT_A, CHAT_B, E0, N_ANN, T0, T1, MapEmbedder,  # noqa: F401
                                     _ann_meta, _ann_notes, _old_near_new_far, _seed,
                                     _state_token, ann_calls, ann_env, env, unit)
 
@@ -238,7 +238,7 @@ def _file_sha(p) -> str:
 
 
 def test_new_vectors_are_added_incrementally(ann_env, full_builds, ann_calls):
-    """增量刷新写进增量文件（主文件不动，见 test_review10_ann_delta.py）。"""
+    """增量刷新写进增量文件（主文件不动，见 test_ann_delta.py）。"""
     old = _ann_meta()
     _add_and_build(ann_env, 600, "新来的一句增量消息")
     assert full_builds == [], "只多了一条向量：应增量补进现有 ANN，不整份重建"

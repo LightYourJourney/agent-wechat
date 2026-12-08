@@ -172,7 +172,7 @@ ARCHITECTURE.md §3.6，全在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `
   记两行）。`msg_rowid` 列存的是 ANN 的键：主向量是消息 rowid，长转发的分段是 `chunk_rowid`（v4，区间不相交）。
   写 `vec_messages` / `vec_chunks` 的地方都在同一事务里经 `store.record_vector_changes`（它同时换 token、调
   `vectors`），一次删掉大批向量的地方（`purge --chat`、按账号 / 整表重建）改用 `store.reset_vector_changes`
-  整段作废；`test_review10_semantic.py` 的静态守卫两样都查。近似索引刷新成功后删掉已并入的那段
+  整段作废；`test_semantic_search_ann.py` 的静态守卫两样都查。近似索引刷新成功后删掉已并入的那段
   （`seq ≤` 该代的 seq）；低于门槛、或没装 usearch 而积压已超出增量上限的账号整段清掉。
 - `vector_ann(account, gen, seq, built_at, error, error_at)`：每账号 ANN 文件的「代」——`gen` 与**最近写的那一份**
   （有增量就是增量，否则主文件）元数据里的一致时，`seq` 之前的变更都已反映在主文件 + 增量里、之后的在日志里，

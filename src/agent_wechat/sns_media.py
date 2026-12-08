@@ -92,7 +92,7 @@ class WxIsaac64:
 
     def _gen(self) -> None:
         # 热路径（5 MB 图要跑 2560 轮）：状态放局部变量、`i & 3` 的四种移位按步长 4 展开。
-        # 运算与经典写法逐步相同，输出逐字节一致（test_review_media 用旧实现对拍）。
+        # 运算与经典写法逐步相同，输出逐字节一致（test_media_export_regressions 用旧实现对拍）。
         mm, rsl, m = self._mm, self._rsl, MASK64
         cc = (self._cc + 1) & m
         bb = (self._bb + cc) & m

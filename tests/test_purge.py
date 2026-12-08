@@ -114,7 +114,7 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # `--all` 的「看起来像数据目录」闸门（`_check_home_looks_like_ours`）在本文件里放行：这里的
     # `--all` 用例几乎都用「只有一两个散落文件 / 链接」的最小目录去测别的东西（链接判据、
     # 计数、幂等），带上真闸门它们一个都走不到被测代码。闸门本身（含经 `plan` / `execute`
-    # 的整条路）由 tests/test_review3_core.py 用真函数覆盖。
+    # 的整条路）由 tests/test_reader_tasks_regressions.py 用真函数覆盖。
     monkeypatch.setattr(purge, "_check_home_looks_like_ours", lambda home: None)
     # 遍历 known_artifacts() 而不是 artifacts()：后者只含有 CLI 开关的那几个，scope=None
     # 的（models/、tasks.json）同样会被删，也必须逐个确认路径被重定向过。

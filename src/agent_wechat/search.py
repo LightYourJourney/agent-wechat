@@ -347,7 +347,7 @@ def _fts_fold_table() -> dict[int, str]:
     **向链接的 SQLite 现问**，不手抄：它做的是 Unicode「简单折叠」，但码表停在较老的 Unicode 版本
     （Python 的 `lower` / `casefold` 都对不上：词尾 ς → σ、ẞ → ß、ß 不展开、İ 不动、新版才有大小写的
     文字不动）。候选是 Python 认为有大小写的码位（都在前两个平面）加上 U+FFFE / U+FFFF（SQLite 读
-    UTF-8 时换成 U+FFFD）——FTS 会折叠的码位不出这个集合（`test_review10_casefold` 逐码位核对）。
+    UTF-8 时换成 U+FFFD）——FTS 会折叠的码位不出这个集合（`test_search_casefold` 逐码位核对）。
     每个进程首次用到时建一次（约 60 ms，几乎全花在枚举候选上）。
     """
     cps = [i for i in range(1, 0x20000) if not 0xD800 <= i <= 0xDFFF

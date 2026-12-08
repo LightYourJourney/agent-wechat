@@ -28,7 +28,7 @@ def test_sync_retry_counts_rows_committed_by_the_failed_attempt(tmp_path, monkey
         n = real(*a, **k)                    # 真导出：行已提交、水位线已前进
         if len(calls) == 1:
             # 失败的尝试按 `run_export` 的契约经 `on_partial` 报回已提交的行（第二阶段起
-            # sync 不再按 max(id) 推算；真管线里的失败见 test_review_phase2）
+            # sync 不再按 max(id) 推算；真管线里的失败见 test_cross_module_regressions）
             k["on_partial"](n, 0)
             raise errors.SourceUnreadable("读取微信库时页校验失败（页无法解密或已损坏）")
         return n

@@ -40,7 +40,7 @@ def test_wxgf_degraded_note_once_per_export_across_months(tmp_path, monkeypatch)
     import shutil
 
     import test_media as tm
-    import test_review9_media as r9
+    import test_media_ffmpeg_regressions as r9
     from agent_wechat import paths
 
     root, account, cm = tm.make_media_tree(tmp_path, monkeypatch)

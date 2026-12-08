@@ -48,7 +48,7 @@ def idx(tmp_path, monkeypatch):
 
 
 def _break(home, monkeypatch, table: str):
-    """删掉 FTS 表并让检索复用这条连接（同 test_audit_fixes 的「结构不完整」做法）。"""
+    """删掉 FTS 表并让检索复用这条连接（同 test_regress_security_gates 的「结构不完整」做法）。"""
     con = store.connect(home / "index.db")
     con.execute(f"DROP TABLE {table}")
     con.commit()

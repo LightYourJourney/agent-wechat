@@ -12,8 +12,8 @@ import pytest
 from agent_wechat import appmsg, export, migrations, store, vector
 
 from test_reader_export_pipeline import ACCT, T0
-from test_review10_forward import forward_xml, item
-from test_review10_quote import _rows as _quote_rows
+from test_forward_parse import forward_xml, item
+from test_quote_aux_index import _rows as _quote_rows
 from test_sync_audit import _base, _key
 
 FWD = forward_xml([item(1, "周五下午团建"), item(2), item(5, title="一篇攻略")])

@@ -18,7 +18,7 @@ from agent_wechat import (cli, errors, exclusions, messages, paths, purge, reade
                           tasks)
 
 from test_cli import _isolate, _stub_resolution
-from test_review7_purge import _redirect
+from test_purge_registry import _redirect
 
 
 def _wait(pred, timeout: float = 5.0) -> None:

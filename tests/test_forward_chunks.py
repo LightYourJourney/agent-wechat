@@ -4,7 +4,7 @@
 时，其余部分按子消息边界切成约 `FORWARD_CHUNK_MAX` 字的几段，各自嵌入、存进 `vec_chunks`（自己的 rowid，
 `msg_rowid` 列指回消息）。命中任何一段都回到同一条消息、只出现一次（取最近的距离）。
 
-与 test_review10_semantic.py 同一套夹具（真实 sqlite-vec + 真实 usearch + 假 embedder，全在 tmp）。
+与 test_semantic_search_ann.py 同一套夹具（真实 sqlite-vec + 真实 usearch + 假 embedder，全在 tmp）。
 """
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ import pytest
 from agent_wechat import appmsg, exclusions, messages, migrations, purge, store, vector
 
 from helpers import mk_row
-from test_review10_ann_delta import full_builds  # noqa: F401
-from test_review10_semantic import (ACCT, CHAT_A, CHAT_B, E0, N_ANN, T0, T1,  # noqa: F401
+from test_ann_delta import full_builds  # noqa: F401
+from test_semantic_search_ann import (ACCT, CHAT_A, CHAT_B, E0, N_ANN, T0, T1,  # noqa: F401
                                     MapEmbedder, ann_calls, ann_env, env, unit)
 
 TITLE = "[appmsg: 群聊的聊天记录]"

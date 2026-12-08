@@ -2,7 +2,7 @@
 向量空出来的槽位清零。
 
 主文件只在合并（或整份重建）时重写，平时只读 mmap；增量刷新只写小增量文件，不再把整份主文件
-载入内存、改、存、重算 sha256。与 test_review10_semantic.py 同一套夹具（真实 sqlite-vec + 真实
+载入内存、改、存、重算 sha256。与 test_semantic_search_ann.py 同一套夹具（真实 sqlite-vec + 真实
 usearch + 假 embedder，全在 tmp）。
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ import pytest
 from agent_wechat import messages, purge, store, vector
 
 from helpers import mk_row
-from test_review10_semantic import (ACCT, CHAT_A, N_ANN, T1, _ann_meta, _ann_notes,  # noqa: F401
+from test_semantic_search_ann import (ACCT, CHAT_A, N_ANN, T1, _ann_meta, _ann_notes,  # noqa: F401
                                     _state_token, ann_calls, ann_env, env)
 
 

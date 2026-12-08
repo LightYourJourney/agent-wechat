@@ -9,7 +9,7 @@ import time
 import pytest
 
 import test_media as tm
-import test_review8_media as r8
+import test_media_moments_regressions as r8
 from agent_wechat import media
 
 _REAL_FIND_FFMPEG = media._find_ffmpeg     # `make_media_tree` 会把它钉成 None，这里留一份原函数

@@ -155,7 +155,7 @@ def test_semantic_core_error_reaches_stderr_with_hint(env, monkeypatch, capsys):
 
 def test_cli_index_unavailable_names_the_cli_rebuild_command(tmp_path, monkeypatch, capsys):
     """EA-096：`media locate` 撞「索引还不存在」→ 只点名 CLI 可执行的 `agent-wechat export`。
-    （第八轮：只有 `IndexMissing` 追加命令名；锁/损坏不追加，见 test_review8_store.py。）"""
+    （第八轮：只有 `IndexMissing` 追加命令名；锁/损坏不追加，见 test_store_mcp_adapter.py。）"""
     monkeypatch.setattr(account, "resolve_account", lambda a: "acct")
 
     def boom(*a, **k):

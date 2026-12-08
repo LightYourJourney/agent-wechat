@@ -351,7 +351,7 @@ def test_doctor_reports_short_index_progress():
 # ================================================================ B. 辅助文本与删除 / 隐私
 
 def test_short_query_also_reaches_quote_text_via_like(tmp_path, monkeypatch):
-    from test_review10_quote import quote_xml
+    from test_quote_aux_index import quote_xml
     _base(tmp_path, monkeypatch, [(1, 1, 1, T0 + 1, "前情", 0),
                                   (2, 49, 1, T0 + 2, quote_xml("好的", "明天开会"), 0)])
     export.run_export(ACCT)

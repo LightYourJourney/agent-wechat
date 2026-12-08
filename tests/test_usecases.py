@@ -19,7 +19,7 @@ from test_reader_export_pipeline import ACCT, FRIEND, env, wechat  # noqa: F401
 @pytest.fixture(autouse=True)
 def _index_exists():
     """依赖索引的读工具在索引库不存在时直接答「本地索引还不存在」（`mcp_server._needs_index`）；
-    本文件的用例要进到用例层，先放一个空索引库（专测「不存在」的在 test_review3_iface.py）。"""
+    本文件的用例要进到用例层，先放一个空索引库（专测「不存在」的在 test_interface_regressions.py）。"""
     from agent_wechat import store
     store.DB_PATH.touch()
 

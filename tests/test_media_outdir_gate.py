@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import test_media as tm
 import test_moments_usecases as tmu
-import test_review3_media as r3
+import test_appmsg_media_regressions as r3
 import test_usecases_media_link as tml
 from agent_wechat import errors, media, messages, paths, usecases
 from agent_wechat.usecases.media import _resolve_out

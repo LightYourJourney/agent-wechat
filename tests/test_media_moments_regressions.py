@@ -13,8 +13,8 @@ import pytest
 
 import test_media as tm
 import test_moments_usecases as tmu
-import test_review3_media as r3
-import test_review7_media as r7
+import test_appmsg_media_regressions as r3
+import test_media_outdir_gate as r7
 from agent_wechat import errors, media, messages, paths, usecases
 from moments_fixtures import ACCT, env  # noqa: F401  (共享夹具)
 

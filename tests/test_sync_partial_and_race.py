@@ -19,15 +19,15 @@ from agent_wechat import (appmsg, cli, decrypt, errors, export, mcp_server, medi
                           reader, search, sns_media, store, sync, usecases)
 
 import test_media as tm
-import test_review10_forward as fwd
-import test_review10_moments as mom
-import test_review10_p1b as p1b
+import test_forward_parse as fwd
+import test_moments_comment_media as mom
+import test_shard_skip_and_purge_parts as p1b
 from moments_fixtures import build_env
 from test_chat_export import _MSG_SQL, chat_env, con  # noqa: F401  （夹具）
 from test_reader_export_pipeline import ACCT, FRIEND, T0, build_shard
-from test_review10_quote import (_aux, _key, _queue, _requeue_env, _write_quote,  # noqa: F401
+from test_quote_aux_index import (_aux, _key, _queue, _requeue_env, _write_quote,  # noqa: F401
                                  env)
-from test_review10_vanished import _marks
+from test_source_gone_marks import _marks
 from test_sync_audit import SHARD, _base, _rows
 
 

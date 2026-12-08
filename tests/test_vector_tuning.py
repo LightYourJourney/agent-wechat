@@ -1,7 +1,7 @@
 """第十轮 code review 收尾（向量）：重嵌队列按长度成批嵌入、语义检索的默认距离上限、
 同会话真名与 `md5:` 混存时的上文前缀。
 
-与 test_review10_semantic.py 同一套夹具（真实 sqlite-vec + 假 embedder，全在 tmp）。
+与 test_semantic_search_ann.py 同一套夹具（真实 sqlite-vec + 假 embedder，全在 tmp）。
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 from agent_wechat import cli, messages, retrieval, store, usecases, vector
 
 from helpers import mk_row
-from test_review10_semantic import ACCT, CHAT_A, E0, T0, MapEmbedder, env, unit  # noqa: F401
+from test_semantic_search_ann import ACCT, CHAT_A, E0, T0, MapEmbedder, env, unit  # noqa: F401
 
 
 class RecordingEmbedder(MapEmbedder):

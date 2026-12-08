@@ -258,7 +258,7 @@ def test_unreadable_shard_is_skipped_and_leaves_its_cursor_alone(tmp_path, monke
 
     此前这里钉的是「整体报错、什么都不写」——一个坏库让其余分片的改写也永远进不来。现在：
     好分片里的改写照常经回看写回；坏分片的游标与它已有的行都不动（下一轮恢复后照常重读）；
-    全部分片都坏时照旧整体报错（见 tests/test_review10_p1b.py）。
+    全部分片都坏时照旧整体报错（见 tests/test_shard_skip_and_purge_parts.py）。
     """
     wx, _ = _base(tmp_path, monkeypatch, [(1, 1, 1, T0 + 1, "分片零", 0)])
     build_shard(wx, ACCT, "message_1.db",
