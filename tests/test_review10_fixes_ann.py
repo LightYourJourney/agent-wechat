@@ -409,7 +409,8 @@ def test_failed_ann_build_reason_is_recorded_and_shown(ann_env, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])
 def test_search_messages_relays_the_chat_has_no_vectors_hint(env, monkeypatch, mode):
-    emb = _seed(env, [(CHAT_A, 1, "我们周末去爬山", T0)])
+    # 查询与那条同向：不让默认距离上限把它丢掉（那是另一种 hint）
+    emb = _seed(env, [(CHAT_A, 1, "我们周末去爬山", T0)], {"我们周末去爬山": E0, "爬山": E0})
     monkeypatch.setattr(vector, "default_embedder", lambda: emb)
     res = retrieval.search_messages("爬山", account=ACCT, chat_id=CHAT_B, mode=mode)
     assert res["hits"] == [] and res["hint"] == vector.SEMANTIC_CHAT_EMPTY_HINT

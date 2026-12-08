@@ -66,6 +66,8 @@
 - 朋友圈评论媒体（表情 / 图片的下载、重试、按地址去重、落盘）从用例层移到 `sns_media`（`resolve_comment_media`），一起传递的参数收成一个数据类；`media` 的 `fetch_cdn_bytes` / `image_complete` 改为公开，下载结局改用 `media.FETCH_*` 常量。行为不变。
 - 「微信里已删除」在代码里统一叫 `source_gone`（此前另有 `vanished` 一族）；对外的 `source_deleted` 键不变。`CONTEXT.md` 补上源库删除标记、短词索引、辅助文本、近似索引、重嵌队列五个词条。
 - 重嵌队列的文档先按长度排序再送进嵌入器（前向扫描早就这么做）：推理批内 padding 到最长那条，合并转发整批重投时长短混杂，合成文本实测省约两成 CPU。
+- 语义检索有了默认距离上限：不传 `max_distance` 时只返回 cosine 距离 ≤ 0.45 的命中（`vector.DEFAULT_MAX_DISTANCE`；真机抽样相关查询的前 10 名在 0.26–0.42，明显无关的 0.46–0.55）。候选全在上限之外时返回空结果与 `hint`（「传 max_distance=2 可看全部最近的 N 条」）；显式 `max_distance`（0–2）覆盖它。`search_messages` 不接 `max_distance`（融合按名次），语义一路固定用同一上限，被丢光且最终没有命中时给改道 `semantic_search` 的 `hint`。CLI `semantic` 把这句印成「提示：」，不再一律接「先导出再构建」的建议。
+- 旧索引里同一会话的行分裂成真名与 `md5:<hex>` 两种 `chat_id` 时，重嵌、续跑回查上文与找后继都两种 id 一起看（各查一次、走 `idx_msg_chat_ts`，取时间上更近的那条）：此前只看本行那一种，上一条在另一种 id 下就没有前缀、与全量构建不一致，改写也级联不到另一种 id 下的后继。没有混存的索引行为不变。USAGE / FAQ / ARCHITECTURE 里对应的「已知限制」删掉。
 
 **清理与 web UI**
 

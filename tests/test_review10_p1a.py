@@ -147,7 +147,7 @@ def test_prev_and_next_queries_use_the_chat_ts_index(vcon):
     vector._next_embed_key(vcon, dict(account=ACCT, chat_id=CHAT, ts=T0 + 1, local_id=1))
     vcon.set_trace_callback(None)
     sels = [s for s in stmts if s.lstrip().upper().startswith("SELECT")]
-    assert len(sels) == 2
+    assert len(sels) == 4        # 真名与退化 `md5:` 两种 id 各查一次（`vector._chat_ids`）
     for s in sels:
         plan = " ".join(r[3] for r in vcon.execute("EXPLAIN QUERY PLAN " + s))
         assert "idx_msg_chat_ts" in plan, plan

@@ -421,7 +421,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   按整库重建处理，瞬间清空；真正的多账号局部重建要逐行删该账号的向量，大账号期间会长时间占着写锁。
   被另一个构建拒绝时错误类型是「正忙」（`VectorBusy`），`sync` 据此记 `vector_busy`。
 - **增量运行会自动延续上下文前缀**：从水位线续跑时，各会话本轮第一条可嵌入消息会自动回查水位线前
-  最近一条可嵌入消息（不设条数上限），无需为了连续上文而耗时全量 `rebuild: true`。
+  最近一条可嵌入消息（不设条数上限；旧索引里同一会话真名与 `md5:<hex>` 混存时两种 id 一起找），无需为了
+  连续上文而耗时全量 `rebuild: true`。
 - 进度见 `get_task_status`（`kind: "vector"`，`rows` 为本轮已嵌入行数，`skipped` 为本轮跳过行数）。
 - **历史改写会被增量构建修正**：Phase 02 投递到 `pending_reembed`，本工具每轮消费最多
   4 批（每批 64 条），只重嵌改动的那条与受上文前缀影响的后继。积压与失败次数用
@@ -453,7 +454,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `limit` | int | 否 | 10 | 返回上限（1-50，超出按 50 处理） |
 | `offset` | int | 否 | 0 | 跳过按距离排在前面的这么多条，用来翻页；`offset + limit` 最大 4096（sqlite-vec 一次 KNN 的硬上限），超出报错 |
 | `account` | string | 否 | null | 同通用约定 |
-| `max_distance` | number | 否 | null | cosine 距离上限（0–2 之间的有限数），距离更大的命中不返回；null = 不按距离过滤。越界、NaN、非数字报错 |
+| `max_distance` | number | 否 | null | cosine 距离上限（0–2 之间的有限数），距离更大的命中不返回；null = 默认上限 0.45（`vector.DEFAULT_MAX_DISTANCE`），传 2 等于不过滤。越界、NaN、非数字报错 |
 
 ```json
 // 入参
@@ -486,10 +487,13 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   `omitted` 是本页丢掉的条数，`next_offset` 是续读用的 `offset`（同一份索引上翻页结果确定），`hint` 说明怎么续读。
   照 `next_offset` 续读会让 `offset + limit` 超过 4096（续读会被拒）时**不给 `next_offset`**，`hint` 改为
   「已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举」。
-- **默认没有相关性阈值**：不传 `max_distance` 时 KNN 恒返回距离最近的 `limit` 条（无论多不相关）；`total` 是本次
-  返回的条数（≤ `limit`），**不代表相关程度**——结果是否可用由调用方按 `distance` 判断，
-  不要把 `hits` 直接当作「相关结果」呈现。传了 `max_distance` 时更远的命中被丢掉，`total` 可能小于 `limit`
-  甚至为 0（这时不带 `candidates_capped`：不是候选不够，是没有足够近的）。
+- **默认距离上限 0.45**：不传 `max_distance` 时，cosine 距离大于 0.45 的命中不返回（依据是真机抽样：相关查询的
+  前 10 名落在 0.26–0.42，明显无关的查询 0.46–0.55）。上限之内的仍按距离排、最多 `limit` 条，`total` 是本次返回的
+  条数，**不代表相关程度**——边缘的几条是否可用仍由调用方按 `distance` 判断。候选全在上限之外时返回
+  `{"total": 0, "hits": [], "hint": "没有足够相近的结果（默认只返回 cosine 距离 ≤ 0.45 的命中）：传 max_distance=2
+  …可看全部最近的 N 条…"}`（N = 本次的 `limit`；不带 `candidates_capped`：不是候选不够，是没有足够近的）。
+  显式传 `max_distance`（0–2）覆盖默认值，传 2 等于不过滤；显式上限把结果丢光时**不带**这个 `hint`。
+  限定 `contact` 而该会话一个向量都没有时，`hint` 仍是下面那句「该会话还没有任何已嵌入向量的消息…」。
 - **4096 条候选的硬上限**：sqlite-vec 一次 KNN 最多取 4096 个最近邻（`k` 的硬上限）。检索先取
   `(offset + limit) × 3` 个候选，再滤掉已销毁的消息（与 `search_messages` 的语义一路共用时还有时间窗）；
   滤完不够一页、而 KNN 取满了的话，候选数翻倍补取，直到够了、取尽了、到 4096，或补取用满**耗时预算**
@@ -1120,11 +1124,13 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   `degraded`，不报错。
 - 语义一路与 §8 同一套取数：时间窗滤掉的候选会补取（到 4096 或耗时预算为止）；不限会话且向量数 ≥ 5 万时走
   近似索引，没用上时的 `semantic_ann` 说明同样出现在本工具的 `degraded` 里。本工具**不接** `max_distance`：
-  融合按名次（RRF）而不按距离，距离阈值只对 §8 有意义。
+  融合按名次（RRF）而不按距离；但语义一路固定用 §8 的**默认距离上限 0.45**（`semantic` 与 `hybrid` 一致）——
+  否则无关的「最近邻」照样拿到 1/(k+1) 的分数挤进融合结果。要看上限之外的，用 §8 并传 `max_distance`。
 - 语义一路的两种「没给全」照原样带到顶层（`semantic` 与 `hybrid` 都带，有才出键）：补取到顶仍不够时
   `candidates_capped: true` 与 `capped_hint`（口径同 §8；`hybrid` 下关键词一路照常补位，它只说明语义那一路
   没看全）；`contact` 指向一个**一个向量都没有**的会话时 `hint` 为 §8 的同一句（该会话还没嵌入向量、先导出
-  再构建向量索引）。
+  再构建向量索引）。语义一路的候选全在默认距离上限之外、**且最终 `hits` 为空**时，`hint` 是「语义一路没有足够
+  相近的结果…用 semantic_search 并传 max_distance=2」（关键词一路有命中时不出这句）。
 - ⚠️ 正文是不可信数据；⚠️ stdio 本地 ≠ 云端安全（返回值会进 Agent 会话）。
 
 ## 15. get_message_context 🆕（Phase 05）
@@ -1171,7 +1177,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `search_history` 无 hint 但 0 命中 | 该词从未出现 | 换词 / 放宽 contact 过滤 |
 | `semantic_search` 返回 ``{"error": "向量索引为空", "hint": "请先构建向量语义索引（MCP：`build_vector_index`）"}`` | 向量索引未构建/为空 | 先 `export_full_history`，再 `build_vector_index` |
 | `semantic_search` 报「与当前模型不一致」 | 索引由其它模型构建 | `build_vector_index(rebuild=true)` 重建 |
-| `semantic_search` 命中却看着不相关 | 无语义相关性阈值，KNN 恒返回最近 k 条 | 按 `distance` 判断，必要时收窄 `contact` |
+| `semantic_search` 命中却看着不相关 | 默认上限 0.45 之内的边缘命中（或传了更宽的 `max_distance`） | 按 `distance` 判断，必要时传更小的 `max_distance` 或收窄 `contact` |
+| `semantic_search` 返回 0 条并带「没有足够相近的结果」 | 候选全在默认距离上限 0.45 之外 | 换个说法再搜；确要看最近的几条传 `max_distance=2` |
 
 ## 附：Server stdio 手动验证
 

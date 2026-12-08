@@ -720,10 +720,10 @@ def _seed_search_fixture(env):
 
 def test_semantic_search_ranks_and_isolates_account(env):
     fake = _seed_search_fixture(env)
-    res = vector.semantic_search("爬山", account="acct", limit=5, embedder=fake)
+    # 默认距离上限（0.45，另有用例）会丢掉与查询正交的 chatB；这里钉的是排序与账号隔离，显式放开上限
+    res = vector.semantic_search("爬山", account="acct", limit=5, embedder=fake,
+                                 max_distance=vector.MAX_DISTANCE)
     assert res["mode"] == "semantic" and res["model"] == vector.MODEL_ID
-    # KNN 只保证「最近的 k 条」，设计里没有相关性阈值（spec §6）：acct 下两条都会返回。
-    # 刻意不断言条数——那会隐含一个设计里不存在的阈值；要钉的是排序与账号隔离。
     assert [h["chat_id"] for h in res["hits"]] == ["chatA", "chatB"]
     assert res["hits"][0]["distance"] < res["hits"][1]["distance"]
     assert res["hits"][0]["distance"] < 0.5
@@ -732,9 +732,9 @@ def test_semantic_search_ranks_and_isolates_account(env):
 
 def test_semantic_search_chat_filter_and_limit(env):
     fake = _seed_search_fixture(env)
-    # chat 过滤真的限定在该会话：chatA 查询只返回 chatA 自己的那条
+    # chat 过滤真的限定在该会话：chatA 查询只返回 chatA 自己的那条（它离「会议」很远：放开默认上限）
     a_hits = vector.semantic_search("会议", chat_id="chatA", account="acct", limit=5,
-                                    embedder=fake)["hits"]
+                                    embedder=fake, max_distance=vector.MAX_DISTANCE)["hits"]
     assert [h["chat_id"] for h in a_hits] == ["chatA"]
     assert [h["content"] for h in a_hits] == ["周末爬山的安排定了吗"]
     hits = vector.semantic_search("会议", chat_id="chatB", account="acct", limit=5,
@@ -994,9 +994,13 @@ def test_rebuild_without_the_semantic_extra_refuses_before_dropping_anything(mon
 def test_semantic_search_offset_pages_through_the_ranking(env):
     """offset 跳过排在前面的命中：两页拼起来等于一次取全，不重不漏。"""
     fake = _seed_search_fixture(env)
-    full = vector.semantic_search("爬山", account="acct", limit=5, embedder=fake)["hits"]
-    p1 = vector.semantic_search("爬山", account="acct", limit=1, embedder=fake)["hits"]
-    p2 = vector.semantic_search("爬山", account="acct", limit=1, offset=1, embedder=fake)
+    wide = vector.MAX_DISTANCE                  # 第二名离查询很远：放开默认距离上限
+    full = vector.semantic_search("爬山", account="acct", limit=5, embedder=fake,
+                                  max_distance=wide)["hits"]
+    p1 = vector.semantic_search("爬山", account="acct", limit=1, embedder=fake,
+                                max_distance=wide)["hits"]
+    p2 = vector.semantic_search("爬山", account="acct", limit=1, offset=1, embedder=fake,
+                                max_distance=wide)
     assert [h["msg_key"] for h in p1 + p2["hits"]] == [h["msg_key"] for h in full]
     assert p2["total"] == 1
     assert vector.semantic_search("爬山", account="acct", limit=1, offset=9, embedder=fake)["hits"] == []

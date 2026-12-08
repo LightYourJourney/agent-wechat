@@ -97,7 +97,7 @@ def _three(con) -> MapEmbedder:
 
 def test_max_distance_drops_hits_beyond_the_threshold(env):
     emb = _three(env)
-    full = vector.semantic_search("问", account=ACCT, limit=10, embedder=emb)
+    full = vector.semantic_search("问", account=ACCT, limit=10, embedder=emb, max_distance=2)
     assert _contents(full) == ["很近的一句", "中等的一句", "很远的一句"]
     res = vector.semantic_search("问", account=ACCT, limit=10, embedder=emb, max_distance=0.5)
     assert _contents(res) == ["很近的一句", "中等的一句"]
@@ -133,7 +133,8 @@ def _old_near_new_far(con, n_old: int, n_new: int) -> MapEmbedder:
         mapping[f"旧消息{i}"] = unit(0.95, 1 + i)
     for j in range(n_new):
         rows.append((CHAT_A, 1000 + j, f"新消息{j}", T1 + j))
-        mapping[f"新消息{j}"] = unit(0.3, 1 + n_old + j)
+        # 距离 0.4：比旧消息远，又在默认距离上限（0.45）之内
+        mapping[f"新消息{j}"] = unit(0.6, 1 + n_old + j)
     return _seed(con, rows, mapping)
 
 

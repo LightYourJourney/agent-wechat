@@ -168,7 +168,7 @@ agent-wechat semantic "合同什么时候签" --contact 小李 -n 5
 | `--rebuild` | `vector-build` | 先清空索引再全量重嵌（换模型后必须，或索引异常时重建）；带 `--account` 时只清该账号，**换模型必须不带 `--account`** |
 | `--contact 名字` | `semantic` | 限定单个会话（username 或展示名；重名会提示，不会猜） |
 | `-n N` | `semantic` | 返回条数，默认 10 |
-| `--max-distance D` | `semantic` | cosine 距离上限（0–2），更远的命中不输出；默认不过滤 |
+| `--max-distance D` | `semantic` | cosine 距离上限（0–2），更远的命中不输出；默认 0.45，传 2 不过滤 |
 
 **特性**：
 

@@ -472,7 +472,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
 
     需先 build_vector_index，且要可选安装项 [semantic]（fastembed；没装时报错并提示
     uv sync --extra semantic）。hits 含 display、ts、sender、content、distance（cosine 距离，
-    越小越近；默认恒返回最近的 limit 条，max_distance（0–2）丢掉更远的）。offset+limit≤4096。
+    越小越近；默认只给 ≤0.45 的，max_distance（0–2）改上限，2=不过滤）。offset+limit≤4096。
     精确词用 search_history；只要片段用 search_messages(mode="semantic")。
     """
     res = usecases.semantic_search(query, contact=contact, limit=limit, account=account,

@@ -48,6 +48,9 @@ DIRTY_BATCH = 64                             # 一轮最多消费多少条脏行
 # 剩下的留给下一轮。此前固定 4 批 × 64 = 256 条，升级后约 4.3 万条引用重嵌要约 170 轮才消化完。
 DIRTY_SYNC_BUDGET_S = 60.0
 MAX_DISTANCE = 2.0                           # cosine 距离的取值范围是 [0, 2]（`max_distance` 的上界）
+# 调用方不传 `max_distance` 时的距离上限：更远的命中不返回。依据是真机抽样——相关查询的前 10 名落在
+# 0.26–0.42，明显无关的查询 0.46–0.55。显式传 `max_distance`（0–2）覆盖它，传 2 等于不过滤。
+DEFAULT_MAX_DISTANCE = 0.45
 # 全局语义检索的近似近邻（ANN）候选层：usearch 的 int8 HNSW，每账号一个文件（`ann_files`）。
 # 只负责「看哪些行」，距离一律回 sqlite-vec 精确重算。参数的依据见 scripts/ann_bench.py 的实测。
 ANN_MIN_VECTORS = 50_000                     # 账号向量数达到它才建 / 用 ANN（以下精确 KNN 够快）
@@ -270,6 +273,12 @@ SEMANTIC_HINT = ("语义检索是可选安装项：在项目目录跑 `uv sync -
 SEMANTIC_CHAT_EMPTY_HINT = ("该会话还没有任何已嵌入向量的消息（还没导出到本地索引、导出后还没"
                             "构建向量索引，或消息里没有可嵌入的文本）：先导出该会话，再构建"
                             "向量索引；找原话可改用关键词检索")
+# 没传 `max_distance`、候选全落在默认上限之外时的提示（`semantic_search` 自己的）。
+SEMANTIC_THRESHOLD_HINT = ("没有足够相近的结果（默认只返回 cosine 距离 ≤ {cutoff:g} 的命中）：传 max_distance=2"
+                           "（CLI `semantic --max-distance 2`）可看全部最近的 {n} 条，相关与否按 distance 判断")
+# 同一情形在 `search_messages` 里的说法：它不接 `max_distance`（融合按名次），要改道 `semantic_search`。
+SEMANTIC_FUSED_THRESHOLD_HINT = ("语义一路没有足够相近的结果（只收 cosine 距离 ≤ {cutoff:g} 的命中）：要看最近的"
+                                 "几条、不论远近，用 semantic_search 并传 max_distance=2")
 
 
 def semantic_installed() -> bool:
@@ -962,26 +971,62 @@ def _write_vec(con: sqlite3.Connection, row: Mapping, vec: Sequence[float], *,
     store.record_vector_changes(con, row["account"], store.VECTOR_ADD, [row["id"]])
 
 
+def _chat_ids(con: sqlite3.Connection, row: sqlite3.Row | Mapping) -> tuple[str, ...]:
+    """同一会话在索引里的全部 `chat_id` 形态，本行那一种在前。
+
+    旧索引里同一会话（同一 `chat_md5`）的行可能分裂成真名与退化 `md5:<hex>` 两种 id（upsert 的
+    自愈在那之后才有）。前向扫描在内存里按 `chat_md5` 串上文，回查（重嵌、续跑、后继）此前只按
+    本行的 `chat_id` 查——上一条在另一种 id 下就取不到，前缀与全量构建不一致。
+
+    按 `chat_id` 查才走得上 `idx_msg_chat_ts`，所以这里给出 id 清单、由调用方逐个查，而不是改按
+    `chat_md5` 查（那要整段临时排序）。真名的退化形态由 md5 直接得出，不必查库（不存在时那条查询
+    是一次落空的索引查找）；本行是退化 id 时真名反推不出，按 `(account, chat_md5)` 找一行真名的
+    （走 `idx_msg_src`，只在会话名本就没解析出来的少见情形发生）。
+    """
+    cid = row["chat_id"]
+    md5 = messages.chat_md5(cid)
+    degraded = messages.degraded_chat_id(md5)
+    if cid != degraded:
+        return cid, degraded
+    real = con.execute("SELECT chat_id FROM messages WHERE account=? AND chat_md5=? AND chat_id != ? "
+                       "LIMIT 1", (row["account"], md5, degraded)).fetchone()
+    return (cid, real[0]) if real else (cid,)
+
+
+def _nearest_embeddable(con: sqlite3.Connection, row: sqlite3.Row | Mapping, *,
+                        before: bool) -> sqlite3.Row | None:
+    """同一会话（两种 id 形态都算，见 `_chat_ids`）里时间上紧挨着本行的那条**可嵌入**消息：
+    `before` 为真取之前最近的一条，否则取之后最近的一条。
+
+    **不设条数上限**：此前只扫 500 条，一个会话里连着几百张图片/系统消息之后的第一条文本就拿不到
+    上文——前缀因此与全量构建不一致。类型在 SQL 里先筛（`EMBED_TYPES`），游标逐行取（通常第一行
+    就是答案），代价只落在真正很长的不可嵌入段上；`should_embed` 仍在这里判（过短正文、无标题的
+    appmsg 是内容条件，SQL 判不了）。每种 id 各取第一条，再按 (ts, local_id) 取更近的那条。"""
+    op, order = ("<", "DESC") if before else (">", "ASC")
+    best: sqlite3.Row | None = None
+    for cid in _chat_ids(con, row):
+        cand = con.execute(
+            "SELECT id, msg_key, msg_type, content, ts, local_id FROM messages "
+            f"WHERE account=? AND chat_id=? AND (ts {op} ? OR (ts = ? AND local_id {op} ?)) "
+            f"AND msg_type IN ({','.join('?' * len(EMBED_TYPES))}) "
+            f"ORDER BY ts {order}, local_id {order}",
+            (row["account"], cid, row["ts"], row["ts"], row["local_id"], *EMBED_TYPES))
+        for r in cand:
+            if should_embed(r):
+                if best is None or ((r["ts"], r["local_id"]) > (best["ts"], best["local_id"])) == before:
+                    best = r
+                break
+    return best
+
+
 def _prev_text(con: sqlite3.Connection, row: Mapping) -> str | None:
     """当前数据里，该消息之前最近一条**可嵌入**消息的正文（`doc_text` 的上文来源）。
 
-    全量构建在内存里累积 prev；队列消费只有零散几条，必须回查。**不设条数上限**：此前只回扫
-    500 条，一个会话里连着几百张图片/系统消息之后的第一条文本就拿不到上文——前缀因此与全量
-    构建不一致。类型在 SQL 里先筛（`EMBED_TYPES`），游标逐行取，代价只落在真正很长的不可嵌入
-    段上；`should_embed` 仍在这里判（过短正文、无标题的 appmsg 是内容条件，SQL 判不了）。
+    全量构建在内存里累积 prev；队列消费只有零散几条、续跑时各会话第一条的上文在水位线之下，
+    必须回查（`_nearest_embeddable`：两种 id 形态都看、不设条数上限）。
     """
-    # 按 chat_id 查走 `idx_msg_chat_ts`（chat_md5 上没有索引，按它查是整账号扫描——前向扫描续跑时
-    # 每个会话都要查一次）。同一会话的退化名 `md5:` 与真名并存时只看本行那一种：取不到就是没前缀。
-    cand = con.execute(
-        "SELECT msg_type, content, ts, local_id FROM messages "
-        "WHERE account=? AND chat_id=? AND (ts < ? OR (ts = ? AND local_id < ?)) "
-        f"AND msg_type IN ({','.join('?' * len(EMBED_TYPES))}) "
-        "ORDER BY ts DESC, local_id DESC",
-        (row["account"], row["chat_id"], row["ts"], row["ts"], row["local_id"], *EMBED_TYPES))
-    for r in cand:                       # 逐行取：通常第一行就是答案，不必整段 fetchall
-        if should_embed(r):
-            return display_text(r)
-    return None
+    r = _nearest_embeddable(con, row, before=True)
+    return display_text(r) if r is not None else None
 
 
 def _last_pos_upto(con: sqlite3.Connection, row: Mapping,
@@ -989,13 +1034,17 @@ def _last_pos_upto(con: sqlite3.Connection, row: Mapping,
     """同一会话里 `id <= upto`（已被前向扫描过）的消息中，时间上最晚那条的 (ts, local_id)。
 
     不论是否可嵌入：只用来判「新行是否落在已嵌过的消息之前」，宁可多判（多一次回查）不漏判。
-    按 chat_id 查走 `idx_msg_chat_ts`，与 `_prev_text` 同口径。
+    按 chat_id 逐个形态查（`_chat_ids`）、走 `idx_msg_chat_ts`，与 `_prev_text` 同口径。
     """
-    r = con.execute(
-        "SELECT ts, local_id FROM messages WHERE account=? AND chat_id=? AND id<=? "
-        "ORDER BY ts DESC, local_id DESC LIMIT 1",
-        (row["account"], row["chat_id"], upto)).fetchone()
-    return (r[0], r[1]) if r else None
+    found = []
+    for cid in _chat_ids(con, row):
+        r = con.execute(
+            "SELECT ts, local_id FROM messages WHERE account=? AND chat_id=? AND id<=? "
+            "ORDER BY ts DESC, local_id DESC LIMIT 1",
+            (row["account"], cid, upto)).fetchone()
+        if r:
+            found.append((r[0], r[1]))
+    return max(found) if found else None
 
 
 def _next_embed_key(con: sqlite3.Connection, row: sqlite3.Row | Mapping) -> str | None:
@@ -1011,19 +1060,9 @@ def _next_embed_key(con: sqlite3.Connection, row: sqlite3.Row | Mapping) -> str 
 def _next_embed_row(con: sqlite3.Connection,
                     row: sqlite3.Row | Mapping) -> sqlite3.Row | None:
     """`_next_embed_key` 的行版本（带 `id`：前向扫描要据此判后继是否已嵌过）。"""
-    # 按 chat_id 查走 `idx_msg_chat_ts`，与 `_prev_text` 同口径（退化名 `md5:` 与真名并存时只看本行
-    # 那一种）：按 chat_md5 查是整账号扫描 + 临时排序，而本函数在写事务里调用，一轮几十次就长时间持锁。
-    # 不设条数上限、类型先在 SQL 里筛，理由同 `_prev_text`（漏判后继 = 它的旧前缀向量永不重嵌）。
-    cand = con.execute(
-        "SELECT id, msg_key, msg_type, content, ts, local_id FROM messages "
-        "WHERE account=? AND chat_id=? AND (ts > ? OR (ts = ? AND local_id > ?)) "
-        f"AND msg_type IN ({','.join('?' * len(EMBED_TYPES))}) "
-        "ORDER BY ts, local_id",
-        (row["account"], row["chat_id"], row["ts"], row["ts"], row["local_id"], *EMBED_TYPES))
-    for r in cand:                       # 逐行取（同 `_prev_text`）：通常第一行就是答案
-        if should_embed(r):
-            return r
-    return None
+    # 与 `_prev_text` 同一个查找（两种 id 形态、走 `idx_msg_chat_ts`、不设条数上限）：按 chat_md5 查是
+    # 整账号扫描 + 临时排序，而本函数在写事务里调用；漏判后继 = 它的旧前缀向量永不重嵌。
+    return _nearest_embeddable(con, row, before=False)
 
 
 def _doc_changed(con: sqlite3.Connection, key: str,
@@ -1272,7 +1311,7 @@ _SELECT_MSGS = ("SELECT " + (
 
 
 def _check_max_distance(value: object) -> None:
-    """`max_distance` 必须是 cosine 距离取值范围内的有限数；None = 不过滤。"""
+    """`max_distance` 必须是 cosine 距离取值范围内的有限数；None = 用默认上限。"""
     if value is None:
         return
     if (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -1280,7 +1319,8 @@ def _check_max_distance(value: object) -> None:
         raise SearchInputError(
             f"max_distance 无效：{value!r}",
             hint=f"max_distance 是 cosine 距离的上限，取 0–{MAX_DISTANCE:g} 之间的有限数"
-                 "（越小越严格，0 只留与查询完全同向的）；不传则不按距离过滤")
+                 f"（越小越严格，0 只留与查询完全同向的）；不传则用默认上限 {DEFAULT_MAX_DISTANCE:g}，"
+                 f"传 {MAX_DISTANCE:g} 等于不过滤")
 
 
 def _capped_hint() -> str:
@@ -1960,7 +2000,9 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     `offset`：跳过按距离排在前面的这么多条，用来续读下一页（同一份索引上结果确定）。
     `offset + limit` 不得超过 `K_MAX`（sqlite-vec 的 k 硬上限）：更靠后的结果取不到，明确报错。
 
-    `max_distance`：cosine 距离上限（0–2），超过的命中丢掉；None = 不按距离过滤。
+    `max_distance`：cosine 距离上限（0–2），超过的命中丢掉；None = 用默认上限 `DEFAULT_MAX_DISTANCE`
+    （传 2 才是不过滤）。默认上限把候选全丢光时返回空结果与 `hint`（`SEMANTIC_THRESHOLD_HINT`）；
+    显式给的上限丢光了不提示——那是调用方自己选的。
 
     `exclude_chats`（`AGENT_WECHAT_DENY`）下推进 KNN：每个会话一条 `acct_chat != ?`。
     **不能写成 `NOT IN`**——实测 sqlite-vec 对分区键的 `NOT IN` 静默返回空集，`!=` 才对。
@@ -2009,6 +2051,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
                 hint=f"语义检索一次最多从 sqlite-vec 取 {K_MAX} 个最相近的候选（它的 k 硬上限），"
                      "更靠后的结果取不到；要看更多请限定会话或时间窗，要穷举原话请用关键词检索")
         _check_max_distance(max_distance)
+        cutoff = DEFAULT_MAX_DISTANCE if max_distance is None else max_distance
         # 顺序要紧：先判模型是否匹配，再判是否为空——不匹配的索引一律不得查询。
         # 判据必须模型无关（`_meta()` 按 MODEL_ID 过滤，异模型的行对它不可见，
         # 用它会让本分支永不可达），且必须看「是否存在任何异模型行」而非「最新一行」；
@@ -2040,13 +2083,15 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         seen: set[int] = set()                          # 已经进了结果序列的候选
         hits: list[dict] = []
         got_any = False
+        far = False                                     # 有候选因超出距离上限被丢掉
         stop = ""                                       # 没够一页就停下的原因："k_max" / "budget"
         refetch_from: float | None = None               # 凑满 initial 个候选的那一刻：补取预算从这里算
         while True:
             rows, more = fetch(k)
             got_any = got_any or bool(rows)
             # 候选按距离升序：最远的一个已经超过上限，再多取也只会更远——不是「候选不够」
-            beyond = bool(rows) and max_distance is not None and rows[-1][1] > max_distance
+            beyond = bool(rows) and rows[-1][1] > cutoff
+            far = far or beyond
             band = [r for r in rows if r[0] not in seen]
             if ann is None and more and k < K_MAX and band:
                 # 精确 KNN 取满 k 时，与第 k 名**等距**的几条谁进谁不进由 sqlite-vec 决定（取 k 与
@@ -2056,7 +2101,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             seen.update(r[0] for r in band)
             if band:
                 hits += _hits(con, band, after_ts=after_ts, before_ts=before_ts,
-                              max_distance=max_distance)
+                              max_distance=cutoff)
             if len(hits) >= need or not more or beyond:
                 break
             if k >= K_MAX:
@@ -2078,6 +2123,8 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             # KNN 恒返回最近的那些）。不说的话这与「确实没有命中」长得一样，用户会以为
             # 那个会话里没聊过这件事。时间窗 / 墓碑把候选全滤掉不走这里（rows 非空）。
             out["hint"] = SEMANTIC_CHAT_EMPTY_HINT
+        elif not hits and far and max_distance is None:
+            out["hint"] = SEMANTIC_THRESHOLD_HINT.format(cutoff=cutoff, n=limit)
         if len(hits) < need and stop:
             out["candidates_capped"] = True
             out["capped_hint"] = _capped_hint() if stop == "k_max" else _budget_hint()
