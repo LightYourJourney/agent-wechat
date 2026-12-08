@@ -47,3 +47,6 @@ tasks.json.lock
 
 # /graphify 的知识图产物（17 MB，可随时重建：cache/ 是纯缓存，graph.* 由抽取生成）
 graphify-out/
+
+# Serena MCP 自动生成的本机项目配置
+.serena/
