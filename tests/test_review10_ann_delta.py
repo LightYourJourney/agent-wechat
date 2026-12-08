@@ -1,0 +1,323 @@
+"""第十轮 code review 收尾：近似索引（ANN）改为「主文件 + 小增量 + 墓碑」，合并时把被删 / 被重嵌
+向量空出来的槽位清零。
+
+主文件只在合并（或整份重建）时重写，平时只读 mmap；增量刷新只写小增量文件，不再把整份主文件
+载入内存、改、存、重算 sha256。与 test_review10_semantic.py 同一套夹具（真实 sqlite-vec + 真实
+usearch + 假 embedder，全在 tmp）。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+
+import numpy as np
+import pytest
+
+from agent_wechat import messages, purge, store, vector
+
+from helpers import mk_row
+from test_review10_semantic import (ACCT, CHAT_A, N_ANN, T1, _ann_meta, _ann_notes,  # noqa: F401
+                                    _state_token, ann_calls, ann_env, env)
+
+
+def _sha(p) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _delta_meta(acct=ACCT) -> dict:
+    return json.loads(vector.ann_delta_files(acct)[1].read_text())
+
+
+def _add(ann_env, lid: int, text: str):
+    store.upsert_batch(ann_env.con, [mk_row(ACCT, CHAT_A, lid, text, ts=T1 + lid)])
+    vector.build_index(embedder=ann_env.emb)
+
+
+def _first_ids(con, n: int) -> list:
+    return con.execute("SELECT id, account, msg_key, content FROM messages WHERE account=? "
+                       "ORDER BY id LIMIT ?", (ACCT, n)).fetchall()
+
+
+def _rewrite(con, key: str, text: str) -> None:
+    """改写一条消息的正文（触发器投递 content 重嵌）。"""
+    cols = messages.ROW_COLUMNS
+    row = con.execute(f"SELECT {messages.column_list(*cols)} FROM messages WHERE msg_key=?",
+                      (key,)).fetchone()
+    store.upsert_batch(con, [{**dict(zip(cols, row)), "content": text}])
+
+
+def _main_i8(key: int) -> bytes:
+    """主文件里某个 rowid 的 int8 量化向量（usearch 存进文件的就是这 512 字节）。"""
+    from usearch.index import Index
+    ix = Index.restore(str(vector.ann_files(ACCT)[0]), view=True)
+    v = ix.get(key)
+    assert v is not None and v.dtype == np.int8
+    return v.tobytes()
+
+
+@pytest.fixture()
+def full_builds(monkeypatch):
+    built: list[str] = []
+    real = vector.build_ann_index
+
+    def spy(con, acct, **kw):
+        built.append(acct)
+        return real(con, acct, **kw)
+    monkeypatch.setattr(vector, "build_ann_index", spy)
+    return built
+
+
+@pytest.fixture()
+def restores(monkeypatch):
+    """记下每次 `Index.restore` 的 view 参数：False = 整份读进内存。"""
+    from usearch.index import Index
+    seen: list[bool] = []
+    real = Index.restore
+
+    def spy(path, view=False, **kw):
+        seen.append(view)
+        return real(path, view=view, **kw)
+    monkeypatch.setattr(Index, "restore", staticmethod(spy))
+    return seen
+
+
+# ================================================================ 1. 增量刷新只写增量文件
+
+def test_incremental_refresh_writes_a_delta_and_leaves_the_main_file_untouched(ann_env, full_builds,
+                                                                              ann_calls):
+    idx, meta_path = vector.ann_files(ACCT)
+    main_sha, main_meta = _sha(idx), _ann_meta()
+    _add(ann_env, 600, "新来的一句增量消息")
+    assert full_builds == []
+    assert _sha(idx) == main_sha and _ann_meta() == main_meta, "主文件与它的元数据都不许动"
+    didx, _ = vector.ann_delta_files(ACCT)
+    d = _delta_meta()
+    new_id = ann_env.con.execute("SELECT max(id) FROM messages").fetchone()[0]
+    assert d["count"] == 1 and d["tombstones"] == [new_id]
+    assert d["sha256"] == _sha(didx) and d["bytes"] == didx.stat().st_size
+    assert d["base_gen"] == main_meta["gen"] and d["token"] == _state_token(ann_env.con)
+    res = vector.semantic_search("新来的一句增量消息", account=ACCT, embedder=ann_env.emb)
+    assert ann_calls and "degraded" not in res
+    assert res["hits"][0]["content"] == "新来的一句增量消息"
+
+
+def test_incremental_refresh_does_not_load_the_main_index_into_memory(ann_env, full_builds, restores):
+    _add(ann_env, 601, "又一条增量")
+    assert full_builds == []
+    assert False not in restores, "增量刷新只许以 mmap（view）打开主文件"
+
+
+def test_tombstoned_main_rows_never_come_back_from_the_candidates(ann_env, full_builds):
+    """删掉的与重嵌过的行，主文件里还留着旧向量：查询时按墓碑丢掉，重嵌的那条从增量里取新向量。"""
+    con = ann_env.con
+    gone, changed = _first_ids(con, 2)
+    vector._delete_vec(con, gone)
+    con.commit()
+    _rewrite(con, changed["msg_key"], "重嵌之后的新正文")
+    vector.build_index(embedder=ann_env.emb)
+    assert full_builds == []
+    # 另有被改写那条的后继（上文前缀变了）跟着重嵌，也在墓碑里
+    assert {gone["id"], changed["id"]} <= set(_delta_meta()["tombstones"])
+    ann, note = vector._ann_for(con, ACCT, N_ANN)
+    assert note is None
+    q = np.asarray(ann_env.emb.embed_query(vector.query_text(gone["content"])), dtype=np.float32)
+    keys, _ = ann.candidates(q, 10 ** 6)
+    assert gone["id"] not in keys
+    assert keys.count(changed["id"]) == 1, "重嵌的那条只该从增量里出来一次"
+    res = vector.semantic_search("重嵌之后的新正文", account=ACCT, embedder=ann_env.emb)
+    assert res["hits"][0]["content"] == "重嵌之后的新正文" and "degraded" not in res
+
+
+@pytest.mark.parametrize("damage", ["sha", "count", "base_gen"])
+def test_bad_delta_falls_back_to_exact_search_then_a_full_rebuild(ann_env, full_builds, damage):
+    _add(ann_env, 602, "增量里的一条")
+    didx, dmeta_path = vector.ann_delta_files(ACCT)
+    if damage == "sha":
+        data = bytearray(didx.read_bytes())
+        data[-8] ^= 0xFF
+        didx.write_bytes(bytes(data))
+    else:
+        d = _delta_meta()
+        d[damage] = 99 if damage == "count" else "别的主文件"
+        dmeta_path.write_text(json.dumps(d))
+    vector._ANN_VERIFIED.clear()
+    res = vector.semantic_search("增量里的一条", account=ACCT, embedder=ann_env.emb)
+    assert _ann_notes(res), "坏增量不许用"
+    assert res["hits"][0]["content"] == "增量里的一条"
+    vector.build_index(embedder=ann_env.emb)
+    assert full_builds == [ACCT]
+    assert not didx.exists() and not dmeta_path.exists()
+    assert _ann_meta()["count"] == N_ANN + 1
+
+
+def test_change_log_is_trimmed_after_a_delta_refresh(ann_env):
+    _add(ann_env, 603, "裁日志")
+    seq = _delta_meta()["seq"]
+    left = ann_env.con.execute("SELECT count(*) FROM vector_changes WHERE account=? AND seq<=?",
+                               (ACCT, seq)).fetchone()[0]
+    assert left == 0
+
+
+def test_successive_refreshes_accumulate_tombstones(ann_env, full_builds):
+    _add(ann_env, 604, "第一轮")
+    _add(ann_env, 605, "第二轮")
+    assert full_builds == []
+    d = _delta_meta()
+    assert d["count"] == 2 and len(d["tombstones"]) == 2
+
+
+# ================================================================ 2. 合并：触发条件
+
+def test_consolidation_when_changes_exceed_the_delta_fraction(ann_env, full_builds, monkeypatch):
+    monkeypatch.setattr(vector, "ANN_DELTA_MAX_FRACTION", 0.01)
+    idx, _ = vector.ann_files(ACCT)
+    _add(ann_env, 606, "超过增量上限的一条")
+    assert full_builds == [], "两成以内就地合并，不整份重建"
+    didx, dmeta = vector.ann_delta_files(ACCT)
+    assert not didx.exists() and not dmeta.exists()
+    meta = _ann_meta()
+    assert meta["mode"] == "consolidated" and meta["count"] == N_ANN + 1
+    assert meta["sha256"] == _sha(idx) and meta["token"] == _state_token(ann_env.con)
+
+
+def test_first_build_of_a_new_day_consolidates_even_without_changes(ann_env, full_builds):
+    _add(ann_env, 607, "昨天的增量")
+    _, meta_path = vector.ann_files(ACCT)
+    meta = _ann_meta()
+    meta["built_at"] = int(time.time()) - 2 * 86400               # 主文件是前天合并的
+    meta_path.write_text(json.dumps(meta))
+    vector.build_index(embedder=ann_env.emb)                      # 这一轮没有任何向量变化
+    assert full_builds == []
+    assert not vector.ann_delta_files(ACCT)[1].exists()
+    assert _ann_meta()["mode"] == "consolidated" and _ann_meta()["count"] == N_ANN + 1
+
+
+def test_same_day_build_without_changes_keeps_the_delta(ann_env, full_builds):
+    _add(ann_env, 608, "今天的增量")
+    before = _delta_meta()
+    vector.build_index(embedder=ann_env.emb)
+    assert _delta_meta() == before and full_builds == []
+
+
+def test_too_many_changes_still_fall_back_to_a_full_rebuild(ann_env, full_builds, monkeypatch):
+    monkeypatch.setattr(vector, "ANN_INCREMENTAL_MAX_FRACTION", 0.01)
+    _add(ann_env, 609, "超出比例的一条")
+    assert full_builds == [ACCT]
+    assert _ann_meta()["mode"] == "full" and not vector.ann_delta_files(ACCT)[1].exists()
+
+
+# ================================================================ 3. 合并时清零被删的槽位
+
+def test_consolidation_scrubs_removed_vectors_from_the_main_file(ann_env, full_builds, monkeypatch):
+    """usearch 的 remove 只打删除标记：槽位进空闲表、内容原样留在文件里，之后的 add 才复用。被删 /
+    被重嵌消息的 int8 向量是被删内容的派生物，合并时必须写成零向量再删掉。"""
+    con = ann_env.con
+    gone, changed = _first_ids(con, 2)
+    old_gone, old_changed = _main_i8(gone["id"]), _main_i8(changed["id"])
+    vector._delete_vec(con, gone)
+    con.commit()
+    _rewrite(con, changed["msg_key"], "重嵌之后的正文")
+    monkeypatch.setattr(vector, "ANN_DELTA_MAX_FRACTION", 0.0)    # 这一轮就合并
+    vector.build_index(embedder=ann_env.emb)
+    assert full_builds == [] and _ann_meta()["mode"] == "consolidated"
+    data = vector.ann_files(ACCT)[0].read_bytes()
+    assert old_gone not in data, "被删消息的量化向量还留在主文件里"
+    assert old_changed not in data, "被重嵌消息的旧量化向量还留在主文件里"
+    assert _main_i8(changed["id"]) != old_changed
+    res = vector.semantic_search("重嵌之后的正文", account=ACCT, embedder=ann_env.emb)
+    assert res["hits"][0]["content"] == "重嵌之后的正文" and "degraded" not in res
+
+
+def test_usearch_remove_alone_leaves_the_bytes(tmp_path):
+    """前提的实测：只 remove 不清零，被删向量的字节原样在保存的文件里（usearch 2.x）；清零后不在。"""
+    from usearch.index import Index
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((300, vector.DIM)).astype(np.float32)
+    ix = Index(ndim=vector.DIM, metric="cos", dtype="i8")
+    ix.add(np.arange(1, 301, dtype=np.uint64), x)
+    pat = ix.get(7).tobytes()
+    ix.remove(7)
+    ix.save(str(tmp_path / "plain"))
+    assert pat in (tmp_path / "plain").read_bytes()
+    assert vector._scrub_free_slots(ix) is True
+    ix.save(str(tmp_path / "scrubbed"))
+    assert pat not in (tmp_path / "scrubbed").read_bytes()
+    assert len(ix) == 299 and 7 not in ix
+
+
+def test_unverifiable_scrub_falls_back_to_a_full_rebuild(ann_env, full_builds, monkeypatch):
+    monkeypatch.setattr(vector, "ANN_DELTA_MAX_FRACTION", 0.0)
+    monkeypatch.setattr(vector, "_scrub_free_slots", lambda index: False)
+    con = ann_env.con
+    gone = _first_ids(con, 1)[0]
+    vector._delete_vec(con, gone)
+    con.commit()
+    vector.build_index(embedder=ann_env.emb)
+    assert full_builds == [ACCT] and _ann_meta()["mode"] == "full"
+    assert _ann_meta()["count"] == N_ANN - 1
+
+
+# ================================================================ 4. purge 与残留核查
+
+def test_purge_chat_removes_delta_files_and_passes_the_residue_check(ann_env):
+    _add(ann_env, 610, "purge 之前的增量")
+    didx, dmeta = vector.ann_delta_files(ACCT)
+    assert didx.exists() and dmeta.exists()
+    ann_env.con.close()
+    p = purge.plan_chat([{"account": ACCT, "chat_id": CHAT_A}])
+    purge.execute_chat(p)
+    assert not didx.exists() and not dmeta.exists()
+    assert not [x for x in purge.verify_chat(p).leftover if "近似索引" in x]
+    didx.write_bytes(b"stale delta")                              # 晚一步写回的增量：核查要报
+    assert [x for x in purge.verify_chat(p).leftover if "近似索引" in x]
+
+
+@pytest.mark.parametrize("all_", [False, True])
+def test_purge_index_and_all_remove_delta_files(ann_env, all_):
+    _add(ann_env, 611, "增量")
+    ann_env.con.close()
+    p = purge.plan(frozenset() if all_ else frozenset({"index"}), all_=all_)
+    purge.execute(p)
+    assert not vector.ann_delta_files(ACCT)[0].exists()
+    assert purge.verify(p).not_removed == ()
+
+
+def test_ann_residue_keeps_a_fresh_delta_and_flags_a_stale_one(ann_env):
+    _add(ann_env, 612, "增量")
+    assert vector.ann_residue(ann_env.con, ACCT) == []
+    vector._delete_vec(ann_env.con, _first_ids(ann_env.con, 1)[0])
+    ann_env.con.commit()
+    res = {p.name for p in vector.ann_residue(ann_env.con, ACCT)}
+    assert {p.name for p in vector.ann_delta_files(ACCT)} <= res
+
+
+# ================================================================ 5. vector-status 与残片
+
+def test_vector_status_shows_delta_tombstones_and_last_consolidation(ann_env):
+    _add(ann_env, 613, "增量")
+    with store.open_readonly() as con:
+        st = vector.freshness(con, None)["ann"]["accounts"][ACCT]
+    assert st["state"] == "present"
+    assert st["delta_vectors"] == 1 and st["tombstones"] == 1
+    assert st["delta_bytes"] == vector.ann_delta_files(ACCT)[0].stat().st_size
+    assert st["consolidated_at"] == _ann_meta()["built_at"]
+
+
+def test_dead_delta_tmp_files_are_swept(ann_env):
+    didx, dmeta = vector.ann_delta_files(ACCT)
+    didx.parent.mkdir(parents=True, exist_ok=True)
+    dead = 2 ** 22
+    stale = [didx.with_name(f"{didx.name}.{dead}.tmp"), dmeta.with_name(f"{dmeta.name}.{dead}.1.tmp")]
+    for p in stale:
+        p.write_bytes(b"half")
+    _add(ann_env, 614, "触发刷新")
+    assert not any(p.exists() for p in stale)
+
+
+def test_full_rebuild_removes_an_old_delta(ann_env, full_builds, monkeypatch):
+    _add(ann_env, 615, "先有增量")
+    monkeypatch.setattr(vector, "ANN_INCREMENTAL_MAX_FRACTION", 0.0)
+    _add(ann_env, 616, "再整份重建")
+    assert full_builds == [ACCT]
+    assert not any(p.exists() for p in vector.ann_delta_files(ACCT))

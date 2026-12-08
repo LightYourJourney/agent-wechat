@@ -18,8 +18,9 @@
 
 `--incremental N`（只限合成模式）：改量 ANN 的刷新代价——用生产代码（`vector._refresh_ann_account`）
 先整份建一次并写文件，再经 `store.record_vector_changes`（与生产写向量同一条路）加 N 条新向量、
-刷新一次（走增量），报告两次的耗时、文件大小，以及首次载入时 sha256 校验的耗时；跑完把这 N 条
-删掉、再增量刷新一次（合成库保持 `-n` 条，下次可复用）。
+刷新一次（N 不超过主文件条数的 `ANN_DELTA_MAX_FRACTION` 时只写增量文件，超过则合并进主文件），
+报告两次的耗时、文件大小，以及首次载入时 sha256 校验的耗时；跑完把这 N 条删掉、再刷新一次
+（合成库保持 `-n` 条，下次可复用）。
 
 用法（在仓库根目录）：
 
@@ -191,8 +192,14 @@ def _incremental(con: sqlite3.Connection, acct: str) -> dict:
     store.record_vector_changes(con, acct, "add", ids)
     con.commit()
     inc_s = _timed(lambda: vector._refresh_ann_account(con, acct, counts[acct] + n_new))
-    meta = json.loads(meta_path.read_text("utf-8"))
-    assert meta["mode"] == "incremental" and meta["count"] == counts[acct] + n_new, meta
+    # 增量刷新写的是增量文件（主文件不动）；N 超过 `ANN_DELTA_MAX_FRACTION` 时是一次合并
+    dmeta_path = vector.ann_delta_files(acct)[1]
+    if dmeta_path.exists():
+        meta = json.loads(dmeta_path.read_text("utf-8"))
+        assert meta["count"] == n_new, meta
+    else:
+        meta = json.loads(meta_path.read_text("utf-8"))
+        assert meta["mode"] == "consolidated" and meta["count"] == counts[acct] + n_new, meta
     # 收尾：删掉加的这些（同样走变更日志），合成库回到 -n 条
     con.execute("BEGIN IMMEDIATE")
     con.executemany("DELETE FROM vec_messages WHERE msg_rowid = ?", [(i,) for i in ids])
@@ -276,8 +283,9 @@ def main() -> int:
                         rec[top], lat[k] = [], []
                         for qi, q in enumerate(queries):
                             t = time.perf_counter()
-                            rows, _ = vector._ann_candidates(con, view, q, q.tobytes(), k,
-                                                             account=acct, exclude_chats=())
+                            rows, _ = vector._ann_candidates(con, vector.AnnSet(view), q,
+                                                             q.tobytes(), k, account=acct,
+                                                             exclude_chats=())
                             lat[k].append(time.perf_counter() - t)
                             got = {r[0] for r in rows[:top]}
                             want = set(exact[k][qi][:top])

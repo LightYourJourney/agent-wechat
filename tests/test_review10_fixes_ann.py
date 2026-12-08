@@ -238,21 +238,23 @@ def _file_sha(p) -> str:
 
 
 def test_new_vectors_are_added_incrementally(ann_env, full_builds, ann_calls):
+    """增量刷新写进增量文件（主文件不动，见 test_review10_ann_delta.py）。"""
     old = _ann_meta()
     _add_and_build(ann_env, 600, "新来的一句增量消息")
     assert full_builds == [], "只多了一条向量：应增量补进现有 ANN，不整份重建"
-    meta = _ann_meta()
-    idx, _ = vector.ann_files(ACCT)
-    assert meta["count"] == N_ANN + 1 and meta["gen"] != old["gen"]
-    assert meta["token"] == _state_token(ann_env.con)
-    assert meta["sha256"] == _file_sha(idx) and meta["bytes"] == idx.stat().st_size
-    assert len(_ann_on_disk()) == N_ANN + 1
+    assert _ann_meta() == old and len(_ann_on_disk()) == N_ANN
+    didx, dmeta = vector.ann_delta_files(ACCT)
+    delta = json.loads(dmeta.read_text())
+    assert delta["count"] == 1 and delta["gen"] != old["gen"]
+    assert delta["token"] == _state_token(ann_env.con)
+    assert delta["sha256"] == _file_sha(didx) and delta["bytes"] == didx.stat().st_size
     res = vector.semantic_search("新来的一句增量消息", account=ACCT, embedder=ann_env.emb)
     assert ann_calls and "degraded" not in res
     assert res["hits"][0]["content"] == "新来的一句增量消息"
 
 
 def test_removed_vectors_leave_the_ann_incrementally(ann_env, full_builds):
+    """删掉的行记成墓碑：主文件里还有它，候选里不再出现。"""
     con = ann_env.con
     row = con.execute("SELECT id, account FROM messages WHERE account=? ORDER BY id LIMIT 1",
                       (ACCT,)).fetchone()
@@ -260,9 +262,11 @@ def test_removed_vectors_leave_the_ann_incrementally(ann_env, full_builds):
     con.commit()
     vector.build_index(embedder=ann_env.emb)
     assert full_builds == []
-    ann = _ann_on_disk()
-    assert len(ann) == N_ANN - 1 and row["id"] not in ann
-    assert _ann_meta()["token"] == _state_token(con)
+    ann, note = vector._ann_for(con, ACCT, N_ANN)
+    assert note is None and row["id"] in ann.tombstones
+    keys, _ = ann.candidates(__import__("numpy").ones(vector.DIM, dtype="float32"), 10 ** 6)
+    assert row["id"] not in keys and len(keys) == N_ANN - 1
+    assert vector._ann_status(con, ACCT).head["token"] == _state_token(con)
 
 
 def test_change_log_is_trimmed_after_a_refresh(ann_env):

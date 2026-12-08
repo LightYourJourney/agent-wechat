@@ -401,7 +401,8 @@ def test_stale_ann_after_new_vectors_falls_back_with_a_note(ann_env, ann_calls, 
     vector.build_index(embedder=emb)                 # 下一次构建把它刷新
     fresh = vector.semantic_search("新到的一条", account=ACCT, embedder=emb)
     assert ann_calls and "degraded" not in fresh
-    assert _ann_meta()["token"] == _state_token(con)
+    # 刷新写的是增量：token 记在最近写的那一份（增量）上
+    assert vector._ann_status(con, ACCT).head["token"] == _state_token(con)
 
 
 def test_reembed_and_drop_change_the_state(ann_env):

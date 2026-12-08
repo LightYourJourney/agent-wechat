@@ -105,9 +105,11 @@ core 管道只负责执行。同步执行的写盘工作（`media_export` / `cha
 显示、不进索引。出处：`store.AUX_TABLE`、`appmsg.AUX_LABEL` / `appmsg.strip_placeholder`。
 
 ## 近似索引（ANN）
-全局语义检索的候选层：usearch 的 int8 HNSW，每账号一个文件，放在 `vector_ann/` 下；只在该账号向量数
-≥ 5 万（`ANN_MIN_VECTORS`）时建 / 用，距离仍回 sqlite-vec 精确重算。按 `vector_changes` 变更日志增量刷新，
-载入前核对 sha256 与向量条数；不可用时回落精确扫描，并带 `semantic_ann` 降级说明。出处：`vector.py`。
+全局语义检索的候选层：usearch 的 int8 HNSW，放在 `vector_ann/` 下，每账号一份**主文件**（平时只读 mmap）
+加可选的**增量**（主文件写成之后变过的行的当前向量）与**墓碑**（这些行的 rowid：主文件里它们的旧向量不再算数）；
+增量超过主文件的 5% 或每天第一次构建时**合并**回主文件（被删的槽位清零）。只在该账号向量数 ≥ 5 万
+（`ANN_MIN_VECTORS`）时建 / 用，距离仍回 sqlite-vec 精确重算。按 `vector_changes` 变更日志刷新，载入前核对
+sha256 与向量条数；不可用时回落精确扫描，并带 `semantic_ann` 降级说明。出处：`vector.py`（`AnnSet`）。
 
 ## 重嵌队列（pending_reembed）
 正文 / 发送者 / 类型变了、或上文前缀过时、需要重新嵌入的消息（`msg_key` 集合，触发器写入）。手动

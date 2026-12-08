@@ -180,20 +180,31 @@ vector.build_index(accounts, rebuild)       # 长任务，读的是已导出的�
     手动构建清空队列，sync 按 `DIRTY_SYNC_BUDGET_S`（60 s）限时、至少消费一批
 
   → 构建末尾（同一把构建锁内）核对各账号向量数（各账号之和 = 全表行数就信维护值，否则整表 GROUP BY 重数），
-    再刷新本轮账号的近似索引：低于 5 万删掉不建（不再先建后扔）；装了 usearch、现有 ANN 对不上
-    `vector_state.token` 时——文件完好且 gen / seq 与 vector_ann 登记的一致、之后变过的向量 ≤ 两成：整份
-    载入内存（mmap 的只读），按变更日志就地 remove / add，条数须等于 vectors；否则在一个读快照里读 token、
-    日志位置与全部向量，整份建 int8 HNSW（M=16）。临时文件落盘、算 sha256 后改名，元数据记 token / sha256 /
-    条数 / gen / seq；写锁下核对 token 未变（变了 = purge 插进来，删掉文件）再登记 vector_ann 并裁掉已并入的
-    日志。开头清掉死 pid 留下的临时文件。失败只是没有 ANN（原因脱敏记进 vector_ann.error，查询与
-    vector-status 显示），不影响构建结果
+    再刷新本轮账号的近似索引（每账号「主文件 + 小增量 + 墓碑」）：低于 5 万删掉不建（不再先建后扔）；
+    装了 usearch、文件完好、gen / seq 与 vector_ann 登记的一致时，在一个读快照里读 token、日志位置、
+    「主文件写成之后变过的全部 rowid」（旧墓碑 ∪ 新日志，去重）与它们的当前向量，然后：
+      · 变过的 ≤ 主文件条数的 5%（`ANN_DELTA_MAX_FRACTION`）且主文件是今天合并的：**只写增量**——主文件以 mmap
+        打开（只用来数墓碑里有几条在它里面，核对 主文件 − 墓碑 + 增量 = vectors），按当前向量从头建一份小的
+        int8 HNSW 写成 `<md5>.delta.usearch`，元数据记墓碑与 base_gen；主文件一个字节都不动。内存只是增量
+      · 超过 5%，或今天第一次构建（主文件不是今天合并的）且有增量：**合并**——主文件整份读进内存（只这一次），
+        remove 墓碑行、add 当前向量，再把空出来的槽位全部写成零向量并删掉（usearch 的 remove 只打删除标记、
+        字节原样留在文件里；补零后核实「槽位总数没变且一个空闲槽位不剩」，核实不了改整份重建），条数须等于
+        vectors，写回主文件、删掉增量
+      · 超过两成（`ANN_INCREMENTAL_MAX_FRACTION`），或底子不能用（缺失 / 作废 / 校验不符 / 条数不对 / gen 对不上）：
+        在一个读快照里读全部向量，整份建 int8 HNSW（M=16）
+    临时文件落盘、算 sha256 后改名（主文件：撤元数据 → 删增量 → 换文件 → 放元数据；增量：撤增量元数据 → 换 →
+    放），元数据记 token / sha256 / 条数 / gen / seq；写锁下核对 token 未变（变了 = purge 插进来，删掉文件）
+    再登记 vector_ann 并裁掉已并入的日志。开头清掉死 pid 留下的临时文件。失败只是没有 ANN（原因脱敏记进
+    vector_ann.error，查询与 vector-status 显示），不影响构建结果
 
 vector.semantic_search(query, chat_id, limit, account, offset, max_distance)
   → 模型一致性检查（存在异模型 meta 行 → 报错，要求 rebuild）；offset+limit ≤ 4096、max_distance ∈ [0, 2]
+    （不传 = 默认上限 0.45；候选全在上限之外 → 空结果 + hint）
   → query 侧加 BGE s2p 指令 → 候选：
       限定会话，或账号向量 < 5 万：sqlite-vec 精确 KNN（acct_chat partition key 约束 / 拒读会话 `!=`）
-      不限会话且 ≥ 5 万：首次载入时核对 sha256（每进程每份文件一次）与条数 → usearch ANN 取 k×2 个 rowid
-        （ef=256；k 从 30 起翻倍，与 offset / limit 无关） → 按主键逐条 `vec_distance_cosine` 回表精确重算距离
+      不限会话且 ≥ 5 万：首次载入时核对主文件与增量的 sha256（每进程每份文件一次）与条数 → 主文件（mmap）
+        与增量各取 k×2 个 rowid、丢掉主文件里的墓碑行（ef=256；k 从 30 起翻倍，与 offset / limit 无关）
+        → 按主键逐条 `vec_distance_cosine` 回表精确重算距离
         （`IN (...)` 在 vec0 上是整表扫描；点查结果跨轮缓存）、按账号与拒读会话过滤、按距离排序
         （ANN 缺失 / 过期 / 校验不符 / 读不了 → 精确 KNN + degraded 说明）
   → 本轮**新出现**的候选按 msg_rowid 回查 messages 取正文，剔墓碑、时间窗、超过 max_distance 的，接在已有结果
