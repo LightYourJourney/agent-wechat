@@ -369,8 +369,8 @@ def fts_fold(text: str) -> str:
     return text.translate(_fts_fold_table())
 
 
-def _fold_sql(text: object) -> object:
-    return fts_fold(text) if isinstance(text, str) else text      # NULL 原样（不命中，同 LIKE）
+def _fold_sql(text: str | None) -> str | None:
+    return None if text is None else fts_fold(str(text))      # NULL 原样（不命中，同 LIKE）
 
 
 def folded_contains(con: sqlite3.Connection, column: str) -> str:
