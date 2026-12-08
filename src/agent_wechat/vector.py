@@ -48,6 +48,9 @@ DIRTY_BATCH = 64                             # 一轮最多消费多少条脏行
 # 剩下的留给下一轮。此前固定 4 批 × 64 = 256 条，升级后约 4.3 万条引用重嵌要约 170 轮才消化完。
 DIRTY_SYNC_BUDGET_S = 60.0
 MAX_DISTANCE = 2.0                           # cosine 距离的取值范围是 [0, 2]（`max_distance` 的上界）
+# 调用方不传 `max_distance` 时的距离上限：更远的命中不返回。依据是真机抽样——相关查询的前 10 名落在
+# 0.26–0.42，明显无关的查询 0.46–0.55。显式传 `max_distance`（0–2）覆盖它，传 2 等于不过滤。
+DEFAULT_MAX_DISTANCE = 0.45
 # 全局语义检索的近似近邻（ANN）候选层：usearch 的 int8 HNSW，每账号一个文件（`ann_files`）。
 # 只负责「看哪些行」，距离一律回 sqlite-vec 精确重算。参数的依据见 scripts/ann_bench.py 的实测。
 ANN_MIN_VECTORS = 50_000                     # 账号向量数达到它才建 / 用 ANN（以下精确 KNN 够快）
@@ -58,9 +61,14 @@ ANN_CONNECTIVITY = 16                        # HNSW 每个节点的边数（M）
 ANN_EXPANSION_ADD = 128                      # 建图时的候选宽度（efConstruction）
 ANN_EXPANSION_SEARCH = 256                   # 查询时的候选宽度（ef；取回条数更多时按取回条数）。真机 63.5 万向量：128 时 recall@10 0.93、256 时 0.985，延迟相当
 ANN_ADD_BATCH = 10_000                       # 建 ANN 时一次从 vec_messages 读、往索引里加的行数
-ANN_FORMAT = 2                               # ANN 元数据格式；改了它旧文件一律整份重建（2：加了 sha256 / gen / seq）
-# 增量刷新的上限：自上次写 ANN 以来变过的向量（去重后的行数）超过索引条数的这个比例就整份重建。
-# usearch 的 remove 只打删除标记，删得多了图的连通性变差、文件里留着死节点，不如重建。
+ANN_FORMAT = 2                               # 主文件元数据格式；改了它旧文件一律整份重建（2：加了 sha256 / gen / seq）
+ANN_DELTA_FORMAT = 1                         # 增量文件元数据格式（主文件格式不变：现有主文件直接当底子用）
+# 每账号的 ANN 是「主文件 + 小增量 + 墓碑」：主文件只在合并 / 整份重建时重写，平时只读 mmap；增量
+# 刷新把主文件建好之后变过的行（增、删、重嵌，去重）记成墓碑，其中现存的按当前向量建一份小增量。
+# 变过的行超过主文件条数的 `ANN_DELTA_MAX_FRACTION` 就合并（就地删掉墓碑、并入增量、空出的槽位清零）；
+# 超过 `ANN_INCREMENTAL_MAX_FRACTION` 就整份重建——usearch 的 remove 只打删除标记，删得多了图的
+# 连通性变差，不如重建。每天第一次构建也合并一次（见 `_consolidation_due`）。
+ANN_DELTA_MAX_FRACTION = 0.05
 ANN_INCREMENTAL_MAX_FRACTION = 0.2
 # 增量刷新取新向量：这么多行以内逐条按主键点查（每条 ~0.7 ms），更多时按 IN 分块（vec0 对 IN
 # 整表扫描，50 万向量每块 ~0.3 s，与块大小基本无关）——交叉点约 450 行（scripts/ann_bench.py 实测）。
@@ -270,6 +278,12 @@ SEMANTIC_HINT = ("语义检索是可选安装项：在项目目录跑 `uv sync -
 SEMANTIC_CHAT_EMPTY_HINT = ("该会话还没有任何已嵌入向量的消息（还没导出到本地索引、导出后还没"
                             "构建向量索引，或消息里没有可嵌入的文本）：先导出该会话，再构建"
                             "向量索引；找原话可改用关键词检索")
+# 没传 `max_distance`、候选全落在默认上限之外时的提示（`semantic_search` 自己的）。
+SEMANTIC_THRESHOLD_HINT = ("没有足够相近的结果（默认只返回 cosine 距离 ≤ {cutoff:g} 的命中）：传 max_distance=2"
+                           "（CLI `semantic --max-distance 2`）可看全部最近的 {n} 条，相关与否按 distance 判断")
+# 同一情形在 `search_messages` 里的说法：它不接 `max_distance`（融合按名次），要改道 `semantic_search`。
+SEMANTIC_FUSED_THRESHOLD_HINT = ("语义一路没有足够相近的结果（只收 cosine 距离 ≤ {cutoff:g} 的命中）：要看最近的"
+                                 "几条、不论远近，用 semantic_search 并传 max_distance=2")
 
 
 def semantic_installed() -> bool:
@@ -962,26 +976,62 @@ def _write_vec(con: sqlite3.Connection, row: Mapping, vec: Sequence[float], *,
     store.record_vector_changes(con, row["account"], store.VECTOR_ADD, [row["id"]])
 
 
+def _chat_ids(con: sqlite3.Connection, row: sqlite3.Row | Mapping) -> tuple[str, ...]:
+    """同一会话在索引里的全部 `chat_id` 形态，本行那一种在前。
+
+    旧索引里同一会话（同一 `chat_md5`）的行可能分裂成真名与退化 `md5:<hex>` 两种 id（upsert 的
+    自愈在那之后才有）。前向扫描在内存里按 `chat_md5` 串上文，回查（重嵌、续跑、后继）此前只按
+    本行的 `chat_id` 查——上一条在另一种 id 下就取不到，前缀与全量构建不一致。
+
+    按 `chat_id` 查才走得上 `idx_msg_chat_ts`，所以这里给出 id 清单、由调用方逐个查，而不是改按
+    `chat_md5` 查（那要整段临时排序）。真名的退化形态由 md5 直接得出，不必查库（不存在时那条查询
+    是一次落空的索引查找）；本行是退化 id 时真名反推不出，按 `(account, chat_md5)` 找一行真名的
+    （走 `idx_msg_src`，只在会话名本就没解析出来的少见情形发生）。
+    """
+    cid = row["chat_id"]
+    md5 = messages.chat_md5(cid)
+    degraded = messages.degraded_chat_id(md5)
+    if cid != degraded:
+        return cid, degraded
+    real = con.execute("SELECT chat_id FROM messages WHERE account=? AND chat_md5=? AND chat_id != ? "
+                       "LIMIT 1", (row["account"], md5, degraded)).fetchone()
+    return (cid, real[0]) if real else (cid,)
+
+
+def _nearest_embeddable(con: sqlite3.Connection, row: sqlite3.Row | Mapping, *,
+                        before: bool) -> sqlite3.Row | None:
+    """同一会话（两种 id 形态都算，见 `_chat_ids`）里时间上紧挨着本行的那条**可嵌入**消息：
+    `before` 为真取之前最近的一条，否则取之后最近的一条。
+
+    **不设条数上限**：此前只扫 500 条，一个会话里连着几百张图片/系统消息之后的第一条文本就拿不到
+    上文——前缀因此与全量构建不一致。类型在 SQL 里先筛（`EMBED_TYPES`），游标逐行取（通常第一行
+    就是答案），代价只落在真正很长的不可嵌入段上；`should_embed` 仍在这里判（过短正文、无标题的
+    appmsg 是内容条件，SQL 判不了）。每种 id 各取第一条，再按 (ts, local_id) 取更近的那条。"""
+    op, order = ("<", "DESC") if before else (">", "ASC")
+    best: sqlite3.Row | None = None
+    for cid in _chat_ids(con, row):
+        cand = con.execute(
+            "SELECT id, msg_key, msg_type, content, ts, local_id FROM messages "
+            f"WHERE account=? AND chat_id=? AND (ts {op} ? OR (ts = ? AND local_id {op} ?)) "
+            f"AND msg_type IN ({','.join('?' * len(EMBED_TYPES))}) "
+            f"ORDER BY ts {order}, local_id {order}",
+            (row["account"], cid, row["ts"], row["ts"], row["local_id"], *EMBED_TYPES))
+        for r in cand:
+            if should_embed(r):
+                if best is None or ((r["ts"], r["local_id"]) > (best["ts"], best["local_id"])) == before:
+                    best = r
+                break
+    return best
+
+
 def _prev_text(con: sqlite3.Connection, row: Mapping) -> str | None:
     """当前数据里，该消息之前最近一条**可嵌入**消息的正文（`doc_text` 的上文来源）。
 
-    全量构建在内存里累积 prev；队列消费只有零散几条，必须回查。**不设条数上限**：此前只回扫
-    500 条，一个会话里连着几百张图片/系统消息之后的第一条文本就拿不到上文——前缀因此与全量
-    构建不一致。类型在 SQL 里先筛（`EMBED_TYPES`），游标逐行取，代价只落在真正很长的不可嵌入
-    段上；`should_embed` 仍在这里判（过短正文、无标题的 appmsg 是内容条件，SQL 判不了）。
+    全量构建在内存里累积 prev；队列消费只有零散几条、续跑时各会话第一条的上文在水位线之下，
+    必须回查（`_nearest_embeddable`：两种 id 形态都看、不设条数上限）。
     """
-    # 按 chat_id 查走 `idx_msg_chat_ts`（chat_md5 上没有索引，按它查是整账号扫描——前向扫描续跑时
-    # 每个会话都要查一次）。同一会话的退化名 `md5:` 与真名并存时只看本行那一种：取不到就是没前缀。
-    cand = con.execute(
-        "SELECT msg_type, content, ts, local_id FROM messages "
-        "WHERE account=? AND chat_id=? AND (ts < ? OR (ts = ? AND local_id < ?)) "
-        f"AND msg_type IN ({','.join('?' * len(EMBED_TYPES))}) "
-        "ORDER BY ts DESC, local_id DESC",
-        (row["account"], row["chat_id"], row["ts"], row["ts"], row["local_id"], *EMBED_TYPES))
-    for r in cand:                       # 逐行取：通常第一行就是答案，不必整段 fetchall
-        if should_embed(r):
-            return display_text(r)
-    return None
+    r = _nearest_embeddable(con, row, before=True)
+    return display_text(r) if r is not None else None
 
 
 def _last_pos_upto(con: sqlite3.Connection, row: Mapping,
@@ -989,13 +1039,17 @@ def _last_pos_upto(con: sqlite3.Connection, row: Mapping,
     """同一会话里 `id <= upto`（已被前向扫描过）的消息中，时间上最晚那条的 (ts, local_id)。
 
     不论是否可嵌入：只用来判「新行是否落在已嵌过的消息之前」，宁可多判（多一次回查）不漏判。
-    按 chat_id 查走 `idx_msg_chat_ts`，与 `_prev_text` 同口径。
+    按 chat_id 逐个形态查（`_chat_ids`）、走 `idx_msg_chat_ts`，与 `_prev_text` 同口径。
     """
-    r = con.execute(
-        "SELECT ts, local_id FROM messages WHERE account=? AND chat_id=? AND id<=? "
-        "ORDER BY ts DESC, local_id DESC LIMIT 1",
-        (row["account"], row["chat_id"], upto)).fetchone()
-    return (r[0], r[1]) if r else None
+    found = []
+    for cid in _chat_ids(con, row):
+        r = con.execute(
+            "SELECT ts, local_id FROM messages WHERE account=? AND chat_id=? AND id<=? "
+            "ORDER BY ts DESC, local_id DESC LIMIT 1",
+            (row["account"], cid, upto)).fetchone()
+        if r:
+            found.append((r[0], r[1]))
+    return max(found) if found else None
 
 
 def _next_embed_key(con: sqlite3.Connection, row: sqlite3.Row | Mapping) -> str | None:
@@ -1011,19 +1065,9 @@ def _next_embed_key(con: sqlite3.Connection, row: sqlite3.Row | Mapping) -> str 
 def _next_embed_row(con: sqlite3.Connection,
                     row: sqlite3.Row | Mapping) -> sqlite3.Row | None:
     """`_next_embed_key` 的行版本（带 `id`：前向扫描要据此判后继是否已嵌过）。"""
-    # 按 chat_id 查走 `idx_msg_chat_ts`，与 `_prev_text` 同口径（退化名 `md5:` 与真名并存时只看本行
-    # 那一种）：按 chat_md5 查是整账号扫描 + 临时排序，而本函数在写事务里调用，一轮几十次就长时间持锁。
-    # 不设条数上限、类型先在 SQL 里筛，理由同 `_prev_text`（漏判后继 = 它的旧前缀向量永不重嵌）。
-    cand = con.execute(
-        "SELECT id, msg_key, msg_type, content, ts, local_id FROM messages "
-        "WHERE account=? AND chat_id=? AND (ts > ? OR (ts = ? AND local_id > ?)) "
-        f"AND msg_type IN ({','.join('?' * len(EMBED_TYPES))}) "
-        "ORDER BY ts, local_id",
-        (row["account"], row["chat_id"], row["ts"], row["ts"], row["local_id"], *EMBED_TYPES))
-    for r in cand:                       # 逐行取（同 `_prev_text`）：通常第一行就是答案
-        if should_embed(r):
-            return r
-    return None
+    # 与 `_prev_text` 同一个查找（两种 id 形态、走 `idx_msg_chat_ts`、不设条数上限）：按 chat_md5 查是
+    # 整账号扫描 + 临时排序，而本函数在写事务里调用；漏判后继 = 它的旧前缀向量永不重嵌。
+    return _nearest_embeddable(con, row, before=False)
 
 
 def _doc_changed(con: sqlite3.Connection, key: str,
@@ -1164,6 +1208,9 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
         # 推理，并发的导出 / purge 就要等满 busy timeout（同 `_build_account` 的「嵌入在任何事务之外」）。
         if con.in_transaction:
             _commit(con)
+        # 按文档长度排序后再送进嵌入器（同 `_build_account.flush`）：推理批内 padding 到最长那条，
+        # 合并转发整批重投时长短混杂，不排序实测多花约两成 CPU。`todo` 本身随之重排，向量按位置配对。
+        todo.sort(key=lambda item: len(item[2]))
         try:
             vecs = embedder.embed([t for _, _, t, _ in todo])
         except Exception as exc:                       # noqa: BLE001 — 出口统一翻译
@@ -1269,7 +1316,7 @@ _SELECT_MSGS = ("SELECT " + (
 
 
 def _check_max_distance(value: object) -> None:
-    """`max_distance` 必须是 cosine 距离取值范围内的有限数；None = 不过滤。"""
+    """`max_distance` 必须是 cosine 距离取值范围内的有限数；None = 用默认上限。"""
     if value is None:
         return
     if (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -1277,7 +1324,8 @@ def _check_max_distance(value: object) -> None:
         raise SearchInputError(
             f"max_distance 无效：{value!r}",
             hint=f"max_distance 是 cosine 距离的上限，取 0–{MAX_DISTANCE:g} 之间的有限数"
-                 "（越小越严格，0 只留与查询完全同向的）；不传则不按距离过滤")
+                 f"（越小越严格，0 只留与查询完全同向的）；不传则用默认上限 {DEFAULT_MAX_DISTANCE:g}，"
+                 f"传 {MAX_DISTANCE:g} 等于不过滤")
 
 
 def _capped_hint() -> str:
@@ -1397,8 +1445,14 @@ def ann_files(account: str) -> tuple[pathlib.Path, pathlib.Path]:
     return ann_dir() / f"{h}.usearch", ann_dir() / f"{h}.json"
 
 
+def ann_delta_files(account: str) -> tuple[pathlib.Path, pathlib.Path]:
+    """该账号的 (增量索引文件, 增量元数据文件)：与主文件同前缀（`_ann_all_files` 一并收得到）。"""
+    idx, _ = ann_files(account)
+    return idx.with_name(f"{idx.stem}.delta.usearch"), idx.with_name(f"{idx.stem}.delta.json")
+
+
 def _ann_all_files(account: str) -> list[pathlib.Path]:
-    """该账号名下的全部 ANN 文件，含写到一半被打断留下的临时文件。"""
+    """该账号名下的全部 ANN 文件（主文件、增量），含写到一半被打断留下的临时文件。"""
     idx, _ = ann_files(account)
     return sorted(ann_dir().glob(f"{idx.stem}.*"))
 
@@ -1407,8 +1461,11 @@ def drop_ann(account: str) -> None:
     """删掉该账号的全部 ANN 文件（不在也算成功）。元数据先删：中途失败时剩下的索引文件没有
     元数据，读侧按「不存在」处理，不会被当成可用的。"""
     idx, meta = ann_files(account)
+    didx, dmeta = ann_delta_files(account)
     meta.unlink(missing_ok=True)
+    dmeta.unlink(missing_ok=True)
     idx.unlink(missing_ok=True)
+    didx.unlink(missing_ok=True)
     for p in _ann_all_files(account):
         p.unlink(missing_ok=True)
 
@@ -1478,42 +1535,98 @@ def _verify_ann_file(idx: pathlib.Path, info: Mapping) -> AnnReason | None:
     return None
 
 
-def _ann_status(con: sqlite3.Connection, account: str) -> tuple[dict | None, str, AnnReason | None]:
-    """(元数据, 状态, 原因)。状态：
+class AnnState(NamedTuple):
+    """`_ann_status` 的结论。`main` / `delta` 是读得了、对得上的元数据（没有增量时 `delta` 为 None）；
+    `head` 是最近写的那一份（有增量就是增量）——token、gen、seq 都看它。"""
+    main: dict | None
+    delta: dict | None
+    state: str
+    why: AnnReason | None
 
-    - `present`：元数据的模型 / 维度 / 格式与本版本一致、文件大小对得上、记的 token 等于
-      `vector_state` 里该账号的当前 token（向量每增删一次 token 就换），可以用；
-    - `stale`：文件本身完好，只是建好之后向量有增删（元数据照样返回：增量刷新拿它当底子）；
-    - `missing`：没有元数据文件；`invalid`：元数据读不了、别的模型或格式、文件大小不对。
+    @property
+    def head(self) -> dict | None:
+        return self.delta if self.delta is not None else self.main
+
+
+def _file_size(p: pathlib.Path) -> int:
+    try:
+        return p.stat().st_size
+    except OSError:
+        return -1
+
+
+def _read_meta(p: pathlib.Path) -> dict | None:
+    """读一份元数据；不存在为 None，读不了 / 不是 JSON 对象抛 ValueError。"""
+    try:
+        info = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError(str(exc)) from exc
+    if not isinstance(info, dict):
+        raise ValueError("不是 JSON 对象")
+    return info
+
+
+def _ann_status(con: sqlite3.Connection, account: str) -> AnnState:
+    """该账号 ANN 文件的状态：
+
+    - `present`：主文件（与增量，若有）的模型 / 维度 / 格式与本版本一致、文件大小对得上、增量是
+      建在**这一份**主文件上的（`base_gen`），最近写的那一份记的 token 等于 `vector_state` 里该账号的
+      当前 token（向量每增删一次 token 就换），可以用；
+    - `stale`：文件本身完好，只是写好之后向量有增删（元数据照样返回：增量刷新拿它当底子）；
+    - `missing`：没有主文件的元数据；`invalid`：元数据读不了、别的模型或格式、文件大小不对、
+      增量与主文件对不上。
 
     **不读索引本身、不验 sha256**（那要读整份文件）：用之前另由 `_verify_ann_file` 验。"""
     idx, meta_path = ann_files(account)
+    didx, dmeta_path = ann_delta_files(account)
     try:
-        info = json.loads(meta_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None, ANN_ABSENT, ANN_MISSING
-    except (OSError, ValueError):
-        return None, ANN_INVALID, _rebuild("近似索引的元数据读不了")
-    if (not isinstance(info, dict) or info.get("format") != ANN_FORMAT
-            or info.get("model") != MODEL_ID or info.get("dim") != DIM):
-        return None, ANN_INVALID, _rebuild("近似索引由别的模型或格式建成")
+        info = _read_meta(meta_path)
+    except ValueError:
+        return AnnState(None, None, ANN_INVALID, _rebuild("近似索引的元数据读不了"))
+    if info is None:
+        return AnnState(None, None, ANN_ABSENT, ANN_MISSING)
+    if info.get("format") != ANN_FORMAT or info.get("model") != MODEL_ID or info.get("dim") != DIM:
+        return AnnState(None, None, ANN_INVALID, _rebuild("近似索引由别的模型或格式建成"))
+    if _file_size(idx) != info.get("bytes"):
+        return AnnState(None, None, ANN_INVALID, _rebuild("近似索引文件不完整"))
     try:
-        size = idx.stat().st_size
-    except OSError:
-        size = -1
-    if size != info.get("bytes"):
-        return None, ANN_INVALID, _rebuild("近似索引文件不完整")
+        delta = _read_meta(dmeta_path)
+    except ValueError:
+        return AnnState(None, None, ANN_INVALID, _rebuild("近似索引的增量元数据读不了"))
+    if delta is not None and (
+            delta.get("format") != ANN_DELTA_FORMAT or delta.get("model") != MODEL_ID
+            or delta.get("dim") != DIM or delta.get("base_gen") != info.get("gen")
+            or not isinstance(delta.get("tombstones"), list)
+            or _file_size(didx) != delta.get("bytes")):
+        return AnnState(None, None, ANN_INVALID, _rebuild("近似索引的增量部分不完整或与主文件对不上"))
     token = _state_token(con, account)
-    if token is None or info.get("token") != token:
-        return info, ANN_STALE, _rebuild("近似索引已过期（建好之后向量有增删）", "刷新")
-    return info, ANN_PRESENT, None
+    head = delta if delta is not None else info
+    if token is None or head.get("token") != token:
+        return AnnState(info, delta, ANN_STALE, _rebuild("近似索引已过期（建好之后向量有增删）", "刷新"))
+    return AnnState(info, delta, ANN_PRESENT, None)
+
+
+def _verify_ann(st: AnnState, account: str) -> AnnReason | None:
+    """主文件与增量（若有）的 sha256 都对得上返回 None，否则返回原因（`_verify_ann_file`）。"""
+    if st.main is None:
+        return ANN_MISSING
+    bad = _verify_ann_file(ann_files(account)[0], st.main)
+    if bad is None and st.delta is not None:
+        bad = _verify_ann_file(ann_delta_files(account)[0], st.delta)
+    return bad
 
 
 def ann_residue(con: sqlite3.Connection, account: str) -> list[pathlib.Path]:
-    """可能装着**已删向量**的 ANN 文件：临时残片，以及与当前向量状态对不上的索引 / 元数据。
+    """可能装着**已删向量**的 ANN 文件：临时残片，以及与当前向量状态对不上的索引 / 增量 / 元数据。
     `purge --chat` 的核查用它（ANN 里是 int8 量化后的向量，属于被删内容的派生物）。"""
-    fresh = _ann_status(con, account)[1] == ANN_PRESENT
-    keep = set(ann_files(account)) if fresh else set()
+    st = _ann_status(con, account)
+    keep: set[pathlib.Path] = set()
+    if st.state == ANN_PRESENT:
+        keep.update(ann_files(account))
+        if st.delta is not None:                       # 没有增量元数据时留下的增量文件是孤儿
+            keep.update(ann_delta_files(account))
     return [p for p in _ann_all_files(account) if p not in keep]
 
 
@@ -1532,8 +1645,58 @@ def _with_last_error(con: sqlite3.Connection, account: str, why: AnnReason) -> s
     return f"{head}：{row[3]}；修好后{_ANN_REBUILD}会重试"
 
 
+class AnnSet:
+    """查询用的近似索引：主文件（mmap 只读）+ 增量（小，可无）+ 墓碑（主文件里已作废的 rowid：
+    建好主文件之后被删或重嵌的行）。主文件里墓碑行的旧向量还在，命中一律丢掉；重嵌过的行的当前向量
+    在增量里。距离之后一律回 sqlite-vec 精确重算，所以这里只决定「看哪些行」。"""
+
+    def __init__(self, main: Any, delta: Any | None = None,
+                 tombstones: Collection[int] = ()) -> None:
+        self.main = main
+        self.delta = delta if delta is not None and len(delta) else None
+        self.tombstones = frozenset(tombstones)
+
+    def candidates(self, query: Any, want: int) -> tuple[list[int], bool]:
+        """两边各取最多 `want` 个候选（主文件的去掉墓碑），返回 (rowid 列表, 加大 `want` 是否可能多出候选)。
+
+        要的就是整个索引时改用暴力扫（`exact=True`）：图搜索不保证走到每个节点，而「取尽了」要据此
+        成立。门槛之上 `want` ≤ 8192 远小于主文件条数，生产上主文件走不到这一支（增量小，常走到）。"""
+        keys: list[int] = []
+        more = False
+        for ix, drop in ((self.main, self.tombstones), (self.delta, frozenset())):
+            if ix is None:
+                continue
+            n = min(want, len(ix))
+            if n:
+                keys += [k for k in (int(x) for x in ix.search(query, n, exact=n >= len(ix)).keys)
+                         if k not in drop]
+            more = more or n < len(ix)
+        return keys, more
+
+
+def _restore_view(p: pathlib.Path, info: Mapping) -> Any:
+    """以 mmap 只读打开一份已验过 sha256 的索引文件，核对维度、条数，以及验完到打开之间没被换掉。"""
+    before = _stat_key(p)
+    from usearch.index import Index
+    # expansion_search 是运行期参数、不随文件保存，载入时显式给
+    ix = Index.restore(str(p), view=True, expansion_search=ANN_EXPANSION_SEARCH)
+    if ix is None or ix.ndim != DIM:
+        raise ValueError("不是本模型维度的索引")
+    if _stat_key(p) != before:
+        # 验完到载入之间文件被换了（另一条构建刚写完）：载入的不是验过的那份，这次不用
+        raise ValueError("近似索引正在被刷新")
+    if len(ix) != info.get("count"):
+        raise _CountMismatch(len(ix), info.get("count"))
+    return ix
+
+
+class _CountMismatch(ValueError):
+    def __init__(self, got: int, want: object) -> None:
+        super().__init__(f"近似索引的条数（{got}）与元数据记的（{want}）对不上")
+
+
 def _ann_for(con: sqlite3.Connection, account: str, embedded: int) -> tuple[Any, dict | None]:
-    """全局查询该不该、能不能走 ANN：返回 (已加载的索引, None) 或 (None, 降级说明 | None)。
+    """全局查询该不该、能不能走 ANN：返回 (`AnnSet`, None) 或 (None, 降级说明 | None)。
 
     向量数取 `vector_state.vectors`（写向量时随增减、构建末尾核对，跌破门槛立刻反映出来）；
     没数过（旧版本建的、还没跑过构建）才拿全库总数当上界。门槛以下不提示任何东西。"""
@@ -1546,41 +1709,33 @@ def _ann_for(con: sqlite3.Connection, account: str, embedded: int) -> tuple[Any,
         return None, _ann_note(
             f"向量数已达 {ANN_MIN_VECTORS} 条，但没装近似索引组件 usearch：`uv sync --extra semantic`"
             f"（或 `pip install 'agent-wechat[semantic]'`）后{_ANN_REBUILD}")
-    info, state, why = _ann_status(con, account)
-    if state != ANN_PRESENT or info is None:
-        return None, _ann_note(_with_last_error(con, account, why or ANN_MISSING))
-    idx = ann_files(account)[0]
-    bad = _verify_ann_file(idx, info)
+    st = _ann_status(con, account)
+    if st.state != ANN_PRESENT or st.main is None:
+        return None, _ann_note(_with_last_error(con, account, st.why or ANN_MISSING))
+    bad = _verify_ann(st, account)
     if bad:
         return None, _ann_note(bad)
     try:
-        before = _stat_key(idx)
-        from usearch.index import Index
-        # expansion_search 是运行期参数、不随文件保存，载入时显式给
-        ann = Index.restore(str(idx), view=True, expansion_search=ANN_EXPANSION_SEARCH)
-        if ann is None or ann.ndim != DIM:
-            raise ValueError("不是本模型维度的索引")
-        if _stat_key(idx) != before:
-            # 验完到载入之间文件被换了（另一条构建刚写完）：载入的不是验过的那份，这次不用
-            raise ValueError("近似索引正在被刷新")
+        main = _restore_view(ann_files(account)[0], st.main)
+        delta = (_restore_view(ann_delta_files(account)[0], st.delta)
+                 if st.delta is not None else None)
+    except _CountMismatch as exc:
+        return None, _ann_note(f"{exc}：{_ANN_REBUILD}即会重建")
     except Exception as exc:                            # noqa: BLE001 — 第三方异常统一降级
         return None, _ann_note(f"近似索引读取失败：{redact(str(exc))}；{_ANN_REBUILD}即会重建")
-    if len(ann) != info.get("count"):
-        return None, _ann_note(f"近似索引的条数（{len(ann)}）与元数据记的（{info.get('count')}）"
-                               f"对不上：{_ANN_REBUILD}即会重建")
-    return ann, None
+    return AnnSet(main, delta, st.delta["tombstones"] if st.delta is not None else ()), None
 
 
 AnnCache = dict[int, "tuple[float, str, str] | None"]
 
 
-def _ann_candidates(con: sqlite3.Connection, ann: Any, query_vec: Sequence[float], qvec: bytes,
+def _ann_candidates(con: sqlite3.Connection, ann: AnnSet, query_vec: Sequence[float], qvec: bytes,
                     k: int, *, account: str, exclude_chats: Collection[str],
                     cache: AnnCache | None = None) -> tuple[list[tuple[int, float]], bool]:
-    """ANN 取 k × `ANN_OVERFETCH` 个 rowid，回 `vec_messages` 用 sqlite-vec 的
-    `vec_distance_cosine`（与 KNN 的 `distance` 同一个函数，实测逐位相等）精确重算距离，
-    按账号与拒读会话过滤，按 (距离, rowid) 升序返回**全部**取到的候选。ANN 只决定「看哪些行」，
-    返回的距离与精确路径完全一致；ANN 里有、表里已经没有的行自然被丢掉。
+    """ANN（主文件 + 增量，去掉墓碑，见 `AnnSet.candidates`）取 k × `ANN_OVERFETCH` 个 rowid，回
+    `vec_messages` 用 sqlite-vec 的 `vec_distance_cosine`（与 KNN 的 `distance` 同一个函数，实测逐位
+    相等）精确重算距离，按账号与拒读会话过滤，按 (距离, rowid) 升序返回**全部**取到的候选。ANN 只决定
+    「看哪些行」，返回的距离与精确路径完全一致；ANN 里有、表里已经没有的行自然被丢掉。
 
     `cache`（rowid → (距离, acct_chat, account) 或 None）跨轮复用：补取时 k 翻倍，前一轮点查过的
     行不再查一遍（此前每轮从头查，窄时间窗的全局检索要查上万次、2–5 s）。
@@ -1588,11 +1743,7 @@ def _ann_candidates(con: sqlite3.Connection, ann: Any, query_vec: Sequence[float
     第二个返回值：加大 k 可能多出候选（ANN 还有没取的）。"""
     import numpy as np
     cache = {} if cache is None else cache
-    want = min(k * ANN_OVERFETCH, len(ann))
-    # 要的就是整个索引时改用暴力扫（`exact=True`）：图搜索不保证走到每个节点，而下面的「取尽了」
-    # 要据此成立。门槛之上 k × ANN_OVERFETCH ≤ 8192 远小于向量数，生产上走不到这一支。
-    keys = [int(x) for x in ann.search(np.asarray(query_vec, dtype=np.float32), want,
-                                       exact=want >= len(ann)).keys]
+    keys, more = ann.candidates(np.asarray(query_vec, dtype=np.float32), k * ANN_OVERFETCH)
     denied = {messages.acct_chat(account, messages.chat_md5(c)) for c in exclude_chats}
     rows: list[tuple[int, float]] = []
     for key in keys:
@@ -1607,7 +1758,7 @@ def _ann_candidates(con: sqlite3.Connection, ann: Any, query_vec: Sequence[float
         if c is not None and c[2] == account and c[1] not in denied:
             rows.append((key, c[0]))
     rows.sort(key=lambda r: (r[1], r[0]))
-    return rows, want < len(ann)
+    return rows, more
 
 
 def _recount_vectors(con: sqlite3.Connection, accounts: Sequence[str], total: int) -> dict[str, int]:
@@ -1650,8 +1801,8 @@ def _refresh_ann(con: sqlite3.Connection, accounts: Sequence[str], total: int) -
             if con.in_transaction:
                 con.rollback()
             with contextlib.suppress(OSError):
-                tmp = ann_files(acct)[0].name + f".{os.getpid()}.tmp"
-                (ann_dir() / tmp).unlink(missing_ok=True)
+                for p in (ann_files(acct)[0], ann_delta_files(acct)[0]):
+                    _tmp_of(p).unlink(missing_ok=True)
             with contextlib.suppress(Exception):
                 _set_ann_error(con, acct, redact(str(exc))[:300] or type(exc).__name__)
 
@@ -1709,34 +1860,46 @@ def _log_head(con: sqlite3.Connection) -> int:
     return con.execute("SELECT COALESCE(max(seq), 0) FROM vector_changes").fetchone()[0]
 
 
-def _incremental_base(con: sqlite3.Connection, acct: str, info: dict | None,
-                      state: str) -> Any:
-    """能增量刷新时返回**整份载入内存**的现有 ANN（可改），否则 None（整份重建）。
+def _consolidation_due(main: Mapping, now: float | None = None) -> bool:
+    """主文件不是今天（本地日期）合并 / 建成的：今天的第一次构建就把增量与墓碑并回主文件。
 
-    条件：文件完好、只是过期（`stale`）；它的 gen / seq 与 `vector_ann` 登记的一致（日志从那以后
-    没被整段清过——purge、按账号 / 整表重建都会把 gen 置空）；那之后变过的向量（去重）在
-    1 ~ `ANN_INCREMENTAL_MAX_FRACTION` × 条数之间（0 条却过期 = 有不记日志的写入，不敢信）；
-    sha256 与条数都对得上。`view=True`（mmap）载入的索引是只读的，增删都会报错，所以这里整份读。"""
-    if info is None or state != ANN_STALE:
+    这是「被删 / 被重嵌消息的量化向量在主文件里最多留多久」的上界之一（另一个是变动比例，见
+    `ANN_DELTA_MAX_FRACTION`）：只要每天有一次构建（`sync` 的向量阶段按小时跑），残留不过一天。"""
+    built = main.get("built_at")
+    if not isinstance(built, int):
+        return True
+    return _date(built) != _date(int(time.time() if now is None else now))
+
+
+def _counts_ok(st: AnnState, acct: str) -> bool:
+    """主文件与增量（若有）以 mmap 打开后的条数都等于元数据记的（`_restore_view`）。"""
+    try:
+        if st.main is not None:
+            _restore_view(ann_files(acct)[0], st.main)
+        if st.delta is not None:
+            _restore_view(ann_delta_files(acct)[0], st.delta)
+    except Exception:                                   # noqa: BLE001 — 读不了 / 对不上都算不对
+        return False
+    return st.main is not None
+
+
+def _ann_base(con: sqlite3.Connection, acct: str, st: AnnState) -> tuple[int, set[int]] | None:
+    """现有文件能当增量刷新 / 合并的底子时返回 (底子的日志位置 seq, 已记的墓碑)，否则 None（整份重建）。
+
+    条件：文件完好（过期或新鲜都行）；最近写的那一份（有增量就是增量）的 gen / seq 与 `vector_ann`
+    登记的一致——日志从那以后没被整段清过（purge、按账号 / 整表重建都会把 gen 置空）；主文件与增量的
+    sha256 都对得上。**不载入索引**：主文件只在合并时才读进内存。"""
+    head = st.head
+    if st.main is None or head is None or st.state not in (ANN_STALE, ANN_PRESENT):
         return None
     row = _ann_row(con, acct)
-    if row is None or row[0] is None or row[0] != info.get("gen") or row[1] != info.get("seq"):
+    if row is None or row[0] is None or row[0] != head.get("gen") or row[1] != head.get("seq"):
         return None
-    pending = con.execute("SELECT count(DISTINCT msg_rowid) FROM vector_changes "
-                          "WHERE account=? AND seq>?", (acct, row[1])).fetchone()[0]
-    if not 0 < pending <= ANN_INCREMENTAL_MAX_FRACTION * (info.get("count") or 0):
+    if _verify_ann(st, acct) or not _counts_ok(st, acct):
+        # 增量的内容不复用（每次从头建），但条数对不上说明这一对文件不可信：与主文件同一口径
         return None
-    idx = ann_files(acct)[0]
-    if _verify_ann_file(idx, info):
-        return None
-    try:
-        from usearch.index import Index
-        index = Index.restore(str(idx), view=False, expansion_search=ANN_EXPANSION_SEARCH)
-    except Exception:                                   # noqa: BLE001 — 读不了就整份重建
-        return None
-    if index is None or index.ndim != DIM or len(index) != info.get("count"):
-        return None
-    return index
+    tomb = st.delta["tombstones"] if st.delta is not None else []
+    return int(head["seq"]), {int(x) for x in tomb}
 
 
 def _fetch_vectors(con: sqlite3.Connection, acct: str, ids: list[int]) -> dict[int, bytes]:
@@ -1758,89 +1921,191 @@ def _fetch_vectors(con: sqlite3.Connection, acct: str, ids: list[int]) -> dict[i
     return out
 
 
-def _apply_changes(con: sqlite3.Connection, acct: str, index: Any,
-                   base_seq: int) -> tuple[str | None, int] | None:
-    """把 `base_seq` 之后的变更就地补进 `index`（先删后加：变过的行一律按**当前**向量重放），返回
-    (token, seq)；补完的条数与 `vector_state.vectors` 对不上时返回 None（调用方整份重建）。
+class _Changes(NamedTuple):
+    """一个读快照里读到的「主文件建好之后变过什么」。"""
+    token: str | None
+    seq: int                       # 快照里变更日志的最大序号
+    expected: int | None           # `vector_state.vectors`：该账号此刻的向量数
+    changed: list[int]             # 主文件建好之后变过的全部 rowid（旧墓碑 ∪ 新日志），升序
+    fresh: int                     # 其中来自底子之后的新日志的行数（0 = 这一轮没有新变化）
+    vectors: dict[int, bytes]      # `changed` 里现存行的当前向量
 
-    与 `build_ann_index` 同一纪律：token、日志位置、变过的行与它们的当前向量、向量数都在**一个
+
+def _read_changes(con: sqlite3.Connection, acct: str, base_seq: int, tomb: set[int]) -> _Changes:
+    """与 `build_ann_index` 同一纪律：token、日志位置、变过的行与它们的当前向量、向量数都在**一个
     读快照**里读，彼此一致。"""
-    import numpy as np
     con.execute("BEGIN")
     try:
         token = _state_token(con, acct)
         seq = _log_head(con)
         expected = _state_vectors(con, acct)
-        ids = [r[0] for r in con.execute(
-            "SELECT DISTINCT msg_rowid FROM vector_changes WHERE account=? AND seq>? AND seq<=? "
-            "ORDER BY msg_rowid", (acct, base_seq, seq))]
-        cur = _fetch_vectors(con, acct, ids)
+        new = {r[0] for r in con.execute(
+            "SELECT DISTINCT msg_rowid FROM vector_changes WHERE account=? AND seq>? AND seq<=?",
+            (acct, base_seq, seq))}
+        changed = sorted(tomb | new)
+        vectors = _fetch_vectors(con, acct, changed)
     finally:
         con.commit()                                    # 只读事务：结束快照
-    keys = np.asarray(ids, dtype=np.uint64)
+    return _Changes(token, seq, expected, changed, len(new), vectors)
+
+
+# 合并时补零用的临时键：消息 rowid 是正的 int64，到不了 2^63 这一段，不会与真实行撞键
+_SCRUB_KEY_BASE = 1 << 63
+
+
+def _scrub_free_slots(index: Any) -> bool:
+    """把索引里被删向量空出来的槽位**全部**写成零向量、再删掉；核实成功返回 True。
+
+    usearch 的 `remove` 只打删除标记：槽位进空闲表、int8 向量原样留着，`save` 照样写进文件，直到之后
+    的 `add` 复用它（实测，见 tests/test_review10_ann_delta.py）。被删 / 被重嵌消息的量化向量是被删内容
+    的派生物，不能留在文件里。做法：空闲槽位数 = 槽位总数（`stats.nodes`，含已删）− 现存条数；补那么多
+    条零向量（int8 量化后是全零字节）——它们只会落进空闲槽位——再删掉。核实：补完之后槽位总数没变
+    （没有另开新槽）且现存条数等于槽位总数（一个空闲槽位都不剩），删完槽位总数仍不变。核实不了
+    （usearch 改了复用策略之类）返回 False，调用方改整份重建。"""
+    import numpy as np
+    nodes = index.stats.nodes
+    free = nodes - len(index)
+    if free <= 0:
+        return free == 0
+    keys = np.arange(_SCRUB_KEY_BASE, _SCRUB_KEY_BASE + free, dtype=np.uint64)
+    index.add(keys, np.zeros((free, DIM), dtype=np.float32))
+    filled = index.stats.nodes == nodes and len(index) == nodes
+    index.remove(keys)
+    return filled and index.stats.nodes == nodes
+
+
+def _consolidate(acct: str, st: AnnState, ch: _Changes) -> Any | None:
+    """把增量与墓碑并回主文件：整份读进内存，删掉墓碑行、加进变过的行的当前向量、空出来的槽位清零
+    （`_scrub_free_slots`）。条数对不上或清零核实不了返回 None（调用方整份重建）。"""
+    import numpy as np
+    from usearch.index import Index
+    try:
+        index = Index.restore(str(ann_files(acct)[0]), view=False,
+                              expansion_search=ANN_EXPANSION_SEARCH)
+    except Exception:                                   # noqa: BLE001 — 读不了就整份重建
+        return None
+    if index is None or index.ndim != DIM or st.main is None or len(index) != st.main.get("count"):
+        return None
+    keys = np.asarray(ch.changed, dtype=np.uint64)
     present = keys[np.asarray(index.contains(keys), dtype=bool)] if len(keys) else keys
     if len(present):
         index.remove(present)
-    if cur:
-        add = sorted(cur)
+    if ch.vectors:
+        add = sorted(ch.vectors)
         index.add(np.asarray(add, dtype=np.uint64),
-                  np.frombuffer(b"".join(cur[i] for i in add), dtype=np.float32)
+                  np.frombuffer(b"".join(ch.vectors[i] for i in add), dtype=np.float32)
                   .reshape(len(add), DIM))
-    if expected is None or len(index) != expected:
+    if not _scrub_free_slots(index) or ch.expected is None or len(index) != ch.expected:
         return None
-    return token, seq
+    return index
+
+
+def _build_delta(acct: str, st: AnnState, ch: _Changes) -> Any | None:
+    """按变过的行的当前向量建一份新的增量（每次从头建：增量里从不留被删行的向量）。主文件只以 mmap
+    打开来数「墓碑里有几条在主文件里」，核对 主文件条数 − 其中的墓碑 + 增量条数 = 当前向量数；
+    对不上返回 None（调用方整份重建）。"""
+    import numpy as np
+    from usearch.index import Index
+    if st.main is None:
+        return None
+    try:
+        main = _restore_view(ann_files(acct)[0], st.main)
+    except Exception:                                   # noqa: BLE001 — 读不了就整份重建
+        return None
+    keys = np.asarray(ch.changed, dtype=np.uint64)
+    in_main = int(np.count_nonzero(main.contains(keys))) if len(keys) else 0
+    if ch.expected is None or len(main) - in_main + len(ch.vectors) != ch.expected:
+        return None
+    delta = Index(ndim=DIM, metric="cos", dtype="i8", connectivity=ANN_CONNECTIVITY,
+                  expansion_add=ANN_EXPANSION_ADD, expansion_search=ANN_EXPANSION_SEARCH)
+    if ch.vectors:
+        add = sorted(ch.vectors)
+        delta.add(np.asarray(add, dtype=np.uint64),
+                  np.frombuffer(b"".join(ch.vectors[i] for i in add), dtype=np.float32)
+                  .reshape(len(add), DIM))
+    return delta
 
 
 def _refresh_ann_account(con: sqlite3.Connection, acct: str, n: int | None) -> None:
-    """按该账号当前的向量数 `n` 决定 ANN 的去留：低于门槛删掉（不建）；文件新鲜就不动；能增量就
-    就地补改现有的；否则整份重建。写完在写锁下登记这一代、裁掉已并入的变更日志。"""
-    idx, meta = ann_files(acct)
+    """按该账号当前的向量数 `n` 决定 ANN 的去留：低于门槛删掉（不建）；文件新鲜就不动（当天还没合并
+    过的增量除外）；能在现有主文件上续就写增量或合并；否则整份重建。写完在写锁下登记这一代、裁掉已并入
+    的变更日志。
+
+    增量刷新的内存只是增量本身（主文件以 mmap 打开，只用来数墓碑）；合并才把主文件整份读进内存一次。"""
     if n is None:                                       # 数不出来（库读不了）：这一轮不动它
         return
     if n < ANN_MIN_VECTORS:
         # 先数后建：多账号时小账号此前也要整份建一遍 HNSW、再因为不够门槛扔掉
         _forget_ann(con, acct)
         return
-    info, state, _ = _ann_status(con, acct)
+    st = _ann_status(con, acct)
     if not usearch_installed():
         # 刷新不了：只防变更日志无限长——底子已经不能增量了，就连文件带日志一起作废
-        if _incremental_pending_too_many(con, acct, info, state):
+        if _incremental_pending_too_many(con, acct, st):
             _forget_ann(con, acct)
         return
     # 被 SIGKILL 的构建留下的 `<md5>.usearch.<pid>.tmp` / 元数据的 atomic_write 残片：只清死 pid 的
-    paths.sweep_stale_tmp(idx)
-    paths.sweep_stale_tmp(meta)
-    if state == ANN_PRESENT and info is not None and _verify_ann_file(idx, info):
-        # 同样大小、内容坏了、向量没增删：token 对得上、`_ann_status` 不验 sha256 仍判 present。
-        # 不在这里验，查询侧「重新构建一次即会重建」就永远不成立。坏底子不能增量，整份重建。
-        info, state = None, ANN_INVALID
-    if state == ANN_PRESENT:
+    for p in (*ann_files(acct), *ann_delta_files(acct)):
+        paths.sweep_stale_tmp(p)
+    if st.state == ANN_PRESENT and (_verify_ann(st, acct) or not _counts_ok(st, acct)):
+        # 同样大小、内容坏了（或元数据记的条数不对）、向量没增删：token 对得上、`_ann_status` 不验
+        # sha256 与条数仍判 present。不在这里验，查询侧「重新构建一次即会重建」就永远不成立。
+        # 坏底子不能增量，整份重建。
+        st = AnnState(None, None, ANN_INVALID, None)
+    if st.state == ANN_PRESENT and st.main is not None:
         row = _ann_row(con, acct)
         if row is not None and row[3]:
             _set_ann_error(con, acct, None)             # 文件是好的：先前记的失败已不成立
-        return
+        if st.delta is None or not _consolidation_due(st.main):
+            return
     if _state_token(con, acct) is None:
         store.bump_vector_state(con, acct)              # 旧版本建的向量还没有 token：先发一个
         _commit(con)
-    mode, res = "incremental", None
-    base = _incremental_base(con, acct, info, state)
-    if base is not None and info is not None:
-        applied = _apply_changes(con, acct, base, int(info["seq"]))
-        if applied is not None:
-            res = (applied[0], base, applied[1])
-    if res is None:
-        mode = "full"
-        res = build_ann_index(con, acct)
-    token, index, seq = res
-    count = len(index)
-    if count < ANN_MIN_VECTORS or token is None:
-        _forget_ann(con, acct)
-        return
+    if not _refresh_on_base(con, acct, st):
+        token, index, seq = build_ann_index(con, acct)
+        if len(index) < ANN_MIN_VECTORS or token is None:
+            _forget_ann(con, acct)
+            return
+        gen = secrets.token_hex(8)
+        _write_ann(index, acct, token=token, count=len(index), gen=gen, seq=seq, mode="full")
+        _register_ann(con, acct, token=token, gen=gen, seq=seq)
+
+
+def _refresh_on_base(con: sqlite3.Connection, acct: str, st: AnnState) -> bool:
+    """在现有主文件上续：变过的行不多就写增量，多了或到了当天第一次就合并。做成了返回 True；
+    底子不能用、变动太多、或核对不上返回 False（调用方整份重建）。"""
+    base = _ann_base(con, acct, st)
+    if base is None or st.main is None:
+        return False
+    ch = _read_changes(con, acct, *base)
+    if ch.fresh == 0 and st.state != ANN_PRESENT:
+        return False                    # 过期却没有日志可补 = 有不记日志的写入，不敢信
+    size = st.main.get("count") or 0
+    if len(ch.changed) > ANN_INCREMENTAL_MAX_FRACTION * size:
+        return False
     gen = secrets.token_hex(8)
-    _write_ann(index, acct, token=token, count=count, gen=gen, seq=seq, mode=mode)
-    # 写锁下核对 token 没变再登记：写文件期间 `purge --chat` 换了 token、删了文件，而我们的改名落在
-    # 它之后时，留下的就是一份装着已删向量的旧 ANN——对不上就删（purge 的核查同样会报它）。
-    # 别的写向量的路径都在构建锁里，与本函数不并发；所以这里换了 token 只可能是 purge。
+    if len(ch.changed) > ANN_DELTA_MAX_FRACTION * size or _consolidation_due(st.main):
+        index = _consolidate(acct, st, ch)
+        if index is None or ch.token is None:
+            return False
+        _write_ann(index, acct, token=ch.token, count=len(index), gen=gen, seq=ch.seq,
+                   mode="consolidated")
+    else:
+        delta = _build_delta(acct, st, ch)
+        if delta is None or ch.token is None:
+            return False
+        _write_delta(delta, acct, token=ch.token, gen=gen, seq=ch.seq,
+                     base_gen=st.main["gen"], tombstones=ch.changed)
+    _register_ann(con, acct, token=ch.token, gen=gen, seq=ch.seq)
+    return True
+
+
+def _register_ann(con: sqlite3.Connection, acct: str, *, token: str, gen: str, seq: int) -> None:
+    """写完文件后登记这一代、裁掉已并入的变更日志。
+
+    写锁下核对 token 没变再登记：写文件期间 `purge --chat` 换了 token、删了文件，而我们的改名落在
+    它之后时，留下的就是一份装着已删向量的旧 ANN——对不上就删（purge 的核查同样会报它）。
+    别的写向量的路径都在构建锁里，与本函数不并发；所以这里换了 token 只可能是 purge。"""
     con.execute("BEGIN IMMEDIATE")
     try:
         if _state_token(con, acct) != token:
@@ -1859,18 +2124,19 @@ def _refresh_ann_account(con: sqlite3.Connection, acct: str, n: int | None) -> N
         raise
 
 
-def _incremental_pending_too_many(con: sqlite3.Connection, acct: str, info: dict | None,
-                                  state: str) -> bool:
+def _incremental_pending_too_many(con: sqlite3.Connection, acct: str, st: AnnState) -> bool:
     """没装 usearch 时变更日志的上界：没有可增量的底子（文件缺失 / 作废 / 没登记），或积压的
     变更已超出增量上限，就该作废（反正下一次只能整份重建）。"""
-    if state == ANN_PRESENT:
+    if st.state == ANN_PRESENT:
         return False
     row = _ann_row(con, acct)
-    if info is None or row is None or row[0] is None or row[0] != info.get("gen"):
+    head = st.head
+    if st.main is None or head is None or row is None or row[0] is None or row[0] != head.get("gen"):
         return True
-    pending = con.execute("SELECT count(DISTINCT msg_rowid) FROM vector_changes "
-                          "WHERE account=? AND seq>?", (acct, row[1] or 0)).fetchone()[0]
-    return pending > ANN_INCREMENTAL_MAX_FRACTION * (info.get("count") or 0)
+    tomb = set(st.delta["tombstones"]) if st.delta is not None else set()
+    new = {r[0] for r in con.execute("SELECT DISTINCT msg_rowid FROM vector_changes "
+                                     "WHERE account=? AND seq>?", (acct, row[1] or 0))}
+    return len(tomb | new) > ANN_INCREMENTAL_MAX_FRACTION * (st.main.get("count") or 0)
 
 
 def _fsync(p: pathlib.Path) -> None:
@@ -1881,32 +2147,71 @@ def _fsync(p: pathlib.Path) -> None:
         os.close(fd)
 
 
+def _tmp_of(p: pathlib.Path) -> pathlib.Path:
+    """索引文件写到一半的临时名（同目录、带本进程 pid：`paths.sweep_stale_tmp` 只清死 pid 的）。"""
+    return p.with_name(f"{p.name}.{os.getpid()}.tmp")
+
+
+def _save_index(index: Any, p: pathlib.Path) -> tuple[str, int]:
+    """索引存到同目录的临时文件、落盘、算 sha256，返回 (sha256, 字节数)；之后由调用方改名。"""
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = _tmp_of(p)
+    index.save(str(tmp))
+    tmp.chmod(0o600)
+    _fsync(tmp)
+    return _file_sha256(tmp), tmp.stat().st_size
+
+
+def _place(p: pathlib.Path, digest: str) -> None:
+    """临时文件改名成正式文件，并记下本进程刚算过的 sha256（不必再读一遍）。"""
+    os.replace(_tmp_of(p), p)
+    with contextlib.suppress(OSError), _ANN_VERIFIED_LOCK:
+        _ANN_VERIFIED[_stat_key(p)] = digest
+
+
+def _meta_common(token: str, count: int, size: int, digest: str, gen: str, seq: int) -> dict:
+    return {"model": MODEL_ID, "dim": DIM, "dtype": "i8", "connectivity": ANN_CONNECTIVITY,
+            "token": token, "count": count, "bytes": size, "sha256": digest, "gen": gen,
+            "seq": seq, "built_at": int(time.time())}
+
+
 def _write_ann(index: Any, acct: str, *, token: str, count: int, gen: str, seq: int,
                mode: str = "full") -> None:
-    """原子写：索引先存到同目录的临时文件、落盘后算 sha256、改名，元数据走 `paths.atomic_write`。
-    顺序是「撤旧元数据 → 换索引 → 放新元数据」：任何一步中断，读侧看到的要么是没有元数据（按缺失
-    处理），要么是一对匹配的文件。元数据记 sha256 与条数（读侧首次载入时核对，见
-    `_verify_ann_file`）、token（判过期）、gen / seq（增量刷新的底子，见 `_incremental_base`）。"""
+    """写主文件（整份重建或合并之后）。顺序是「撤旧元数据 → 删增量 → 换索引 → 放新元数据」：任何一步
+    中断，读侧看到的要么是没有主文件元数据（按缺失处理），要么是一对匹配的文件；新主文件已含增量的
+    内容，旧增量必须先删（它的 `base_gen` 也对不上新主文件）。元数据记 sha256 与条数（读侧首次载入时
+    核对，见 `_verify_ann_file`）、token（判过期）、gen / seq（增量的底子，见 `_ann_base`）。
+    `built_at` 同时是「上次合并」的时间（`_consolidation_due`）。"""
     idx, meta = ann_files(acct)
-    idx.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = idx.with_name(f"{idx.name}.{os.getpid()}.tmp")
+    didx, dmeta = ann_delta_files(acct)
     try:
-        index.save(str(tmp))
-        tmp.chmod(0o600)
-        _fsync(tmp)
-        digest = _file_sha256(tmp)
-        size = tmp.stat().st_size
+        digest, size = _save_index(index, idx)
         meta.unlink(missing_ok=True)
-        os.replace(tmp, idx)
+        dmeta.unlink(missing_ok=True)
+        didx.unlink(missing_ok=True)
+        _place(idx, digest)
     finally:
-        tmp.unlink(missing_ok=True)
-    with contextlib.suppress(OSError), _ANN_VERIFIED_LOCK:
-        _ANN_VERIFIED[_stat_key(idx)] = digest          # 本进程刚算过，不必再读一遍
-    paths.atomic_write(meta, json.dumps({
-        "format": ANN_FORMAT, "model": MODEL_ID, "dim": DIM, "dtype": "i8",
-        "connectivity": ANN_CONNECTIVITY, "token": token, "count": count,
-        "bytes": size, "sha256": digest, "gen": gen, "seq": seq, "mode": mode,
-        "built_at": int(time.time())}))
+        _tmp_of(idx).unlink(missing_ok=True)
+    paths.atomic_write(meta, json.dumps({"format": ANN_FORMAT, "mode": mode,
+                                         **_meta_common(token, count, size, digest, gen, seq)}))
+
+
+def _write_delta(index: Any, acct: str, *, token: str, gen: str, seq: int, base_gen: str,
+                 tombstones: list[int]) -> None:
+    """写增量（主文件不动）。顺序「撤旧增量元数据 → 换增量索引 → 放新增量元数据」：中断时读侧只看到
+    主文件，它的 token 对不上当前状态、按过期处理（退回精确检索），不会把新旧两半拼着用。
+    元数据另记 `base_gen`（建在哪一份主文件上）与墓碑（主文件建好之后变过的全部 rowid）。"""
+    didx, dmeta = ann_delta_files(acct)
+    try:
+        digest, size = _save_index(index, didx)
+        dmeta.unlink(missing_ok=True)
+        _place(didx, digest)
+    finally:
+        _tmp_of(didx).unlink(missing_ok=True)
+    paths.atomic_write(dmeta, json.dumps({"format": ANN_DELTA_FORMAT, "base_gen": base_gen,
+                                          "tombstones": tombstones,
+                                          **_meta_common(token, len(index), size, digest, gen,
+                                                         seq)}))
 
 
 def ann_overview(con: sqlite3.Connection, account: str | None = None) -> dict:
@@ -1914,8 +2219,9 @@ def ann_overview(con: sqlite3.Connection, account: str | None = None) -> dict:
 
     `state`：`present`（可用，sha256 已核对）/ `stale`（向量变过、等下一次构建刷新）/ `missing` /
     `below_threshold`（向量数不到 `ANN_MIN_VECTORS`，不建）/ `invalid`（元数据坏、别的模型或格式、
-    大小或校验和不对）。另给向量数、文件大小、上次写入的时间与方式（full / incremental），
-    以及上次刷新失败的原因（有才给）。"""
+    大小或校验和不对、增量与主文件对不上）。另给向量数、主文件大小、上次写入的时间与方式（`mode`：
+    full / consolidated / delta）、上次合并（或整份建成）的时间 `consolidated_at`、增量的条数与大小和
+    墓碑数（没有增量时为 0），以及上次刷新失败的原因（有才给）。"""
     out: dict = {"usearch_installed": usearch_installed(), "min_vectors": ANN_MIN_VECTORS,
                  "accounts": {}}
     if not store.has_table(con, "vector_state"):
@@ -1928,17 +2234,22 @@ def ann_overview(con: sqlite3.Connection, account: str | None = None) -> dict:
         if n is not None and n < ANN_MIN_VECTORS:
             e["state"] = ANN_BELOW_THRESHOLD
         else:
-            info, state, why = _ann_status(con, acct)
-            if state == ANN_PRESENT and info is not None:
-                bad = _verify_ann_file(ann_files(acct)[0], info)
+            st = _ann_status(con, acct)
+            state, why = st.state, st.why
+            if state == ANN_PRESENT:
+                bad = _verify_ann(st, acct)
                 if bad:
                     state, why = ANN_INVALID, bad
             e["state"] = state
             if why:
                 e["reason"] = str(why)
-            if info is not None:
-                e.update(bytes=info.get("bytes"), built_at=info.get("built_at"),
-                         mode=info.get("mode"))
+            if st.main is not None:
+                d = st.delta or {}
+                e.update(bytes=st.main.get("bytes"), consolidated_at=st.main.get("built_at"),
+                         built_at=(st.head or st.main).get("built_at"),
+                         mode="delta" if st.delta is not None else st.main.get("mode"),
+                         delta_vectors=d.get("count", 0), delta_bytes=d.get("bytes", 0),
+                         tombstones=len(d.get("tombstones", [])))
         row = _ann_row(con, acct)
         if row is not None and row[3]:
             e["error"], e["error_at"] = row[3], row[4]
@@ -1957,7 +2268,9 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     `offset`：跳过按距离排在前面的这么多条，用来续读下一页（同一份索引上结果确定）。
     `offset + limit` 不得超过 `K_MAX`（sqlite-vec 的 k 硬上限）：更靠后的结果取不到，明确报错。
 
-    `max_distance`：cosine 距离上限（0–2），超过的命中丢掉；None = 不按距离过滤。
+    `max_distance`：cosine 距离上限（0–2），超过的命中丢掉；None = 用默认上限 `DEFAULT_MAX_DISTANCE`
+    （传 2 才是不过滤）。默认上限把候选全丢光时返回空结果与 `hint`（`SEMANTIC_THRESHOLD_HINT`）；
+    显式给的上限丢光了不提示——那是调用方自己选的。
 
     `exclude_chats`（`AGENT_WECHAT_DENY`）下推进 KNN：每个会话一条 `acct_chat != ?`。
     **不能写成 `NOT IN`**——实测 sqlite-vec 对分区键的 `NOT IN` 静默返回空集，`!=` 才对。
@@ -2006,6 +2319,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
                 hint=f"语义检索一次最多从 sqlite-vec 取 {K_MAX} 个最相近的候选（它的 k 硬上限），"
                      "更靠后的结果取不到；要看更多请限定会话或时间窗，要穷举原话请用关键词检索")
         _check_max_distance(max_distance)
+        cutoff = DEFAULT_MAX_DISTANCE if max_distance is None else max_distance
         # 顺序要紧：先判模型是否匹配，再判是否为空——不匹配的索引一律不得查询。
         # 判据必须模型无关（`_meta()` 按 MODEL_ID 过滤，异模型的行对它不可见，
         # 用它会让本分支永不可达），且必须看「是否存在任何异模型行」而非「最新一行」；
@@ -2037,13 +2351,15 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         seen: set[int] = set()                          # 已经进了结果序列的候选
         hits: list[dict] = []
         got_any = False
+        far = False                                     # 有候选因超出距离上限被丢掉
         stop = ""                                       # 没够一页就停下的原因："k_max" / "budget"
         refetch_from: float | None = None               # 凑满 initial 个候选的那一刻：补取预算从这里算
         while True:
             rows, more = fetch(k)
             got_any = got_any or bool(rows)
             # 候选按距离升序：最远的一个已经超过上限，再多取也只会更远——不是「候选不够」
-            beyond = bool(rows) and max_distance is not None and rows[-1][1] > max_distance
+            beyond = bool(rows) and rows[-1][1] > cutoff
+            far = far or beyond
             band = [r for r in rows if r[0] not in seen]
             if ann is None and more and k < K_MAX and band:
                 # 精确 KNN 取满 k 时，与第 k 名**等距**的几条谁进谁不进由 sqlite-vec 决定（取 k 与
@@ -2053,7 +2369,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             seen.update(r[0] for r in band)
             if band:
                 hits += _hits(con, band, after_ts=after_ts, before_ts=before_ts,
-                              max_distance=max_distance)
+                              max_distance=cutoff)
             if len(hits) >= need or not more or beyond:
                 break
             if k >= K_MAX:
@@ -2075,6 +2391,8 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             # KNN 恒返回最近的那些）。不说的话这与「确实没有命中」长得一样，用户会以为
             # 那个会话里没聊过这件事。时间窗 / 墓碑把候选全滤掉不走这里（rows 非空）。
             out["hint"] = SEMANTIC_CHAT_EMPTY_HINT
+        elif not hits and far and max_distance is None:
+            out["hint"] = SEMANTIC_THRESHOLD_HINT.format(cutoff=cutoff, n=limit)
         if len(hits) < need and stop:
             out["candidates_capped"] = True
             out["capped_hint"] = _capped_hint() if stop == "k_max" else _budget_hint()

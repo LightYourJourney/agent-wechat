@@ -121,9 +121,9 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 索引先建后查——CLI 用 `agent-wechat vector-build` 构建、`agent-wechat semantic "上次说的那个爬山的安排"`
 检索（MCP 对应 `build_vector_index` / `semantic_search`）；首次构建会下载约 95MB 模型文件到
 `~/.agent-wechat/models`，之后完全离线。精确关键词/人名仍建议用 `search`（FTS5 更快更准），
-`semantic` 用于记不清原话时。用法与前提见 USAGE.md 场景四；**已知限制**（没有相关性阈值、
-同会话真名与 `md5:` 混存的旧库取不到上文前缀）
-见 TOOLS.md §7–§8 与 ARCHITECTURE.md §7。
+`semantic` 用于记不清原话时。默认只返回 cosine 距离 ≤ 0.45 的命中（一条都不够近时返回 0 条并提示，
+`--max-distance 2` / MCP `max_distance=2` 看最近的几条不论远近）。用法与前提见 USAGE.md 场景四，
+细节见 TOOLS.md §7–§8 与 ARCHITECTURE.md §7。
 
 **Q16：为什么查到的图片、视频大多是 `gone`？**
 微信只为**近期（尚未导出）**的消息保留媒体本体，所以在**索引内已有的消息**上兑现率极低——

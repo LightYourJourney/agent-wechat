@@ -223,7 +223,8 @@ def _keyword(query: str, *, account: str, chat_id: str | None, limit: int,
 
 # 语义一路结果里要原样带到统一检索顶层的键：候选上限标记与说明（`candidates_capped` /
 # `capped_hint`），以及「限定的会话一个向量都没有」的 `hint`（`vector.SEMANTIC_CHAT_EMPTY_HINT`）。
-# 不带的话，混合 / 语义模式下这两种情况都与「确实没有更多命中」长得一样。
+# 不带的话，混合 / 语义模式下这两种情况都与「确实没有更多命中」长得一样。语义一路用向量层的默认距离
+# 上限（本工具不接 `max_distance`：融合按名次）；被它丢光时的 `hint` 换成本工具的说法（见 `_semantic`）。
 _SEMANTIC_RELAY = ("candidates_capped", "capped_hint", "hint")
 
 
@@ -239,8 +240,12 @@ def _semantic(query: str, *, account: str, chat_id: str | None, limit: int,
                                      after_ts=after_ts, before_ts=before_ts,
                                      exclude_chats=exclude_chats)
         # 向量层的降级（ANN 没用上的原因）随语义一路带出来
-        return (res.get("hits", []), list(res.get("degraded", [])),
-                {k: res[k] for k in _SEMANTIC_RELAY if k in res})
+        extra = {k: res[k] for k in _SEMANTIC_RELAY if k in res}
+        if extra.get("hint") not in (None, vector.SEMANTIC_CHAT_EMPTY_HINT):
+            # 另一种 hint 是「候选全在默认距离上限之外」：它教的 `max_distance=2` 本工具不接，换成改道的说法
+            extra["hint"] = vector.SEMANTIC_FUSED_THRESHOLD_HINT.format(
+                cutoff=vector.DEFAULT_MAX_DISTANCE)
+        return res.get("hits", []), list(res.get("degraded", [])), extra
     except (errors.VectorError, ImportError) as exc:
         # 可选组件缺失/未安装/未索引：**明确降级**，不把整次检索打挂。
         # ImportError 覆盖「fastembed 没装」——它不经过我们的 VectorError 包装。
@@ -363,6 +368,9 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
             out["matched_in"] = hit["matched_in"]
         hits.append(out)
 
+    if hits and semantic_extra.get("hint") not in (None, vector.SEMANTIC_CHAT_EMPTY_HINT):
+        # 语义一路被距离上限丢光、而别的路有命中：「没有足够相近的」对结果已无意义
+        semantic_extra.pop("hint")
     return {
         "mode": mode, "total": len(hits), "candidates": deduped_total,
         "truncated": clipped or len(hits) < len(ordered)

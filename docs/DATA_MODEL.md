@@ -20,7 +20,7 @@
 ├── media/                  # 媒体导出产物（图片/语音 WAV/视频，0700，明文）
 ├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）
 ├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）
-├── vector_ann/             # 全局语义检索的近似近邻索引（usearch，int8；0700）。每账号两个文件 `<md5(账号)>.usearch` / `.json`（元数据：格式 2、模型、维度、建成时的向量状态 token、向量数、文件字节数、sha256、gen / seq（增量刷新的底子）、上次写入方式 full / incremental 与时间）；向量数 ≥ 5 万的账号才有，由向量构建在末尾建 / 增量刷新；token 对不上 `vector_state` 即过期不用，sha256 或条数对不上即作废；写到一半被杀留下的 `<md5>.usearch.<pid>.tmp` 由下一次构建清掉（只清死 pid 的）；`purge --chat` 删该账号的、`purge --index` / `--all` 整个删
+├── vector_ann/             # 全局语义检索的近似近邻索引（usearch，int8；0700）。每账号一份**主文件** `<md5(账号)>.usearch` / `.json`（元数据：格式 2、模型、维度、写成时的向量状态 token、向量数、文件字节数、sha256、gen / seq（增量的底子）、写入方式 full / consolidated 与时间——这个时间也是「上次合并」）与可选的**增量** `<md5>.delta.usearch` / `.delta.json`（增量格式 1：`base_gen` = 建在哪一份主文件上、墓碑 `tombstones` = 主文件写成之后变过的全部 rowid、其余字段同主文件）。主文件只在合并 / 整份重建时重写，平时只读 mmap；增量每次刷新从头建、只含墓碑里现存行的当前向量。向量数 ≥ 5 万的账号才有，由向量构建在末尾建 / 刷新；最近写的那一份的 token 对不上 `vector_state` 即过期不用，sha256 或条数对不上、增量的 `base_gen` 对不上主文件即作废；写到一半被杀留下的 `<…>.usearch.<pid>.tmp` 由下一次构建清掉（只清死 pid 的）；`purge --chat` 删该账号的（含增量）、`purge --index` / `--all` 整个删
 ├── shard_hints.json.lock   # 翻页缓存读-改-写的跨进程锁（空文件；数据目录存在时才建）
 ├── shard_hints.json        # 翻页缓存：「这个分片里没有早于 X 的消息」按分片签名；每条含分片绝对路径、会话 md5、签名摘要与时间界，不存正文（0600；签名一变即作废，不是数据源；purge --chat 剔掉该会话的条目并递增 `epoch`——常驻进程见到 epoch 变了就丢弃自己还没存盘的条目，被删会话不会被写回；文件不在或读不出来时写空表 + 新 `epoch`（纳秒时间戳，任何进程都不可能记着）；数据目录不在或落在微信容器里时不保存、不重建目录；整个文件随 purge --all 删）
 ├── sync.log                # 同步日志（JSONL，只记计数：不写正文、密钥、媒体路径；见 sync.py）
@@ -172,9 +172,10 @@ ARCHITECTURE.md §3.6，全在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `
   `vectors`），一次删掉大批向量的地方（`purge --chat`、按账号 / 整表重建）改用 `store.reset_vector_changes`
   整段作废；`test_review10_semantic.py` 的静态守卫两样都查。近似索引刷新成功后删掉已并入的那段
   （`seq ≤` 该代的 seq）；低于门槛、或没装 usearch 而积压已超出增量上限的账号整段清掉。
-- `vector_ann(account, gen, seq, built_at, error, error_at)`：每账号 ANN 文件的「代」——`gen` 与文件元数据里的
-  一致时，`seq` 之前的变更都在文件里、之后的在日志里，两者合起来才能增量；日志被整段作废时同一事务把
-  `gen` 置空（下一次只能整份重建）。`error` 是上次刷新失败的原因（已脱敏，≤300 字），成功即清。
+- `vector_ann(account, gen, seq, built_at, error, error_at)`：每账号 ANN 文件的「代」——`gen` 与**最近写的那一份**
+  （有增量就是增量，否则主文件）元数据里的一致时，`seq` 之前的变更都已反映在主文件 + 增量里、之后的在日志里，
+  两者合起来才能续；日志被整段作废时同一事务把 `gen` 置空（下一次只能整份重建）。`error` 是上次刷新失败的原因
+  （已脱敏，≤300 字），成功即清。增量 / 墓碑在文件元数据里，表结构不变（没有新的 vector scope 版本）。
 
 版本过新即拒：vector v2 起每处写向量都必须记日志，不记的旧版本程序打开 v2 的索引时向量功能直接报
 「索引库版本过新」（关键词检索不受影响，main scope 另算）。

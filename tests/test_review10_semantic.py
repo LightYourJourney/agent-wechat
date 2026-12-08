@@ -97,7 +97,7 @@ def _three(con) -> MapEmbedder:
 
 def test_max_distance_drops_hits_beyond_the_threshold(env):
     emb = _three(env)
-    full = vector.semantic_search("问", account=ACCT, limit=10, embedder=emb)
+    full = vector.semantic_search("问", account=ACCT, limit=10, embedder=emb, max_distance=2)
     assert _contents(full) == ["很近的一句", "中等的一句", "很远的一句"]
     res = vector.semantic_search("问", account=ACCT, limit=10, embedder=emb, max_distance=0.5)
     assert _contents(res) == ["很近的一句", "中等的一句"]
@@ -133,7 +133,8 @@ def _old_near_new_far(con, n_old: int, n_new: int) -> MapEmbedder:
         mapping[f"旧消息{i}"] = unit(0.95, 1 + i)
     for j in range(n_new):
         rows.append((CHAT_A, 1000 + j, f"新消息{j}", T1 + j))
-        mapping[f"新消息{j}"] = unit(0.3, 1 + n_old + j)
+        # 距离 0.4：比旧消息远，又在默认距离上限（0.45）之内
+        mapping[f"新消息{j}"] = unit(0.6, 1 + n_old + j)
     return _seed(con, rows, mapping)
 
 
@@ -400,7 +401,8 @@ def test_stale_ann_after_new_vectors_falls_back_with_a_note(ann_env, ann_calls, 
     vector.build_index(embedder=emb)                 # 下一次构建把它刷新
     fresh = vector.semantic_search("新到的一条", account=ACCT, embedder=emb)
     assert ann_calls and "degraded" not in fresh
-    assert _ann_meta()["token"] == _state_token(con)
+    # 刷新写的是增量：token 记在最近写的那一份（增量）上
+    assert vector._ann_status(con, ACCT).head["token"] == _state_token(con)
 
 
 def test_reembed_and_drop_change_the_state(ann_env):

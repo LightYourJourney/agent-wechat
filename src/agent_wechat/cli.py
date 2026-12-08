@@ -547,7 +547,7 @@ def cmd_logs_clean(args: argparse.Namespace) -> int:
 
 def cmd_semantic(args: argparse.Namespace) -> int:
     """语义检索。chat_id 原样打印（与 search 子命令一致），展示名只用于 MCP 的返回结构。"""
-    from . import usecases
+    from . import usecases, vector
     res = usecases.semantic_search(args.query, contact=args.contact, limit=args.n,
                                    account=args.account, max_distance=args.max_distance)
     if isinstance(res, usecases.NeedConfirm):
@@ -558,9 +558,12 @@ def cmd_semantic(args: argparse.Namespace) -> int:
         print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
               f"  distance={h['distance']:.4f}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
-    if res.get("hint"):          # 限定会话却一个向量都没有：与「确实没有命中」分开说
+    if res.get("hint") == vector.SEMANTIC_CHAT_EMPTY_HINT:
+        # 限定会话却一个向量都没有：与「确实没有命中」分开说
         print(f"下一步：{res['hint']}（CLI：`agent-wechat export --contact …` 后"
               "`agent-wechat vector-build`）", file=sys.stderr)
+    elif res.get("hint"):        # 候选全在默认距离上限之外
+        print(f"提示：{res['hint']}", file=sys.stderr)
     if res.get("capped_hint"):   # 候选到了 sqlite-vec 的上限、过滤后仍不够 -n 条
         print(f"提示：{res['capped_hint']}", file=sys.stderr)
     return 0
@@ -1499,7 +1502,7 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("-n", type=int, default=10)
     sp.add_argument("--account")
     sp.add_argument("--max-distance", type=float,
-                    help="cosine 距离上限（0–2），更远的命中不输出；默认不过滤")
+                    help="cosine 距离上限（0–2），更远的命中不输出；默认 0.45，传 2 不过滤")
     sp.set_defaults(fn=cmd_semantic)
 
     sp = sub.add_parser("purge", help="销毁本地产物（默认 dry-run，加 --yes 才真删）")
