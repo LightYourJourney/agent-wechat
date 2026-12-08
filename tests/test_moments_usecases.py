@@ -548,7 +548,7 @@ def test_video_cover_outside_allowlist_is_skipped_silently(env):
     """封面宿主不在白名单 → **静默跳过**：本体照常下载、封面不落盘，
     `media_failed` 与 `media_not_downloaded` **都不因该封面增加**。
 
-    守的是 `sns_media.resolve_post_media` 里那行 `if sns_media.build_url(tcover) is not None:`。
+    守的是 `sns_media.resolve_post_media` 里那行 `if build_url(tcover) is not None:`。
     它是 A4 恒等式（`media_downloaded + media_failed + media_not_downloaded` 对上
     `p.media` 的成员数）唯一的支点：封面若被送进任何一条计数分支，账目就对不上；
     真机 158/181 的视频封面宿主是 `vweixinthumb.tc.qq.com`（证书名不匹配、不在白名单），

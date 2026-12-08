@@ -129,6 +129,9 @@ class _Boom:
             raise self._exc
         return self._con.execute(sql, *a)
 
+    def __getattr__(self, name):          # 其余（如兜底注册的折叠函数）照转给真连接
+        return getattr(self._con, name)
+
 
 def _patch_open(monkeypatch, needle, exc):
     orig = store.open
