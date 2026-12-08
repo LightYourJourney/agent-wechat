@@ -233,7 +233,7 @@ _JPG = b"\xff\xd8\xff" + bytes(64) + b"\xff\xd9"     # 收了尾的最小 JPEG
 
 
 def _legacy(kind: str, stem: str, mtime: float) -> pathlib.Path:
-    p = media._out_path(paths.HOME_DIR / "moments", "media", kind, _MON, stem, "jpg")
+    p = media.out_path(paths.HOME_DIR / "moments", "media", kind, _MON, stem, "jpg")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(b"\xff\xd8\xff" + b"someone-else" + b"\xff\xd9")
     os.utime(p, (mtime, mtime))

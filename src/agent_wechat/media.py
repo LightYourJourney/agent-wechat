@@ -797,8 +797,8 @@ def _safe_iter(d: pathlib.Path, pattern: str | None = None) -> list[pathlib.Path
         return []
 
 
-def _out_path(out_root: pathlib.Path, cm: str, kind: str, mon: str,
-              stem: str, ext: str) -> pathlib.Path:
+def out_path(out_root: pathlib.Path, cm: str, kind: str, mon: str,
+             stem: str, ext: str) -> pathlib.Path:
     """导出终路径的**纯计算**——不建目录、不写盘、不 stat。"""
     for seg in (cm, kind, mon, stem):
         _safe_part(seg)
@@ -838,9 +838,9 @@ def _dest(out_root: pathlib.Path, cm: str, kind: str, mon: str,
           stem: str, ext: str) -> pathlib.Path:
     """导出终路径（`out_root/cm/kind/mon` 逐级 0700，含已存在的 out_root）。
     与 _save 共用：wxgf 转码要先拿路径才能直写。
-    路径拼法取自 `_out_path`（探测侧的同源对应物）。"""
+    路径拼法取自 `out_path`（探测侧的同源对应物）。"""
     ensure_tree(out_root, cm, kind, mon)
-    return _out_path(out_root, cm, kind, mon, stem, ext)
+    return out_path(out_root, cm, kind, mon, stem, ext)
 
 
 def save_artifact(out_root: pathlib.Path, rel_dir: str, kind: str, mon: str,
@@ -944,7 +944,7 @@ def exported_path(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
             for mon in months:
                 for stem, ext in group:
                     try:
-                        p = _out_path(out_root, chat_md5, kind, mon, stem, ext)
+                        p = out_path(out_root, chat_md5, kind, mon, stem, ext)
                     except errors.MediaOutputError:
                         return None
                     if p.exists():
@@ -953,7 +953,7 @@ def exported_path(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
     for mon in months:                     # 月份外层、候选内层 —— 与 resolve_* 的嵌套顺序一致
         for stem, ext in cands:
             try:
-                p = _out_path(out_root, chat_md5, kind, mon, stem, ext)
+                p = out_path(out_root, chat_md5, kind, mon, stem, ext)
             except errors.MediaOutputError:
                 return None
             if p.exists():
@@ -1149,7 +1149,7 @@ class _ExportState:
             # （pilk 升级后自动补回）。读侧（`exported_path`）照旧认 `.slk`——文件确实在那儿。
             cands = tuple(c for c in cands if c[1] != "slk")
         hit = next((e for s, e in cands
-                    if _out_path(self.out_root, cm, kind, mon, s, e).exists()), None)
+                    if out_path(self.out_root, cm, kind, mon, s, e).exists()), None)
         if hit == "wxgf" and _find_ffmpeg() is not None:
             # 与上面的 `.slk` 同一立场：`.wxgf` 是没转成 JPEG 时存的原容器（浏览器打不开），
             # 有 ffmpeg 时不算完成、每轮重试转码。没有 ffmpeg 时照旧算完成——重跑也只会再存
@@ -1332,7 +1332,7 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                             st.report.degraded.append(
                                 "wxgf 图未转 JPEG（无 ffmpeg 或转码失败），存原容器")
                             wxgf_warned = True
-                        if (ext == "wxgf" and not st.force and _out_path(
+                        if (ext == "wxgf" and not st.force and out_path(
                                 st.out_root, cm, "image", mon, dat.stem, "wxgf").exists()):
                             # 上一轮已存过原容器、这次重试又没转成：不重写、**不占 limit**
                             # （同语音 `.slk` 的重试，见 `_export_voice`）
@@ -1991,7 +1991,7 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
                 st.report.degraded.append("wxgf 贴纸未转 JPEG（无 ffmpeg 或转码失败），存原容器")
                 wxgf_warned = True
             if (ext == "wxgf" and not st.force
-                    and _out_path(st.out_root, cm, "sticker", mon, md5, "wxgf").exists()):
+                    and out_path(st.out_root, cm, "sticker", mon, md5, "wxgf").exists()):
                 st.report.sticker.skipped += 1      # 重试又没转成：不重写、不占 limit（同图片分支）
                 continue
             if save_artifact(st.out_root, cm, "sticker", mon, md5, ext, data) is None:
@@ -2233,7 +2233,7 @@ def _export_voices_from(st: _ExportState, con: decrypt.ReadConnection,
                     continue
                 st.report.voice.ok += 1
             elif (_PILK is not None and not st.force
-                  and _out_path(st.out_root, cm, "voice", mon, f"{ts}_{lid}", "slk").exists()):
+                  and out_path(st.out_root, cm, "voice", mon, f"{ts}_{lid}", "slk").exists()):
                 # 上一轮已存过 `.slk`、这次重试又失败：不重写、**不占 limit**——否则最老的
                 # 一批坏语音每轮都把名额用光，后面的永远轮不到（truncated 恒真）。
                 st.report.voice.decode_failed += 1

@@ -269,7 +269,7 @@ agent-wechat moments export --limit 5 --with-media
   「帖子主键 + 媒体 md5」的哈希（好友可以在帖子里填任意 md5，只按 md5 命名会让不同帖子共用一个文件）；
   升级前按 md5 命名的旧文件仍复用，但只在它的修改时间不早于帖子发布时间时才认。
   视频多一份**封面**，与本体**同目录**：`media/video/<月份>/<名>_thumb.jpg`（本体下载成功
-  且封面也拿到时才落盘；落盘点在 `usecases/moments.py` 的 `_resolve_media`）。封面**同样受 CDN 白名单约束**：宿主不在白名单的封面
+  且封面也拿到时才落盘；落盘点在 `sns_media.resolve_post_media`）。封面**同样受 CDN 白名单约束**：宿主不在白名单的封面
   （真机 158/181 在 `vweixinthumb.tc.qq.com`）**静默跳过，一个计数器都不进**——既不算
   `media_failed`，也不算 `media_not_downloaded`（各桶只数 `p.media` 的成员，而**视频封面**
   不是——它由本体那条媒体派生，不在 `p.media` 里）。**别把两种封面混为一谈**：

@@ -33,7 +33,7 @@ src/agent_wechat/
 ├── reader.py       消息读取：表发现、内容解码、流式产出（按语义**解码消息内容**的唯一模块——`inspect` 也会读库，但它只 dump 结构与样例行；结构与探测声明在 schema.py）
 ├── media.py        媒体导出：图片 dat 解密（密钥纯磁盘推导 + 样本验证）、语音 SILK→WAV、视频定位、**贴纸 CDN 取件（本项目唯一为贴纸联网的路径，默认关）**（唯一接触媒体容器与媒体密钥的模块；reader import 它抽 `media_refs`、并借 `extract_sticker_ref` 解析贴纸 XML 的**三个安全字段**，不反向**顶层** import；唯一的反向是 `media` 在贴纸回源一处**函数内惰性** import `reader` 现取原始 XML——为避开模块级环，见 `media.py` 模块头）
 ├── moments.py      朋友圈解析：sns.db 的 `TimelineObject` XML → 结构化动态（纯读取，不联网）
-├── sns_media.py    朋友圈远程媒体：URL 构造 → 下载 → WX-ISAAC64 解密，及导出时评论表情 / 图片的取件落盘（朋友圈远程媒体：HTTPS、默认关；本项目三条零网络例外之一，均为入站下载、不上传任何内容——另两条是 `media.py` 的贴纸 CDN 取件（明文 HTTP）与首次建索引时的模型下载，见 SECURITY.md §1。隔离带）
+├── sns_media.py    朋友圈远程媒体：URL 构造 → 下载 → WX-ISAAC64 解密，及导出时正文媒体与评论表情 / 图片的取件落盘（朋友圈远程媒体：HTTPS、默认关；本项目三条零网络例外之一，均为入站下载、不上传任何内容——另两条是 `media.py` 的贴纸 CDN 取件（明文 HTTP）与首次建索引时的模型下载，见 SECURITY.md §1。隔离带）
 ├── moments_html.py 朋友圈渲染：单文件自包含 HTML 时间线（纯函数，不写文件、不联网）
 ├── chat_text.py    两个会话模板共享的措辞与纯函数（时间格式化 / 相对路径 / 媒体状态与降级文案）
 ├── chatview.py     会话时间线：`ChatView` 组装 + `write`（唯一决定产物布局的地方）
@@ -237,6 +237,7 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
        ↓ with_media=True（本次新增的联网例外）
   → sns_media.build_url → 直连（不走代理）微信 CDN 白名单（后缀 `*.qpic.cn` / `*.video.qq.com`
      + 精确主机 `wxapp.tc.qq.com`）→ WX-ISAAC64 解密
+  → 正文媒体（含视频封面）：sns_media.resolve_post_media（探测上次产物 → 取件 → 魔数 / 完整性 → 落盘）
   → 评论表情 / 图片：sns_media.resolve_comment_media（表情走贴纸 CDN 的 media.fetch_cdn_bytes）
   → moments_html.render → 单文件 HTML 落 $AGENT_WECHAT_HOME/moments/index.html（`--out` 可改）
 ```

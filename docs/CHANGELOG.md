@@ -66,6 +66,7 @@
 - 朋友圈评论媒体（表情 / 图片的下载、重试、按地址去重、落盘）从用例层移到 `sns_media`（`resolve_comment_media`），一起传递的参数收成一个数据类；`media` 的 `fetch_cdn_bytes` / `image_complete` 改为公开，下载结局改用 `media.FETCH_*` 常量。行为不变。
 - 微信删表重建撞上并发导出时不再把新一代的活消息标成「微信里已删除」：A 取快照时表还是旧一代，随后表被重建、B 从新快照写进新一代（local_id 从 1 重来），A 再核对时 B 刚写的行与 A 快照里同号旧行的 create_time 对不上，就被标上（前向与回看两条路都会中）。源库删除的候选现在只取本轮取任何分片快照之前就已提交的行（`id` 不超过导出开头的 `store.max_message_id`），之后写进来的留给下一轮。
 - ≥3 字关键词检索在全文索引用不了时（索引结构不完整、首次导出批量灌库中）的逐行兜底改为与 FTS5 trigram 同一套大小写折叠：此前用 LIKE，只折叠 ASCII，`äbc` 走 FTS 命中「ÄBC」、走兜底就搜不到（希腊字母、全角拉丁同理）。折叠表在每个进程首次用到时向链接的 SQLite 现问（逐码位与分词器一致，含 `ς`→`σ`、`ẞ`→`ß`、`ß` 不展开），函数只注册在查询连接上，不进触发器与 schema；派生文本检索的兜底同样处理。1–2 字（短词索引 + LIKE）仍只折叠 ASCII，TOOLS / USAGE 写明了这条口径。
+- 朋友圈正文媒体的取件落盘从用例层移到 `sns_media.resolve_post_media`（此前是 `usecases/moments.py` 私有的 `_resolve_media`），用例只剩编排；`media._out_path` 改为公开的 `media.out_path`（`sns_media.existing_artifact` 跨模块用它）。语义检索被 MCP 体积预算截断后「下一页能不能取、提示说什么」改由 `usecases.semantic_after_truncation` 回答，`get_message_parts` 的「没回填」降级与提示改由 `MessagePartsResult.degraded` / `.hint` 给出——MCP 只剩截断与渲染（CLI 的 `semantic` 不截断、不翻页，没有 `get_message_parts` 的对应命令，无须改动）。行为不变。
 - 「微信里已删除」在代码里统一叫 `source_gone`（此前另有 `vanished` 一族）；对外的 `source_deleted` 键不变。`CONTEXT.md` 补上源库删除标记、短词索引、辅助文本、近似索引、重嵌队列五个词条。
 
 **清理与 web UI**

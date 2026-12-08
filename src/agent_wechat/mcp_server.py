@@ -486,13 +486,11 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     res["hits"], res["truncated"], res["untrusted"] = hits[:keep], keep < len(hits), True
     if keep < len(hits):
         res["total"], res["omitted"] = keep, len(hits) - keep
-        # 下一页照原 limit 取：offset + keep + limit 越过窗口就会被向量层拒掉，不给 next_offset
-        if (offset + keep + usecases.clamp_limit(limit, usecases.LIMIT_SEMANTIC)
-                <= usecases.retrieve.SEMANTIC_WINDOW):
-            res["next_offset"] = offset + keep
-            res["hint"] = "结果过大，只给了最相近的部分：传 offset=next_offset 续读，或调小 limit"
-        else:
-            res["hint"] = "已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举"
+        # 下一页能不能取、提示说什么由用例答（窗口上限是业务规则）；这里只管截断与渲染
+        page = usecases.semantic_after_truncation(offset=offset, shown=keep, limit=limit)
+        if page.next_offset is not None:
+            res["next_offset"] = page.next_offset
+        res["hint"] = page.hint
     return res
 
 
@@ -776,31 +774,11 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
                     "fields": [[name, value] for name, value in e.extra.fields]}
                    for e in res.extras],
         "unparsed": res.unparsed, "rejected": res.rejected,
-        "dropped_blobs": res.dropped_blobs, "unanswered": list(res.unanswered), "degraded": []}
-    if not res.backfilled:
-        # 两个通道**分工不重复**（控制器 F69.2）：degraded 只说「少了什么」（结构化记录），
-        # 可操作的那一句在 hint 里。同一句话印两遍对读的人只是噪声。
-        # capability 与 chat_export 的同一条降级同名，但 effect 不同——那边的文案讲的是
-        # 产物里会看到什么（`[appmsg: 标题]`），这个工具没有产物。
-        payload["degraded"].append({
-            "capability": "msg_parts",
-            "effect": "msg_parts 还是空的（没回填过、导出也还没写进任何 appmsg）："
-                      "引用 / 链接 / 文件 / 转账一律取不到内容"})
-    if not res.parts and not res.backfilled:
-        # 与 get_message_media 的「索引为空」同一个道理（文案是 MCP 专属渲染，故留在这里）：
-        # `not res.parts` 是**便宜的前置条件**——非空答案不必再去问一次回填状态。
-        payload["hint"] = "请先运行 CLI：agent-wechat appmsg rebuild"
-    elif res.backfilled and res.not_backfilled:
-        # msg_parts 里有东西、但这几条 appmsg 不在里面：第十轮起导出就写 msg_parts，缺的只剩
-        # 「导出写它之前就进了索引的历史」与「载荷为空 / 解不开 / 被守卫拒绝」两种。与「不是 appmsg」
-        # 分开说。一条都没有时上面那条已覆盖全部 appmsg，不再叠一条。
-        payload["degraded"].append({
-            "capability": "msg_parts",
-            "effect": f"unanswered 里有 {len(res.not_backfilled)} 条 appmsg 没有内容（导出写 "
-                      "msg_parts 之前入库的历史，或载荷为空 / 解不开），取不到；"
-                      "其余没答的不是 appmsg、不属于该会话或还没导出"})
-        payload["hint"] = ("请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史；"
-                           "之后仍没有的是载荷为空或解不开的 appmsg")
+        "dropped_blobs": res.dropped_blobs, "unanswered": list(res.unanswered),
+        # 「没回填」/「这几条 appmsg 缺内容」的降级与下一步由用例结果答（判据与文案同处）
+        "degraded": list(res.degraded)}
+    if res.hint:
+        payload["hint"] = res.hint
     return payload
 
 

@@ -143,7 +143,7 @@ def test_legacy_md5_named_artifact_is_still_reused(env):
     """兼容：升级前按 `url@md5` 命名落下的产物照样复用，不重下（CDN 已清理时不丢引用）。"""
     tmu._add_post(tmu._md5_xml(_MD5), tid=2)
     out_root = paths.HOME_DIR / "moments"
-    legacy = media._out_path(out_root, "media", "image", _MON, _MD5, "jpg")
+    legacy = media.out_path(out_root, "media", "image", _MON, _MD5, "jpg")
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_bytes(tmu._jpeg())
 

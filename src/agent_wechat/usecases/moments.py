@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
-import pathlib
 from typing import TYPE_CHECKING
 
 from .. import errors, media, paths
@@ -67,13 +65,13 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         if len(kept) >= cap:
             report.truncated = True
             report.remaining += 1
-            continue                  # 只计数：**不得**再调 _resolve_media（它会联网）
+            continue                  # 只计数：**不得**再调 resolve_post_media（它会联网）
         lo = p.create_time if lo is None else min(lo, p.create_time)
         hi = p.create_time if hi is None else max(hi, p.create_time)
         report.comments += sum(1 for c in p.comments if c.kind == moments.CMT_COMMENT)
         report.likes += sum(1 for c in p.comments if c.kind == moments.CMT_LIKE)
         kept.append(sns_media.resolve_comment_media(
-            _resolve_media(p, out_root, report, with_media, do_fetch),
+            sns_media.resolve_post_media(p, out_root, report, with_media, do_fetch),
             out_root, report, with_media, do_fetch, emoji_seen))
     # 解析失败此前是**无声**的：`parse_post` 返回 None、`iter_posts` 直接 continue，既没有
     # 计数也没有说明。最坏情况下微信改了 XML 形状 → 每条动态都被丢掉 → 退出码 0、信封
@@ -106,107 +104,3 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         pass
     return MomentsExportResult(out_dir=str(out_root), report=report)
 
-
-def _resolve_media(p: "moments.SnsPost", out_root: pathlib.Path,
-                   report: "moments.MomentsReport", with_media: bool,
-                   do_fetch: Callable[[moments.SnsMedia], bytes]) -> "moments.SnsPost":
-    """逐条媒体决定「下载并落盘」还是「标注未下载」。单条失败只计数，不外抛。"""
-    from .. import moments, sns_media
-    out = []
-    for m in p.media:
-        if not with_media:
-            report.media_not_downloaded += 1
-            out.append(m)
-            continue
-        if sns_media.build_url(m) is None:
-            # `build_url` 返回 None == 「本项目不去取」：无 url、kind 不在白名单内，
-            # 或**宿主不在 CDN 白名单**。**理由不是「无 token」**——本期之后无 token
-            # 只意味着 `AUTH_READY`（URL 已完整，照样可下）；实况照片落在这里是因为
-            # `live_url` 不进下载路径。
-            report.media_not_downloaded += 1
-            out.append(m)
-            continue
-        try:
-            raw = m.md5 or ""
-            legacy = (raw if sns_media.HEX32.match(raw)
-                      else hashlib.md5((m.url or "").encode()).hexdigest())
-            # 落盘名再混入动态的 tid：`url@md5` 是好友可控的属性，单用它时两条同 kind 同月同 md5
-            # 的媒体共用一个文件，后处理的那条命中「已有产物」、`local` 指向别人的图（下载侧对
-            # md5 不做内容校验——它的语义未经实测，且多数媒体是加密下发的）。tid 来自 SnsTimeLine
-            # 主键、不在 XML 里，好友改不了；仍是 32 位 hex，路径白名单的立场不变。
-            stem = hashlib.md5(f"{p.tid}\0{legacy}".encode()).hexdigest()
-            mon = media.month_of(p.create_time)
-            # 先按最终落盘名探测上次导出的产物，在就直接用、不发请求：此前无条件重下，CDN 已清理或
-            # 离线时磁盘上明明有上次下好的文件，新的 index.html 却全降级成「远程，未下载」占位。
-            # 下载失败时的「回填」同理：没有产物才会走到下载，所以探测放在下载**之前**一处就够。
-            # 新名探不到再探旧名（`legacy`，本次修复前的命名）：不认旧名的话升级后全部历史媒体
-            # 要重下，CDN 已清理的那些更会丢掉引用。代价是**升级前**已撞名的旧产物仍按旧口径复用；
-            # 新下载只写新名，不再产生新的撞名文件。旧名只认 mtime 不早于帖子发布时间的
-            # （`not_before`）：早于发布的文件不可能是这条帖子下的，升级后新发的帖子填同一个
-            # md5 时不得认领它。
-            saved = (sns_media.existing_artifact(out_root, m.kind, mon, stem)
-                     or sns_media.existing_artifact(out_root, m.kind, mon, legacy,
-                                                     not_before=p.create_time))
-            if saved is None:
-                data = do_fetch(m)
-                ext = sns_media.sniff_ext(data)
-                if ext is None:
-                    report.media_failed += 1
-                    report.media_garbage += 1          # 降级说明在收尾处统一写一条
-                    out.append(m)
-                    continue
-                if not media.image_complete(data, ext):
-                    # 半截 JPEG/PNG（连接中途断开、CDN 给了不完整的体）魔数照样对：落盘后会被
-                    # 上面的「已有产物」永久复用。算失败、不落盘，下次重下。视频不在此校验。
-                    report.media_failed += 1
-                    out.append(m)
-                    continue
-                saved = media.save_artifact(out_root, "media", m.kind, mon, stem, ext, data)
-                if saved is None:
-                    report.media_failed += 1
-                    out.append(m)
-                    continue
-            report.media_downloaded += 1
-
-            # 封面。只在 KIND_VIDEO 且 AUTH_READY 时下——实测 181 条视频媒体全是 AUTH_READY。
-            # 白名单外的封面（真机上 158/181 在 vweixinthumb.tc.qq.com，证书名不匹配）会由
-            # `build_url` 拦下——**静默跳过，一个计数器都不加**（`media_not_downloaded` 只对
-            # `p.media` 的成员累加，封面不是）。Task 10 的 A4 恒等式正建立在这个认识上。
-            thumb_local = None
-            if m.kind == moments.KIND_VIDEO and m.thumb and m.auth == moments.AUTH_READY:
-                # `key`/`encrypted` **必须一起带过去**：小视频封面是**加密**的，且用的就是
-                # 同一个 media 元素的 `enc@key`（真机实测 d1a867dd → ffd8ffe0）。
-                # 清掉它们会把能拿到的封面全变成乱码。临时对象让 fetch 的职责不变。
-                tcover = dataclasses.replace(m, url=m.thumb)
-                cover = (sns_media.existing_artifact(out_root, m.kind, mon, f"{stem}_thumb", ("jpg",))
-                         or sns_media.existing_artifact(out_root, m.kind, mon, f"{legacy}_thumb",
-                                                         ("jpg",), not_before=p.create_time))
-                if cover is not None:
-                    thumb_local = str(cover.relative_to(out_root))
-                elif sns_media.build_url(tcover) is not None:
-                    try:
-                        cdata = do_fetch(tcover)
-                        cext = sns_media.sniff_ext(cdata)
-                        # 扩展名固定 jpg：`media._out_candidates("video", base)` 只声明了
-                        # `_thumb.jpg`，判成 png/webp 会与声明不符（将来接 skip 探测时探不到）。
-                        if cext != "jpg":
-                            report.media_failed += 1
-                            if cext is None:
-                                report.media_garbage += 1
-                        elif not media.image_complete(cdata, cext):
-                            report.media_failed += 1           # 半截封面：同本体，不落盘
-                        else:
-                            csaved = media.save_artifact(out_root, "media", m.kind, mon,
-                                                 f"{stem}_thumb", cext, cdata)
-                            if csaved is None:
-                                report.media_failed += 1
-                            else:
-                                thumb_local = str(csaved.relative_to(out_root))
-                    except sns_media.SnsMediaError:
-                        report.media_failed += 1
-            out.append(dataclasses.replace(m, local=str(saved.relative_to(out_root)),
-                                           thumb_local=thumb_local))
-        except sns_media.SnsMediaError:
-            report.media_failed += 1
-            out.append(m)
-    return dataclasses.replace(p, media=tuple(out))

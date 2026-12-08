@@ -484,8 +484,8 @@ class MessagePartsResult:
 
     `backfilled` 是「这个账号回填过没有」这个**事实**，由 `count_msg_parts` 回答
     （不 join `messages`）。入口靠它把「没回填」与「这些消息本来就没有可读内容」分开——
-    两种「空答案」不许长得一样（丙 R23）。**它只承载事实，不带文案**：具体给用户看什么
-    （MCP 的 `hint` 与 `degraded`）是入口层的渲染决定，同 `search_history` 的 hint。
+    两种「空答案」不许长得一样（丙 R23）。据它与 `not_backfilled` 该报什么降级、给什么下一步，
+    由 `degraded` / `hint` 两个派生属性答（第十轮收尾：此前在 MCP 入口里拼，判据跟着文案走了）。
 
     **刻意没有 `chat_id` 字段**（对照 `MessageMediaResult.chat_id` 有真消费者）：本工具的
     信封按 spec 不含 `chat_id`、CLI 侧也没有命令消费它，加了就是没人读的死字段（审阅 F73）。
@@ -512,6 +512,35 @@ class MessagePartsResult:
     #: 其余没答的就是「不是 appmsg / 不属于该会话 / 没导出」——此前这几种在信封里逐字节相同
     #: （`backfilled` 是账号级的）。
     not_backfilled: tuple[str, ...] = ()
+
+    @property
+    def degraded(self) -> tuple[dict[str, str], ...]:
+        """缺了什么（结构化记录，信封的 `degraded`）；可操作的那一句在 `hint`，不重复说。
+
+        capability 与 `chat_export` 的同一条降级同名，但 effect 不同——那边讲产物里会看到什么
+        （`[appmsg: 标题]`），本工具没有产物。"""
+        if not self.backfilled:
+            return ({"capability": "msg_parts",
+                     "effect": "msg_parts 还是空的（没回填过、导出也还没写进任何 appmsg）："
+                               "引用 / 链接 / 文件 / 转账一律取不到内容"},)
+        if self.not_backfilled:
+            # 一条都没有时上面那条已覆盖全部 appmsg，不再叠这一条
+            return ({"capability": "msg_parts",
+                     "effect": f"unanswered 里有 {len(self.not_backfilled)} 条 appmsg 没有内容（导出写 "
+                               "msg_parts 之前入库的历史，或载荷为空 / 解不开），取不到；"
+                               "其余没答的不是 appmsg、不属于该会话或还没导出"},)
+        return ()
+
+    @property
+    def hint(self) -> str | None:
+        """下一步（`appmsg rebuild` 只有 CLI 命令，故两个入口都点名 CLI）。没回填但已有答案
+        （只答了位置 / 名片）时不给：答案本身说明了能取到什么。"""
+        if not self.backfilled:
+            return None if self.parts else "请先运行 CLI：agent-wechat appmsg rebuild"
+        if self.not_backfilled:
+            return ("请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史；"
+                    "之后仍没有的是载荷为空或解不开的 appmsg")
+        return None
 
 
 def message_parts(contact: str, *, keys: Sequence[str], account: str | None = None,

@@ -208,9 +208,9 @@ def test_export_reports_remaining_after_limit(env):
 
 
 def test_export_capped_posts_are_counted_not_fetched(env):
-    """撞上限后只计数、**不得**再调 `_resolve_media`：那个调用在 with_media=True 时会联网。
+    """撞上限后只计数、**不得**再调 `sns_media.resolve_post_media`：那个调用在 with_media=True 时会联网。
 
-    变异：把 cap 分支里的 `continue` 挪到 `_resolve_media` 之后 → 被丢下的那条也下载
+    变异：把 cap 分支里的 `continue` 挪到 `sns_media.resolve_post_media` 之后 → 被丢下的那条也下载
     （calls 由 1 变 2）→ 红。注意本条在改动**之前**就绿（旧代码是 `break`，同样不抓）：
     它守的是 `continue` 的位置，不是「本次改动做没做」。
     """
@@ -521,7 +521,7 @@ def test_video_cover_is_downloaded_and_decrypted(env, monkeypatch):
     thumbs = list(pathlib.Path(res.out_dir).rglob("*_thumb.jpg"))
     assert len(thumbs) == 1
     assert thumbs[0].read_bytes() == plain_c    # **解出来的等于原文**（真解密）
-    # 路径是 {out}/media/{kind}/{月}/{stem}.{ext}（media._out_path）——「与本体同目录」
+    # 路径是 {out}/media/{kind}/{月}/{stem}.{ext}（media.out_path）——「与本体同目录」
     # 要退**两级**：parent 是月份目录，parent.parent 才是 kind 目录。
     assert thumbs[0].parent.parent.name == "video"
 
@@ -548,7 +548,7 @@ def test_video_cover_outside_allowlist_is_skipped_silently(env):
     """封面宿主不在白名单 → **静默跳过**：本体照常下载、封面不落盘，
     `media_failed` 与 `media_not_downloaded` **都不因该封面增加**。
 
-    守的是 `_resolve_media` 里那行 `if sns_media.build_url(tcover) is not None:`。
+    守的是 `sns_media.resolve_post_media` 里那行 `if sns_media.build_url(tcover) is not None:`。
     它是 A4 恒等式（`media_downloaded + media_failed + media_not_downloaded` 对上
     `p.media` 的成员数）唯一的支点：封面若被送进任何一条计数分支，账目就对不上；
     真机 158/181 的视频封面宿主是 `vweixinthumb.tc.qq.com`（证书名不匹配、不在白名单），

@@ -489,7 +489,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - 返回带 `truncated`：完整正文超出体积预算（与 §3 同一个预算）时只留最相近的那些，`truncated` 为 `true`，
   `omitted` 是本页丢掉的条数，`next_offset` 是续读用的 `offset`（同一份索引上翻页结果确定），`hint` 说明怎么续读。
   照 `next_offset` 续读会让 `offset + limit` 超过 4096（续读会被拒）时**不给 `next_offset`**，`hint` 改为
-  「已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举」。
+  「已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举」。这个判断在用例层
+  （`usecases.semantic_after_truncation`），MCP 只负责按预算截断。
 - **默认没有相关性阈值**：不传 `max_distance` 时 KNN 恒返回距离最近的 `limit` 条（无论多不相关）；`total` 是本次
   返回的条数（≤ `limit`），**不代表相关程度**——结果是否可用由调用方按 `distance` 判断，
   不要把 `hits` 直接当作「相关结果」呈现。传了 `max_distance` 时更远的命中被丢掉，`total` 可能小于 `limit`

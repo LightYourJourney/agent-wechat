@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 
 from .. import errors, messages, retrieval, search, store, tasks, vector
 from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm, _display_or_id,
@@ -57,8 +58,28 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
 
 LIMIT_RETRIEVAL = (1, retrieval.MAX_LIMIT)
 # 语义检索可翻到的范围：offset + limit ≤ 它（sqlite-vec 一次 KNN 的 k 硬上限；越界由
-# `vector.semantic_search` 报错）。MCP 截断时据它决定给不给 next_offset。
+# `vector.semantic_search` 报错）。入口截断后给不给 next_offset 据它判（`semantic_after_truncation`）。
 SEMANTIC_WINDOW = vector.K_MAX
+
+
+@dataclass(frozen=True)
+class SemanticPage:
+    """语义检索结果被入口截短之后的翻页答复：`next_offset` 为 None = 下一页取不了（会越过
+    `SEMANTIC_WINDOW`）；`hint` 是给调用方的一句下一步。"""
+    next_offset: int | None
+    hint: str
+
+
+def semantic_after_truncation(*, offset: int, shown: int, limit: int) -> SemanticPage:
+    """入口（MCP 的体积预算）只给出了前 `shown` 条时，下一页能不能接着取、提示说什么。
+
+    下一页照**原 limit**（按 `LIMIT_SEMANTIC` 夹紧后的值，与用例取数同口径）从 `offset + shown`
+    取：`offset + shown + limit` 越过窗口就会被向量层拒掉，那时不给 `next_offset`，提示换路。
+    截断本身（留几条）是入口的渲染决定，这里只答截断之后的业务问题。"""
+    nxt = offset + shown
+    if nxt + pkg_clamp_limit(limit, LIMIT_SEMANTIC) <= SEMANTIC_WINDOW:
+        return SemanticPage(nxt, "结果过大，只给了最相近的部分：传 offset=next_offset 续读，或调小 limit")
+    return SemanticPage(None, "已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举")
 
 
 def search_messages(query: str, *, contact: str | None = None,
