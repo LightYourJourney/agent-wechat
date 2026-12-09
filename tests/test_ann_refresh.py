@@ -13,7 +13,7 @@ import pytest
 
 from agent_wechat import errors, migrations, paths, purge, retrieval, store, vector
 
-from helpers import mk_row
+from helpers import mk_row, requires_usearch
 from test_semantic_search_ann import (ACCT, CHAT_A, CHAT_B, E0, N_ANN, T0, T1, MapEmbedder,  # noqa: F401
                                     _ann_meta, _ann_notes, _old_near_new_far, _seed,
                                     _state_token, ann_calls, ann_env, env, unit)
@@ -47,6 +47,7 @@ def traced(monkeypatch):
 
 # ================================================================ 1. 补取复用候选 + 耗时预算
 
+@requires_usearch
 def test_ann_refetch_looks_up_each_candidate_once(env, monkeypatch, traced):
     """修前：每轮翻倍都从头逐条点查，第一轮查过的行第二轮再查一遍。"""
     monkeypatch.setattr(vector, "ANN_MIN_VECTORS", 20)
@@ -132,6 +133,7 @@ def _flip_middle(p):
     p.write_bytes(bytes(data))
 
 
+@requires_usearch
 def test_meta_records_hash_and_count(ann_env):
     idx, _ = vector.ann_files(ACCT)
     meta = _ann_meta()
@@ -139,6 +141,7 @@ def test_meta_records_hash_and_count(ann_env):
     assert meta["count"] == N_ANN
 
 
+@requires_usearch
 def test_corrupted_body_of_the_same_size_is_caught_before_search(ann_env):
     """同样大小、头部完好、中段被改：restore 照样成功、search 会段错误——必须先被校验挡下。"""
     idx, _ = vector.ann_files(ACCT)
@@ -150,6 +153,7 @@ def test_corrupted_body_of_the_same_size_is_caught_before_search(ann_env):
     assert res["hits"][0]["content"] == "第3条消息正文" and _ann_notes(res)
 
 
+@requires_usearch
 def test_count_mismatch_is_caught(ann_env):
     _, meta_path = vector.ann_files(ACCT)
     meta = _ann_meta()
@@ -160,6 +164,7 @@ def test_count_mismatch_is_caught(ann_env):
     assert ann is None and note is not None and "条数" in note["effect"]
 
 
+@requires_usearch
 def test_hash_is_checked_once_per_file_per_process(ann_env, monkeypatch):
     calls: list = []
     real = vector._file_sha256
@@ -182,6 +187,7 @@ def test_hash_is_checked_once_per_file_per_process(ann_env, monkeypatch):
 
 # ================================================================ 4. 被杀掉的构建留下的临时文件
 
+@requires_usearch
 def test_ann_build_sweeps_tmp_files_left_by_dead_builds(ann_env):
     idx, meta = vector.ann_files(ACCT)
     dead = 2 ** 22                                   # 超出 macOS / Linux 的 pid 上限：必然已死
@@ -237,6 +243,7 @@ def _file_sha(p) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+@requires_usearch
 def test_new_vectors_are_added_incrementally(ann_env, full_builds, ann_calls):
     """增量刷新写进增量文件（主文件不动，见 test_ann_delta.py）。"""
     old = _ann_meta()
@@ -253,6 +260,7 @@ def test_new_vectors_are_added_incrementally(ann_env, full_builds, ann_calls):
     assert res["hits"][0]["content"] == "新来的一句增量消息"
 
 
+@requires_usearch
 def test_removed_vectors_leave_the_ann_incrementally(ann_env, full_builds):
     """删掉的行记成墓碑：主文件里还有它，候选里不再出现。"""
     con = ann_env.con
@@ -269,6 +277,7 @@ def test_removed_vectors_leave_the_ann_incrementally(ann_env, full_builds):
     assert vector._ann_status(con, ACCT).head["token"] == _state_token(con)
 
 
+@requires_usearch
 def test_change_log_is_trimmed_after_a_refresh(ann_env):
     _add_and_build(ann_env, 601, "又一条")
     seq = _ann_meta()["seq"]
@@ -277,6 +286,7 @@ def test_change_log_is_trimmed_after_a_refresh(ann_env):
     assert left == 0
 
 
+@requires_usearch
 def test_too_many_changes_fall_back_to_a_full_rebuild(ann_env, full_builds, monkeypatch):
     monkeypatch.setattr(vector, "ANN_INCREMENTAL_MAX_FRACTION", 0.01)
     _add_and_build(ann_env, 602, "超出比例的一条")
@@ -317,6 +327,7 @@ def test_forward_scan_failure_still_refreshes_the_ann_of_committed_accounts(ann_
     assert _vectors(con) == N_ANN + 1
 
 
+@requires_usearch
 @pytest.mark.parametrize("damage", ["db_generation", "format", "model", "file"])
 def test_unusable_base_falls_back_to_a_full_rebuild(ann_env, full_builds, damage):
     idx, meta_path = vector.ann_files(ACCT)
@@ -335,6 +346,7 @@ def test_unusable_base_falls_back_to_a_full_rebuild(ann_env, full_builds, damage
     assert meta["count"] == N_ANN + 1 and meta["sha256"] == _file_sha(idx)
 
 
+@requires_usearch
 def test_corrupt_file_with_no_vector_changes_is_rebuilt_by_the_next_build(ann_env, full_builds):
     """文件同样大小、中段被改坏、向量没有增删：token 没变，`_ann_status` 不验 sha256 仍判 present。
     改前构建直接跳过它，查询侧的「重新构建一次即会重建」永远不成立。"""
@@ -396,6 +408,7 @@ def _ann_status(acct=ACCT) -> dict:
         return vector.freshness(con, None)["ann"]["accounts"][acct]
 
 
+@requires_usearch
 def test_vector_status_reports_ann_state_per_account(ann_env, monkeypatch):
     st = _ann_status()
     idx, meta_path = vector.ann_files(ACCT)
@@ -424,6 +437,7 @@ def test_vector_status_shape_has_ann_without_an_index(tmp_path, monkeypatch, cap
     assert out["ann"]["accounts"] == {} and out["ann"]["min_vectors"] == vector.ANN_MIN_VECTORS
 
 
+@requires_usearch
 def test_failed_ann_build_reason_is_recorded_and_shown(ann_env, monkeypatch):
     for p in vector.ann_files(ACCT):
         p.unlink()

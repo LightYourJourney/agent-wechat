@@ -21,7 +21,7 @@ import pytest
 from agent_wechat import (cli, errors, exclusions, mcp_server, messages, paths, purge,
                           retrieval, store, tasks, usecases, vector)
 
-from helpers import mk_row
+from helpers import mk_row, requires_usearch
 
 ACCT = "acct_main"
 CHAT_A = "alpha@chatroom"
@@ -304,6 +304,7 @@ def _exact(monkeypatch, fn):
         return fn()
 
 
+@requires_usearch
 def test_build_writes_ann_with_the_current_state(ann_env):
     idx, meta_path = vector.ann_files(ACCT)
     assert idx.is_file() and meta_path.is_file()
@@ -323,6 +324,7 @@ def test_no_ann_below_the_threshold(env, monkeypatch):
     assert "degraded" not in res
 
 
+@requires_usearch
 def test_ann_global_query_returns_exact_distances(ann_env, ann_calls, monkeypatch):
     def q():
         return vector.semantic_search("第7条消息正文", account=ACCT, limit=10,
@@ -338,6 +340,7 @@ def test_ann_global_query_returns_exact_distances(ann_env, ann_calls, monkeypatc
     assert ann["hits"][0]["content"] == "第7条消息正文" and ann["hits"][0]["distance"] < 1e-5
 
 
+@requires_usearch
 def test_ann_deep_page_matches_exact(ann_env, ann_calls, monkeypatch):
     def q():
         return vector.semantic_search("第9条消息正文", account=ACCT, limit=7, offset=21,
@@ -354,6 +357,7 @@ def test_chat_scoped_query_stays_exact(ann_env, ann_calls):
     assert "degraded" not in res
 
 
+@requires_usearch
 def test_ann_honours_deny_list_and_tombstones(ann_env, ann_calls):
     con = ann_env.con
     # 第 3 条在 CHAT_A（i % 3 == 0），第 4 条在被拒读的 CHAT_B
@@ -371,6 +375,7 @@ def test_ann_honours_deny_list_and_tombstones(ann_env, ann_calls):
     assert top["msg_key"] not in {h["msg_key"] for h in again["hits"]}
 
 
+@requires_usearch
 def test_ann_refetch_and_cap_follow_the_exact_rules(env, monkeypatch, ann_calls):
     monkeypatch.setattr(vector, "ANN_MIN_VECTORS", 20)
     emb = _old_near_new_far(env, 50, 10)
@@ -385,6 +390,7 @@ def _ann_notes(res) -> list[str]:
     return [d["effect"] for d in res.get("degraded", []) if d["capability"] == "semantic_ann"]
 
 
+@requires_usearch
 def test_stale_ann_after_new_vectors_falls_back_with_a_note(ann_env, ann_calls, monkeypatch):
     con, emb = ann_env.con, ann_env.emb
     before = _state_token(con)
@@ -419,6 +425,7 @@ def test_reembed_and_drop_change_the_state(ann_env):
     assert _state_token(con) == t1
 
 
+@requires_usearch
 def test_missing_ann_falls_back_with_a_note(ann_env, ann_calls):
     for p in vector.ann_files(ACCT):
         p.unlink()
@@ -428,6 +435,7 @@ def test_missing_ann_falls_back_with_a_note(ann_env, ann_calls):
     assert notes and "vector-build" in notes[0]
 
 
+@requires_usearch
 def test_corrupt_ann_falls_back_with_a_note(ann_env, ann_calls):
     idx, _ = vector.ann_files(ACCT)
     idx.write_bytes(os.urandom(idx.stat().st_size))  # 大小不变：由 sha256 校验发现（复审修复后先于载入）
@@ -437,6 +445,7 @@ def test_corrupt_ann_falls_back_with_a_note(ann_env, ann_calls):
     assert notes and "校验" in notes[0]
 
 
+@requires_usearch
 def test_truncated_or_garbled_meta_falls_back(ann_env, ann_calls):
     idx, meta_path = vector.ann_files(ACCT)
     with open(idx, "ab") as f:
@@ -448,6 +457,7 @@ def test_truncated_or_garbled_meta_falls_back(ann_env, ann_calls):
     assert ann_calls == [] and _ann_notes(res)
 
 
+@requires_usearch
 def test_ann_from_another_model_is_stale(ann_env, ann_calls):
     _, meta_path = vector.ann_files(ACCT)
     meta = _ann_meta()
@@ -476,6 +486,7 @@ def test_build_drops_ann_once_below_the_threshold(ann_env, monkeypatch):
     assert not any(p.exists() for p in vector.ann_files(ACCT))
 
 
+@requires_usearch
 def test_full_rebuild_rebuilds_ann_with_a_new_state(ann_env):
     old = _ann_meta()["token"]
     vector.build_index(rebuild=True, embedder=ann_env.emb)
@@ -486,6 +497,7 @@ def test_full_rebuild_rebuilds_ann_with_a_new_state(ann_env):
 
 # ================================================================ 5. purge
 
+@requires_usearch
 def test_purge_chat_removes_the_ann_and_verify_catches_a_stale_copy(ann_env):
     idx, meta_path = vector.ann_files(ACCT)
     saved = (idx.read_bytes(), meta_path.read_text())

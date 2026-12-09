@@ -7,11 +7,19 @@
 """
 import contextlib
 import hashlib
+import importlib.util
 import sqlite3
+
+import pytest
 
 from agent_wechat import messages
 
 T0 = 1700000000
+
+# 要真实 usearch（可选依赖 [semantic]）的近似索引用例：基础安装（CI 的 base-install job）里没有它，
+# 这些用例跳过而不是失败。只查元数据、不导入，与 vector.usearch_installed() 同一判据。
+requires_usearch = pytest.mark.skipif(importlib.util.find_spec("usearch") is None,
+                                      reason="未装可选依赖 usearch（uv sync --extra semantic）")
 
 
 def mk_row(acct, chat, lid, content, *, shard="message_0.db", ts=T0, msg_type=1,

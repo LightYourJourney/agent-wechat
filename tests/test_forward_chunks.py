@@ -12,7 +12,7 @@ import pytest
 
 from agent_wechat import appmsg, exclusions, messages, migrations, purge, store, vector
 
-from helpers import mk_row
+from helpers import mk_row, requires_usearch
 from test_ann_delta import full_builds  # noqa: F401
 from test_semantic_search_ann import (ACCT, CHAT_A, CHAT_B, E0, N_ANN, T0, T1,  # noqa: F401
                                     MapEmbedder, ann_calls, ann_env, env, unit)
@@ -313,6 +313,7 @@ def test_purge_chat_removes_chunk_vectors_and_counts_orphans(env):
 
 # ================================================================ 5. ANN
 
+@requires_usearch
 def test_ann_carries_chunk_keys_and_finds_the_forward_once(ann_env, ann_calls):
     con = ann_env.con
     key = add_forward(con, CHAT_A, 700, TWELVE, ts=T1)
@@ -335,6 +336,7 @@ def test_ann_carries_chunk_keys_and_finds_the_forward_once(ann_env, ann_calls):
     assert all(index.contains(k) for k in chunks)
 
 
+@requires_usearch
 def test_ann_consolidation_keeps_chunk_vectors_consistent(ann_env, full_builds, monkeypatch):
     """合并要从 `vec_chunks` 取分段的当前向量：取不到的话条数对不上、退回整份重建。"""
     con = ann_env.con

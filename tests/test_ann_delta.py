@@ -11,14 +11,17 @@ import hashlib
 import json
 import time
 
-import numpy as np
 import pytest
 
 from agent_wechat import messages, purge, store, vector
 
-from helpers import mk_row
+from helpers import mk_row, requires_usearch
 from test_semantic_search_ann import (ACCT, CHAT_A, N_ANN, T1, _ann_meta, _ann_notes,  # noqa: F401
                                     _state_token, ann_calls, ann_env, env)
+
+# 整个文件测的都是 usearch 近似索引的增量 / 墓碑 / 合并；numpy 随 [semantic] 才装，所以在用到的
+# 函数里再导入——模块本身要能在基础安装里被导入（test_forward_chunks 从这里取 full_builds）。
+pytestmark = requires_usearch
 
 
 def _sha(p) -> str:
@@ -49,6 +52,7 @@ def _rewrite(con, key: str, text: str) -> None:
 
 def _main_i8(key: int) -> bytes:
     """主文件里某个 rowid 的 int8 量化向量（usearch 存进文件的就是这 512 字节）。"""
+    import numpy as np
     from usearch.index import Index
     ix = Index.restore(str(vector.ann_files(ACCT)[0]), view=True)
     v = ix.get(key)
@@ -110,6 +114,7 @@ def test_incremental_refresh_does_not_load_the_main_index_into_memory(ann_env, f
 
 def test_tombstoned_main_rows_never_come_back_from_the_candidates(ann_env, full_builds):
     """删掉的与重嵌过的行，主文件里还留着旧向量：查询时按墓碑丢掉，重嵌的那条从增量里取新向量。"""
+    import numpy as np
     con = ann_env.con
     gone, changed = _first_ids(con, 2)
     vector._delete_vec(con, gone)
@@ -231,6 +236,7 @@ def test_consolidation_scrubs_removed_vectors_from_the_main_file(ann_env, full_b
 
 def test_usearch_remove_alone_leaves_the_bytes(tmp_path):
     """前提的实测：只 remove 不清零，被删向量的字节原样在保存的文件里（usearch 2.x）；清零后不在。"""
+    import numpy as np
     from usearch.index import Index
     rng = np.random.default_rng(1)
     x = rng.standard_normal((300, vector.DIM)).astype(np.float32)
