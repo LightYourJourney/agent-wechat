@@ -142,7 +142,7 @@ def test_semantic_search_over_budget_says_how_many_were_left_out(monkeypatch):
     assert _call("semantic_search", {"query": "x", "offset": 30})["next_offset"] == 30 + kept
 
 
-def test_semantic_offset_is_passed_through_and_bounded(monkeypatch):
+def test_semantic_offset_is_passed_through_and_bounded(wx, monkeypatch):
     _touch_index()
     seen, real = {}, usecases.semantic_search
     monkeypatch.setattr(usecases, "semantic_search",
@@ -150,7 +150,7 @@ def test_semantic_offset_is_passed_through_and_bounded(monkeypatch):
     _call("semantic_search", {"query": "x", "offset": 20})
     assert seen["offset"] == 20
     monkeypatch.setattr(usecases, "semantic_search", real)     # 别用 undo()：会连 conftest 的隔离一起撤掉
-    res = _call("semantic_search", {"query": "x", "offset": 5000})
+    res = _call("semantic_search", {"query": "x", "offset": 5000, "account": ACCT})
     assert "offset" in res["error"]                             # 超出 KNN 能取到的范围：明说，不静默夹取
 
 
