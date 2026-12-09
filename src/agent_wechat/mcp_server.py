@@ -218,6 +218,13 @@ def _validation_text(exc: ValidationError) -> str:
     return "参数不合法：" + "；".join(parts)
 
 
+def _envelope(payload: dict) -> CallToolResult:
+    """在工具函数之外就答出的 {error, hint}（参数校验、不可编码的入参）：与工具自身的错误同形。"""
+    return CallToolResult(
+        content=[TextContent(type="text", text=_compact_text(json.dumps(payload)))],
+        structured_content={"result": payload})
+
+
 class _Server(MCPServer):
     """只改**传输形态**、不改内容的两处覆写（工具定义与返回值的 token 开销，见
     docs/MCP_EFFICIENCY.md）：
@@ -238,17 +245,20 @@ class _Server(MCPServer):
         # 本进程有没写成的任务终态就趁这次调用补写（失败静默、下次再试，见 tasks.flush_unsaved）
         tasks.flush_unsaved()
         try:
+            # 孤立代理字符要在 SDK 校验之前拦：它进了用例会在 sqlite 绑定处抛裸异常，回显进
+            # 报错文案又会让信封序列化失败（agent 只收到 SDK 的通用错误）
+            errors.refuse_unencodable(arguments or {})
+        except errors.SearchInputError as exc:
+            return _envelope(errors.to_payload(exc))
+        try:
             res = await super().call_tool(name, arguments, context)
         except ToolError as exc:
             # 参数校验发生在工具函数（与 `_guard`）之前：SDK 抛的是带 pydantic 原文的 ToolError。
             # 翻成与工具自身错误同形的 {error, hint} 信封；别的 ToolError（未知工具等）照旧上抛。
             if not isinstance(exc.__cause__, ValidationError):
                 raise
-            payload = {"error": _validation_text(exc.__cause__),
-                       "hint": "按工具 inputSchema 修正参数后重试"}
-            return CallToolResult(
-                content=[TextContent(type="text", text=_compact_text(json.dumps(payload)))],
-                structured_content={"result": payload})
+            return _envelope({"error": _validation_text(exc.__cause__),
+                              "hint": "按工具 inputSchema 修正参数后重试"})
         if isinstance(res, CallToolResult):
             res.content = [c.model_copy(update={"text": _compact_text(c.text)})
                            if isinstance(c, TextContent) else c for c in res.content]
@@ -299,7 +309,8 @@ def _guard(fn: Callable[..., Any]) -> Callable[..., Any]:
         except errors.ContactNotFound as exc:
             # 未命中的下一步指引是**入口专属**的：MCP 侧该提示 list_contacts、
             # CLI 侧该提示 contacts。core 只给中立文案，后缀在各自适配层追加
-            # （TOOLS.md:105/268 文档化的就是这一条，逐字保持）。
+            # （TOOLS.md「get_recent_messages」的错误返回与各工具 contact 行文档化的就是这条，
+            # 逐字保持）。
             return {"error": errors.redact(f"{exc}，请用 list_contacts 查询")}
         except errors.AgentWeChatError as exc:
             return errors.to_payload(exc)
@@ -353,8 +364,8 @@ def list_contacts(query: str = "", limit: int = 20,
     """按备注/昵称/微信号模糊查找联系人，返回 username（稳定 id）、展示名与
     kind（direct=私聊 / group=群聊 / official=公众号）。
 
-    其它工具的 contact 可以直接填名字，**不必**先用本工具解析；它用于列举、按片段找人，
-    或在 need_confirm 时帮用户挑出是哪一位（重名时让用户确认，不要猜）。
+    其它工具的 contact 可以直接填名字，**不必**先用本工具；它用于列举、按片段找人，
+    或在 need_confirm 时帮用户挑出是哪一位（重名让用户确认，不要猜）。
     """
     return usecases.contacts(query=query, limit=limit, account=account)
 
@@ -365,11 +376,10 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
                         account: str | None = None) -> dict:
     """读与某联系人/群聊的最近 limit 条消息（时间正序），用于概括近况、生成回复建议。
 
-    contact 填展示名或 username。每条含 msg_key、when、sender（自己发的是「我」）、
-    content（非文本为 [image] 等提示），非文本消息另有 type。before_ts（unix 秒，不含）只取它
-    之前的消息。可能还有更早的消息时返回 next_before_ts，往前翻页就传它：每页都以整秒为界
-    （一秒内的消息整块给出，可能超过 limit），页与页既不重复也不漏。结果过大时丢掉最早的
-    部分并标 truncated=true。
+    每条含 msg_key、when、sender（自己发的是「我」）、content（非文本为 [image] 等提示），
+    非文本消息另有 type。before_ts（unix 秒，不含）只取它之前的消息。可能还有更早的消息时返回
+    next_before_ts，往前翻页就传它：每页以整秒为界（可能超过 limit），页与页不重不漏。
+    结果过大时丢掉最早的部分并标 truncated=true。
     """
     res = usecases.recent_messages(contact, limit=limit, account=account, before_ts=before_ts,
                                    deny=retrieval.denied_chat_ids(), whole_second=True)
@@ -395,8 +405,8 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
 @_guard
 def export_full_history(contact: str | None = None, full: bool = False,
                         account: str | None = None) -> dict:
-    """[长任务] 把聊天记录导出到本地检索库（流式落库、幂等、断点续传）；
-    search_* / get_message_context / get_message_media 读的都是这份索引，首次使用前必须跑一次。
+    """[长任务] 把聊天记录导出到本地检索库（幂等、断点续传）；search_* /
+    get_message_context / get_message_media 读的都是这份索引，首次使用前必须跑一次。
 
     contact 省略=全部会话；full=true 忽略水位线全量重扫。立即返回 task_id，
     用 get_task_status(task_id, wait=60) 等它结束（同一目标的重复请求复用既有任务）。
@@ -427,13 +437,11 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
                    before_ts: int | None = None, account: str | None = None) -> dict:
     """全文检索本地索引（精确子串，1–2 字也能搜），返回命中的**完整正文**。
 
-    适合精确关键词/人名/专名且需要原文时；只要证据片段、或想关键词+语义融合，用更省上下文的
-    search_messages。contact 可选限定会话。hits 每条含 msg_key、chat_id、ts、sender_id、
-    sender_name、is_self、msg_type、content、snip，媒体消息另有 media_hint（为空的字段省略）。
-    也搜引用原文与合并转发子消息：只在那里命中时带 matched_in（quote / forwarded），snip 取自命中处。
-    有 degraded 时 sender_name 可能回落成 wxid，别把它当成真实姓名。命中从新到旧；
-    可能还有更早的命中时返回 next_before_ts，传作 before_ts 续搜：每页都以整秒为界，
-    页与页既不重复也不漏。
+    适合精确关键词/人名且需要原文时；只要证据片段、或想关键词+语义融合，用更省上下文的
+    search_messages。contact 可选限定会话。hits 每条含 msg_key、chat_id、ts、sender_name、
+    is_self、content、snip 等（为空的字段省略）；只在引用原文 / 合并转发子消息里命中时带
+    matched_in。有 degraded 时 sender_name 可能回落成 wxid，别当成真名。命中从新到旧；可能还有
+    更早的命中时返回 next_before_ts，传作 before_ts 续搜（页与页不重不漏）。
     """
     res = usecases.search_history(query, contact=contact, limit=limit, account=account,
                                   before_ts=before_ts, deny=retrieval.denied_chat_ids(),
@@ -499,10 +507,9 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
 def build_vector_index(rebuild: bool = False, account: str | None = None) -> dict:
     """[长任务] 构建本地向量索引，供 semantic_search / search_messages 的语义路使用。
 
-    嵌入在本机 CPU 计算（fastembed + bge-small-zh-v1.5），聊天内容不外发；首次调用下载约 95MB
-    模型到 ~/.agent-wechat/models，之后离线。全量可能要数小时：中断后重跑同一命令自动续传；
-    rebuild=true 先清空索引并重置进度（被中断后要从头）。**account 省略=索引全部账号**（与其它
-    工具相反）。需可选安装项 [semantic]（没装时报错并提示 uv sync --extra semantic）。
+    嵌入在本机 CPU 计算，聊天内容不外发；首次下载约 95MB 模型，之后离线。全量可能要数小时：
+    中断后重跑自动续传；rebuild=true 先清空索引并从头来。**account 省略=索引全部账号**（与其它
+    工具相反）。需可选安装项 [semantic]（没装时报错并给安装命令）。
     立即返回 task_id，用 get_task_status(task_id, wait=60) 等它结束。
     """
     return usecases.build_vector_index(account, rebuild)
@@ -518,12 +525,11 @@ def search_messages(query: str, contact: str | None = None,
     """统一检索（推荐首选）：只返回**证据片段**与 msg_key，要完整原文与上下文再用 get_message_context。
 
     mode：hybrid（默认，融合关键词、语义与本地 OCR/ASR 派生文本，按 msg_key 去重）/
-    keyword / semantic。片段每条 ≤200 字、总量 ≤8000 字（超出即截断）；每条另有时间、发送者，
-    hybrid 下另有 sources/ranks（命中自哪几路、各路名次）。结果整体标 untrusted: true。
-    关键词路也搜引用原文与合并转发子消息（只在那里命中时带 matched_in）；语义路的文档含引用原文。
+    keyword / semantic。片段每条 ≤200 字、总量 ≤8000 字；hybrid 下另有 sources/ranks（命中自
+    哪几路、各路名次）。也搜引用原文与合并转发子消息（只在那里命中时带 matched_in）。
     truncated=true：片段被截断，或命中多于 limit（candidates 是去重后的命中数）。
     没有向量索引时 hybrid 退化成关键词、semantic 返回空结果，都在 degraded 里说明（不报错）。
-    时间窗：after_ts 含下界、before_ts 不含上界（unix 秒）。contact 可选限定会话。
+    时间窗：after_ts 含下界、before_ts 不含上界（unix 秒）。
     """
     res = usecases.search_messages(query, contact=contact, account=account,
                                    after_ts=after_ts, before_ts=before_ts,
@@ -544,15 +550,23 @@ def get_message_context(contact: str, msg_key: str, before: int = 2, after: int 
                         account: str | None = None) -> dict:
     """按 msg_key 取完整原文与同会话前后各 before/after 条（各 ≤10）。
 
-    msg_key 来自 search_* / get_recent_messages；contact 用来校验归属（msg_key 不属于该会话时报错）。
-    只返回同一账号、同一会话的消息；被 purge --chat 销毁过的消息拒绝返回。messages 每条的形态
-    同 get_recent_messages。
+    contact 用来校验归属（msg_key 不属于该会话时报错）；被 purge --chat 销毁过的消息拒绝返回。
+    messages 每条的形态同 get_recent_messages。结果过大时丢掉离目标最远的几条并标 truncated=true。
     """
     res = usecases.message_context(msg_key, contact=contact, before=before,
                                    after=after, account=account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
-    res["messages"] = [_slim_message(m) for m in res["messages"]]
+    msgs = [_slim_message(m) for m in res["messages"]]
+    # 篇幅预算（与检索类工具同一口径）：目标那条必留，从离它最远的两头往里丢
+    at = next((i for i, m in enumerate(res["messages"]) if m["msg_key"] == res["msg_key"]), 0)
+    near = sorted(range(len(msgs)), key=lambda i: abs(i - at))
+    kept = set(near[:_fit_budget([msgs[i] for i in near], newest_first=True)])
+    res["messages"] = [m for i, m in enumerate(msgs) if i in kept]
+    if len(kept) < len(msgs):
+        res["truncated"] = True
+        res["hint"] = (f"结果过大，丢掉了离目标最远的 {len(msgs) - len(kept)} 条："
+                       "缩小 before/after 重试")
     return res
 
 
@@ -564,15 +578,13 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
                       out_dir: str | None = None,
                       account: str | None = None) -> dict:
     """把某会话的媒体导出到本机（图片解密 / 语音转 WAV / 视频复制），返回计数与 out_dir，
-    不回传文件清单（产物用文件系统工具自行查看）。
+    不回传文件清单。
 
     kinds 逗号分隔（image,voice,video；贴纸要显式加 sticker 且 with_cdn=true）；months 逗号分隔
-    YYYY-MM。counts.*.missing 大是常态（微信不保留历史媒体），不是错误；图片密钥推导失败时
-    degraded 说明，语音/视频不受影响。limit 是本次最多**新增**数，已存在的产物跳过（force=true
-    全部重做）；truncated=true 时重跑同一条命令即可继续，remaining 是还没导出的个数（含续跑仍会
-    失败的）。被 purge --chat 销毁过的会话返回 error。
-    with_cdn（默认 false，零网络）：为 true 时才从腾讯 CDN 取贴纸，会把贴纸的 filekey 以**明文 http**
-    发出（既知且被接受的代价，见 SECURITY.md）；单条失败计入 counts.sticker.failed，不重试。
+    YYYY-MM。counts.*.missing 大是常态（微信不保留历史媒体），不是错误。limit 是本次最多**新增**数，
+    已存在的跳过（force=true 全部重做）；truncated=true 时重跑同一条命令即可继续，remaining 是
+    还没导出的个数。with_cdn=true 才从腾讯 CDN 取贴纸（零网络是默认），filekey 走**明文 http**
+    （见 SECURITY.md）；单条失败计入 counts.sticker.failed，不重试。
     """
     paths.refuse_mcp_out(out_dir)
     res = usecases.media_export(
@@ -595,36 +607,46 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
 @_guard
 @_needs_index
 def get_message_media(contact: str, keys: str | None = None, months: str | None = None,
-                      limit: int = 200, out_dir: str | None = None,
+                      limit: int = 200, offset: int = 0, out_dir: str | None = None,
                       account: str | None = None) -> dict:
     """查消息媒体的状态：有没有、什么类型、在不在本机、在哪。
 
-    keys 逗号分隔 msg_key（省略=该会话的全部图片/视频/语音/贴纸消息；索引里查不到的列在 unanswered）；
-    out_dir 要与导出时用的一致，否则已导出的会被判成 exportable。每条 status：
-    exported（已导出，path 是产物）/ exportable（本体还在、尚未导出——本机实际几乎只有语音）/
-    gone（本机找不到；**图片、视频以 gone 为主是常态**，导出更多历史比「修复」有用）/
-    none（不属于本功能覆盖的类型，如文件、位置、appmsg——不是「没有媒体」；只在显式给 keys 时出现）。
-    贴纸只会是 exported 或 gone：本机副本解不开，gone 表示「取不出来」，唯一出路是
-    export_chat_media(kinds 含 sticker, with_cdn=true)。
-    看 by_kind 而不只看 counts 总数（语音与图片视频的情况相反）。video 的 exportable 可能只有缩略图；
-    拿不到 file_key 的消息只能答 gone。truncated=true 时 counts/by_kind 只算已答完的部分。
-    语音库读不到时 degraded 非空，未导出的语音按 gone 呈现。
+    keys 逗号分隔 msg_key（≤500；省略=该会话全部图片/视频/语音/贴纸消息；查不到的列在 unanswered）；
+    out_dir 要与导出时一致，否则已导出的会被判成 exportable。status：exported（path 是产物）/
+    exportable（本体还在、未导出，本机几乎只有语音）/ gone（本机找不到；图片、视频以 gone 为主是
+    常态，导出更多历史比「修复」有用；贴纸的 gone 是取不出来，唯一出路是
+    export_chat_media(kinds 含 sticker, with_cdn=true)）/ none（本功能不覆盖的类型，不是「没有媒体」）。
+    看 by_kind 而不只看 counts；video 的 exportable 可能只有缩略图。
+    truncated=true 时 counts/by_kind 只算本页，传 offset=next_offset 续取。
     """
     paths.refuse_mcp_out(out_dir)
+    key_list = [k.strip() for k in keys.split(",") if k.strip()] if keys else None
+    usecases.check_keys_count(key_list or [], usecases.MAX_MEDIA_KEYS)
     res = usecases.message_media(
         contact,
-        keys=[k.strip() for k in keys.split(",") if k.strip()] if keys else None,
+        keys=key_list,
         months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
-        limit=limit, out_dir=out_dir, account=account, deny=retrieval.denied_chat_ids())
+        limit=limit, offset=offset, out_dir=out_dir, account=account,
+        deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
+    msgs = [{"msg_key": s.msg_key, "time": s.ts, "kind": s.kind, "status": s.status,
+             "path": s.path} for s in res.states]
+    # 篇幅预算与检索类工具同一口径；超了只留前面的，counts / by_kind / next_offset 由用例按
+    # 留下的那些重算（翻页逻辑只在用例层一处）
+    keep = _fit_budget(msgs, newest_first=True)
+    over = keep < len(msgs)
+    res = res.head(keep)
     # by_kind 由用例层从 states 派生（cli.py 读的是同一份）：两个入口逐字重复过这段推导，
     # 而 TOOLS.md / USAGE.md 承诺两边暴露同一套 by_kind。
-    payload = {"chat_id": res.chat_id, "out_dir": res.out_dir,
-               "counts": res.counts, "by_kind": res.by_kind, "truncated": res.truncated,
-               "messages": [{"msg_key": s.msg_key, "time": s.ts, "kind": s.kind,
-                             "status": s.status, "path": s.path} for s in res.states],
-               "degraded": [d.envelope() for d in res.degraded]}
+    payload: dict[str, Any] = {
+        "chat_id": res.chat_id, "out_dir": res.out_dir,
+        "counts": res.counts, "by_kind": res.by_kind, "truncated": res.truncated,
+        "messages": msgs[:keep], "degraded": [d.envelope() for d in res.degraded]}
+    if res.next_offset is not None:
+        payload["next_offset"] = res.next_offset
+    if over:
+        payload["hint"] = "结果过大，只给了前一部分：传 offset=next_offset 续取"
     if keys:
         payload["unanswered"] = list(res.unanswered)
     if not res.states and not usecases.index_ready():
@@ -645,17 +667,12 @@ def export_moments(contact: str | None = None, months: str | None = None,
     """把朋友圈导出为 HTML 时间线（本账号可见的动态、评论、点赞），产物是 out_dir 下的
     index.html（不回传文件清单）。
 
-    contact 按**作者**筛选（省略=不限作者，含自己）；months 逗号分隔 YYYY-MM。
-    with_media=false（默认）全程零网络，媒体标为未下载；true 时从微信 CDN（*.qpic.cn /
-    *.video.qq.com / wxapp.tc.qq.com）下载并解密，量可达数百 MB、耗时随媒体数增长。
-    counts.media_failed 计的是**失败次数**（服务端清理老媒体，约一成失败是常态；一条视频本体成功、
-    封面失败会同时计入 media_downloaded 与 media_failed）；白名单外的媒体计 media_not_downloaded，
-    不算失败。comment_media_* 是评论里的表情/图片，同一开关、同一口径：图片评论与正文图片同一白名单
-    与取法；表情走贴纸 CDN 那份白名单（*.tc.qq.com / *.qpic.cn / *.wechat.com），明文 HTTP、URL 带
-    filekey，按 XML 的 md5 校验后才落盘。
-    counts.failed 是**动态解析失败**数：接近 posts 总数多半是微信改了 XML 结构，
-    不代表没有朋友圈。window 是微信本地缓存覆盖的时间跨度，不是完整历史。truncated=true 时
-    保留**最新**的动态，counts.remaining 是没进来的更早动态数。
+    contact 按**作者**筛选（省略=不限作者，含自己）；months 逗号分隔 YYYY-MM。with_media=false
+    （默认）零网络，媒体标为未下载；true 时从微信 CDN 下载并解密（可达数百 MB；表情走明文 HTTP、
+    URL 带 filekey）。counts.media_failed 是**失败次数**（约一成失败是常态）；白名单外的计
+    media_not_downloaded，不算失败；comment_media_* 是评论里的表情/图片，同一口径。counts.failed
+    是动态解析失败数：接近 posts 总数多半是微信改了 XML 结构。window 是本地缓存覆盖的时间跨度，
+    不是完整历史。truncated=true 时保留**最新**的动态，counts.remaining 是没进来的更早动态数。
     """
     from . import moments    # 惰性：只为拒绝时 hint 里的默认根（与 usecases 同一来源）
     paths.refuse_mcp_out(out_dir, default_root=moments.export_root())
@@ -690,12 +707,11 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
                 account: str | None = None) -> dict:
     """把某会话导出为可读时间线（format：html,md，默认两者），返回产物路径与计数，**不回传正文**。
 
-    months 必须是**升序且连续**的 YYYY-MM（如 2026-08,2026-10 会报 error，免得把 9 月静默带进来）；
-    format 为空或未知时报 error；limit 取窗口内**最近的** N 条（truncated=true 表示触顶）。
-    out_dir **必须与 export_chat_media 用同一个根**：产物里的媒体以相对路径引用同级媒体树。
-    counts 是 kind → 条数；unparsed / rejected 是「解不开」与「危险载荷被拒（DTD/实体）」的 appmsg 数。
-    degraded 点名 `agent-wechat appmsg rebuild` 时，appmsg 显示为 [appmsg: 标题]；
-    位置/名片块另需 `agent-wechat extras rebuild`，没跑过时产物里不出现、且**没有**降级提示。
+    months 必须是**升序且连续**的 YYYY-MM（不连续报 error，免得把中间月份静默带进来）；format 为空
+    或未知报 error；limit 取窗口内**最近的** N 条（truncated=true 表示触顶）。out_dir **必须与
+    export_chat_media 同根**：产物以相对路径引用媒体。counts 是 kind → 条数；unparsed / rejected
+    是解不开与危险载荷被拒的 appmsg 数。degraded 点名 `agent-wechat appmsg rebuild` 时 appmsg 只
+    显示标题；位置/名片块另需 `agent-wechat extras rebuild`（没跑过时不出现，且**没有**降级提示）。
     """
     paths.refuse_mcp_out(out_dir)
     res = usecases.chat_export(
@@ -726,46 +742,45 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
 @_guard
 @_needs_index
 def get_message_parts(contact: str, keys: str, account: str | None = None) -> dict:
-    """取 appmsg 的结构化内容：引用 / 链接 / 文件 / 转账 / 其余类型；另有位置、名片。
+    """取 appmsg 的结构化内容（引用 / 链接 / 文件 / 转账等），位置、名片在平行的 extras 里。
 
-    导出即写入 appmsg 内容，更早入库的历史需在 CLI 跑一次 `agent-wechat appmsg rebuild`
-    （一条都没有时信封带 hint 与 degraded）。位置/名片在平行的 extras 键里，
-    需另跑 `agent-wechat extras rebuild`（没跑时 extras 为空，**没有**降级提示）。
-    keys 逗号分隔 msg_key，只答属于 contact 那个会话的；没有答案的 key 列在 unanswered（不属于该会话、
-    不是 appmsg，或是没有内容的 appmsg）。其中有 appmsg 缺内容时，信封另带 degraded 与 hint
-    （重跑 appmsg rebuild，幂等）；没有这条提示时，没答的不是 appmsg（或不在本会话的索引里）。
-    parts 每条：kind（数字 type）与 kind_name（含义未确认时为 appmsg:<type>）、title、
-    fields（[[点分路径, 值], …]，凭据已剔除）、quote / link / file / transfer（按 kind 择一非空，其余 null）、
-    ref_msg_key（引用目标，appmsg rebuild 时的快照，可能为 null）。合并转发（kind 19）另有
-    children：[{sender, time, datatype, text}]（非文本子项为类型占位，不含链接/路径/密钥；≤200 条、
-    每条 ≤500 字，超出另给 children_omitted / children_clipped）。
-    unparsed（解不开）/ rejected（危险载荷被拒）/ dropped_blobs（被剔除的长 Base64 凭据块）分开计。
-    转账的金额、备注、双方用户名与交易号照实返回（会离开本机，见 SECURITY.md）。
+    keys 逗号分隔 msg_key（≤50），只答属于 contact 那个会话的；没答的列在 unanswered。有 appmsg
+    缺内容时信封带 degraded 与 hint（照做：在 CLI 跑 `agent-wechat appmsg rebuild`，幂等）；extras
+    需另跑 `agent-wechat extras rebuild`，没跑时为空且**没有**降级提示。parts 每条：kind / kind_name、
+    title、fields（[[点分路径, 值], …]，凭据已剔除）、quote / link / file / transfer（按 kind 择一
+    非空）、ref_msg_key（引用目标，可能为 null）；合并转发另有 children（≤200 条、每条 ≤500 字，
+    超出计 children_omitted / children_clipped）。unparsed / rejected / dropped_blobs 分别计解不开 /
+    危险载荷被拒 / 剔除的凭据块。结果过大时只给前面的并标 truncated=true，其余列在 omitted_keys
+    （分批再查）。转账金额、双方用户名等照实返回（见 SECURITY.md）。
     """
-    res = usecases.message_parts(
-        contact, keys=[k.strip() for k in keys.split(",") if k.strip()], account=account,
-        deny=retrieval.denied_chat_ids())
+    key_list = [k.strip() for k in keys.split(",") if k.strip()]
+    usecases.check_keys_count(key_list, usecases.MAX_PART_KEYS)
+    res = usecases.message_parts(contact, keys=key_list, account=account,
+                                 deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
+    parts = [{"msg_key": p.msg_key, "kind": p.appmsg.kind,
+             "kind_name": appmsg.kind_name(p.appmsg.kind), "title": p.appmsg.title,
+             # tuple 在 JSON 里会变成 list：这里直接给 list，文档形态就是 [[路径, 值], …]
+             "fields": [[path, value] for path, value in p.appmsg.fields],
+             "quote": dataclasses.asdict(p.appmsg.quote) if p.appmsg.quote else None,
+             "link": dataclasses.asdict(p.appmsg.link) if p.appmsg.link else None,
+             "file": dataclasses.asdict(p.appmsg.file) if p.appmsg.file else None,
+             "transfer": (dataclasses.asdict(p.appmsg.transfer)
+                          if p.appmsg.transfer else None),
+             "ref_msg_key": p.ref_msg_key,
+             # 合并转发的子消息：为空（以及两个截断计数为 0）时不出现
+             **({"children": [dataclasses.asdict(c) for c in p.appmsg.children]}
+                if p.appmsg.children else {}),
+             **({"children_omitted": p.appmsg.children_omitted}
+                if p.appmsg.children_omitted else {}),
+             **({"children_clipped": p.appmsg.children_clipped}
+                if p.appmsg.children_clipped else {})}
+             for p in res.parts]
+    # 篇幅预算（与检索类工具同一口径）：按 keys 的顺序留前面的，其余点名让调用方分批再查
+    keep = _fit_budget(parts, newest_first=True)
     payload: dict[str, Any] = {
-        "parts": [{"msg_key": p.msg_key, "kind": p.appmsg.kind,
-                   "kind_name": appmsg.kind_name(p.appmsg.kind), "title": p.appmsg.title,
-                   # tuple 在 JSON 里会变成 list：这里直接给 list，文档形态就是 [[路径, 值], …]
-                   "fields": [[path, value] for path, value in p.appmsg.fields],
-                   "quote": dataclasses.asdict(p.appmsg.quote) if p.appmsg.quote else None,
-                   "link": dataclasses.asdict(p.appmsg.link) if p.appmsg.link else None,
-                   "file": dataclasses.asdict(p.appmsg.file) if p.appmsg.file else None,
-                   "transfer": (dataclasses.asdict(p.appmsg.transfer)
-                                if p.appmsg.transfer else None),
-                   "ref_msg_key": p.ref_msg_key,
-                   # 合并转发的子消息：为空（以及两个截断计数为 0）时不出现
-                   **({"children": [dataclasses.asdict(c) for c in p.appmsg.children]}
-                      if p.appmsg.children else {}),
-                   **({"children_omitted": p.appmsg.children_omitted}
-                      if p.appmsg.children_omitted else {}),
-                   **({"children_clipped": p.appmsg.children_clipped}
-                      if p.appmsg.children_clipped else {})}
-                  for p in res.parts],
+        "parts": parts[:keep],
         # EA-041：位置 / 名片的载荷**另起一个键**，与 parts 平行。形状不同（没有
         # quote/link/file/transfer 那四个具名块），并进 parts 会让每个消费者都要判
         # 「这条到底是不是 appmsg」。字段与文件那几个一样是白名单过的（凭据不进信封）。
@@ -777,8 +792,13 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
         "dropped_blobs": res.dropped_blobs, "unanswered": list(res.unanswered),
         # 「没回填」/「这几条 appmsg 缺内容」的降级与下一步由用例结果答（判据与文案同处）
         "degraded": list(res.degraded)}
-    if res.hint:
-        payload["hint"] = res.hint
+    hints = [res.hint] if res.hint else []
+    if keep < len(parts):
+        payload["truncated"] = True
+        payload["omitted_keys"] = [messages.short_key(p["msg_key"]) for p in parts[keep:]]
+        hints.append("结果过大，omitted_keys 里的没有给出：缩小 keys 分批再查")
+    if hints:
+        payload["hint"] = "；".join(hints)
     return payload
 
 

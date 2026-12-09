@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import http.client
 import urllib.error
 from collections.abc import Callable, Sequence
@@ -1345,6 +1346,93 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                     st.bump()
 
 
+def _fold(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _listing(d: pathlib.Path) -> tuple[frozenset[str], frozenset[str]] | None:
+    """目录 → (折叠后的文件名集合, 折叠后的 stem 集合)；目录不在 / 不是目录 → 两个空集；
+    别的原因列不出来（权限等）→ None，由调用方退回逐个 stat。"""
+    try:
+        names = frozenset(_fold(n) for n in os.listdir(d))
+    except (FileNotFoundError, NotADirectoryError):
+        return frozenset(), frozenset()
+    except OSError:
+        return None
+    return names, frozenset(n.rpartition(".")[0] for n in names if "." in n)
+
+
+class _ImageProbe:
+    """`_count_missing_images` 的批量探测：等价于逐条 `resolve_image(...) is not None` 与
+    `exported_path(kind="image", ...) is not None`，但每个 (会话, 月份) 的源 `Img` 目录与产物
+    目录各只 `listdir` 一次，候选名在内存里判。
+
+    此前每条本机已不在的引用要 15 次 stat（源：3 个月 × 5 个后缀）+ 75 次（产物：再 × 5 个
+    扩展名）；132 个月目录 × 1 万条引用的合成数据本机实测 7.6 s → 0.11 s（结论不变）。
+
+    **结论必须与逐条 `exists()` 一致**（一致性测试在同一文件里）：
+    - 名字比较前 NFC + casefold：macOS 默认卷大小写 / 规范化不敏感，`exists` 照样命中别的写法。
+      在大小写敏感卷上这会多出假阳性，故**清单命中后再 `exists()` 复核**（断掉的符号链接也由
+      这一步排除）；只有命中才付这次 stat。
+    - `file_key` 非 ASCII 或不是安全路径段（含 `/`、`..` 等，`out_path` 会拒）→ 这一条退回原函数，
+      不在折叠规则的边角上赌。
+    - 列不出清单（权限等）→ 该目录退回逐个 `exists()`。
+    只读、只活一趟：期间不写盘，清单不会过期。
+    """
+
+    def __init__(self, account: str, out_root: pathlib.Path) -> None:
+        self.account = account
+        self.out_root = out_root
+        # (源/产物, 会话, 月) → (目录, 清单)。按字符串键缓存：每条引用现拼 Path 本身就是大头
+        self._dirs: dict[tuple[bool, str, str],
+                         tuple[pathlib.Path, tuple[frozenset[str], frozenset[str]] | None]] = {}
+
+    def _list(self, out: bool, cm: str, m: str
+              ) -> tuple[pathlib.Path, tuple[frozenset[str], frozenset[str]] | None]:
+        k = (out, cm, m)
+        if k not in self._dirs:
+            d = (out_path(self.out_root, cm, "image", m, "x", "x").parent if out
+                 else paths.XWECHAT_FILES / self.account / "msg/attach" / cm / m / "Img")
+            self._dirs[k] = (d, _listing(d))
+        return self._dirs[k]
+
+    @staticmethod
+    def _plain(file_key: str) -> bool:
+        try:
+            _safe_part(file_key)
+        except errors.MediaOutputError:
+            return False
+        return file_key.isascii()
+
+    def has_source(self, cm: str, ts: int, file_key: str) -> bool:
+        if not self._plain(file_key):
+            return resolve_image(self.account, cm, ts, file_key) is not None
+        fk = _fold(file_key)
+        for m in _month_window(ts):
+            d, got = self._list(False, cm, m)
+            for suf in _SUFFIX_PRIORITY:
+                name = f"{file_key}{suf}.dat"
+                if (got is None or f"{fk}{suf}.dat" in got[0]) and (d / name).exists():
+                    return True
+        return False
+
+    def has_artifact(self, cm: str, ts: int, file_key: str) -> bool:
+        if not self._plain(file_key):
+            return exported_path(self.out_root, chat_md5=cm, kind="image", ts=ts,
+                                 file_key=file_key) is not None
+        fk = _fold(file_key)
+        for m in _month_window(ts):
+            d, got = self._list(True, cm, m)
+            for suf in _SUFFIX_PRIORITY:
+                if got is not None and f"{fk}{suf}" not in got[1]:
+                    continue
+                for stem, ext in _out_candidates("image", f"{file_key}{suf}"):
+                    if ((got is None or _fold(f"{stem}.{ext}") in got[0])
+                            and (d / f"{stem}.{ext}").exists()):
+                        return True
+        return False
+
+
 def _count_missing_images(st: _ExportState, chat_ids: list[str],
                           con: sqlite3.Connection | None) -> None:
     """`image.missing`：消息引用了图片（`media_refs`）、本机却没有那个 dat。口径同视频。
@@ -1366,6 +1454,7 @@ def _count_missing_images(st: _ExportState, chat_ids: list[str],
                                   "本机已不在的图片未计入 image.missing")
         return
     seen: set[tuple[str, str, str]] = set()
+    probe = _ImageProbe(st.account, st.out_root)
     for chat in chat_ids:
         cm = messages.chat_md5(chat)
         for _msg_key, ts, file_key in refs.get(chat, ()):
@@ -1375,12 +1464,11 @@ def _count_missing_images(st: _ExportState, chat_ids: list[str],
             if (cm, mon, file_key) in seen:
                 continue
             seen.add((cm, mon, file_key))
-            if resolve_image(st.account, cm, ts, file_key) is not None:
+            if probe.has_source(cm, ts, file_key):
                 continue
             # 不用 `st.already(cm, "image", mon, file_key)`：它只探消息月 + 裸 `file_key`，而图片产物名
             # 取源文件的 stem（`K_hd` 之类）、月份取源目录（可能差一个月），重跑时会把在盘上的产物报成 missing
-            if not st.force and exported_path(st.out_root, chat_md5=cm, kind="image", ts=ts,
-                                              file_key=file_key) is not None:
+            if not st.force and probe.has_artifact(cm, ts, file_key):
                 st.report.image.skipped += 1
             else:
                 st.report.image.missing += 1
@@ -1941,10 +2029,31 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
     # ── 第三趟：每个不同贴纸取一次件 + 落盘 ──
     wxgf_warned = False          # once-flag：一次导出只说一次（与图片分支同款）
     too_large = 0
+    # 第一趟按 `(会话, 月, md5)` 排队，同一个 md5 出现在几个月 / 几个会话就排几次；而产物按 md5
+    # 内容寻址，**一次导出只取一次件**（TOOLS §9）。这里按 md5 记下第一次的结局：落了盘的，后来者
+    # 从那份产物复制到自己的 (会话, 月) 目录（本地读写，不联网）；没取到的按同样的结局计数。
+    # `why` 取 `FETCH_*`；`saved` 只在落盘成功时有值。
+    outcome: dict[str, tuple[pathlib.Path | None, str]] = {}
     for cm, mon, md5 in order:
         if st.full():
             st.report.truncated = True
             st.report.sticker.remaining += 1
+            continue
+        if md5 in outcome:
+            prior, prior_why = outcome[md5]
+            if prior is not None:
+                if save_artifact(st.out_root, cm, "sticker", mon, md5,
+                                 prior.suffix.lstrip("."), prior) is None:
+                    st.report.sticker.failed += 1
+                    continue
+                st.report.sticker.ok += 1
+                st.bump()
+            elif prior_why == FETCH_REFUSED:
+                st.report.sticker.missing += 1
+            else:
+                st.report.sticker.failed += 1
+                if prior_why == FETCH_TOO_LARGE:
+                    too_large += 1
             continue
         # 候选行 XML 里的 md5 必须**就是本贴纸**（第十轮）：回源按 `(会话, 分片, local_id)` 定位，
         # 而表重建后旧 msg_key 的 local_id 指向的是另一代的另一条消息——那一行若是别的贴纸，
@@ -1959,6 +2068,7 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
             st.report.sticker.missing += 1
             continue
         data, why = fetch_cdn_bytes(got[0], got[1])
+        outcome[md5] = (None, why if data is None else FETCH_FAILED)   # 落盘成功处再改写
         if data is None:
             if why == FETCH_REFUSED:
                 # 白名单外 / URL 畸形：**一次请求都没发**，重试永远无效。归 `missing`
@@ -1990,13 +2100,18 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
             if ext == "wxgf" and not wxgf_warned:
                 st.report.degraded.append("wxgf 贴纸未转 JPEG（无 ffmpeg 或转码失败），存原容器")
                 wxgf_warned = True
-            if (ext == "wxgf" and not st.force
-                    and out_path(st.out_root, cm, "sticker", mon, md5, "wxgf").exists()):
+            prev = out_path(st.out_root, cm, "sticker", mon, md5, "wxgf")
+            if ext == "wxgf" and not st.force and prev.exists():
+                outcome[md5] = (prev, FETCH_OK)
                 st.report.sticker.skipped += 1      # 重试又没转成：不重写、不占 limit（同图片分支）
                 continue
-            if save_artifact(st.out_root, cm, "sticker", mon, md5, ext, data) is None:
+            saved = save_artifact(st.out_root, cm, "sticker", mon, md5, ext, data)
+            if saved is None:
                 st.report.sticker.failed += 1
                 continue
+            outcome[md5] = (saved, FETCH_OK)
+        else:
+            outcome[md5] = (out_path(st.out_root, cm, "sticker", mon, md5, "jpg"), FETCH_OK)
         st.report.sticker.ok += 1
         st.bump()
     if too_large:

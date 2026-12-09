@@ -199,7 +199,7 @@ def diagnose(account: str | None = None) -> dict:
     out: dict = {
         "account": account,
         "wechat": None,
-        "key": {"cached": keys.CACHE_FILE.exists()},
+        "key": {"cached": None},
         "index": {"exists": store.DB_PATH.exists()},
         "schema": {"latest": store.SCHEMA_VERSION, "version": None, "pending": None},
         "fts": {"messages": None, "indexed": None, "triggers_ok": None, "desync": None,
@@ -228,6 +228,12 @@ def diagnose(account: str | None = None) -> dict:
     except errors.AgentWeChatError as exc:
         out["problems"].append(f"源目录读不了：{exc}")
     out["source"]["container"] = paths.XWECHAT_FILES.exists()
+    # 给了账号就看**该账号**有没有缓存的密钥：缓存文件在、里面却没有这个账号时，导出照样要先 bootstrap
+    try:
+        out["key"]["cached"] = (keys.load_cached_hex(paths.bare_wxid(account)) is not None
+                                if account else keys.CACHE_FILE.exists())
+    except errors.AgentWeChatError as exc:
+        out["problems"].append(f"密钥缓存读不了：{exc}")
     # 解密后端（Phase 02）：进程内是默认；回退到 CLI 时没有 sqlcipher 命令就什么都读不了
     backend = decrypt.backend()
     out["decrypt"] = {"backend": backend, "sqlcipher_cli": shutil.which("sqlcipher") is not None}

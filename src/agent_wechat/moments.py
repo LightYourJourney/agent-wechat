@@ -115,6 +115,10 @@ class SnsComment:
     # 图片评论：与正文图片同一套 CDN 与取法（url + token + key），故直接复用 `SnsMedia`
     # （repr 已隐藏 token/key），下载走 `sns_media.fetch` 同一路径。
     images: tuple[SnsMedia, ...] = ()
+    # 评论者 / 被回复者的 wxid：只供用例层按 `AGENT_WECHAT_DENY` 过滤，渲染层不读
+    # （HTML 只出昵称）。解析时丢掉它们，被拒者的评论与点赞就拦不住。
+    username: str | None = None
+    ref_username: str | None = None
 
 
 @dataclass(frozen=True)
@@ -319,6 +323,8 @@ def _comments_of(root: ET.Element) -> tuple[SnsComment, ...]:
             is_rich=(_text(c, "is_rich_text") or "0") == "1",
             emojis=_comment_emojis(c),
             images=_comment_images(c),
+            username=_text(c, "username"),
+            ref_username=_text(c, "ref_username"),
         ))
     return tuple(out)
 

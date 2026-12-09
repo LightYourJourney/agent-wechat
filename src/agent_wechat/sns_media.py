@@ -435,13 +435,13 @@ def resolve_post_media(p: moments.SnsPost, out_root: pathlib.Path,
                        report: moments.MomentsReport, with_media: bool,
                        do_fetch: Callable[[moments.SnsMedia], bytes]) -> moments.SnsPost:
     """正文媒体：逐条决定「下载并落盘」还是「标注未下载」，计进 `media_*` 各桶。单条失败只计数，
-    不外抛。由 `usecases.moments_export` 逐条动态调用（`with_media=False` 时一个请求都不发）。"""
+    不外抛。由 `usecases.moments_export` 逐条动态调用。
+
+    `with_media=False` 时一个请求都不发，但**照样探测上次导出落下的产物**（纯本地 stat）并引用
+    它、计 `media_downloaded`——此前不联网就直接跳过，重导一次页面里已下好的图全变回占位。
+    只是探不到时不下载，计 `media_not_downloaded`。"""
     out = []
     for m in p.media:
-        if not with_media:
-            report.media_not_downloaded += 1
-            out.append(m)
-            continue
         if build_url(m) is None:
             # `build_url` 返回 None == 「本项目不去取」：无 url、kind 不在白名单内，
             # 或**宿主不在 CDN 白名单**。**理由不是「无 token」**——本期之后无 token
@@ -471,6 +471,10 @@ def resolve_post_media(p: moments.SnsPost, out_root: pathlib.Path,
             saved = (existing_artifact(out_root, m.kind, mon, stem)
                      or existing_artifact(out_root, m.kind, mon, legacy,
                                            not_before=p.create_time))
+            if saved is None and not with_media:
+                report.media_not_downloaded += 1       # 不联网：本地没有就不取
+                out.append(m)
+                continue
             if saved is None:
                 data = do_fetch(m)
                 ext = sniff_ext(data)
@@ -507,7 +511,7 @@ def resolve_post_media(p: moments.SnsPost, out_root: pathlib.Path,
                                                ("jpg",), not_before=p.create_time))
                 if cover is not None:
                     thumb_local = str(cover.relative_to(out_root))
-                elif build_url(tcover) is not None:
+                elif with_media and build_url(tcover) is not None:
                     try:
                         cdata = do_fetch(tcover)
                         cext = sniff_ext(cdata)
@@ -589,6 +593,10 @@ class EmojiOutcome:
     why: str
 
 
+def _emoji_stem(ctx: _CommentCtx, md5: str) -> str:
+    return hashlib.md5(f"{ctx.tid}\0emoji\0{md5}".encode()).hexdigest()
+
+
 def _comment_emoji(e: moments.SnsCommentEmoji, ctx: _CommentCtx,
                    seen: dict[str, EmojiOutcome]) -> moments.SnsCommentEmoji:
     """表情：走贴纸 CDN 同一个取件函数（`media.fetch_cdn_bytes`：同一白名单、直连、跨跳复查、
@@ -602,14 +610,20 @@ def _comment_emoji(e: moments.SnsCommentEmoji, ctx: _CommentCtx,
     """
     report = ctx.report
     if not ctx.with_media:
-        report.comment_media_not_downloaded += 1
-        return e
+        # 不联网：只认上次导出落下的那份（纯本地探测），没有就标未下载
+        saved = (existing_artifact(ctx.out_root, _CMT_EMOJI, ctx.mon, _emoji_stem(ctx, e.md5),
+                                   _IMG_EXTS) if e.md5 else None)
+        if saved is None:
+            report.comment_media_not_downloaded += 1
+            return e
+        report.comment_media_downloaded += 1
+        return dataclasses.replace(e, local=str(saved.relative_to(ctx.out_root)))
     if not e.url or not e.md5:
         # 没有明文地址（只剩要解密的 `encrypt_url`，解法未实测）或没有 md5（无从校验，
         # `fetch_cdn_bytes` 也必然判不符）：表情确实在，只是取不到——算失败，不猜。
         report.comment_media_failed += 1
         return e
-    stem = hashlib.md5(f"{ctx.tid}\0emoji\0{e.md5}".encode()).hexdigest()
+    stem = _emoji_stem(ctx, e.md5)
     saved = existing_artifact(ctx.out_root, _CMT_EMOJI, ctx.mon, stem, _IMG_EXTS)
     prior = seen.get(e.url)
     if saved is None and prior is not None:
@@ -693,7 +707,7 @@ def _comment_image(m: moments.SnsMedia, ctx: _CommentCtx,
     """图片评论：与正文图片同一路径与校验（`build_url` 判「不去取」→ `fetch` 下载解密 →
     魔数 + 收尾校验 → 原子落盘），只是落在 `comment_image` 目录。"""
     report = ctx.report
-    if not ctx.with_media or build_url(m) is None:
+    if build_url(m) is None:
         report.comment_media_not_downloaded += 1
         return m
     raw = m.md5 or ""
@@ -703,6 +717,9 @@ def _comment_image(m: moments.SnsMedia, ctx: _CommentCtx,
     stem = hashlib.md5(f"{ctx.tid}\0image\0{ident}".encode()).hexdigest()
     try:
         saved = existing_artifact(ctx.out_root, _CMT_IMAGE, ctx.mon, stem, _IMG_EXTS)
+        if saved is None and not ctx.with_media:
+            report.comment_media_not_downloaded += 1   # 不联网：本地没有就不取（同正文）
+            return m
         if saved is None:
             data = do_fetch(m)
             ext = sniff_ext(data)

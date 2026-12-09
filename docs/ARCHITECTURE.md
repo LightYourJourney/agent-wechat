@@ -54,6 +54,7 @@ src/agent_wechat/
 │   ├── media.py    媒体导出、按消息查媒体状态、appmsg 部件解码
 │   ├── memory.py   按会话销毁目标、回填（媒体引用 / 部件 / 位置名片）
 │   ├── retrieve.py 检索、上下文、向量构建与长任务
+│   ├── foreground.py 前台写盘编排：CLI export / vector-build 的登记 + 执行、无索引时的 purge --chat
 │   └── moments.py  朋友圈导出
 ├── purge.py        数据销毁：清单 → 计划 → 执行 → 核查（只做 CLI，不进 MCP）
 ├── exclusions.py   被销毁会话的排除清单（`exclusions.db` 的墓碑；**唯一不可重建的产物**，
@@ -127,6 +128,7 @@ export.run_export
   → 逐分片：快照（db+wal+shm）→ 进程内 SQLCipher 打开（**一次**；明文不落盘）
   → 逐表（Msg_<md5>）两段读：
       ⓪ 锚点：源表 local_id = 水位线那行不在或 create_time 对不上 → 表被重建过，水位线归零重扫
+         （那行不在、表尾已越过水位线、抽查一条更早的已索引行仍对得上 → 只是最新一条被删：标删除、不重扫）
       ① 前向：local_id > 导出水位线 → 新消息
       ② 回看：local_id > audit_cursor 的一小段旧行（默认 100 行/会话/轮）
   → 开始前：v13 之前的 msg_parts 分批补辅助检索文本（export.backfill_aux；每页一个短写事务，补完即止）；
@@ -181,7 +183,8 @@ vector.build_index(accounts, rebuild)       # 长任务，读的是已导出的�
     （vector scope v2；静态测试守着）。重嵌 / 删除一条消息时它的主向量与全部分段一起换 / 删
   → 乱序入库的行（比本会话已见消息更早）按时间回查上文，并把时间上已嵌入的后继投进脏队列
   → 前向扫描之后消费 `pending_reembed` 脏队列（Phase 03）：每条只重嵌改动的那条，
-    外加因「上文前缀」依赖而过时的**后继**；向量写与队列删同一事务，失败记账重试；
+    外加因「上文前缀」依赖而过时的**后继**；向量写与队列删同一事务，失败记账重试（失败过的排到队尾）；
+    嵌入失败也照样走完下面的核对与近似索引刷新，再把错误报出去；
     手动构建清空队列，sync 按 `DIRTY_SYNC_BUDGET_S`（60 s）限时、至少消费一批
 
   → 构建末尾（同一把构建锁内）核对各账号向量数（含分段；各账号之和 = 两张向量表的总行数就信维护值，否则整表 GROUP BY 重数），
@@ -206,7 +209,8 @@ vector.semantic_search(query, chat_id, limit, account, offset, max_distance)
   → 模型一致性检查（存在异模型 meta 行 → 报错，要求 rebuild）；offset+limit ≤ 4096、max_distance ∈ [0, 2]
     （不传 = 默认上限 0.45；候选全在上限之外 → 空结果 + hint）
   → query 侧加 BGE s2p 指令 → 候选：
-      限定会话，或账号向量 < 5 万：sqlite-vec 精确 KNN（acct_chat partition key 约束 / 拒读会话 `!=`）
+      限定会话，或账号向量 < 5 万：sqlite-vec 精确 KNN（acct_chat partition key 约束；拒读会话只在全局时管，
+        本账号里确有的不超过 8 个就下推 `!=`，多了取回后过滤——约束一多 sqlite-vec 0.1.9 会报错）
       不限会话且 ≥ 5 万：首次载入时核对主文件与增量的 sha256（每进程每份文件一次）与条数 → 主文件（mmap）
         与增量各取 k×2 个 rowid、丢掉主文件里的墓碑行（ef=256；k 从 30 起翻倍，与 offset / limit 无关）
         → 按主键逐条 `vec_distance_cosine` 回表精确重算距离
@@ -276,7 +280,8 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
 
 **向量单独一个 scope**：`vec_messages` / `vec_chunks` 依赖 sqlite-vec 扩展，没装扩展的机器上 `main` /
 `exclusions` 必须照常、基础检索必须可用。三个 scope 各自版本化，**不假设跨库原子**
-（`index.db` 与 `exclusions.db` 是两个文件、主库是 WAL）。
+（`index.db` 与 `exclusions.db` 是两个文件、两个都是 WAL——`store.connect()` 先 ATTACH 排除清单、再执行不带库名的
+`PRAGMA journal_mode=WAL`，它作用于所有已 ATTACH 的库）。
 
 细节见 [DATA_MODEL.md](DATA_MODEL.md) §10。
 
@@ -366,7 +371,7 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
   水位线前的上一条可嵌入消息（类型在 SQL 里先筛、走 `idx_msg_chat_ts`、不设条数上限；后继查找同理；
   旧库里同一会话真名与 `md5:` 混存时两种 id 各查一次取更近的），`rebuild` 主要用于换模型或整表重建
 - **历史改写会修正 SQLite/FTS，并在下一次 `vector-build` 重嵌**：Phase 02 把改写投递到
-  `pending_reembed`，Phase 03 在每次构建里消费它（每轮最多 4 批）。**不是实时**：没跑
+  `pending_reembed`，Phase 03 在每次构建里消费它（手动构建清空为止，`sync` 限时 60 s）。**不是实时**：没跑
   `vector-build` 之前，旧向量仍在（检索可能返回旧语义），`vector-status` 会显示积压。
 - **回看是有界、非实时的**：每轮只回看每个会话的一小段（默认 100 行，环境变量
   `AGENT_WECHAT_AUDIT_ROWS` 可调为 1–10000，非法值报错），游标绕圈；完整覆盖一轮约

@@ -325,15 +325,11 @@ def test_reason_distinguishes_rejected_from_malformed():
 
 
 def test_long_decimal_charref_does_not_escape_parse():
-    """回归：`normalize` **自己**会抛 `ValueError` —— Python 3.11+ 对十进制数字串
-    有 4300 位的 int 转换上限，而 `_keep_charref` 的 `int(group(2), 10)` 会撞上它。
-
-    实测：`normalize("<msg>&#" + "1"*6000 + ";</msg>")` 抛
-    `ValueError: Exceeds the limit (4300 digits) for integer string conversion`；
-    `is_dangerous` 不拦它（无 DTD/ENTITY），而载荷对手可控。
-
-    **这条守的是「`normalize` 必须在 `parse` 的 `try` 之内」**：把它挪到 try 外，
-    裸 ValueError 当场逃出 core 层，整次 `appmsg rebuild` 崩掉。挪回去，绿。
+    """回归：Python 3.11+ 对十进制数字串有 4300 位的 int 转换上限，`_keep_charref` 曾对
+    `&#` + 六千个 `1` 直接 `int()`，`normalize` 抛裸 `ValueError`（`is_dangerous` 不拦它——
+    无 DTD/ENTITY，而载荷对手可控）。现在 `normalize` 按去前导零后的位数判越界、删掉该引用，
+    自己不抛（`tests/test_charref_and_attr_form_secrets.py` 直接测 `normalize`）；剩下的
+    `<msg></msg>` 没有 `<appmsg>`，归 malformed 而不是崩。
     """
     res = appmsg.parse("<msg>&#" + "1" * 6000 + ";</msg>")
     assert res.reason == "malformed"      # 被接住 → 归 malformed，而不是崩

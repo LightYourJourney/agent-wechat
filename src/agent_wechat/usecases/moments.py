@@ -62,6 +62,8 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
                                 report=report):
         if denied_md5 and p.username and messages.chat_md5(p.username) in denied_md5:
             continue
+        if denied_md5:
+            p = _drop_denied_comments(p, denied_md5)
         if len(kept) >= cap:
             report.truncated = True
             report.remaining += 1
@@ -103,4 +105,23 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     except OSError:
         pass
     return MomentsExportResult(out_dir=str(out_root), report=report)
+
+
+def _drop_denied_comments(p: "moments.SnsPost", denied_md5: set[str]) -> "moments.SnsPost":
+    """去掉被拒者的评论与点赞（连同其表情 / 图片评论——在取件之前去掉，被拒者的东西一件都不联网）。
+
+    「A 回复 X」里 X 被拒：回复本身是 A 的，留下；但把 `ref_nickname` 清空，走解析层「被回复者
+    昵称查不到」的同一条渲染路径（只显示「A：…」）。不换成占位符：「回复 [已屏蔽]」本身就泄露了
+    「这里有个被拒的人参与过」。判据与作者过滤同一个（`chat_md5`）。
+    """
+    from .. import messages
+
+    def denied(u: str | None) -> bool:
+        return bool(u and messages.chat_md5(u) in denied_md5)
+
+    kept = tuple(
+        dataclasses.replace(c, ref_nickname=None, ref_username=None)
+        if denied(c.ref_username) else c
+        for c in p.comments if not denied(c.username))
+    return p if kept == p.comments else dataclasses.replace(p, comments=kept)
 

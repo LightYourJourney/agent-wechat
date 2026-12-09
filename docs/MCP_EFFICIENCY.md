@@ -148,8 +148,10 @@ get_recent_messages` 变成 `get_recent_messages` 一步；「找提到报销的
 ## 6. 回归护栏
 
 `test_descriptions_are_dedented_and_within_budget` 把「描述 + inputSchema」的总字符数限定在 10,500
-以内（现在约 9.9k）。给工具补内容是允许的，但请有意识地调高这个预算，并在本文记一笔，
-不要悄悄把每个会话的固定开销涨回去。第四轮与全量审查修复之后实测为 9,864（2026-11-26），2026-12-01 复测为 9,923。
+以内（现在约 9.4k）。给工具补内容是允许的，但请有意识地调高这个预算，并在本文记一笔，
+不要悄悄把每个会话的固定开销涨回去。第四轮与全量审查修复之后实测为 9,864（2026-11-26），2026-12-01 复测为 9,923；
+之后逐步涨到 10,499（贴着护栏）。2026-12-09 精简各工具描述里与 TOOLS.md 重复的口径（只留参数含义、关键约束与
+出错怎么办），同时给 `get_message_media` 加了 `offset`、给三个点读工具补了截断说明，实测 9,418，护栏不变。
 
 ## 7. 第二轮：短 msg_key、可读时间、翻页与按需加载
 
@@ -283,7 +285,7 @@ Agent 端到端：见 §7.2。
 | `get_task_status(task_id, wait=0)`：任务还在跑时最多等 `wait` 秒（上限 60），一结束立即返回 | `mcp_server.get_task_status` | 新参数默认 0 = 旧行为；同步工具跑在 SDK 线程池里，等待不挡别的调用（有测试） |
 | 完整正文类工具共用一个体积预算：18k token（按字符类别估算，见 §9.4）且 ≤4 万字符，同时低于 25k token 与 5 万字符两道上限 | `mcp_server._fit_budget` / `_est_tokens` / `_whole_second` | 中文会话的截断位置与旧的「13k 粗估」基本相同；英文、链接、emoji 多的会话会更早截断（以前会被低估） |
 | `search_history` 超预算时丢掉较旧的命中，返回 `truncated: true` 与 `next_before_ts`；新增 `before_ts` 参数续搜（核心的 `search.search` 本来就支持） | `mcp_server.search_history`、`usecases.search_history` | 新增 `truncated`（总是有）、`before_ts`；`total` 仍等于本次返回条数 |
-| `semantic_search` 超预算时只留最相近的，返回 `truncated` / `omitted` / `next_offset`；新增 `offset` 参数翻页（0–1000，再大明确报错） | `mcp_server.semantic_search`、`usecases.semantic_search`、`vector.semantic_search` | 新增参数与字段 |
+| `semantic_search` 超预算时只留最相近的，返回 `truncated` / `omitted` / `next_offset`；新增 `offset` 参数翻页（0–1000，再大明确报错；后改为 offset+limit≤4096） | `mcp_server.semantic_search`、`usecases.semantic_search`、`vector.semantic_search` | 新增参数与字段 |
 | `get_message_parts` 恒返回 `unanswered`、`get_message_media` 给了 keys 时返回 `unanswered`：没答的 key 原样列出，不再静默略过 | `usecases.message_parts` / `message_media` | 新增字段 |
 | MCP 后台预热增加读微信库的一次性工作：常用库的密钥预派生（只读各库第 1 页的 salt）、home 目录与 Time Machine 检查、联系人表进缓存 | `usecases.warm_up`、`reader.MessageReader.prewarm_keys`、`decrypt.prewarm_keys`、`mcp_server._warm_up` | 只在 `main()` 起的后台线程里跑，失败静默 |
 | `get_recent_messages` / `search_history` / `semantic_search` 顶层补 `"untrusted": true` | 同上 | 新增字段；与 `search_messages` / `get_message_context` 一致 |

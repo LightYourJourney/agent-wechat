@@ -264,6 +264,38 @@ def to_text(exc: AgentWeChatError) -> str:
     return f"{redact(str(exc))}（{redact(exc.hint)}）" if exc.hint else redact(str(exc))
 
 
+def _encodable(s: str) -> bool:
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def refuse_unencodable(values: dict) -> None:
+    """入参里有 UTF-8 编不出来的字符串（孤立的 UTF-16 代理：MCP 的 JSON 可以写 `"\\ud800"`，
+    argv 里的非 UTF-8 字节经 surrogateescape 也变成它）就抛 `SearchInputError`。
+
+    两个入口在进用例之前各调一次：放过去的话它在 sqlite 绑定处抛 `UnicodeEncodeError`
+    （「内部错误」），或在 MCP 信封序列化时抛（agent 只收到 SDK 的通用错误）。列表 / 对象里的
+    字符串与参数名一并查。报错只点参数名、**不回显原串**（原串本身就编不出来）。"""
+    def bad(v: object) -> bool:
+        if isinstance(v, str):
+            return not _encodable(v)
+        if isinstance(v, (list, tuple)):
+            return any(bad(x) for x in v)
+        if isinstance(v, dict):
+            return any(bad(k) or bad(x) for k, x in v.items())
+        return False
+
+    for k, v in values.items():
+        if bad(k) or bad(v):
+            name = k if isinstance(k, str) and _encodable(k) else "（参数名）"
+            raise SearchInputError(
+                f"参数 {name} 含无法编码的字符（孤立的 UTF-16 代理，或不是 UTF-8 的字节）",
+                hint="改用合法的 UTF-8 文本重试")
+
+
 def generic_payload(exc: BaseException) -> dict:
     """非项目异常（fastembed/sqlite3 等）的兜底信封。
 

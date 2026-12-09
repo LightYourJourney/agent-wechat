@@ -134,8 +134,10 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 检索投影），路径同上（`store.DB_PATH`），落点在 tmp 内。
     # 19 → 20（第十轮阶段 4）：`--index` 多一个目录 `vector.ann_dir()`（近似近邻索引），
     # 调用时取被 patch 的 HOME_DIR，落点在 tmp 内。
-    assert len(arts) == 20, \
-        f"红线：清单条目数由 20 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
+    # 20 → 22（全项目审查）：排除清单也是 WAL，`store.exclusions_db_paths()` 补上 `-wal` / `-shm`，
+    # 跟随 `exclusions.path()`（调用时取被 patch 的 HOME_DIR），落点在 tmp 内。
+    assert len(arts) == 22, \
+        f"红线：清单条目数由 22 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
     for a in arts:
         assert a.path != REAL_HOME and REAL_HOME not in a.path.parents, \
             f"红线：{a.path} 指向真实数据目录"

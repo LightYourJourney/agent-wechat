@@ -2592,18 +2592,17 @@ def test_sticker_export_sources_credentials_from_another_month(tmp_path, monkeyp
                         lambda url, expect, **k: fetched.append(url) or (png, "ok"))
     out = tmp_path / "media"
     try:
-        rep = media.export_media(account, ["wxid_x"], kinds=["sticker"],
+        # 只导 9 月：同一个 md5 一次导出只取一次件（tests/test_sticker_md5_once.py），两个月都导
+        # 的话 8 月那条先取到、9 月从产物复制，「9 月靠别月候选拿凭据」这件事就测不到了
+        rep = media.export_media(account, ["wxid_x"], kinds=["sticker"], months=["2026-09"],
                                  out_dir=out, con=con, with_cdn=True)
     finally:
         con.close()
     assert (cm, "message_0.db", 8) in seen_locs, \
         "候选池只收了同月的消息——别月那条带凭据的消息没被交出去"
-    # **同一个贴纸跨两个月 = 两个产物、两次取件**，这是 D4 明确接受的按会话/月去重；
-    # 本条用例要钉的是「**9 月那一条也拿到了凭据**」，不是「只取一次」。
-    assert len(fetched) == 2, f"应两个月各取一次件，实为 {len(fetched)}"
-    assert rep.sticker.ok == 2, "9 月那条没有靠 8 月的候选拿到凭据"
-    for mon in ("2026-09", "2026-08"):
-        assert (out / cm / "sticker" / mon / f"{md5}.png").exists(), f"{mon} 没有产物"
+    assert len(fetched) == 1
+    assert rep.sticker.ok == 1, "9 月那条没有靠 8 月的候选拿到凭据"
+    assert (out / cm / "sticker" / "2026-09" / f"{md5}.png").exists()
 
 
 @pytest.mark.parametrize("host", ["vweixinf.tc.qq.com", "wxapp.tc.qq.com",

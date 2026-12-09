@@ -114,7 +114,7 @@ def _structural_degrade(notes: list[dict], msg: str) -> None:
         return
     notes.append({"capability": "search_fts",
                   "effect": f"索引库结构不完整（{msg}）——已退回 LIKE 兜底；"
-                            "删除 index.db 后重跑一次导出即可重建"})
+                            "agent-wechat purge --index 后重跑一次导出即可重建"})
 
 
 def _runtime_failure(msg: str) -> errors.IndexUnavailable:
@@ -125,7 +125,7 @@ def _runtime_failure(msg: str) -> errors.IndexUnavailable:
     """
     return errors.IndexUnavailable(
         f"检索失败：{errors.redact(msg)}",
-        hint="索引库可能被占用或损坏：等导出/构建结束后重试；持续失败则删除 index.db 后重跑一次导出")
+        hint="索引库可能被占用或损坏：等导出/构建结束后重试；持续失败则 agent-wechat purge --index 后重跑一次导出")
 
 
 _INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1

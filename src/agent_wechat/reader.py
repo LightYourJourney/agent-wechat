@@ -1095,6 +1095,14 @@ class MessageReader:
         或最新那条被删了：该会话从 0 重扫（键含 create_time，重扫幂等），并先调
         `on_rebuilt(shard, chat_md5)` 让调用方把旧水位线清掉——否则它按 max 单调不降，
         下一轮还会再判一次。锚点为 None（v10 之前的水位线）不判。
+        **「只删了最新一条」的抽查**（给了 `indexed_in` 时）：锚点那行**不在**（不是在但对不上），
+        且这份快照的 max(local_id) ≥ 水位线、并且索引里一条更早的未标记行 `(local_id, create_time)`
+        在源表里仍对得上——就判为水位线那条被删了、表没重建：不归零、不重扫，照常增量；被删的
+        那条交给下面的源库删除核对（核对区间下界放宽到水位线那一行）。任一条不满足仍按表重建：
+        表尾没越过水位线时分不清（表若不是自增主键，下一条新消息会复用被删的编号，`local_id > 水位线`
+        的增量永远读不到它），索引里没有更早的行可抽查、或抽查对不上（重建后同号行的 create_time
+        几乎必然不同），都宁可重扫一遍（幂等）。锚点那行在但 create_time 对不上不走抽查：
+        同号换了一条消息，增量从水位线之后读会漏掉它。
         `indexed_in` / `on_source_gone`（schema v12，两个都给才启用）：源库删除的标记。每读完一段
         **完整的** local_id 区间——前向扫描的 `(起点, 表尾]`、回看的 `(游标, 本段最后一行]`
         （本段不足 `audit_rows` 行即读到了表尾）——就向调用方要索引里这段区间
@@ -1155,6 +1163,13 @@ class MessageReader:
                         anchor = (anchors or {}).get((shard.name, md5hex))
                         rebuilt = bool(start and anchor is not None
                                        and self._table_rebuilt(con, table, start, anchor))
+                        # 只删了最新一条（见 docstring 的抽查）：不重扫，核对区间把水位线那行也带上
+                        latest_gone = bool(rebuilt and indexed_in is not None
+                                           and self._only_latest_gone(
+                                               con, table, start,
+                                               indexed_in(shard.name, md5hex, 0, start - 1)))
+                        if latest_gone:
+                            rebuilt = False
                         if rebuilt:
                             start = 0
                             if on_rebuilt is not None:
@@ -1170,8 +1185,9 @@ class MessageReader:
                             # 前向扫描接下来读的是 `(start, 表尾]` 整段。核对放在扫描**之前**：同一份
                             # 快照，先后结果一样；放在之后的话，本轮刚写进去的行（首次导出就是整张表）
                             # 也成了候选，白做一遍逐条回查。
+                            lo = start - 1 if latest_gone else start
                             gone = self._source_gone(con, table,
-                                                     probe(shard.name, md5hex, start, tail))
+                                                     probe(shard.name, md5hex, lo, tail))
                             if gone:
                                 source_gone.append((md5hex, gone))
                         cur = con.execute(
@@ -1234,6 +1250,26 @@ class MessageReader:
                           (local_id,)).fetchone()
         return row is None or int(row[0] or 0) != anchor
 
+    def _only_latest_gone(self, con: decrypt.ReadConnection, table: str, watermark: int,
+                          earlier: Iterable[tuple[int, int]]) -> bool:
+        """锚点那行不在时，判它是不是「只删了最新一条」（判据见 `iter_all` 的 docstring）。
+
+        `earlier` 是索引里水位线之前的未标记行，只抽查第一条；用完即关（它可能是挂着游标的生成器）。
+        """
+        if con.execute(f"SELECT 1 FROM '{table}' WHERE local_id = ?",
+                       (watermark,)).fetchone() is not None:
+            return False                    # 在但 create_time 对不上：同号换了一条消息
+        if self._max_local_id(con, table) < watermark:
+            return False
+        it = iter(earlier)
+        try:
+            first = next(it, None)
+        finally:
+            close = getattr(it, "close", None)
+            if close is not None:
+                close()
+        return first is not None and not self._table_rebuilt(con, table, *first)
+
     def _source_gone(self, con: decrypt.ReadConnection, table: str,
                      candidates: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
         """候选 `(local_id, ts)` 里源表已经没有的那些。按主键逐条回查而不是拿「本段读到的行」
@@ -1287,29 +1323,41 @@ class MessageReader:
         丢掉只会让下次重扫再解一遍；而「这条没有可读字段」本身也是结论。
 
         **刻意不调 `md5_map()`**（与 `iter_parts_input` 同一条理由）：产物里没有 chat_id。
+
+        分片策略同 `iter_all`：单个分片解不开 / 读到一半失败就跳过、记源级降级、记进
+        `skipped_shards`（已供出的行照常落库——回填是幂等 upsert），全部分片都失败才按第一个错误抛。
         """
-        for shard in paths.message_shards(self.acct):
-            with self._open(f"message/{shard.name}") as con:
-                tables = self._shard_tables(con, None)
-                if tables:
-                    self._check("messages", f"message/{shard.name}", con, table=tables[0])
-                for table in tables:
-                    md5hex = table[4:]
-                    for lid, ltype, ts, mc, ct in con.execute(
-                            f"SELECT local_id, local_type, create_time, message_content, "
-                            f"WCDB_CT_message_content FROM '{table}'"):
-                        t = ltype & 0xffffffff
-                        if t not in msgextra.KINDS or mc is None:
-                            continue
-                        try:
-                            raw = _decode_content(mc, ct)
-                        except errors.DecryptError:
-                            self._record_source_degrade("messages", f"message/{shard.name}")
-                            continue
-                        if not raw:
-                            continue
-                        yield (messages.row_key(self.acct, md5hex, shard.name, lid, ts), t,
-                               zlib.compress(appmsg.normalize(raw).encode(), 6))
+        self.skipped_shards = []
+        shards = paths.message_shards(self.acct)
+        for shard in shards:
+            rel = f"message/{shard.name}"
+            try:
+                with self._open(rel) as con:
+                    tables = self._shard_tables(con, None)
+                    if tables:
+                        self._check("messages", rel, con, table=tables[0])
+                    for table in tables:
+                        md5hex = table[4:]
+                        for lid, ltype, ts, mc, ct in con.execute(
+                                f"SELECT local_id, local_type, create_time, message_content, "
+                                f"WCDB_CT_message_content FROM '{table}'"):
+                            t = ltype & 0xffffffff
+                            if t not in msgextra.KINDS or mc is None:
+                                continue
+                            try:
+                                raw = _decode_content(mc, ct)
+                            except errors.DecryptError:
+                                self._record_source_degrade("messages", rel)
+                                continue
+                            if not raw:
+                                continue
+                            yield (messages.row_key(self.acct, md5hex, shard.name, lid, ts), t,
+                                   zlib.compress(appmsg.normalize(raw).encode(), 6))
+            except errors.DecryptError as exc:
+                self.skipped_shards.append((rel, exc))
+                self._record_source_degrade("message_shard", rel)
+        if shards and len(self.skipped_shards) == len(shards):
+            raise self.skipped_shards[0][1]
 
     def iter_parts_input(self) -> Iterator[tuple[int | None, str, str | None]]:
         """为 msg_parts 回填供料：**全量扫描**，逐条 yield `(server_id, msg_key, appmsg_raw)`。
@@ -1327,24 +1375,35 @@ class MessageReader:
 
         `server_id` 照原样带出，`0` 与 `NULL` 都可能（实测 15 个 0）——丢不丢是调用方
         的事：`sid_map` 的主键放不下「没有 server_id」这件事，两者都不该进去。
+
+        分片策略同 `iter_all` / `iter_extras_input`：单个分片解不开就跳过、记降级，全坏才抛。
         """
-        for shard in paths.message_shards(self.acct):
-            with self._open(f"message/{shard.name}") as con:
-                tables = self._shard_tables(con, None)
-                if tables:          # 空 = 该分片里没有匹配的表，**不是**漂移（spec §4）
-                    self._check("messages", f"message/{shard.name}", con, table=tables[0])
-                for table in tables:
-                    md5hex = table[4:]
-                    for lid, ltype, sid, ts, mc, ct in con.execute(
-                            f"SELECT local_id, local_type, server_id, create_time, "
-                            f"message_content, WCDB_CT_message_content FROM '{table}'"):
-                        if (ltype & 0xffffffff) == messages.TYPE_APPMSG and mc is not None:
-                            try:
-                                raw = _decode_content(mc, ct)
-                            except errors.DecryptError:
-                                self._record_source_degrade("messages", f"message/{shard.name}")
+        self.skipped_shards = []
+        shards = paths.message_shards(self.acct)
+        for shard in shards:
+            rel = f"message/{shard.name}"
+            try:
+                with self._open(rel) as con:
+                    tables = self._shard_tables(con, None)
+                    if tables:          # 空 = 该分片里没有匹配的表，**不是**漂移（spec §4）
+                        self._check("messages", rel, con, table=tables[0])
+                    for table in tables:
+                        md5hex = table[4:]
+                        for lid, ltype, sid, ts, mc, ct in con.execute(
+                                f"SELECT local_id, local_type, server_id, create_time, "
+                                f"message_content, WCDB_CT_message_content FROM '{table}'"):
+                            if (ltype & 0xffffffff) == messages.TYPE_APPMSG and mc is not None:
+                                try:
+                                    raw = _decode_content(mc, ct)
+                                except errors.DecryptError:
+                                    self._record_source_degrade("messages", rel)
+                                    raw = None
+                            else:
                                 raw = None
-                        else:
-                            raw = None
-                        yield (sid, messages.row_key(self.acct, md5hex, shard.name, lid, ts),
-                               raw)
+                            yield (sid, messages.row_key(self.acct, md5hex, shard.name, lid, ts),
+                                   raw)
+            except errors.DecryptError as exc:
+                self.skipped_shards.append((rel, exc))
+                self._record_source_degrade("message_shard", rel)
+        if shards and len(self.skipped_shards) == len(shards):
+            raise self.skipped_shards[0][1]

@@ -61,6 +61,17 @@ def validate_months(months: Sequence[str] | None) -> None:
         raise errors.SearchInputError(f"月份格式应为 YYYY-MM：{', '.join(bad)}")
 
 
+# MCP 点读工具一次最多收多少个 msg_key（去重后）：结果要装进单个工具结果的篇幅预算，每个 key
+# 还要单独换算一次完整键。用例本身不设限（CLI 与会话导出按批问任意多个，见 message_media）。
+MAX_MEDIA_KEYS = 500
+MAX_PART_KEYS = 50       # 一条合并转发就可能上万字
+
+
+def check_keys_count(keys: Sequence[str], cap: int) -> None:
+    if (n := len(set(keys))) > cap:
+        raise errors.SearchInputError(f"keys 最多 {cap} 个（本次 {n} 个）", hint="分批查询")
+
+
 LIMIT_RECENT = (1, 500)
 LIMIT_SEMANTIC = (1, 50)
 LIMIT_UNBOUNDED = (1, None)

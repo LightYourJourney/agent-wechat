@@ -34,6 +34,17 @@ def db_paths() -> tuple[pathlib.Path, ...]:
     return (DB_PATH, pathlib.Path(f"{DB_PATH}-wal"), pathlib.Path(f"{DB_PATH}-shm"))
 
 
+def exclusions_db_paths() -> tuple[pathlib.Path, ...]:
+    """排除清单的文件族：基库 + WAL + SHM。**调用时求值**（`exclusions.path()`，理由见那个模块）。
+
+    排除清单也是 WAL：`connect()` 先 ATTACH 它、再执行不带库名的 `PRAGMA journal_mode=WAL`，
+    那条 PRAGMA 作用于所有已 ATTACH 的库。`-wal` 里可能有还没 checkpoint 的墓碑——它与基库
+    同属「删了就不可重建」的那一份。WAL 是本模块的 PRAGMA 定下的，所以文件族也由本模块定义。
+    """
+    p = exclusions.path()
+    return (p, pathlib.Path(f"{p}-wal"), pathlib.Path(f"{p}-shm"))
+
+
 BATCH = 2000
 
 # 两张旁路载荷表的表名（`purge --parts` / `--extras` 按行删它们，表名只在本模块定义一处）。
@@ -284,6 +295,7 @@ CLAIM_RETRACTED = "retracted"
 EVIDENCE_PURGED = "evidence_purged"
 
 _SCHEMA_BODY = f"""
+-- 不带库名：作用于当时已 ATTACH 的全部库，排除清单也是 WAL（见 `connect()` / `exclusions_db_paths`）
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS messages (
     id          INTEGER PRIMARY KEY,
@@ -465,10 +477,13 @@ SCHEMA_VERSION = 14
 
 # FTS5 的 `secure-delete`（SQLite ≥ 3.42）：删除时把被删行的 token 从索引段里**当场**抹掉。
 # 不开的话 `purge --chat` 之后，被删正文的 trigram 仍留在 `*_fts_data` 的活跃页里（实测 8 个里
-# 有 7 个还在），要等某次段合并才消失。它是表级的持久设置（写进 `*_fts_config`），开一次即可。
+# 有 7 个还在），要等某次段合并才消失。它是表级的持久设置（写进 `*_fts_config`）。
 # 更老的 SQLite 不认这条命令（报错会让整次迁移回滚、索引库打不开），所以那时 v8 是空迁移——
-# 残留边界照旧写在 `purge.execute_chat` 的「保证的边界」里。
+# 残留边界照旧写在 `purge.execute_chat` 的「保证的边界」里。迁移只在升级那一刻按**当时**的
+# SQLite 开一次：之后换到支持它的 SQLite、或某张 FTS 表被删后由 ensure 建回，配置就缺了——
+# 所以 `connect()` 每次核一遍 `SECURE_DELETE_FTS`，缺就补（`_ensure_fts_secure_delete`）。
 FTS_SECURE_DELETE_SUPPORTED = sqlite3.sqlite_version_info >= (3, 42, 0)
+SECURE_DELETE_FTS: tuple[str, ...] = ("messages_fts", "derived_fts", "msg_aux_fts", SHORT_FTS)
 FTS_SECURE_DELETE: tuple[str, ...] = (
     "INSERT INTO messages_fts(messages_fts, rank) VALUES('secure-delete', 1)",
     "INSERT INTO derived_fts(derived_fts, rank) VALUES('secure-delete', 1)",
@@ -816,9 +831,11 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     > of a COMMIT where two or more database files are updated, some of those files might
     > get the changes where others might not.
 
-    而本库第一句 DDL 就是 `PRAGMA journal_mode=WAL`（见 `SCHEMA`）。所以「墓碑必须先落」靠的
-    不是事务本身，而是 purge 侧的两段式顺序：先独立提交一次墓碑，再在删除事务里重派生一次。
-    也别给排除库另设 WAL——两个都 WAL 同样不保证跨库原子，只会掩盖真正的收口方式。
+    而本库第一句 DDL 就是 `PRAGMA journal_mode=WAL`（见 `SCHEMA`）。它**不带库名**，按 SQLite 的
+    规则作用于当时已 ATTACH 的全部库——所以排除清单**也是 WAL**（`exclusions.db-wal` / `-shm`
+    是它的文件族，见 `exclusions_db_paths`）。所以「墓碑必须先落」靠的不是事务本身，而是 purge
+    侧的两段式顺序：先独立提交一次墓碑，再在删除事务里重派生一次。两个库都 WAL 不保证跨库原子，
+    这条收口方式不因此改变。
     """
     paths.ensure_home_dirs()
     db = db_path or DB_PATH
@@ -840,12 +857,13 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
         con.executescript(_SCHEMA_SANS_FTS_TRIGGERS)
         con.executescript(exclusions.SCHEMA)
         # migrate：只做 ensure 表达不了的变更。两个 scope 各自事务、各自版本；
-        # **不假设跨库原子**（index.db 与 exclusions.db 是两个文件，主库还是 WAL）。
+        # **不假设跨库原子**（index.db 与 exclusions.db 是两个文件，两个都是 WAL）。
         migrations.apply(con, scope=migrations.SCOPE_MAIN, migrations=MIGRATIONS)
         migrations.apply(con, scope=migrations.SCOPE_EXCLUSIONS, migrations=(),
                          table=migrations.EXCLUSIONS_TABLE)
         con.execute("PRAGMA synchronous=NORMAL")
         _ensure_fts_triggers(con)
+        _ensure_fts_secure_delete(con)
     except (errors.SchemaMigrationError, errors.IndexUnavailable):
         # 迁移失败/库太新：**原样抛出**（它的文案已带 scope/version 与可执行动作），
         # 不翻成 IndexUnavailable——「库坏了」与「库太新/迁移没跑完」是两种病。
@@ -877,7 +895,8 @@ def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
     msg = str(exc)
     hint = ("索引库可能损坏、数据目录不可写或正被另一个进程写锁住；"
             "确认磁盘空间与目录权限、且没有其它导出在跑，"
-            "仍失败则可删除 index.db 后重跑一次导出")
+            # 不让人手删 index.db：会留下装着明文页的 -wal / -shm（`purge --index` 连它们一起删）
+            "仍失败则可 `agent-wechat purge --index` 后重跑一次导出")
     if is_lock_error(exc):
         hint = "数据库被锁住——稍后重试，或确认没有其它导出 / 向量构建在跑"
     elif "no such table: messages" in msg:
@@ -1172,6 +1191,33 @@ def _ensure_fts_triggers(con: sqlite3.Connection) -> None:
     except (sqlite3.Error, OSError) as exc:
         con.rollback()
         raise index_unavailable(exc) from exc
+
+
+def _ensure_fts_secure_delete(con: sqlite3.Connection) -> None:
+    """`connect()` 的收尾：SQLite 支持 secure-delete 时，`SECURE_DELETE_FTS` 里缺这项配置的表补上。
+
+    常态（都在）只有几次 `*_config` 主键点查，不拿写锁。缺了才写（幂等），写锁被别的进程占着就
+    这次不补、下次连接再补——为一项配置让连接失败不划算，删除路径（purge）自己连接时也会补。
+    """
+    if not FTS_SECURE_DELETE_SUPPORTED:
+        return
+    missing = [t for t in SECURE_DELETE_FTS if con.execute(
+        f"SELECT 1 FROM {t}_config WHERE k = 'secure-delete' AND v = 1").fetchone() is None]
+    if not missing:
+        return
+    try:
+        _commit_then_begin(con)
+        for t in missing:
+            con.execute(f"INSERT INTO {t}({t}, rank) VALUES('secure-delete', 1)")
+        con.commit()
+    except errors.IndexUnavailable as exc:
+        if not is_lock_error(exc):
+            raise
+    except (sqlite3.Error, OSError) as exc:
+        if con.in_transaction:
+            con.rollback()
+        if not is_lock_error(exc):
+            raise index_unavailable(exc) from exc
 
 
 def _filter_excluded(con: sqlite3.Connection, keys: Sequence[str]) -> set[str]:
@@ -1495,6 +1541,34 @@ def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
     return [r[0] for r in con.execute(" UNION ".join(parts) + " ORDER BY 1", args)]
 
 
+def drop_aux_vectors(con: sqlite3.Connection) -> list[str]:
+    """`purge --parts` 的连带：辅助文本（引用原文 / 合并转发子消息，`msg_aux_text`）派生出的向量作废。
+    返回删到了分段向量的账号（调用方据此删它们的 ANN 文件，同 `purge --chat`）。
+
+    **调用方负责**：事务边界；在删 `msg_aux_text` **之前**调（受影响的消息靠它找）；连接加载了
+    sqlite-vec（否则 `_vec_exec` 抛 PurgeRefused）。
+    - 长转发的分段向量（`vec_chunks`）**全部**删：每一段都是转发子消息正文的嵌入，没有别的来源。
+    - 有辅助文本的消息投进重嵌队列（`aux`，不级联后继）：主向量文档含引用原文 / 转发开头，下一次
+      构建按删后的文本重算。已在队列里的不改原因（同 `_replace_aux`）。
+    - ANN 照 `delete_chat`：换 token、向量数扣掉删的分段、变更日志整段作废（ANN 文件要删，增量
+      remove 只打删除标记、数据还在文件里），下一次构建整份重建。
+    """
+    if has_table(con, "vec_messages"):
+        con.execute(
+            "INSERT INTO pending_reembed(msg_key, changed_at, reason) "
+            f"SELECT a.msg_key, CAST(strftime('%s','now') AS INTEGER), '{REASON_AUX}' "
+            f"FROM {AUX_TABLE} a JOIN messages m ON m.msg_key = a.msg_key WHERE true "
+            "ON CONFLICT(msg_key) DO UPDATE SET changed_at=excluded.changed_at")
+    if not has_table(con, "vec_chunks"):
+        return []
+    counts = list(_vec_exec(con, "SELECT account, count(*) FROM vec_chunks GROUP BY account"))
+    for acct, n in counts:
+        _vec_exec(con, "DELETE FROM vec_chunks WHERE account=?", (acct,))
+        bump_vector_state(con, acct, -n)
+        reset_vector_changes(con, acct)
+    return [acct for acct, _ in counts]
+
+
 def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[str, int]:
     """删掉一个会话在本工具里的全部副本。**十三张表，一张不漏**（spec §5.1；v13 加了 `msg_aux_text`；另有四张 FTS（v14 加了短词索引）由触发器跟随、两张向量元数据表就地改写。EA-041 补的 `msg_extras` 与 `msg_parts` / `media_refs` 同属按 `msg_key` 前缀删的宽谓词那一类，孤儿行照样盖得住）。
 
@@ -1539,7 +1613,7 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     # 不能用 LIKE：account 里含 `_` 与 `%`，两个都是通配符。
     con.execute("DELETE FROM msg_parts WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
     # 辅助文本已由 msg_parts 的触发器连带删掉；再按前缀删一遍，盖住触发器之外留下的孤儿
-    # （手工改库、旧版本留下的行）。辅助 FTS 由它自己的触发器跟随，secure-delete 由迁移 v13 开。
+    # （手工改库、旧版本留下的行）。辅助 FTS 由它自己的触发器跟随，secure-delete 由 `connect()` 核过（`_ensure_fts_secure_delete`）。
     con.execute(f"DELETE FROM {AUX_TABLE} WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
     con.execute("DELETE FROM media_refs WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
     con.execute("DELETE FROM msg_extras WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
@@ -1562,7 +1636,7 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
         " WHERE account=? AND status!='retracted'"
         " AND claim_id NOT IN (SELECT claim_id FROM fact_evidence)", (account,))
     con.execute(f"DELETE FROM messages WHERE account=? AND {ident.messages_where}",
-                ident.messages_args)  # FTS 与短词索引跟随（触发器；secure-delete 由 v8 / v14 开）
+                ident.messages_args)  # FTS 与短词索引跟随（触发器；secure-delete 见 `_ensure_fts_secure_delete`）
     con.execute(f"DELETE FROM display_names WHERE account=? AND {ident.chat_id_where}",
                 ident.chat_id_args)
     # 重嵌队列与失败账本：它们是**工作清单**，不是用户数据。删掉与删除同一事务——
@@ -1972,12 +2046,15 @@ def aux_backfill_page(con: sqlite3.Connection, after: str,
 
 def aux_backfill_apply(con: sqlite3.Connection,
                        want: Mapping[str, tuple[str, str] | None],
-                       last_key: str | None) -> None:
+                       last_key: str | None, *, read: Mapping[str, bytes]) -> None:
     """写一页补建结果并推进进度（`last_key=None` = 补完了），**一个短写事务**内提交。
 
-    解析在锁外做完才进来，所以这里先在写锁下复查：页里的 key 此刻不在 `msg_parts`（读完这一页
-    之后被 `purge --chat` / `--parts` 删掉了），或已立碑，就**不写**——否则被删的引用原文会以
-    一行孤儿辅助文本复活（删除只靠 `msg_parts` 上的触发器连带）。
+    `read` 是推出 `want` 时读到的载荷（`aux_backfill_page` 的 `{msg_key: raw_xml}`）。解析在锁外
+    做完才进来，所以这里先在写锁下复查 `(msg_key, raw_xml)`：
+    - key 此刻不在 `msg_parts`（读完这一页之后被 `purge --chat` / `--parts` 删掉了），或已立碑，就
+      **不写**——否则被删的引用原文会以一行孤儿辅助文本复活（删除只靠 `msg_parts` 上的触发器连带）；
+    - 载荷变了（导出回看 / `appmsg rebuild` 在这期间改写了它，并已按新载荷写好辅助文本），也**不写**
+      ——按旧载荷推出的文本会把新的覆盖回去。
     """
     try:
         _begin_immediate(con)
@@ -1985,9 +2062,10 @@ def aux_backfill_apply(con: sqlite3.Connection,
         alive: set[str] = set()
         for i in range(0, len(keys), KEYS_BATCH):
             chunk = keys[i:i + KEYS_BATCH]
-            alive.update(k for (k,) in con.execute(
-                f"SELECT msg_key FROM msg_parts WHERE msg_key IN ({','.join('?' * len(chunk))})",
-                chunk))
+            alive.update(k for k, raw in con.execute(
+                f"SELECT msg_key, raw_xml FROM msg_parts "
+                f"WHERE msg_key IN ({','.join('?' * len(chunk))})", chunk)
+                if k in read and bytes(raw) == bytes(read[k]))
         alive -= _filter_excluded(con, sorted(alive))
         _replace_aux(con, {k: v for k, v in want.items() if k in alive})
         # upsert：进度行不在（v13 起新建的库）时也要记下「按当前口径补完了」，否则每次都从头重推

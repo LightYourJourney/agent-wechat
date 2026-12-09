@@ -2,7 +2,7 @@
 
 两条不可违反的约定：
 - 路径的唯一来源是**拥有它的模块**（keys.CACHE_FILE / store.db_paths() /
-  decrypt.tmp_dir() / vector.MODEL_CACHE_DIR / tasks.TASKS_FILE / exclusions.path() /
+  decrypt.tmp_dir() / vector.MODEL_CACHE_DIR / tasks.TASKS_FILE / store.exclusions_db_paths() /
   media.export_root() / paths.HOME_DIR）。
   本模块**不得**自己拼 "passphrase.json" 这类字面量——那是不随拥有者演进的第二份来源。
 - 引用其它模块的常量一律走 `from . import keys` + `keys.CACHE_FILE`，
@@ -143,10 +143,16 @@ def known_artifacts() -> tuple[Artifact, ...]:
         Artifact(None, reader.hints_path(), "file", True, "无"),
         # 翻页提示缓存读-改-写的跨进程锁（0 字节），同 tasks.lock_file 那条
         Artifact(None, reader.hints_lock_file(), "file", False, "无"),
-        # 唯一一个删了就不可重建的产物：它没了，被删的内容下次导出就全回来了（spec §4.1③）
-        Artifact(None, exclusions.path(), "file", True,
-                 "不可重建：它没了，被删内容下次导出会回来", unrebuildable=True),
     ]
+    # 唯一一个删了就不可重建的产物：它没了，被删的内容下次导出就全回来了（spec §4.1③）。
+    # 它也是 WAL（`store.exclusions_db_paths`）：`-wal` / `-shm` 列为已知产物（`--all` 不把它们当
+    # 来历不明的散落条目），同级敏感（`-wal` 里可能有还没 checkpoint 的墓碑）；「不可重建」这一句
+    # 仍只挂在基库上——计划表据它单列一次，三个文件是同一份清单。
+    ex_db, *ex_side = store.exclusions_db_paths()
+    out += [Artifact(None, ex_db, "file", True,
+                     "不可重建：它没了，被删内容下次导出会回来", unrebuildable=True)]
+    out += [Artifact(None, p, "file", True, "排除清单的 WAL 伴生文件，随它一起删")
+            for p in ex_side]
     return tuple(out)
 
 
@@ -205,17 +211,25 @@ def _purge_table(a: Artifact) -> bool:
     把刚被 `--index` 删掉（或从没建过）的库连 schema 建回来。
 
     `secure_delete` 与随后的 checkpoint 同 `purge --chat`（`_execute_chat_locked`）：被删行所在的
-    页当场清零、`-wal` 里的旧帧尽力截断；另一个进程持着库时 checkpoint 会失败，忽略。"""
+    页当场清零、`-wal` 里的旧帧尽力截断；另一个进程持着库时 checkpoint 会失败，忽略。
+
+    `parts` 范围的两张表另有连带（`store.drop_aux_vectors`，与删行同一事务、在删之前）：辅助文本
+    派生的分段向量删掉、受影响的消息进重嵌队列；删到分段的账号，其 ANN 文件随后删掉（同 `--chat`）。
+    两张表各调一次：第二次通常是空操作，只兜住两步之间新写进来的辅助文本。"""
     if not name_there(a.path):
         return False
-    with store.open() as con:
+    with _open_index() as con:                       # 加载 sqlite-vec：parts 要碰 vec_chunks
         con.execute("PRAGMA secure_delete=ON")       # 必须在 DELETE 之前
         con.execute("BEGIN IMMEDIATE")
+        ann_accts = store.drop_aux_vectors(con) if a.scope == "parts" else []
         n = con.execute(f'DELETE FROM "{a.table}"').rowcount
         con.commit()
         with contextlib.suppress(sqlite3.Error):
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    return n > 0
+    for acct in ann_accts:                           # 删不掉的由 ANN 的过期判据兜住（token 已换）
+        with contextlib.suppress(OSError):
+            vector.drop_ann(acct)
+    return n > 0 or bool(ann_accts)
 
 
 def _item(a: Artifact) -> PlanItem:
@@ -1402,9 +1416,9 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
     清单」。**不是**「字节层面不存在」：`secure_delete` 只清 SQLite 自己释放的页，而 vec0 的
     `preview` 列装的是**被删行前一条消息的显示正文**（`vector._INSERT_VEC` 写入的 `preview` 列，真内容）——chunk 没整块
     清空时它仍留在**活跃页**里（评审实测 1200 行形态下，开了本 pragma 也还能在 `messages` 与
-    `vec_messages_auxiliary` 的活跃页里搜到 1–3 次，dbstat 显示它们不在 freelist）。两张 FTS5 表
-    自迁移 v8 起开了 `secure-delete`，被删正文的 trigram 当场抹掉（SQLite < 3.42 除外，见
-    `store.FTS_SECURE_DELETE`）。要字节级
+    `vec_messages_auxiliary` 的活跃页里搜到 1–3 次，dbstat 显示它们不在 freelist）。各张 FTS5 表
+    开了 `secure-delete`（迁移 v8 起，每次连接还核一遍、缺就补），被删正文的 trigram 当场抹掉
+    （SQLite < 3.42 除外，见 `store.SECURE_DELETE_FTS`）。要字节级
     清除只能重建：`purge --index` 后重跑 export。
     """
     # **在飞的长任务闸门**排在最前（紧随 claim 之后）：避免 `chat index` 正在写总目录页或

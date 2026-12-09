@@ -77,8 +77,8 @@ def parse(msg_type: int, raw: str) -> Extra | None:
             return None
         root = ET.fromstring(norm)
     except (ET.ParseError, ValueError):
-        # ValueError 是 `normalize` 没滤净的畸形容引（EA-033 那族）；core 层不许裸抛，
-        # 而这里的语义就是「这条解不开」——与 `appmsg.parse` 同一处置。
+        # ValueError 是兜底：`normalize` 已不因超长数值引用抛（`appmsg._CHARREF_MAX_DIGITS`），
+        # 但 core 层不许裸抛，而这里的语义就是「这条解不开」——与 `appmsg.parse` 同一处置。
         return None
     owner = _ATTR_OWNER[msg_type]
     el = root if owner == "msg" else root.find(owner)

@@ -34,7 +34,7 @@
 媒体**本体**是按需另行导出的：CLI `agent-wechat media export --chat 小李`
 （MCP 对应 `export_chat_media`）把某会话的图片 / 语音 / 视频落到 `~/.agent-wechat/media/`。
 能导出的通常远少于会话里的媒体消息数——微信按需下载并定期清理。计数口径见 TOOLS.md §9：
-`video.missing` 是常态，而 `image.missing` **恒为 0**（图片按目录枚举，不按消息逐条清点）。
+`video.missing` 是常态，`image.missing` 按消息里的图片引用计数（本机已不在的图片，通常占绝大多数）。
 **朋友圈**（`agent-wechat moments export`）的媒体**本工具只从远程取**（本机虽有朋友圈缓存图
 `cache/*/Sns/Img/`，但文件名与动态对不上，不参与——所以别指望导出产物能替代本地备份），
 默认不下载；要拿到本体需显式加 `--with-media`（MCP 对应 `with_media=True`），这会联网——见 Q7。
@@ -143,12 +143,12 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 **Q17：为什么有些 appmsg（引用 / 链接 / 文件 / 转账）读不出来？**
 三种成因，处置各不相同：
 
-1. **没回填**（最常见；也包括「回填跑在这条消息到达微信之前」）。appmsg 的原始 XML **不进
-   `messages`**，而是存在索引库的 `msg_parts` 表里，由 CLI `agent-wechat appmsg rebuild`
-   显式回填（本机实测 37.5–38.7 s，幂等）。没跑过它时，`chat export` 的产物里 appmsg 只显示
-   `[appmsg: 标题]`，MCP 的 `get_message_parts` 答不出任何 key——两者的信封都会带 `degraded`
-   + `hint` 指出这件事。回填扫的是**微信库**，`export` **不写**这张表，所以**回填之后新到
-   微信**的 appmsg 要重跑一次才拿得到内容。
+1. **没回填**（只发生在第十轮之前导出的历史消息上）。appmsg 的原始 XML **不进 `messages`**，而是存在
+   索引库的 `msg_parts` 表里。第十轮起 `export` 在写 `messages` 的同一事务里一并写入它（新到的 appmsg
+   导出即有）；第十轮之前导出的那些要靠 CLI `agent-wechat appmsg rebuild` 回填一次（本机实测 37.5–38.7 s，
+   幂等）。没回填时，`chat export` 的产物里那些 appmsg 只显示 `[appmsg: 标题]`，MCP 的
+   `get_message_parts` 答不出对应的 key——两者的信封都会带 `degraded` + `hint` 指出这件事。
+   （位置 / 名片的 `msg_extras` 仍不由 `export` 写，见 DATA_MODEL.md。）
 2. **解不开（`unparsed`）**：载荷解压失败（半拷贝的 WAL / 手工改过的索引库），或三步规范化后
    仍不是合法 XML。**设计期那次全量普查**里，规范化把 appmsg 的可解析率从 32.8% 提到
    **99.9985%**（66,655 / 66,656，普查自己的语料与分母）。**而本机实测是 0** —— 见下面

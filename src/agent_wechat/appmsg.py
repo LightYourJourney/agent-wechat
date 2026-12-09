@@ -44,10 +44,20 @@ _XML_DECL = re.compile(r"<\?xml[^>]{0,4096}\?>")
 # （`&#abc;` / `&#;` / `&#xg;`）**既不匹配也不删除**——它们不是数值引用，删它们是越权，
 # 留给 ET 判成 `malformed` 更诚实。
 _CHARREF = re.compile(r"&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));")
+# 码位上限 0x10FFFF 的位数：十六进制 6 位、十进制 7 位（1114111）。去掉前导零后超过它的必然越界，
+# 直接当非法引用删掉、**不交给 `int()`**——十进制 int 转换有 4300 位上限（Python 3.11+），
+# `&#` 加六千个 `1` 会抛裸 `ValueError`，而 `normalize` 的调用方不止一处（`parse` / `msgextra.parse` /
+# `reader.iter_extras_input`），让它自己不抛比每处各包一层 try 可靠。前导零不改变码位
+# （`&#0000000065;` 就是 'A'），所以按去零后的位数判，不在正则里给量词封顶。
+_CHARREF_MAX_DIGITS = {16: 6, 10: 7}
 
 
 def _keep_charref(m: re.Match) -> str:
-    cp = int(m.group(1), 16) if m.group(1) else int(m.group(2), 10)
+    base, digits = (16, m.group(1)) if m.group(1) else (10, m.group(2))
+    digits = digits.lstrip("0") or "0"
+    if len(digits) > _CHARREF_MAX_DIGITS[base]:
+        return ""
+    cp = int(digits, base)
     ok = (cp in (9, 10, 13) or 0x20 <= cp <= 0xD7FF
           or 0xE000 <= cp <= 0xFFFD or 0x10000 <= cp <= 0x10FFFF)
     return m.group(0) if ok else ""
@@ -59,7 +69,7 @@ def normalize(raw: str) -> str:
     对真机三类形态（无声明 / 声明在文首 / 声明嵌在 `<msg>` 内部）幂等；**声明排在群前缀
     之前时不幂等**——首轮剥掉声明后，群前缀才暴露出来，第二轮会再剥一次（EA-106）。
     生产链（导出 → 解析）不产生该形态；`test_normalize_is_a_fixed_point` 只对已规范化
-    形态断言不动点。"""
+    形态断言不动点。**对任意 `str` 不抛**（超长数值引用见 `_CHARREF_MAX_DIGITS`）。"""
     s = _GROUP_PREFIX.sub("", raw.lstrip())
     s = _XML_DECL.sub("", s)
     return _CHARREF.sub(_keep_charref, s).strip()
@@ -461,6 +471,20 @@ _QUOTE_SECRET_MARKERS = ("aeskey", "cdnthumburl", "cdnmidimgurl", "cdnbigimgurl"
                          "cdnattachurl", "cdnurl", "fileuploadtoken", "filekey")
 
 
+# 字段表的值里出现这些标记就整条丢：叶子值可以是一段转义过的内层 XML（`<img aeskey="…"
+# cdnthumburl="…"/>`），属性形态的凭据前面是空格 / 引号 / 制表符，`_SECRET_PARAM` 只认
+# `?&;,#` 或值开头后的 `name=`，认不出来（审查合成复现）。与引用原文同一份标记，外加 `authkey`
+# （公众号链接的鉴权参数；查询串形态本来就被 `_SECRET_SEG` 拦，这里补它的属性形态）。
+# 只用于字段表：`Link.url` 与 `msgextra` 的白名单属性不走这道——普通 URL 路径里出现
+# `cdnurl` 这类子串不该让整条链接消失。
+_FIELD_SECRET_MARKERS = _QUOTE_SECRET_MARKERS + ("authkey",)
+
+
+def _has_secret_marker(value: str) -> bool:
+    low = value.lower()
+    return any(m in low for m in _FIELD_SECRET_MARKERS)
+
+
 def _xml_like(s: str) -> bool:
     """引用原文是不是一段（可能带群前缀、可能被再转义过的）XML 或带着凭据，而不是人写的字。
 
@@ -669,19 +693,15 @@ def _parse_root(raw: str) -> tuple[ET.Element | None, str | None, str | None]:
     if is_dangerous(raw):
         return None, "rejected", None
     try:
-        # `normalize` **必须在 try 之内**：它自己会抛 `ValueError`（见下面 `except` 的注释）。
-        # 把它挪到 try 外，这个分支就失去它**唯一真正接住的东西**，裸 `ValueError` 直接逃出
-        # core 层——`appmsg_rebuild_parts` 对每条载荷调 `parse` 且无外层 try，整次回填会崩。
         norm = normalize(raw)
         if is_dangerous(norm):
             return None, "rejected", None
         root = ET.fromstring(norm)
     except (ET.ParseError, ValueError):
-        # `ValueError` 这一支**不是纯防御性的**：它接住的主要是 **`normalize` 自己的
-        # `ValueError`** —— `_keep_charref` 的 `int(group(2), 10)` 撞上 Python 3.11+ 的
-        # 十进制 int 转换上限（4300 位）。有 repro：
-        # `parse("<msg>&#" + "1" * 6000 + ";</msg>")`（`is_dangerous` 不拦它——无 DTD/ENTITY，
-        # 而载荷是对手可控的）。这正是上面 `normalize` 不能挪出 try 的原因。
+        # `ValueError` 这一支是**防御性的**：它原先接住的是 `normalize` 自己的 `ValueError`
+        # （`_keep_charref` 对超长十进制引用调 `int()` 撞上 4300 位上限，repro：
+        # `parse("<msg>&#" + "1" * 6000 + ";</msg>")`）；现在 `normalize` 先按位数判越界、不再抛
+        # （见 `_CHARREF_MAX_DIGITS`），这一支只剩兜底（理由见下）。
         #
         # **`ET.fromstring` 自己不抛 `ValueError`**：stdlib/expat 对带编码声明的 str 一律正常
         # 解析（实测 3.12/expat 对 `encoding="utf-8"` / `"gbk"` / `"nonsense-99"` 都不抛）；
@@ -710,7 +730,7 @@ def parse(raw: str) -> ParseResult:
     fields: list[tuple[str, str]] = []
     dropped = 0
     for p, v in _leaf_fields(appmsg_el, kind):
-        if _is_secret(p, v):
+        if _is_secret(p, v) or _has_secret_marker(v):
             continue
         if _is_opaque_blob(v):
             dropped += 1

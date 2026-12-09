@@ -568,3 +568,145 @@ def test_every_vec_messages_writer_bumps_the_vector_state():
     assert len(writers) >= 6, writers
     assert missing == [], missing
     assert no_log == [], no_log
+
+
+# ================================================================ 拒读会话很多时的精确检索
+
+N_MANY = 50
+
+
+def _many_chats(con) -> MapEmbedder:
+    """50 个会话各一条，第 i 个会话的那条离查询第 i 近（距离两两不同）。"""
+    rows = [(f"c{i:02d}@chatroom", 1, f"会话{i}的一句", T0 + i) for i in range(N_MANY)]
+    mapping = {f"会话{i}的一句": unit(0.99 - 0.015 * i, i + 1) for i in range(N_MANY)}
+    mapping["问"] = E0
+    return _seed(con, rows, mapping)
+
+
+def _keyed(hits) -> list[tuple[str, float]]:
+    return [(h["msg_key"], h["distance"]) for h in hits]
+
+
+def _same_as_filtering_afterwards(emb, denied, **kw):
+    """带拒读清单的结果 = 不带时取全量、去掉那些会话后的同一页（几种 offset / limit 都比）。"""
+    full = vector.semantic_search("问", account=ACCT, limit=N_MANY, embedder=emb,
+                                  max_distance=2, **kw)["hits"]
+    md5s = {messages.chat_md5(c) for c in denied}
+    want = [h for h in full if messages.chat_md5(h["chat_id"]) not in md5s]
+    for limit, offset in ((5, 0), (10, 3), (N_MANY, 0)):
+        res = vector.semantic_search("问", account=ACCT, limit=limit, offset=offset, embedder=emb,
+                                     exclude_chats=denied, max_distance=2, **kw)
+        assert _keyed(res["hits"]) == _keyed(want[offset:offset + limit]), (limit, offset)
+    return want
+
+
+@pytest.mark.parametrize("n_denied", [0, 3, 8, 9, 14, 20, 30, 40])
+def test_exact_search_with_many_denied_chats_matches_filtering_afterwards(env, n_denied):
+    """sqlite-vec 0.1.9 的 KNN 约束一多（约 14 条 `acct_chat != ?` 起，且不单调）就报
+    `unable to use function MATCH in the requested context`。拒读的恰是最近的那几个会话：逼出补取。"""
+    emb = _many_chats(env)
+    want = _same_as_filtering_afterwards(emb, [f"c{i:02d}@chatroom" for i in range(n_denied)])
+    assert len(want) == N_MANY - n_denied
+
+
+def test_denied_chats_absent_from_the_account_cost_nothing(env):
+    """拒读清单里大半是本账号没有的会话（别的账号的、早删光的）：只下推本账号真有的那几个。"""
+    emb = _many_chats(env)
+    denied = [f"gone{i}@chatroom" for i in range(40)] + ["c00@chatroom", "c01@chatroom"]
+    assert len(_same_as_filtering_afterwards(emb, denied)) == N_MANY - 2
+
+
+def test_chat_scoped_search_ignores_a_long_deny_list(env):
+    """限定会话时入口已核过它不在拒读清单里，拒读条件不必（也不能大量）下推。"""
+    emb = _many_chats(env)
+    denied = [f"c{i:02d}@chatroom" for i in range(40)]
+    base = vector.semantic_search("问", chat_id="c45@chatroom", account=ACCT, embedder=emb,
+                                  max_distance=2)
+    res = vector.semantic_search("问", chat_id="c45@chatroom", account=ACCT, embedder=emb,
+                                 max_distance=2, exclude_chats=denied)
+    assert res["hits"] and _keyed(res["hits"]) == _keyed(base["hits"])
+    # 直接调 core、点名的会话本身被拒：仍然什么都不给
+    gone = vector.semantic_search("问", chat_id="c03@chatroom", account=ACCT, embedder=emb,
+                                  max_distance=2, exclude_chats=denied)
+    assert gone["hits"] == []
+
+
+def test_global_search_without_ann_and_many_denied_chats(env, monkeypatch, ann_calls):
+    """够 ANN 门槛、但近似索引缺失时回落精确扫描：同样不能因拒读清单长而报错。"""
+    monkeypatch.setattr(vector, "ANN_MIN_VECTORS", 40)
+    emb = _many_chats(env)
+    for p in vector.ann_files(ACCT):
+        p.unlink()
+    denied = [f"c{i:02d}@chatroom" for i in range(20)]
+    res = vector.semantic_search("问", account=ACCT, limit=5, embedder=emb, max_distance=2,
+                                 exclude_chats=denied)
+    assert ann_calls == [] and _ann_notes(res)
+    assert [h["chat_id"] for h in res["hits"]] == [f"c{i:02d}@chatroom" for i in range(20, 25)]
+
+
+# ================================================================ 按账号判断索引是否为空
+
+def test_account_without_vectors_says_the_index_is_empty(env):
+    """全库有向量（别的账号的），当前账号一条都没有：报空索引，而不是安静地返回空结果。"""
+    emb = _seed(env, [(CHAT_A, 1, "别的账号的一句", T0)], acct="acct_other")
+    with pytest.raises(errors.VectorIndexEmpty):
+        vector.semantic_search("别的账号的一句", account=ACCT, embedder=emb)
+    with pytest.raises(errors.VectorIndexEmpty):
+        vector.semantic_search("别的账号的一句", chat_id=CHAT_A, account=ACCT, embedder=emb)
+    assert vector.semantic_search("别的账号的一句", account="acct_other", embedder=emb)["hits"]
+
+
+def test_account_whose_messages_are_all_unembeddable_says_the_index_is_empty(env):
+    """当前账号有消息、构建也跑过，但没有一条可嵌入（全是图片）：同样报空索引。"""
+    store.upsert_batch(env, [mk_row(ACCT, CHAT_A, i, "[image]", msg_type=3, ts=T0 + i)
+                             for i in range(1, 4)])
+    emb = _seed(env, [(CHAT_A, 1, "别的账号的一句", T0)], acct="acct_other")
+    with pytest.raises(errors.VectorIndexEmpty):
+        vector.semantic_search("别的账号的一句", account=ACCT, embedder=emb)
+
+
+# ================================================================ 验完 sha256 到打开之间被换掉
+
+def test_ann_swapped_between_verify_and_open_is_not_used(ann_env, ann_calls, monkeypatch, tmp_path):
+    from usearch.index import Index
+    import numpy as np
+    idx, _ = vector.ann_files(ACCT)
+    n = len(Index.restore(str(idx), view=True))
+    other = Index(ndim=vector.DIM, metric="cos", dtype="i8")
+    rng = np.random.default_rng(0)
+    other.add(np.arange(1, n + 1, dtype=np.uint64),
+              rng.standard_normal((n, vector.DIM)).astype(np.float32))
+    swap = tmp_path / "other.usearch"
+    other.save(str(swap))                             # 条数相同、内容不同、没验过的文件
+    real = vector._verify_ann
+
+    def verify_then_swap(st, account):
+        bad = real(st, account)
+        os.replace(swap, idx)
+        return bad
+    monkeypatch.setattr(vector, "_verify_ann", verify_then_swap)
+    res = vector.semantic_search("第3条消息正文", account=ACCT, embedder=ann_env.emb)
+    assert ann_calls == [], "载入的不是验过的那份，不能用"
+    assert _ann_notes(res) and res["hits"][0]["content"] == "第3条消息正文"
+
+
+# ================================================================ 重嵌失败也刷新近似索引
+
+def test_reembed_failure_still_refreshes_the_ann(ann_env):
+    con, emb = ann_env.con, ann_env.emb
+    store.upsert_batch(con, [mk_row(ACCT, CHAT_A, 500, "新到的一条", ts=T1)])   # 前向扫描
+    store.upsert_batch(con, [mk_row(ACCT, CHAT_A, 1, "改后嵌不了的正文", ts=T0)])  # 进重嵌队列
+
+    class Poison(MapEmbedder):
+        def embed(self, texts):
+            if any("嵌不了" in t for t in texts):
+                raise RuntimeError("这条嵌不了")
+            return super().embed(texts)
+
+    with pytest.raises(errors.VectorError, match="重嵌失败"):
+        vector.build_index(embedder=Poison(emb.mapping))
+    # 前向扫描写进去的新向量照样进了近似索引，向量数也记上了
+    assert vector._ann_status(con, ACCT).head["token"] == _state_token(con)
+    total = con.execute("SELECT count(*) FROM vec_messages").fetchone()[0]
+    assert vector._meta(con)["embedded"] == total == N_ANN + 1
+    assert store.reembed_queue_stats(con, ACCT)["failed"] == 1

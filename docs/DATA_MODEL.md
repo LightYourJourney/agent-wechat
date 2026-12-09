@@ -12,6 +12,7 @@
 ├── index.db                # 本地检索库（SQLite, WAL 模式，明文 + FileVault）
 ├── index.db-wal / -shm     # WAL 伴生文件
 ├── exclusions.db           # 排除清单：被销毁会话的墓碑；**唯一不可重建的产物**（见 §3、§9）
+├── exclusions.db-wal / -shm # 排除清单也是 WAL（`-wal` 里可能有还没 checkpoint 的墓碑，与基库同样不可重建）
 ├── tasks.json              # 导出长任务的状态与进度（已结束的最多留 200 条、30 天；purge --chat 删掉指名该会话的已结束记录）
 ├── tasks.json.lock         # tasks.json 的跨进程锁（空文件）
 ├── sync.lock               # sync 的全局互斥锁（空文件）
@@ -339,8 +340,9 @@ CREATE TABLE IF NOT EXISTS aux_backfill (id INTEGER PRIMARY KEY CHECK (id = 1),
   水位线还没走过它，只投水位线以内的会让它的旧引用向量永远留着。
 - **删除**由 `msg_parts` 上的触发器连带：`purge --chat` / `purge --parts` / 任何删 `msg_parts` 的路径都不会
   漏掉它；`delete_chat` 另按 `msg_key` 前缀再删一遍（盖住触发器之外的孤儿），`chat_row_counts` 计 `aux` 与
-  全局不变量 `aux_fts_orphans`（计划与核查都看得见）。`purge --parts` 的计划多一行这张表。迁移 v13 给
-  `msg_aux_fts` 开了 FTS5 `secure-delete`（同 v8），被删的引用原文不留 trigram（SQLite < 3.42 除外）。
+  全局不变量 `aux_fts_orphans`（计划与核查都看得见）。`purge --parts` 的计划多一行这张表，并在同一事务里删掉
+  全部 `vec_chunks`、把有辅助文本的消息投进重嵌队列（原因 `aux`），见 USAGE `purge --parts`。迁移 v13 给
+  `msg_aux_fts` 开了 FTS5 `secure-delete`（同 v8；之后每次连接还核一遍、缺就补），被删的引用原文不留 trigram（SQLite < 3.42 除外）。
 - **检索**：`search.search` 的关键词一路同时查它（同一组 WHERE：账号 / 会话 / 时间窗 / DENY / 墓碑），只在
   这里命中的 hit 带 `matched_in`；向量文档文本经 LEFT JOIN 取 kind=quote 的那段（`vector.doc_text`）。
 - **存量补建**：迁移 v13 只建表并插一行进度（`done=0`），**不在迁移里逐行解析**（几万行解压 + 解析会长时间
@@ -436,7 +438,9 @@ CREATE TABLE watermark (
 - **表重建识别**（v10）：每轮先看源表 `local_id = max_local_id` 那行——不在，或 `create_time`
   ≠ `anchor_ts`，就当表被重建过（或最新一条被删了）：该会话水位线归零、从头重扫（键含
   `create_time`，重扫幂等；这一轮的 `rows` 计数含重扫读到的行，同 `--full`）。`anchor_ts`
-  为 NULL（v10 迁移时回填不到）不判。
+  为 NULL（v10 迁移时回填不到）不判。**例外（只删了最新一条）**：那行**不在**（不是对不上）、
+  源表 max(local_id) ≥ 水位线、且抽查索引里一条更早的行（local_id 与 create_time）在源表里仍对得上，
+  就不归零、不重扫——被删的那条标 `source_gone_at`，新消息照常增量；任一条不满足仍按重建处理。
 - **断点续传**：水位线与消息写入在**同一事务**；任意时刻被杀，重跑自动从断点继续，
   最多重复处理一批（被幂等 upsert 吸收），不丢数据
 - **幂等修正**：`ON CONFLICT(msg_key) DO UPDATE ... WHERE` `content` / `sender_name` /
@@ -580,7 +584,8 @@ for chat, in con.execute("SELECT DISTINCT chat_id FROM messages"):
 
 ## 9. 备份与销毁
 
-- 备份：拷贝 `index.db`（+`-wal`/`-shm`）**与 `exclusions.db`** 即可；`~/.agent-wechat/` 会自动尝试排除出
+- 备份：拷贝 `index.db` **与 `exclusions.db`**，两个都连同各自的 `-wal`/`-shm`（两个库都是 WAL，最新的写入可能还在 `-wal` 里；
+  或先确认没有进程开着库——最后一条连接关闭时会把 `-wal` 并回基库）；`~/.agent-wechat/` 会自动尝试排除出
   Time Machine（用 `status` 的「备份排除」一行确认）。**`exclusions.db` 不能漏**：它是唯一不可重建的产物，只恢复 `index.db` 的话，
   被销毁的会话会在下次 `export --full` 时**整批复活**——索引里没有墓碑可拦，而文件系统上看
   不出任何异常
@@ -598,7 +603,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
 ) WITHOUT ROWID;
 ```
 
-- **三个 scope**：`main`（`index.db` 主表，当前 **14**）、`vector`（向量表，当前 **2**：v2 补了 ANN 变更日志 `vector_changes` 与 `vector_ann`）、
+- **三个 scope**：`main`（`index.db` 主表，当前 **14**）、`vector`（向量表，当前 **4**：v2 补了 ANN 变更日志 `vector_changes` 与 `vector_ann`，v3 把合并转发投进重嵌队列，v4 加长转发分段向量 `vec_chunks`）、
   `exclusions`（在 `exclusions.db` 里，SQL 写作 `exclusions.schema_version`，当前 **1**）。
 - **ensure 与 migrate 分工**：`CREATE … IF NOT EXISTS` 每次连接照跑（缺对象就补建的自愈）；
   迁移只处理 `IF NOT EXISTS` **表达不了**的变更（改触发器体、加列、重建表），每条只跑一次。
@@ -609,7 +614,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
 - **整次升级 = 一笔事务**：`BEGIN IMMEDIATE; <本次全部待执行迁移的 DDL>; <逐条写版本行>;
   COMMIT`。任一句失败整次回滚（版本停在升级前），抛 `SchemaMigrationError`；下次连接重做。
   已是最新的库走只读快路径，**不拿写锁**；重复执行是 no-op（`applied_at` 都不变）。
-- **不假设跨库原子**：`index.db` 与 `exclusions.db` 是两个文件、主库是 WAL，跨文件 COMMIT
+- **不假设跨库原子**：`index.db` 与 `exclusions.db` 是两个文件、两个都是 WAL，跨文件 COMMIT
   不保证崩溃原子；两个 scope 各自版本化，一个成功一个失败时下次连接接着做。
 - **版本过新**：库的版本高于程序已知最新版时**拒绝打开**（不写库），提示升级程序或恢复备份
   ——降级运行新库会把未知结构改坏。
@@ -665,7 +670,8 @@ CREATE TABLE IF NOT EXISTS reembed_failures (
 ) WITHOUT ROWID;
 ```
 
-消费成功时与队列行一起删；失败只累计次数与最近原因，队列行留在原处等下一轮。
+消费成功时与队列行一起删；失败只累计次数与最近原因，队列行留在原处等下一轮——取下一批时
+失败过的排在没失败过的后面（次数少的在前），不会一直占着队首。
 
 `reason` 除触发器写的 `content` / `msg_type` / `sender` 外还有两种（v9 之前的库里还可能留着 `chat_id`）：`prefix`（自己没变、
 上一条的正文变了，上文前缀过时）与 `reused`（向量构建扫过之后被删、`id` 又被新消息复用的行——
@@ -676,7 +682,7 @@ CREATE TABLE IF NOT EXISTS reembed_failures (
 `prefix` 还有第三个来源：前向扫描遇到**乱序入库**的行（比本会话已见的消息更早、却后入库）时，它自己的上文
 按时间回查（与重嵌同口径），并把它在时间上**已嵌入**的后继以 `prefix` 投进队列。
 `purge --chat` 会在删除事务里连这两张表一起清（它们是工作清单，不是用户数据）。
-`vector.build_index` 每轮消费最多 4 批（每批 64 条），`rebuild=True` 清空队列（指定账号时只清该账号的向量、水位线与队列行；指定的账号覆盖向量侧出现的全部账号时
+`vector.build_index` 按批（每批 64 条）消费：手动构建消费到队列清空，`sync` 里限时 60 s（至少一批），`rebuild=True` 清空队列（指定账号时只清该账号的向量、水位线与队列行；指定的账号覆盖向量侧出现的全部账号时
 按整库重建处理）。`vector_meta.embedded` 在按账号清除的同一事务里按实际行数重算；`skipped` 是自上次整库重建以来的
 累计值，按账号重建时先扣掉该账号原先的估计跳过数，免得重扫时再算一遍。
 

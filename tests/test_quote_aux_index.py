@@ -366,16 +366,17 @@ def test_backfill_does_not_resurrect_a_purged_part(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     (key,) = _seed_v12_parts(1)
     with store.open() as con:
+        raw = dict(store.aux_backfill_page(con, "", 10))
         con.execute("DELETE FROM msg_parts")
         con.commit()
-        store.aux_backfill_apply(con, {key: ("quote", "被删的原话")}, None)
+        store.aux_backfill_apply(con, {key: ("quote", "被删的原话")}, None, read=raw)
         assert _aux(con) == {}
         con.execute("INSERT INTO exclusions.excluded(msg_key, account, chat_md5, excluded_at) "
                     "VALUES (?,?,?,0)", (key, ACCT, md5(FRIEND)))
         con.commit()
     _seed_v12_parts(1)
     with store.open() as con:
-        store.aux_backfill_apply(con, {key: ("quote", "被删的原话")}, None)
+        store.aux_backfill_apply(con, {key: ("quote", "被删的原话")}, None, read=raw)
         assert _aux(con) == {}, "已立碑的也不写"
 
 

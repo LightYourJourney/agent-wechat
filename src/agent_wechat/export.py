@@ -185,7 +185,7 @@ def backfill_aux(con: sqlite3.Connection, *, batch: int = store.BATCH) -> int:
 
     为什么分批、且解析在锁外：存量可能有几万行（本机 66,663 行），一次做完要逐行解压 + 解析，
     放进一个事务（或迁移）就是长时间持写锁——并发的检索、导出、`purge` 都要等。每页只在写入
-    那一刻拿锁（`store.aux_backfill_apply` 在锁内复查这一页的 key 还在不在 msg_parts）。
+    那一刻拿锁（`store.aux_backfill_apply` 在锁内复查这一页的 key 还在、载荷没被改写）。
     文本口径与新写入的行完全相同（`appmsg.parse_stored` → `appmsg.aux_text`）。
     """
     cursor = store.aux_backfill_cursor(con)
@@ -197,6 +197,6 @@ def backfill_aux(con: sqlite3.Connection, *, batch: int = store.BATCH) -> int:
             res = appmsg.parse_stored(blob)
             want[key] = appmsg.aux_text(res.appmsg) if res.appmsg is not None else None
         cursor = page[-1][0] if len(page) >= batch else None
-        store.aux_backfill_apply(con, want, cursor)
+        store.aux_backfill_apply(con, want, cursor, read=dict(page))
         done += len(page)
     return done

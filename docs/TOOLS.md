@@ -107,6 +107,10 @@
 触发列差异，重建索引时自然消除）、触发器缺失、排除清单缺失而索引库存在、以及索引库 schema 版本落后或
 损坏/被写锁占用（此时 `index` 计数按 0 呈现）。
 
+`scope_notes`（只在有话要说时出现）：`AGENT_WECHAT_DENY` 里**既不像会话 id、索引里也没有这个会话**的条目，
+每条一句（条目原样回显）。最常见的成因是写成了展示名——读取范围按 username 判，展示名对不上任何会话，
+这条配置就静默失效。自定义微信号不像 `wxid_*`，但索引里有这个会话时不提示。CLI `status` 以「读取范围:」行印同一份。
+
 ---
 
 ## 2. list_contacts
@@ -280,7 +284,7 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 `status`: `running` / `done` / `failed`；失败时 `error` 含中文原因。`rows` 与 `skipped`
 **按 kind 各有各的口径，别混用**：
 
-- `kind: "export"`（`export_full_history`）：记录带 `chat_id`（省略 `contact` 时为 `null`）与 `full`；`rows` = 本轮**新插入索引的行数**（已在库里的行被重扫、改写都不计：微信里删掉会话最新一条后的整表重扫、
+- `kind: "export"`（`export_full_history`）：记录带 `chat_id`（省略 `contact` 时为 `null`）与 `full`；`rows` = 本轮**新插入索引的行数**（已在库里的行被重扫、改写都不计：微信里删掉会话最新一条、之后又没有新消息时的整表重扫、
   `full=true` 重导已有数据、旧消息被改写，`rows` 都可能是 0）——
   不是「读到多少行」。被排除清单挡下的行（已销毁会话的那些）不计入，所以它不再等于
   导出扫描过的行数。有行被挡下时另带 `skipped` = 被挡下的**行数**；挡下 0 行时不出这个
@@ -428,8 +432,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   最近一条可嵌入消息（不设条数上限；旧索引里同一会话真名与 `md5:<hex>` 混存时两种 id 一起找），无需为了
   连续上文而耗时全量 `rebuild: true`。
 - 进度见 `get_task_status`（`kind: "vector"`，`rows` 为本轮已嵌入行数，`skipped` 为本轮跳过行数）。
-- **历史改写会被增量构建修正**：Phase 02 投递到 `pending_reembed`，本工具每轮消费最多
-  4 批（每批 64 条），只重嵌改动的那条与受上文前缀影响的后继。积压与失败次数用
+- **历史改写会被增量构建修正**：Phase 02 投递到 `pending_reembed`，本工具按批（每批 64 条）
+  消费到队列清空（`sync` 里限时 60 s），只重嵌改动的那条与受上文前缀影响的后继。积压与失败次数用
   CLI `agent-wechat vector-status` 查看（只读）。
 - **回复消息的文档文本含引用原文**（第十轮）：引用（appmsg 57）在正文前拼上「回复「被引用的原话」：」
   （原话最多 60 字，超出以 `…` 截断；取 §13 的 `quote.content`，即过滤后的那份）。被引用的不是文本时，
@@ -654,7 +658,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   4. 索引库打不开或读不了（如损坏）→ **本次不导视频与贴纸**（两者归属都靠 `media_refs`），图片 / 语音照常——**不会**退回旧的
      账号级枚举：那会把账号视频树里的**全部**文件写进本次请求的会话目录（错归属比缺归属更坏）。
 - `counts[*].skipped` 是本次因产物**已存在**、或**本轮内重复**（同一个贴纸 md5 被发多次，
-  只取一次件）而跳过的**文件**数（**按文件**计，不是消息条数）；
+  只取一次件）而跳过的**文件**数（**按文件**计，不是消息条数）；同一个 md5 出现在别的月份 / 会话时
+  也不再联网，从本轮已取到的那份复制到对应目录（计 `ok`；没取到的照第一次的结局计数）；
   它不吃 `limit` 预算。`counts[*].remaining` 是撞上 `limit` 时还有多少个**未导出**（CLI 印的是
   四类之和）。
 - `truncated=true` 表示触及 `limit` 提前收手，结果不完整——`remaining` 含续跑时**仍会失败**的
@@ -672,8 +677,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 卡片），渲染成 HTML 时间线（**默认单文件自包含**、CSS 内联；开 `with_media` 后另写同级
 `media/` 目录，HTML 以相对路径引用它——**只搬 `index.html` 会断图**），返回计数、时间
 窗口与输出目录。
-**默认不联网**——不加 `with_media` 时全程零网络，产物里图片 / 视频标「远程，未下载」，
-其余（`kind=other`，如外链媒体）标「外部链接媒体」。
+**默认不联网**——不加 `with_media` 时全程零网络，产物里图片 / 视频标「远程，未下载」（`out_dir` 里
+已有上次带 `with_media` 下好的产物时照样引用，见下方「说明」），其余（`kind=other`，如外链媒体）标「外部链接媒体」。
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
@@ -709,12 +714,16 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 **说明**：
 - 产物是 `out_dir/index.html`（目录 0700、文件 0600），双击即可离线阅读。信封**不回传
   文件清单**，明细用文件系统工具在 `out_dir` 下自行查看。
-- **受 `AGENT_WECHAT_DENY` 约束**：`contact` 指向被拒会话时返回 error；不限作者时，被拒作者的动态
-  被跳过（不进产物，也不计入 `posts` / `remaining`）。CLI `moments export` 不受约束。
+- **受 `AGENT_WECHAT_DENY` 约束（动态作者与评论 / 点赞者都拦）**：`contact` 指向被拒会话时返回 error；
+  不限作者时，被拒作者的动态被跳过（不进产物，也不计入 `posts` / `remaining`）；留下的动态里，被拒者的
+  评论、点赞（连同其表情 / 图片评论，不去下载）一并去掉，不计入 `comments` / `likes`；「A 回复 X」里
+  X 被拒时回复留下、只省掉「回复 X」那段（显示成「A：…」）。CLI `moments export` 不受约束。
 - **`window` 是微信本地缓存的窗口，不是完整历史**——更早的动态不在本机。本机实测
   1,923 条覆盖 2013-02~2026-09，且密度极不均。产物页首也会如实标注这一点。
-- **`with_media=false` 时产物不含任何图片**：朋友圈媒体只有远程 URL，本机的缓存图
-  与动态对不上（文件名四种哈希变体全部 0 命中），因此不参与渲染。想要图必须开 `with_media`。
+- **`with_media=false` 时不下载任何图片**：朋友圈媒体只有远程 URL，本机微信的缓存图
+  与动态对不上（文件名四种哈希变体全部 0 命中），因此不参与渲染。要新下图必须开 `with_media`；
+  但 `out_dir` 里**上次带 `with_media` 已下好的产物**（正文媒体、视频封面、评论表情 / 图片）照样引用、
+  算入 `media_downloaded` / `comment_media_downloaded`——探测是纯本地 stat，不联网。
 - **联网边界**（本项目零网络红线上**本次新增的**显式例外）：仅当 `with_media=true` 时，
   按动态逐条构造 URL 并**直连**（不使用环境代理，不读 `http_proxy`）微信 CDN——后缀
   `*.qpic.cn` / `*.video.qq.com`，加精确主机 `wxapp.tc.qq.com`（**不含子域**）；
@@ -781,9 +790,10 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `contact` | string | **是** | — | username（`wxid_*` / 自定义微信号 / `*@chatroom` / `filehelper`）或展示名（歧义返回 `need_confirm`，形状见 §3；未命中返回 `{"error": "找不到联系人「XXX」，请用 list_contacts 查询"}`） |
-| `keys` | string | 否 | null | 逗号分隔的 `msg_key`（取自 §3 / §6 / §8 返回的 `msg_key` 字段）；省略 = 该会话**全部媒体类型的消息**。只答属于该会话的 key：别的会话的 key、以及**索引里根本没有的 key**（消息未导出、或已从索引消失、不在所选月份）不进 `messages`，原样列在返回的 `unanswered` 里（只在给了 `keys` 时出现；被 `limit` 截掉的不算，那是 `truncated`）——没答不等于它不是媒体消息 |
+| `keys` | string | 否 | null | 逗号分隔的 `msg_key`（取自 §3 / §6 / §8 返回的 `msg_key` 字段），去重后**最多 500 个**（多了返回 error，请分批；CLI `media locate --keys` 不设此限）；省略 = 该会话**全部媒体类型的消息**。只答属于该会话的 key：别的会话的 key、以及**索引里根本没有的 key**（消息未导出、或已从索引消失、不在所选月份）不进 `messages`，原样列在返回的 `unanswered` 里（只在给了 `keys` 时出现；被 `limit` 截掉的不算，那是 `truncated`）——没答不等于它不是媒体消息 |
 | `months` | string | 否 | null | 逗号分隔的月份（`YYYY-MM`），按消息时间过滤；格式不符返回 `{"error": "月份格式应为 YYYY-MM：…"}`（不静默 0 命中）；数字只认 ASCII，全角数字同样报这条（所有带 `months` 的工具同口径） |
 | `limit` | int | 否 | 200 | 消息条数上限（1-500，超出按边界处理）。`months` 在 SQL 里筛，故 `limit` 卡的是**命中月份**的条数 |
+| `offset` | int | 否 | 0 | 翻页起点：从第几条起答（0 起，顺序按消息时间、msg_key 倒序）。传上一页返回的 `next_offset` 即续取，页与页不重不漏；负数返回 error |
 | `out_dir` | string | 否 | null | 已导出产物的根目录；省略按 `~/.agent-wechat/media`。**要与导出时用的 `--out` 同一个**，否则已导出的产物会被判成 `exportable`。**MCP 只放行数据目录之下**（或 `AGENT_WECHAT_MCP_OUT_ROOTS` 显式放行的目录，见 SECURITY.md「MCP 的 out_dir 放行范围」），范围外返回 error |
 | `account` | string | 否 | null | 同通用约定 |
 
@@ -847,8 +857,10 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - `counts` 四键**恒存在**（含 0）；`degraded` 键**恒存在**（每项是 `{capability, effect}`，
   形状见 §3 的约定）。当前来源是语音库读不到（`message/media_*.db` 漂移）——此时**尚未导出**
   的语音一律按 `gone` 呈现（已导出的语音仍照实报 `exported`），不会假装成 `exportable`。
-- `truncated=true` 表示触及 `limit` 提前收手——此时 `counts` / `by_kind` 只是**答完的
-  这些**，不是全量；可按 `months` 分批重跑。
+- `truncated=true` 表示本页没答完：触及 `limit`，或结果超过篇幅预算（与 §3 / §6 / §8 同一个预算，
+  此时另带 `hint`）——`counts` / `by_kind` 只是**本页给出的这些**，不是全量。还有没答的时返回
+  `next_offset`，同一组参数加 `offset=next_offset` 重调即续取（逐页翻完与一次答完的全集一致）；
+  也可按 `months` 分批。
 - **不写微信目录、不写 `out_dir`、不联网**——判定只做 `pathlib` 探测与索引只读查询。
   唯一的磁盘写入是**语音本体判定**：要解密 `media_*.db`，默认（进程内解密后端）只有**密文**快照在
   `~/.agent-wechat/tmp/`（0700）短暂存在，回退到 CLI 后端时才是明文，都用后即焚（与解密管道是同一个
@@ -957,7 +969,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `contact` | string | **是** | — | username（`wxid_*` / 自定义微信号 / `*@chatroom` / `filehelper`）或展示名（歧义返回 `need_confirm`，形状见 §3；未命中返回 `{"error": "找不到联系人「XXX」，请用 list_contacts 查询"}`）。**`keys` 只答属于该会话的**：别的会话的 key 列进 `unanswered` |
-| `keys` | string | **是** | — | 逗号分隔的 `msg_key`（取自 §3 / §6 / §8 返回的 `msg_key` 字段）。msg_parts 里没有的 key（导出写它之前入库的历史、不是 appmsg）与别的会话的 key 一起原样列在 `unanswered`——其中是 appmsg 的那些另由 `degraded` + `hint` 点出（见上「三种成因」）。**载荷解不开 / 被主动拒绝的不在此列**：它们进下面的 `unparsed` / `rejected` 计数。空串 → `parts: []` |
+| `keys` | string | **是** | — | 逗号分隔的 `msg_key`（取自 §3 / §6 / §8 返回的 `msg_key` 字段），去重后**最多 50 个**（多了返回 error，请分批）。msg_parts 里没有的 key（导出写它之前入库的历史、不是 appmsg）与别的会话的 key 一起原样列在 `unanswered`——其中是 appmsg 的那些另由 `degraded` + `hint` 点出（见上「三种成因」）。**载荷解不开 / 被主动拒绝的不在此列**：它们进下面的 `unparsed` / `rejected` 计数。空串 → `parts: []` |
 | `account` | string | 否 | null | 同通用约定 |
 
 **成功返回**：
@@ -1001,6 +1013,9 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 **说明**：
 - 每条恒有十个键：`msg_key` / `kind` / `kind_name` / `title` / `fields` / `quote` / `link` /
   `file` / `transfer` / `ref_msg_key`。顺序按入参 `keys`（去重后、保序）。
+- **结果超过篇幅预算**（与 §3 / §6 / §8 同一个预算；一条合并转发就可能上万字）时只给前面的 `parts`
+  （至少一条），信封另带 `truncated: true`、`omitted_keys`（没给出的那些 msg_key，短键）与 `hint`：
+  把 `omitted_keys` 分批再查。没截断时这三个键不出现。
 - **合并转发（`kind=19`）另有 `children`**（第十轮；为空时不出现）：内层 `<recorditem>` 解析出的子消息列表，
   每条恒为四个键 `{sender, time, datatype, text}`——发送人显示名（转发那一刻的快照）、`<sourcetime>` 原样的
   可读时间串（不转 unix 秒、不猜时区）、子项类型（数字）、正文。文本子项（`datatype=1`）给原文（与引用的
@@ -1048,7 +1063,10 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   （`?u=https%3A%2F%2F…%3Ftoken%3D…`）逐轮解码再判，最多 3 轮，多重编码同样拦；
   JSON 形态的 `"access_token":"…"`（引号包住的名字后跟冒号与字符串值）按同一份名字规则判；
   紧跟在 `;` 或 `&` 之后的 `name:value`（如 `…;Recall_sign:…;`）同样按名字规则判——值开头或空白之后的
-  `name:` 不算，免得误伤「备注: token: …」这类正文）。
+  `name:` 不算，免得误伤「备注: token: …」这类正文）。值里出现媒体凭据标记（`aeskey` / `cdnthumburl` /
+  `cdnmidimgurl` / `cdnbigimgurl` / `cdnattachurl` / `cdnurl` / `fileuploadtoken` / `filekey` / `authkey`，
+  不分大小写、前面是什么都算）的字段**整条丢弃**——挡的是转义进叶子值的内层 XML（`<img aeskey="…"/>`），
+  属性形态的凭据前面是空格或引号，上面的参数规则认不出；这道只作用于 `fields`，链接 `url` 不走它。
   此外**长 Base64 块按形状剔除**（≥128 个 Base64 字符的值）：`emojiinfo` / `cdnthumburl`
   这类名字干净、凭据被 Base64 包住的载荷靠上面两道规则看不见，只能按形状挡；判形状前先去掉空白
   （MIME 折行、夹空格的同样载荷照样挡），字母表含 URL-safe 的 `-` `_`；剔掉的条数
@@ -1098,7 +1116,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   解不开）…」），`hint` 为「请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史；之后仍没有的是载荷
   为空或解不开的 appmsg」（表空时不叠加这条）。
 - 索引库打不开 / 读不了（损坏、半拷贝的 WAL、权限）→ `{"error": "本地检索库不可用：…",
-  "hint": "索引库可能损坏；删除 index.db 后重跑一次导出即可重建"}`（只有「索引还不存在」才追加 MCP 命令名后缀），**不是**一个空
+  "hint": "索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出即可重建"}`（只有「索引还不存在」才追加 MCP 命令名后缀），**不是**一个空
   `parts`——空答案会把「库坏了」谎报成「没有可读内容」。
 - 会话在 `AGENT_WECHAT_DENY` 里时返回 error（见「通用约定」）。
 - **不联网、不写微信目录、不写任何产物**：只读本地检索库；`contact` 的解析要读一次
@@ -1171,6 +1189,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 `contact` 的归属校验按会话的 `chat_md5` 比，索引里会话名是真名还是退化形态 `md5:<hex>` 都认；不属于时返回
 `{"error": "msg_key 不属于该联系人", "hint": "核对 contact 是否就是该 msg_key 所属的会话"}`。
 会话在 `AGENT_WECHAT_DENY` 里时拒绝（同样按 `chat_md5` 判，见「通用约定」）。
+结果超过篇幅预算（与 §3 / §6 / §8 同一个预算）时目标那条必留、从离它最远的两头往里丢，另带
+`truncated: true` 与 `hint`（缩小 `before` / `after` 重试）；没截断时这两个键不出现。CLI `context` 不截断。
 
 ## 附：本地工作台与工具的关系
 
@@ -1191,7 +1211,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `{"error": "找不到联系人…"}` | 名字未命中 | 用 `list_contacts` 查准确名 |
 | `{"need_confirm": [...]}` | 名字命中多个联系人 | 让用户选择后用 username 重调 |
 | `search_history` 无 hint 但 0 命中 | 该词从未出现 | 换词 / 放宽 contact 过滤 |
-| `semantic_search` 返回 ``{"error": "向量索引为空", "hint": "请先构建向量语义索引（MCP：`build_vector_index`）"}`` | 向量索引未构建/为空 | 先 `export_full_history`，再 `build_vector_index` |
+| `semantic_search` 返回 ``{"error": "向量索引为空", "hint": "请先构建向量语义索引（MCP：`build_vector_index`）"}`` | 向量索引未构建/为空（按当前账号算：别的账号有向量也算空） | 先 `export_full_history`，再 `build_vector_index` |
 | `semantic_search` 报「与当前模型不一致」 | 索引由其它模型构建 | `build_vector_index(rebuild=true)` 重建 |
 | `semantic_search` 命中却看着不相关 | 默认上限 0.45 之内的边缘命中（或传了更宽的 `max_distance`） | 按 `distance` 判断，必要时传更小的 `max_distance` 或收窄 `contact` |
 | `semantic_search` 返回 0 条并带「没有足够相近的结果」 | 候选全在默认距离上限 0.45 之外 | 换个说法再搜；确要看最近的几条传 `max_distance=2` |

@@ -295,12 +295,13 @@ def test_reexport_reuse_also_works_for_non_hex_md5_stem(tmp_path, monkeypatch):
     assert res.report.media_downloaded == 1
 
 
-def test_export_without_media_ignores_existing_files(env):
-    """不带媒体导出的行为不变：即使磁盘上有上次的产物，也照旧标「未下载」、不引用它。"""
+def test_export_without_media_reuses_existing_files(env):
+    """不带媒体导出不下载新的，但磁盘上上次的产物照样引用（纯本地探测，
+    详见 tests/test_moments_offline_reuse.py）。"""
     _export(with_media=True, fetch=lambda m, **k: tmu._jpeg())
     res = _export(with_media=False)
-    assert res.report.media_not_downloaded == 1 and res.report.media_downloaded == 0
-    assert 'src="media/' not in (pathlib.Path(res.out_dir) / "index.html").read_text("utf-8")
+    assert res.report.media_not_downloaded == 0 and res.report.media_downloaded == 1
+    assert 'src="media/' in (pathlib.Path(res.out_dir) / "index.html").read_text("utf-8")
 
 
 # ---------------------------------------------------------------- 6. derive_keys

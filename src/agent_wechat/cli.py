@@ -21,7 +21,6 @@ if TYPE_CHECKING:
     # purge 同理（它的 import 链带起 vector→sqlite_vec）：此处只为 _render_* 的签名取类型，
     # 真身仍在 cmd_purge 里惰性 import，冷启动不为它买单。
     from . import purge
-    from . import reader
 
 
 def _need_confirm(contact: str, nc: usecases.NeedConfirm) -> int:
@@ -82,6 +81,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     _, notes = usecases.index_snapshot()
     for note in notes:
         print(f"索引库: {note}")
+    # AGENT_WECHAT_DENY 写成展示名时静默失效（CLI 不按它过滤，但 MCP 按它；status 是排查入口）
+    for note in usecases.deny_notes():
+        print(f"读取范围: {note}")
     return 0
 
 
@@ -171,6 +173,8 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
         out = paths.HOME_DIR / args.out
         try:
             out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # 上次被强杀留下的 `<out>.<pid>.<tid>.tmp` 也是整库明文、无人会清：先收掉死进程的
+            paths.sweep_stale_tmp(out)
             # EA-050：整库明文必须 0600。先写再 chmod 留一个 umask 权限（0644）的窗口，绝对路径
             # 落在共享目录时别的用户读得到；atomic_copy 的临时文件**建出时**就是 0600，且流式
             # 复制（几百 MB 的库不整读进内存），`out` 是符号链接时替换链接本身、不写穿到目标。
@@ -282,7 +286,7 @@ def _note_skipped(n: int) -> None:
 
 
 def cmd_export(args: argparse.Namespace) -> int:
-    from . import export, store, tasks, usecases
+    from . import usecases
     plan = usecases.export_plan(contact=args.contact, full=args.full, account=args.account)
     if isinstance(plan, usecases.NeedConfirm):
         return _need_confirm(args.contact, plan)
@@ -290,22 +294,10 @@ def cmd_export(args: argparse.Namespace) -> int:
     def progress(n: int) -> None:
         print(f"  已写入 {n} 行…", flush=True)
 
-    degraded: list = []
-
-    def note_reader(r: reader.MessageReader) -> None:
-        """导出只返回行数，而漂移记在它用的那份 reader 上（spec §6 的 `username_pool`）。"""
-        degraded.extend(usecases.collect_degradations(r))
-
-    # 同步执行的导出也在任务表里占一条记录（kind 与 MCP 后台任务的 `export` 不同，见
-    # `tasks.claim`）：`purge` 的在飞闸门此前看不见 CLI 的导出，删完之后它照样把行写回来；
-    # 反过来有销毁在跑时这里拒绝入场。
-    with tasks.claim("cli_export", account=plan.account, chat_id=plan.chat_id):
-        n = export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
-                              progress=progress, on_reader=note_reader,
-                              on_skipped=_note_skipped)
-        with store.open() as con:
-            print(f"完成：本轮 {n} 行；索引总量 {store.counts(con)}")
-    _render_degradations(degraded)      # 降级走 stderr：成功但有保留（spec §7）
+    # 在飞登记（`purge` 的闸门看得见它）与降级收集都在用例里：这里只打印
+    res = usecases.export_now(plan, progress=progress, on_skipped=_note_skipped)
+    print(f"完成：本轮 {res.rows} 行；索引总量 {res.counts}")
+    _render_degradations(res.degraded)      # 降级走 stderr：成功但有保留（spec §7）
     return 0
 
 
@@ -343,16 +335,13 @@ def cmd_search(args: argparse.Namespace) -> int:
 def cmd_vector_build(args: argparse.Namespace) -> int:
     """构建向量索引。故意不解析当前账号：省略 --account 表示「全部账号」，
     与其它子命令（省略即当前登录账号）语义相反，别照抄 resolve_account。"""
-    from . import tasks, usecases, vector
+    from . import usecases
 
     def progress(n: int) -> None:
         print(f"  已嵌入 {n} 行…", flush=True)
 
-    if args.account:                    # 与 MCP build_vector_index 同一校验：看索引里有没有该账号
-        usecases.retrieve.ensure_indexed_account(args.account)
-    with tasks.claim("cli_vector", account=args.account):   # 理由同 cmd_export
-        res = vector.build_index(accounts=usecases.to_accounts(args.account),
-                                 rebuild=args.rebuild, progress=progress)
+    # 账号校验（与 MCP build_vector_index 同一份）与在飞登记都在用例里
+    res = usecases.build_vectors_now(args.account, args.rebuild, progress=progress)
     print(f"完成：本轮嵌入 {res['embedded_this_run']} 行，跳过 {res['skipped_this_run']} 行")
     return 0
 
@@ -656,7 +645,7 @@ def cmd_media_locate(args: argparse.Namespace) -> int:
     months = ([m.strip() for m in args.months.split(",") if m.strip()]
               if args.months else None)
     res = usecases.message_media(args.chat, keys=keys, months=months, limit=args.limit,
-                                 out_dir=args.out, account=args.account)
+                                 offset=args.offset, out_dir=args.out, account=args.account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.chat, res)
     print(f"会话 {res.chat_id}    产物根 {res.out_dir}")
@@ -679,7 +668,8 @@ def cmd_media_locate(args: argparse.Namespace) -> int:
         print(f"  按类型 {kind:5s} {stats}")
     if res.truncated:
         # 没有这行，「就这些」与「我在 --limit 处停了」分不出来：明细与计数只是答完的这些
-        print("（达到 --limit 上限，已提前收手；以上计数只是答完的这些）")
+        more = f"；加 --offset {res.next_offset} 续取" if res.next_offset is not None else ""
+        print(f"（达到 --limit 上限，已提前收手；以上计数只是答完的这些{more}）")
     if c["gone"]:
         # 主因先写：微信只为**近期（尚未导出）**的消息保留本体（MCP 工具描述与 TOOLS.md §11
         # 是同一套措辞）。先写次因（「微信已清理本体」）会把用户支去「修复」而不是去导历史。
@@ -1209,61 +1199,28 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
     if not store.DB_PATH.exists():
         # 索引库不在（`purge --index` 之后）+ 有墓碑 → targets 是「只剩墓碑」的那些账号。
         # 删除这条路会让 `plan_chat` 的 `store.open()` 把刚删掉的索引连 schema 建回来；
-        # 而活消息一条都没有，本来就没有东西可删——说清楚，别默默重建。
+        # 而活消息一条都没有，本来就没有东西可删——说清楚，别默默重建。判定、清痕迹与核查
+        # 在用例（`purge_chat_without_index`），这里只渲染与给退出码。
         print(f"索引库不在（{store.DB_PATH}）——没有活消息可删；"
               "要解除排除请加 --undo。", file=sys.stderr)
+        res = usecases.purge_chat_without_index(targets, apply=args.yes)
         # **导出物与索引库无关**：它落在 `media/<会话md5>/` 下，索引库不在并不会让它消失。
-        # 不说这句，用户会把「没有活消息可删」读成「这个会话在本工具里什么都不剩了」——
-        # 而那份解密后的图/视频/语音（外加可直接打开的 HTML）还摊在盘上（M-3）。
-        # 判据走 purge 的那一个 `name_there`：不跟随符号链接、也不把 EACCES 吞成「不在」
-        # （CLI 不另写一套存活判据，同 M-4 的理由）。它抛 `OSError` 时预览里什么都不说，
-        # 但 `--yes` 下记为「判不出来」——那同样不能报成功。
-        # 目录同样走 purge 的那一个 `chat_export_dir`：导出根与会话 md5 的单一来源都在 core
-        # （CLI 自己拼一遍就是同一件事的第二个说法，改了一处漏一处的老毛病）。
-        left = []
-        unknown: list[str] = []
-        for t in targets:
-            d = purge.chat_export_dir(t["chat_id"])
-            try:
-                if purge.name_there(d):
-                    left.append(d)
-            except OSError as exc:
-                unknown.append(f"{d}（{exc}）")
-        # 总目录页（`media/index.html`）里该会话那一行也是导出物：会话 id 与条数还在上面。
-        # 判据走 purge 的那一个 `index_page_listing`（与有索引时的计划同源）。
-        try:
-            page = purge.index_page_listing(t["chat_id"] for t in targets)
-            if page is not None:
-                left.append(page)
-        except errors.PurgeRefused as exc:
-            unknown.append(str(exc))
-        if left:
-            dirs = "、".join(str(p) for p in dict.fromkeys(left))
+        # 不说这句，用户会把「没有活消息可删」读成「这个会话在本工具里什么都不剩了」（M-3）。
+        if res.left:
+            dirs = "、".join(str(p) for p in res.left)
             print(f"该会话的导出物仍在盘上：{dirs}——索引库不在，本命令不会动它；"
                   "要删它得先重跑 export 把索引建回来，或手工删除。", file=sys.stderr)
-        if args.yes and (left or unknown):
-            # 这一支**删不了**导出物：删除路线（`plan_chat` / `execute_chat`）要开索引，会把
-            # 刚删掉的 index.db 连 schema 建回来；CLI 自己 rmtree 又绕过 core 的链接/硬链接
-            # 闸门。所以明确失败：`--yes` 要的是「删掉」，解密出的导出物原封不动时退 0
-            # 就是上面那条注释禁掉的「stderr 一句 + 退 0」（EA-029：部分失败退 1）。
-            if unknown:
-                print(f"判不出导出物还在不在：{'、'.join(dict.fromkeys(unknown))}",
-                      file=sys.stderr)
+        if res.blocked:
+            # `--yes` 要的是「删掉」，解密出的导出物原封不动时退 0 就是「stderr 一句 + 退 0」
+            # 的缺陷形态（EA-029：部分失败退 1）。
+            if res.unknown:
+                print(f"判不出导出物还在不在：{'、'.join(res.unknown)}", file=sys.stderr)
             raise errors.PurgeRefused(
                 "未删除任何文件：该会话的导出物还在盘上（或判不出来，见上）",
                 hint="先重跑 export 把索引建回来再 purge --chat，或手工删除那个目录")
-        if args.yes:
-            # 索引与导出物都不在，任务注册表与翻页提示缓存里指名该会话的条目照样要清
-            # （USAGE「按会话销毁」承诺的两处痕迹）；这两步都不开索引。与有索引时同一道
-            # 在飞任务闸门：导出/同步正在跑时拒绝（它们可能在清完之后把记录写回来）。
-            purge.forget_chat_traces_gated(t["chat_id"] for t in targets)
-            # 清完按 `verify_chat` 的口径重读一遍：`forget_chat_traces` 失败不抛（注册表读不出来、
-            # 在飞记录不删），不核查就退 0 等于对着残留报成功。
-            residue = purge.chat_trace_residue(t["chat_id"] for t in targets)
-            if residue:
-                print("核查：仍有指名该会话的痕迹：" + "；".join(residue), file=sys.stderr)
-                return 1
-        return 0
+        if res.residue:
+            print("核查：仍有指名该会话的痕迹：" + "；".join(res.residue), file=sys.stderr)
+        return 0 if res.ok else 1
     plan = purge.plan_chat(targets)
     _render_chat_plan(plan, args.chat)
     if not args.yes:
@@ -1550,6 +1507,8 @@ def main(argv: list[str] | None = None) -> None:
     msp.add_argument("--months", default=None, help="逗号分隔的 YYYY-MM")
     msp.add_argument("--out", default=None, help="产物根（默认 ~/.agent-wechat/media/）")
     msp.add_argument("--limit", type=int, default=200, help="最多回答几条（1-500）")
+    msp.add_argument("--offset", type=_non_negative_int, default=0,
+                     help="从第几条起答（翻页：上一页末尾提示的那个数）")
     msp.add_argument("--account")
     msp.set_defaults(fn=cmd_media_locate)
     msp = media_sub.add_parser("rebuild-refs", help="全量重扫微信库回填 media_refs 索引")
@@ -1636,6 +1595,9 @@ def main(argv: list[str] | None = None) -> None:
         elif not args.all and not named:
             p.error(f"必须指定至少一个范围：{flags} / --all")
     try:
+        # 非 UTF-8 的 argv 经 surrogateescape 变成孤立代理字符：在进任何命令之前一处拦下，
+        # 免得它在 sqlite 绑定 / 打印处抛裸 UnicodeEncodeError（一整屏 traceback）
+        errors.refuse_unencodable(vars(args))
         code = args.fn(args)
     except errors.ContactNotFound as exc:
         # 入口专属后缀：CLI 用户该用 `contacts`，而不是 MCP 的工具名 list_contacts

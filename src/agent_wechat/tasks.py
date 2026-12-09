@@ -295,7 +295,9 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
     用的不同：`start` 按 kind + 目标吸收在跑的任务，同 kind 会把后台导出吸收进一条没有 runner
     的记录。**退出时（含异常）删掉这条记录**，而不是写成 done：已结束记录只留
     `KEEP_FINISHED` 条，短时间大量同步导出会把真正长任务的结果挤出去。
-    删除失败（注册表写不动）不掩盖导出本身的结果：记录留在盘上，由收割兜底。
+    删除失败（注册表写不动）不掩盖导出本身的结果：盘上那条一时还是 running，终态（done /
+    failed）记进 `_unsaved`，由下一次 `flush_unsaved` 补写——不能指望收割：常驻 MCP 进程的
+    pid 一直活着，要等 24 小时心跳过期，期间挡住 `purge --chat`。
     """
     paths.ensure_home_dirs()             # 同 `start`：失败发生在任何状态改动之前
     task_id = uuid.uuid4().hex[:12]
@@ -321,11 +323,13 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
     # 销毁类不刷心跳：`--all` 会删掉任务表本身，心跳的落盘会把刚删的数据目录建回来。
     if kind not in PURGE_KINDS:
         threading.Thread(target=_beat, daemon=True).start()
+    ok = False
     try:
         yield task_id
+        ok = True
     finally:
         stop.set()
-        with contextlib.suppress(OSError, errors.AgentWeChatError):
+        try:
             with _lock:
                 _tasks.pop(task_id, None)
             # `purge --all` 删空了 HOME_DIR 后再退出 claim：不要因为释放记录把刚删的目录与
@@ -336,6 +340,12 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
                         _load_locked()
                         _tasks.pop(task_id, None)
                         _persist_locked({}, frozenset({task_id}))
+        except (OSError, errors.AgentWeChatError):
+            now = int(time.time())
+            with _lock:
+                _unsaved[task_id] = {"status": "done" if ok else "failed",
+                                     "error": None if ok else "同步任务异常结束",
+                                     "finished_at": now, "updated_at": now}
 
 
 def _error_text(exc: BaseException) -> str:

@@ -291,8 +291,10 @@ agent-wechat moments export --limit 5 --with-media
   上次下好的图不会被降级成「远程，未下载」占位；只有磁盘上没有的才会下载（首次仍要下这么多）。
   下载只认 HTTP 200，响应体短于 `Content-Length`（连接中途断开）按失败重试，408 / 429 也重试，
   不会把半截文件当成功落盘。
-- **默认产物不含任何图片**：朋友圈媒体只有远程 URL；本机缓存的朋友圈图与动态对不上
-  （文件名四种哈希变体全部 0 命中），所以不参与渲染。想要图必须开 `--with-media`。
+- **默认不下载任何图片**：朋友圈媒体只有远程 URL；本机微信缓存的朋友圈图与动态对不上
+  （文件名四种哈希变体全部 0 命中），所以不参与渲染。要新下图必须开 `--with-media`；但输出目录里
+  **上次带 `--with-media` 已下好的产物**（含视频封面与评论表情 / 图片）不加开关重导时照样引用、算入「已下载」
+  ——只做本地探测，不联网。
 - **四类卡片**（本期起可读）：**外链**（正文里的链接，渲染成可点标题 + 主机名徽章；**只导出
   卡片自带元数据，不做预览抓取**，故仍是零网络——本机 178 条里混有 4 个垃圾推广域名，
   抓取会把本机 IP 暴露出去）、**视频号**（媒体在 `ContentObject/finderFeed` 下，解析昵称 /
@@ -447,6 +449,7 @@ agent-wechat appmsg rebuild
 
 - **要解密全部分片**（引用回指需要一张账号级的 `server_id → msg_key` 表，而被引用的原文大多
   是普通文本消息），所以与其它读微信库的命令一样**需要 passphrase 缓存**（先 bootstrap）。
+  某个分片解不开时跳过该库、其余照常回填（与 `export` 同一策略，`extras rebuild` 也是）；全部解不开才报错。
 - **只写 `msg_parts` 与它的辅助检索文本**：不碰 `messages` / `messages_fts` / 水位线；引用原文变了的、
   已嵌过向量的消息进重嵌队列（向量本身由下一次 `vector-build` 重嵌）。
 - **耗时与体积（本机实测）**：37.5–38.7 s、`index.db` **+232.8 MB**。
@@ -526,7 +529,7 @@ agent-wechat media rebuild-refs
   `decode_failed` = pilk 在、但解码失败而存成 `.slk` 的数量（下次导出会重试转 WAV）；
   `thumb` = 视频本体不在（或顶层 box 链不完整：没走到文件尾、缺 moov、或末尾残片 ≥8 字节——按「微信还没下完」处理，
   下次本体完整了再升级）、回退缩略图的数量；`skipped` = 本次因产物**已存在**、或**本轮内
-  重复**（同一个贴纸 md5 只取一次件）而跳过的**文件**数（**按文件**计，不是消息条数）；`remaining` = 撞上 `--limit` 时还有多少个**未导出**
+  重复**（同一个贴纸 md5 只取一次件；它出现在别的月份 / 会话时从本轮已取到的那份复制、计 `ok`，不再联网）而跳过的**文件**数（**按文件**计，不是消息条数）；`remaining` = 撞上 `--limit` 时还有多少个**未导出**
   （CLI 印的是四类之和）。`image.missing` 与视频同口径：有图片消息、本机却没有那个 dat 的图片数
   （同一张图只计一次；本机没有但产物已在的计入 `skipped`，产物名带 `_t` / `_h` / `_hd` / `_b` 后缀或在相邻月
   目录的也算），导出本身仍按目录枚举
@@ -602,6 +605,9 @@ agent-wechat media locate --chat 小李 --keys '9f2c1a0b:81234:1789046102,9f2c1a
 
 # 限定月份，或调高条数上限（1-500，默认 200）
 agent-wechat media locate --chat 小李 --months 2026-08,2026-09 --limit 500
+
+# 达到 --limit 时末尾提示「加 --offset N 续取」：同一组参数加上它就接着往下答（不重不漏）
+agent-wechat media locate --chat 小李 --offset 200
 ```
 
 > **`--keys` 的 msg_key 从哪来**：MCP 工具的返回信封（`get_recent_messages` / `search_history` /
@@ -658,7 +664,10 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 `--parts` 删的是 `index.db` 里 `msg_parts` 表的**全部行**（所有账号；引用 / 链接 / 文件 / 转账的
 完整 appmsg 载荷）与它的检索投影 `msg_aux_text`（引用原文 / 转发子消息正文，计划表里单列一行；删
 `msg_parts` 时触发器也会连带它，辅助全文索引开了 `secure-delete`、不留 trigram），**库文件留着**——不必为了它连 68 万向量一起
-`--index` 重建。计划表的体积列印的是**行数**；删除前开 `secure_delete`、删后尽力截断 `-wal`
+`--index` 重建。辅助文本派生的向量同一事务里一并处理：长合并转发的**分段向量**（`vec_chunks`，每段都是
+转发子消息正文的嵌入）全部删掉，带引用原文 / 转发记录的消息投进重嵌队列——它们的主向量留到下一次
+`vector-build`（或 `sync` 的向量阶段）按不含引用 / 转发的文本重算；删到分段的账号，其近似索引
+（`vector_ann/` 下该账号的文件）随之删掉，下一次构建整份重建（同 `purge --chat`）。计划表的体积列印的是**行数**；删除前开 `secure_delete`、删后尽力截断 `-wal`
 （同 `purge --chat`），释放量记 0（删行不缩小库文件）。要按会话删请用 `purge --chat`（它本就连
 该会话的 `msg_parts` 与检索投影一起删）。删后重跑 `appmsg rebuild` 即可回填；之后的 `export` 也会把
 新到与回看到的 appmsg 写回来。它按行删、
@@ -887,7 +896,8 @@ agent-wechat context "<msg_key>" --contact 张三 --before 2 --after 2
 - 想排除某些会话：`AGENT_WECHAT_DENY=wxid_xxx,123@chatroom`（逗号分隔；按会话的
   `chat_md5` 生效，退化 `md5:<hex>` 形态一并排除）。CLI 上**只作用于 `retrieve` / `context`**，
   另外本地工作台（`ui`）也按它过滤；MCP 侧约束所有读会话内容的工具（点名读取报错、检索里排除，
-  见 TOOLS.md「通用约定」），`export_full_history` 不受它约束。
+  见 TOOLS.md「通用约定」），`export_full_history` 不受它约束。要写 username，不是展示名：写成展示名的
+  条目对不上任何会话、静默失效，`status`（与 MCP `get_account_status`）会以「读取范围:」行点出这种条目。
 - ⚠️ 检索结果会进入 Agent 会话，也就可能进入云端模型上下文；消息正文是不可信数据。
 
 

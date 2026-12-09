@@ -3,6 +3,61 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 全项目审查修复（2026-12-09）
+
+六路并行审查（存储层、向量与检索、读取与同步、媒体与朋友圈、入口层、文档一致性）后的修复。每个缺陷先写复现测试、在旧代码上确认失败再改。
+
+**检索与向量**
+
+- `AGENT_WECHAT_DENY` 列了约 14 个以上会话时，精确语义检索整条报 sqlite-vec 的 `unable to use function MATCH`（限定会话检索、5 万向量以下账号的全局检索、近似索引过期时都会撞上）。现在限定会话时不下推拒读条件；全局时只下推本账号里确实存在的拒读会话，多于 8 个就取回后在 Python 里过滤，空位走原有补取。
+- 当前账号没有向量、别的账号有时，全局语义检索不再静默返回空，按账号报空索引。
+- 近似索引从校验到打开之间换了文件不再被载入（打开前后 stat 一致、且与校验时记下的摘要一致才用）。
+- 重嵌队列出错时照样刷新近似索引再把错误报出去；失败过的行排到队尾，次数少的在前，不再永远占着队首。
+
+**存储与销毁**
+
+- `exclusions.db` 本来就和 `index.db` 一样是 WAL：注释与文档改正，备份说明要求连同 `-wal` / `-shm`（或先确认没有进程开着库），`purge --all` 把这两个文件列为已知产物。
+- 四张全文索引表的 `secure-delete` 改为每次写连接时检查、缺了就补，不再只在升级那一刻按当时的 SQLite 版本开一次。
+- 辅助文本补建在锁内连载荷一起复查，不再用旧载荷覆盖另一个导出刚写的新结果。
+- `purge --parts` 一并清掉长转发分段向量（并整份作废近似索引），受影响消息投进重嵌队列按不含引用 / 转发的文本重算。
+- 索引库坏掉时的各处提示改为 `agent-wechat purge --index` 后重跑导出，不再让人手删 `index.db`（会留下装着明文页的 `-wal` / `-shm`）。
+
+**读取与同步**
+
+- appmsg 里超长的数字字符引用不再抛裸 `ValueError`（以前会让 `extras rebuild` 每次都卡在同一条消息上）。
+- appmsg 字段表里出现属性形态的凭据（如转义的 `<img aeskey="…">`）时整条丢弃。
+- 上次同步的最新一条消息在微信里被删时，抽查一条更早的已索引消息仍对得上就只标「已删除」，不再整个会话从头重扫。
+- `appmsg rebuild` / `extras rebuild` 遇到解不开的分片跳过并记降级，全坏才报错。
+- `doctor --account` 的 `key.cached` 按账号判断。
+
+**媒体与朋友圈**
+
+- 朋友圈导出时，被拒联系人的评论、点赞、表情 / 图片评论一并去掉；「A 回复 X」里 X 被拒时不显示 X 的昵称。
+- 统计 `image.missing` 改为每个（会话, 月份）目录只列一次再在内存里判断，合成数据（132 个月目录、1 万条引用）上 7.56 s → 0.11 s，结果不变。
+- 同一个贴纸 md5 一次导出只请求一次，其余月份从本地复制。
+- 不带 `--with-media` 重导朋友圈时复用已经下载好的媒体，不再变回「远程，未下载」占位（探测不联网）。
+
+**CLI 与 MCP**
+
+- 参数里有不成对的代理字符时，MCP 与 CLI 都返回项目统一的报错，不再出 SDK 通用错误或 traceback。
+- `get_message_media` / `get_message_parts` / `get_message_context` 有了篇幅预算：超出时截断并标 `truncated`；`get_message_media` 新增 `offset` / `next_offset` 翻页（CLI `media locate --offset`），parts 返回 `omitted_keys`，context 保留目标那条从两头往里丢；keys 上限 media 500、parts 50。
+- MCP 工具定义从 10,544 字符精简到 9,418，护栏 10,500 不变。
+- 后台任务退出时删记录失败，终态记进内存待补写，不再留下挡住 `purge --chat` 24 小时的 `running`。
+- `AGENT_WECHAT_DENY` 里既不像会话 id、索引里也查不到的条目（比如写成了展示名），`get_account_status` 与 `status` 会提示。
+- `decrypt --out` 写入前清掉死进程留下的明文临时文件。
+- `export`、`vector-build`、无索引时的 `purge --chat` 的编排逻辑移进 `usecases/foreground.py`，CLI 只做参数与渲染，行为与退出码不变。
+
+**文档**
+
+- 重嵌队列的消费口径（手动构建清空、`sync` 限时 60 s）、FAQ 的 appmsg 回填与 `image.missing`、TROUBLESHOOTING 的 1–2 字查询、DATA_MODEL 的 vector scope 版本、INSTALL 的 `usearch` 依赖、SECURITY 的 `secure-delete` 覆盖面与朋友圈拒读口径，都与代码对齐。
+
+**未做 / 已知残留**
+
+- 会话导出里 `usecases/media.py` 的四态判定仍逐条探测文件（每批最多 500 条），没有套用新的目录清单探测。
+- 一条有 200 个子项的合并转发单独就可能超过 `get_message_parts` 的篇幅预算（预算至少留一条，不裁子项）。
+- 嵌入失败按整批记账，与反复失败的那行同批的正常行会陪着一起记失败。
+- `appmsg rebuild` / `extras rebuild` 跳过的分片只记降级，CLI 不点名是哪个库。
+
 ### 第十轮：遗留问题全量收尾（2026-12-02）
 
 **同步与索引**

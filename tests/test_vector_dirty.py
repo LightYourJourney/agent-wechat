@@ -523,3 +523,27 @@ def test_an_incremental_build_gives_the_first_new_row_its_prefix(con):
     fake = FakeEmbedder()
     vector.build_index(accounts=[ACCT], embedder=fake)
     assert _texts(fake) == [vector.doc_text(row, "第三句正文")]
+
+
+def test_a_failing_row_does_not_keep_the_head_of_the_queue(con):
+    """嵌入一直失败的那条（失败账本里有次数）排到没失败过的后面：后面的改写照样轮得到。"""
+    c = con
+    _seed(c, ["甲方正文", "乙方正文", "丙方正文"])
+    vector.build_index(accounts=[ACCT], embedder=FakeEmbedder())
+    store.upsert_batch(c, [_row(ACCT, CHAT, 1, "毒丸正文")])
+    store.upsert_batch(c, [_row(ACCT, CHAT, 3, "改后的丙")])
+    c.execute("UPDATE pending_reembed SET changed_at = changed_at - 10 WHERE msg_key=?", (_key(1),))
+    c.commit()
+
+    class Poison(FakeEmbedder):
+        def embed(self, texts):
+            if any("毒丸" in t for t in texts):
+                raise RuntimeError("这条嵌不了")
+            return super().embed(texts)
+
+    with pytest.raises(errors.VectorError):
+        vector.apply_dirty(c, accounts=[ACCT], limit=1, embedder=Poison())
+    got = vector.apply_dirty(c, accounts=[ACCT], limit=1, embedder=Poison())
+    assert got["embedded"] == 1
+    left = [r[0] for r in c.execute("SELECT msg_key FROM pending_reembed")]
+    assert left == [_key(1)], "失败的那条还在队列里等重试，别的已消费"

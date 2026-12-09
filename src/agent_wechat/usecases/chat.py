@@ -60,8 +60,35 @@ def index_snapshot() -> tuple[dict, list[str]]:
             schema_notes = [
                 f"索引库读不出来（{errors.redact(str(exc))}）——index 计数按零呈现；"
                 + ("多半是别的进程正持写锁（导出 / 构建 / 另一个 MCP server），等它结束再试"
-                   if stale else "删除 index.db 后重跑一次导出可重建")]
+                   if stale else "用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出可重建")]
     return index, schema_notes
+
+
+def deny_notes() -> list[str]:
+    """`AGENT_WECHAT_DENY` 里**既不像 chat_id、索引里也查不到**的条目各一句提示（`get_account_status`
+    与 CLI `status` 共用）。读取范围按 chat_id / chat_md5 判，写成展示名的条目永远对不上，静默失效。
+
+    自定义微信号也不像 chat_id，所以还要问索引：任一账号下有这个会话（真名或退化 `md5:` 形态）
+    就不提示。只在有可疑条目时才查（`DISTINCT account` 要扫一遍索引）；索引读不出来时判不了，
+    不猜（`index_snapshot` 另有说明）。条目是用户自己写的配置，原样回显。只读，不建库。"""
+    suspects = sorted(e for e in retrieval.denied_chat_ids() if not reader.is_chat_id(e))
+    if not suspects:
+        return []
+    found: set[str] = set()
+    if store.DB_PATH.exists():
+        try:
+            with store.open_readonly() as con:
+                accts = [a for (a,) in con.execute("SELECT DISTINCT account FROM messages")]
+                for e in suspects:
+                    ids = (e, messages.MD5_PREFIX + messages.chat_md5(e))
+                    if any(con.execute("SELECT 1 FROM messages WHERE account=? AND chat_id IN (?,?) "
+                                       "LIMIT 1", (a, *ids)).fetchone() for a in accts):
+                        found.add(e)
+        except (errors.AgentWeChatError, sqlite3.Error, OSError):
+            return []
+    return [f"AGENT_WECHAT_DENY 里的「{e}」不像会话 id，索引里也没有这个会话：它挡不住任何会话。"
+            "这里要写 username（wxid_… / …@chatroom / 自定义微信号），不是展示名"
+            for e in suspects if e not in found]
 
 
 def account_status(account: str | None = None) -> dict:
@@ -74,11 +101,14 @@ def account_status(account: str | None = None) -> dict:
     acct = acc_mod.resolve_account(account) if account else st.current
     ready = bool(acct and keys.load_cached_hex(paths.bare_wxid(acct)))
     index, schema_notes = index_snapshot()
-    return {"wechat_running": st.running, "current_account": st.current,
-            "accounts": st.accounts, "key_ready": ready, "index": index,
-            "schema_notes": schema_notes,
-            "data_dir": {"path": str(paths.XWECHAT_FILES), "exists": st.data_dir_exists,
-                         "unrecognized": st.unrecognized}}
+    out = {"wechat_running": st.running, "current_account": st.current,
+           "accounts": st.accounts, "key_ready": ready, "index": index,
+           "schema_notes": schema_notes,
+           "data_dir": {"path": str(paths.XWECHAT_FILES), "exists": st.data_dir_exists,
+                        "unrecognized": st.unrecognized}}
+    if scope := deny_notes():          # 配置正常时不占篇幅
+        out["scope_notes"] = scope
+    return out
 
 
 def contacts(query: str = "", limit: int = 200,
@@ -331,7 +361,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
             # 索引读不了就是什么都答不了：一个空产物只会把「库坏了」谎报成「这个会话没有消息」。
             raise errors.IndexUnavailable(
                 f"本地检索库不可用：{errors.redact(str(exc))}",
-                hint="索引库可能损坏；删除 index.db 后重跑一次导出即可重建"
+                hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出即可重建"
             ) from exc
 
         # 媒体：直接复用丙的 message_media，`states` 就是 `MediaRefState`。`_ctx=ctx` 复用刚解析
@@ -598,7 +628,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     except (sqlite3.Error, OSError) as exc:
         raise errors.IndexUnavailable(
             f"本地检索库不可用：{errors.redact(str(exc))}",
-            hint="索引库可能损坏；删除 index.db 后重跑一次导出即可重建"
+            hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出即可重建"
         ) from exc
     out: list[MessagePart] = []
     unparsed = rejected = dropped_blobs = 0
@@ -721,7 +751,7 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
         # 退回「没有已导出的会话」是**谎报**——产物明明在，用户会以为导出白做了。
         raise errors.IndexUnavailable(
             f"本地检索库不可用：{errors.redact(str(exc))}",
-            hint="索引库可能损坏；删除 index.db 后重跑一次导出即可重建"
+            hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出即可重建"
         ) from exc
     indexed = {r["chat_md5"]: r for r in rows}
     entries = []

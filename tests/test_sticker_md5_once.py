@@ -1,0 +1,89 @@
+"""贴纸 CDN 取件：同一个 md5 一次导出只取一次件（TOOLS §9 / USAGE 的口径）。
+
+此前本轮去重按 `(会话, 月, md5)`：同一个贴纸在三个月里各发过一次，就明文请求三次。
+现在按 md5 记下第一次的结局：成功的后续月份从那份产物复制（本地读写，不联网），
+失败 / 拒取的按同样的结局计数、不再请求。
+"""
+from __future__ import annotations
+
+import datetime
+
+from agent_wechat import media, messages, store
+from test_media import make_tree
+
+MD5 = "d0f46ed3" + "0" * 24
+GIF = b"GIF89a" + bytes(32)
+MONTHS = [(2026, 7), (2026, 8), (2026, 9)]
+
+
+def _three_months_index(account: str, chats=("wxid_x",)):
+    con = store.connect()
+    rows = []
+    for chat in chats:
+        cm = messages.md5_of(chat)
+        for i, (y, m) in enumerate(MONTHS):
+            rows.append(messages.make_row(
+                account=account, chat_md5=cm, chat_id=chat, shard="message_0.db",
+                local_id=7 + i, ts=int(datetime.datetime(y, m, 15, 12, 0).timestamp()),
+                msg_type=messages.TYPE_STICKER, sender_id=chat, sender_name=None, is_self=0,
+                content=messages.sticker_display(MD5, None), media_hint="[sticker]"))
+    store.upsert_batch(con, rows)
+    store.upsert_media_refs(con, [(r["msg_key"], "sticker", MD5, None) for r in rows])
+    con.commit()
+    return con
+
+
+def _stub(monkeypatch, chats, result):
+    urls = {(messages.md5_of(c), "message_0.db", 7 + i): ("http://wxapp.tc.qq.com/x", MD5)
+            for c in chats for i in range(len(MONTHS))}
+    monkeypatch.setattr(media, "sticker_cdn_urls", lambda acct, items, **k: (urls, None))
+    fetched: list[str] = []
+    monkeypatch.setattr(media, "fetch_cdn_bytes",
+                        lambda url, expect, **k: fetched.append(url) or result)
+    return fetched
+
+
+def _export(account, tmp_path, chats):
+    con = _three_months_index(account, chats)
+    try:
+        return media.export_media(account, list(chats), kinds=["sticker"],
+                                  out_dir=tmp_path / "media", con=con, with_cdn=True)
+    finally:
+        con.close()
+
+
+def test_same_md5_across_three_months_is_fetched_once(tmp_path, monkeypatch):
+    _, account = make_tree(tmp_path, monkeypatch)
+    fetched = _stub(monkeypatch, ["wxid_x"], (GIF, media.FETCH_OK))
+    rep = _export(account, tmp_path, ["wxid_x"])
+    assert len(fetched) == 1, f"同一个 md5 取了 {len(fetched)} 次件"
+    cm = messages.md5_of("wxid_x")
+    for y, m in MONTHS:
+        p = tmp_path / "media" / cm / "sticker" / f"{y:04d}-{m:02d}" / f"{MD5}.gif"
+        assert p.read_bytes() == GIF, p
+    assert rep.sticker.ok == 3 and rep.sticker.failed == 0
+
+
+def test_same_md5_across_chats_is_fetched_once(tmp_path, monkeypatch):
+    _, account = make_tree(tmp_path, monkeypatch)
+    chats = ["wxid_x", "wxid_y"]
+    fetched = _stub(monkeypatch, chats, (GIF, media.FETCH_OK))
+    rep = _export(account, tmp_path, chats)
+    assert len(fetched) == 1
+    assert rep.sticker.ok == 6
+
+
+def test_failed_md5_is_not_retried_in_later_months(tmp_path, monkeypatch):
+    _, account = make_tree(tmp_path, monkeypatch)
+    fetched = _stub(monkeypatch, ["wxid_x"], (None, media.FETCH_FAILED))
+    rep = _export(account, tmp_path, ["wxid_x"])
+    assert len(fetched) == 1
+    assert rep.sticker.failed == 3 and rep.sticker.ok == 0
+
+
+def test_refused_md5_counts_missing_without_requests(tmp_path, monkeypatch):
+    _, account = make_tree(tmp_path, monkeypatch)
+    fetched = _stub(monkeypatch, ["wxid_x"], (None, media.FETCH_REFUSED))
+    rep = _export(account, tmp_path, ["wxid_x"])
+    assert len(fetched) == 1
+    assert rep.sticker.missing == 3

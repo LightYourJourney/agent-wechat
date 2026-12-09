@@ -1184,7 +1184,7 @@ def test_media_locate_renders_states_and_counts(capsys, monkeypatch):
             counts={"none": 0, "exported": 1, "exportable": 0, "gone": 1})
     monkeypatch.setattr(usecases, "message_media", _fake)
     rc = cli.cmd_media_locate(SimpleNamespace(chat="wxid_x", keys=None, months=None,
-                                              limit=200, out=None, account=None))
+                                              limit=200, offset=0, out=None, account=None))
     assert rc == 0
     out = capsys.readouterr().out
     assert "  [exported  ] image 1  /tmp/m/x.jpg" in out
@@ -1213,7 +1213,7 @@ def test_media_locate_wires_args_and_defaults(monkeypatch, capsys):
                   "--months", "2026-08,2026-09"])
     assert ei.value.code == 0
     assert seen == {"contact": "张三", "keys": ["a|b|c|1", "a|b|c|2"],
-                    "months": ["2026-08", "2026-09"], "limit": 200,
+                    "months": ["2026-08", "2026-09"], "limit": 200, "offset": 0,
                     "out_dir": None, "account": None}
 
 
@@ -1230,7 +1230,7 @@ def test_media_locate_breaks_counts_down_by_kind(monkeypatch, capsys):
     monkeypatch.setattr(usecases, "message_media",
                         lambda contact, **kw: _media_result(states, counts, by_kind=by_kind))
     assert cli.cmd_media_locate(SimpleNamespace(chat="wxid_x", keys=None, months=None,
-                                                limit=200, out=None, account=None)) == 0
+                                                limit=200, offset=0, out=None, account=None)) == 0
     out = capsys.readouterr().out
     assert "汇总：exported=0 exportable=2 gone=2 none=1" in out      # 池化那行仍在：它是总数
     assert "  按类型 image exported=0 exportable=0 gone=1" in out
@@ -1248,7 +1248,7 @@ def test_media_locate_breaks_counts_down_by_kind(monkeypatch, capsys):
 def test_media_locate_prints_truncation_notice_only_when_truncated(monkeypatch, capsys):
     """触顶要印（C1）：没有这行，「就这些」与「我在 --limit 处停了」分不出来，
     而计数只是答完的这些。未截断时不许有——正常路径不该多一行噪音。"""
-    args = SimpleNamespace(chat="wxid_x", keys=None, months=None, limit=1,
+    args = SimpleNamespace(chat="wxid_x", keys=None, months=None, limit=1, offset=0,
                            out=None, account=None)
     gone = _media_states(("image", "gone"))
     counts = {"none": 0, "exported": 0, "exportable": 0, "gone": 1}
@@ -1275,7 +1275,7 @@ def test_media_locate_shows_sticker_bucket_and_qualifies_its_gone(monkeypatch, c
        （`chat_text.STICKER_GONE` 就是为这句话设的）。没有贴纸时不许印那句——否则它是
        恒定的噪音，也证明不了它「针对贴纸」。
     """
-    args = SimpleNamespace(chat="wxid_x", keys=None, months=None, limit=200,
+    args = SimpleNamespace(chat="wxid_x", keys=None, months=None, limit=200, offset=0,
                            out=None, account=None)
     states = _media_states(("image", "gone"), ("sticker", "gone"))
     counts = {"none": 0, "exported": 0, "exportable": 0, "gone": 2}
@@ -1356,7 +1356,7 @@ def test_media_locate_renders_degraded_to_stderr(monkeypatch, capsys):
                                        "语音库读不到：尚未导出的语音消息一律按「本体不在本机」"
                                        "呈现（已导出的不受影响）"),)))
     assert cli.cmd_media_locate(SimpleNamespace(chat="wxid_x", keys=None, months=None,
-                                                limit=200, out=None, account=None)) == 0
+                                                limit=200, offset=0, out=None, account=None)) == 0
     out, err = capsys.readouterr()
     assert "语音库读不到" in err and "VoiceInfo" in err
     assert "语音库读不到" not in out

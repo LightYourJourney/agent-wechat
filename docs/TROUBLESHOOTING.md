@@ -140,8 +140,8 @@ sudo chown -R "$USER" ~/.agent-wechat
 
 ### 3.2 1-2 个字的查询很慢
 
-trigram 分词无法匹配 <3 字符，自动降级为 LIKE 全表扫描。**带上 `--contact`** 限定
-会话即可（毫秒级）。
+1–2 字查询走短词索引 `msg_short_fts`（索引库 v14 起），平时是毫秒级。只有升级后短词索引还在补建时才退回
+LIKE 全表扫描——看 `doctor` 的 `fts.short` 是否已补全；补建期间**带上 `--contact`** 限定会话即可。
 
 ### 3.3 搜不到刚收到的消息
 
@@ -200,7 +200,8 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | `索引库版本过新：main 已到 vN，本程序只认到 vM` | 你降级运行了旧版程序 | 升级 `agent-wechat` 到匹配版本；或从备份恢复旧库。**不要**用旧版继续写 |
 | 升级后 `status` 的 `schema_notes` 提示触发器不一致 | 迁移之后再被手工改动过 | 只报不改库；重跑一次 `export` 或手工重建触发器 |
 
-**备份**：迁移前想留退路就拷 `index.db`（+`-wal`/`-shm`）与 `exclusions.db`。
+**备份**：迁移前想留退路就拷 `index.db` 与 `exclusions.db`，各自连同 `-wal`/`-shm`（两个库都是 WAL；
+或先确认没有进程开着库，`-wal` 已并回基库）。
 迁移以加表、重建触发器为主；`main v5` 为给 `pending_reembed` 加列做过一次**表重建**
 （建新表 → 搬数据 → 换名，同一笔事务）。通常不需要回退；最坏情况是
 `purge --index` 后重跑 `export`（2.5–3 h，含向量）。
@@ -213,7 +214,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 
 | 现象 | 原因 | 处置 |
 |---|---|---|
-| `pending` 持续不降 | 没跑 `vector-build`，或积压超过每轮 4 批（256 条） | 再跑几次；`--rebuild` 不必要 |
+| `pending` 持续不降 | 没跑 `vector-build`（`sync` 每轮只消化 60 s），或有反复嵌入失败的行（`vector-status` 的失败计数） | 跑一次 `vector-build` 清空队列；有失败行看 `vector-status` 的报错；`--rebuild` 不必要 |
 | `failed` / `max_attempts` 升高 | 嵌入模型加载失败、维度不符 | 先修环境（模型缓存/依赖），再重跑；失败行在队列里等重试，不会丢 |
 | 检索结果仍是旧语义 | 队列还没被消费 | 跑 `vector-build`（增量即可），再看 `pending` 归零 |
 | `semantic_search` 报「与当前模型不一致」 | 索引由别的模型建的 | `vector-build --rebuild`（**不带 `--account`**；会清空队列，全量重嵌） |

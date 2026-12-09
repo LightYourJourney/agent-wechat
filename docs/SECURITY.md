@@ -65,7 +65,8 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 过滤在关键词检索里与正文那一路同一组 WHERE。语义检索的文档文本另拼了引用原文（≤60 字，同一份过滤后的文字）
 与转发子消息（长转发另切成几段、各一个向量，存 `vec_chunks`），它们只参与算向量，不以文本落盘——
 `vec_messages.preview` 列仍只存上文前缀，`vec_chunks` 没有文本列。`purge --chat` 按会话分区键连带删分段向量，
-核查的 `vectors` 两张表合计（含消息已不在的孤儿分段）。
+核查的 `vectors` 两张表合计（含消息已不在的孤儿分段）。`purge --parts` 删掉全部分段向量，带引用原文 / 转发
+记录的消息进重嵌队列：它们的主向量要到下一次向量构建才按删后的文本重算，在那之前仍是旧文档的嵌入。
 
 **这条出口的落点，过去没有被文档化**
 
@@ -246,7 +247,7 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 | 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读） |
 | 全盘加密 | 索引明文依赖 **FileVault**（**建议开启**，见 INSTALL.md）；未开 FileVault 的机器不建议使用本项目的导出功能。⚠️ **代码不校验也不阻断**，建议自行用 `fdesetup status` 确认 |
 | 备份排除 | 代码先用 `tmutil isexcluded` 查询，未排除时自动执行 `tmutil addexclusion ~/.agent-wechat`（每个进程查一次；已排除不再重复执行）；失败时请手动执行，防止明文档案绕过 FileVault 进入备份盘 |
-| 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表） |
+| 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表；写出时的临时文件 `<out>.<pid>.<tid>.tmp` 同为整库明文，进程被强杀留下的残留由下一次写同一个 `--out` 时清掉，只清死进程的） |
 | 传输 | MCP 走 stdio；无网络监听、无云同步路径 |
 | 销毁 | `agent-wechat purge --all --yes` 清除**整个 `~/.agent-wechat/` 超集**——不只是「密钥 + 索引」，还包括 `media/`、`moments/`、`models/`、`tasks.json`、`tmp/` 等全部产物；不加 `--yes` 只预览，删完给出残留核查。手工 `rm -rf ~/.agent-wechat` 仍是等价后备 |
 | 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、`media/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录与翻页提示缓存里该会话的条目——核查同样覆盖任务记录），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）、空锁文件 `passphrase.json.lock`，以及写缓存时被杀留下的 `passphrase.json*.tmp`（同样含密钥）。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。默认导出根的 `chat index` 总目录页（`media/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
@@ -267,7 +268,8 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 > （全文索引两张 FTS5 表自索引库 v8 起开了 `secure-delete`，第三张——引用原文 / 转发子消息的
 > `msg_aux_fts`——自 v13 建表即开，被删正文的 trigram 当场抹掉；
 > SQLite < 3.42 没有这个开关，那时 trigram 也会在活跃页里留到下一次段合并；在这种 SQLite 上
-> 升到 v8 的库，之后换成新版 SQLite 也**不会**自动补开——要补就 `purge --index` 后重跑 `export`）
+> 升到 v8 的库，之后换成新版 SQLite 时由下一次写连接自动补开——每次打开索引库都核一遍四张 FTS
+> 表（含 1–2 字查询的 `msg_short_fts`）的这项配置，缺就补；补开之前已经删掉的那些照旧留到段合并）
 > （**不是**本工具的检索还能搜到：索引查询里它已经没有了）。要字节级清除只能 `purge --index`
 > 后重跑 `export`。
 
@@ -337,7 +339,7 @@ Time Machine 的排除是绑在 **inode** 上的扩展属性，文件一旦被�
 | 2 | **git 提交**（含提交信息） | `pre-commit` + `commit-msg` 两个钩子，命中即拦。**这是本仓库唯一反复复发过的出口（2026-09-13 / 09-17 / 09-27 三次）**。机制：钩子**源随仓库入库**（`security/hooks/`，带执行位），每个 clone 跑一次 `git config core.hooksPath security/hooks`；`pull` 后**立即生效、不需要重装**，且**安装路径**上丢不了执行位（由 git 跟踪）——但本地 `chmod -x` 仍会让 git 跳过钩子，自检会报出来。⚠️ 该 clone 下 `.git/hooks/` 被**整体旁路**。**自检**：`uv run python security/scan.py --check-hooks`（五态；它的失效形态可以完全静默，所以要主动跑）。本机**已装且已验**：2026-10-12 实测伪造值提交被 `pre-commit` 拦、只进提交信息的同串被 `commit-msg` 拦（四条与收尾自证见 spec §7 的执行记录）——「**已装**」与「**已验**」是两件事，这行现在两者都有 |
 | 3 | 备份 | 承载内容的位置已 `tmutil addexclusion`（见 §4），**当下七条全在排除范围内**。⚠️ 其中 `~/.claude/bash-commands.log` 是**活跃日志**：文件重建后排除随旧 inode 一起丢失（实测发生过一次），**要定期用 `tmutil isexcluded` 复查、丢了就 `tmutil addexclusion` 重做**。**清单是短的、人工确认的**——不要照抄扫描输出（扫描会把第三方插件夹具也列进来） |
 | 4 | `/tmp` | 一次性清理，不改配置。系统重启也会清 |
-| 5 | MCP 信封 → LLM | **无机制，且已不可撤回**（见 §1）。读取范围 `AGENT_WECHAT_DENY` 约束 MCP 所有读会话内容的工具（含 `export_moments`；点名读取报错、检索在 SQL/KNN 里排除，按 `chat_md5` 判；`get_message_media` / `get_message_parts` 只对 `contact` 判，`keys` 里属于被拒或其它会话的 key 进 `unanswered`；`export_full_history` 只写本地索引，不受约束），CLI 上只约束 `retrieve`/`context`，另有本地工作台（`ui`）。它是本地配置，不是安全边界——数据仍在索引里，管的只是「哪些会话不进信封」 |
+| 5 | MCP 信封 → LLM | **无机制，且已不可撤回**（见 §1）。读取范围 `AGENT_WECHAT_DENY` 约束 MCP 所有读会话内容的工具（含 `export_moments`，动态作者与评论 / 点赞者都拦；点名读取报错、检索在 SQL/KNN 里排除，按 `chat_md5` 判；`get_message_media` / `get_message_parts` 只对 `contact` 判，`keys` 里属于被拒或其它会话的 key 进 `unanswered`；`export_full_history` 只写本地索引，不受约束），CLI 上只约束 `retrieve`/`context`，另有本地工作台（`ui`）。它是本地配置，不是安全边界——数据仍在索引里，管的只是「哪些会话不进信封」 |
 
 **自动层的触发边界**（EA-066）：`pre-commit` / `commit-msg` 只由 `git commit` 触发（`merge`
 会触发 `commit-msg`）；`cherry-pick` / `revert` / `rebase` **两枚都不触发**。经这些路径进来的

@@ -106,6 +106,8 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
 
 
 LIMIT_MEDIA = (1, 500)
+# 翻页起点的上界：绑定进 SQLite 的 OFFSET 超出 int64 会抛裸 OverflowError；留在 int32 内
+MAX_OFFSET = (1 << 31) - 1
 
 _VOICE_TYPE = messages.TYPE_VOICE
 # `message_media` 答的是「这些 msg_type 的消息算媒体」——贴纸在列（它有类型、有身份）。
@@ -154,6 +156,36 @@ class MessageMediaResult:
     # 给了 keys 时，**索引里查不到**的那些（原样、去重保序）：别的会话的、未导出的、不在所选月份
     # 的。被 limit 截掉的不在此列（那是 truncated）。
     unanswered: tuple[str, ...] = ()
+    # 翻页：本页从第几条起（`offset`），还有没答的时下一页从哪起（`next_offset`，同一组参数
+    # 换 offset 重调即可续取；没有更多时为 None）。
+    offset: int = 0
+    next_offset: int | None = None
+
+    def head(self, n: int) -> MessageMediaResult:
+        """只留本页前 n 条（入口按篇幅预算截断时用）：counts / by_kind 按留下的重算，
+        `truncated=True`，`next_offset` 接着第 n+1 条——翻页逻辑与 limit 截断同一口径。"""
+        if n >= len(self.states):
+            return self
+        states = self.states[:n]
+        counts, by_kind = _tally(states)
+        return dataclasses.replace(self, states=states, counts=counts, by_kind=by_kind,
+                                   truncated=True, next_offset=self.offset + n)
+
+
+def _tally(states: Sequence[MediaRefState]) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    """states → (counts, by_kind)。**这一份拆分是两个入口唯一的真相**（MCP 截断后的重算也走它）。
+
+    池化的 counts 把本机可得率相差几个数量级的类别加在一起（语音几乎全可导出、图片视频
+    几乎全 gone），读起来像「这个会话的媒体大多没了」；按 kind 拆开才是实情。`none` 态
+    没有 kind，只进池化的 counts。"""
+    counts = {"none": 0, "exported": 0, "exportable": 0, "gone": 0}
+    by_kind: dict[str, dict[str, int]] = {}
+    for s in states:
+        counts[s.status] += 1
+        if s.kind is not None:
+            bucket = by_kind.setdefault(s.kind, {})
+            bucket[s.status] = bucket.get(s.status, 0) + 1
+    return counts, by_kind
 
 
 _KIND_OF_TYPE = {messages.TYPE_IMAGE: "image",
@@ -285,6 +317,7 @@ def _resolve_out(out_dir: str | None) -> pathlib.Path:
 def message_media(contact: str, *, keys: Sequence[str] | None = None,
                   months: list[str] | None = None, limit: int = 200,
                   out_dir: str | None = None, account: str | None = None,
+                  offset: int = 0,
                   _ctx: ChatContext | None = None,
                   _con: sqlite3.Connection | None = None,
                   _voice_memo: dict | None = None,
@@ -295,10 +328,13 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     ——按 msg_type 而非按 ref 筛选：索引内实测有 259 条媒体消息拿不到 ref，
     按 ref 筛会把它们谎报成「没有媒体」。给了 keys → 只答这些，查不到的列在 `unanswered`。
     months 在 SQL 里筛（不是取回后再滤）：limit 卡的必须是**命中月份**的条数。
-    truncated=True 表示 limit 截断了答案，别把它当成「那个月没有媒体」。
+    truncated=True 表示 limit 截断了答案，别把它当成「那个月没有媒体」；此时 `next_offset`
+    给出下一页的起点（顺序按 ts、msg_key 倒序，同一组参数换 offset 重调即续取，不重不漏）。
     `_voice_memo`：调用方给一个空 dict，同一个 dict 跨多次调用复用语音本体集合（会话导出按 500
     条一批调本函数：每批都去快照、打开全部 `media_*.db` 是白付的）。只在第一次真的需要时取。
     """
+    if not 0 <= offset <= MAX_OFFSET:
+        raise errors.SearchInputError(f"offset 应在 0–{MAX_OFFSET} 之间")
     ctx = _ctx or pkg_context(account)
     chat_id = ctx.resolve(contact)
     if isinstance(chat_id, NeedConfirm):
@@ -338,19 +374,18 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                     rows += [dict(zip(messages.COLUMNS, r))
                              for r in con.execute(sql, [*chunk, cm, *month_args])]
                 # 各块各自有序，拼起来不是全局有序：这里补一次排序，与单条语句的
-                # `ORDER BY m.ts DESC` 等价（limit 截断取的必须是**最新**的那些）。
-                rows.sort(key=lambda r: r["ts"], reverse=True)
+                # `ORDER BY m.ts DESC, m.msg_key DESC` 等价（limit 截断取的必须是**最新**的那些；
+                # 同秒按 msg_key 定序，翻页才不重不漏）。
+                rows.sort(key=lambda r: (r["ts"], r["msg_key"]), reverse=True)
                 rows = [r for r in rows if r["account"] == ctx.account]
                 found = {r["msg_key"] for r in rows}
                 unanswered = tuple(k for k in given if full_of[k] not in found)
                 # **`>` 而不是 `>=`**：这条路（keys 分支）没有 SQL `LIMIT`，`rows` 就是候选
-                # 全量，`rows[:lim]` 只在**超过** lim 时才真的丢东西。用 `>=` 时「key 数恰好
-                # 等于 limit」（真机常见：200 个 key + 默认 limit 200）会一条不丢地报
-                # `truncated=True`，MCP 于是告诉 agent「counts 只是部分」、CLI 还会印
-                # 「已提前收手」。与下面 else 分支的 `>=` 不同——那条路的 SQL 自己截断了，
-                # 取回正好 lim 条时确实可能还有更多，只能保守。
-                truncated = len(rows) > lim
-                rows = rows[:lim]
+                # 全量，只在**超过**本页末尾时才真的丢东西。用 `>=` 时「key 数恰好等于 limit」
+                # （真机常见：200 个 key + 默认 limit 200）会一条不丢地报 `truncated=True`，
+                # MCP 于是告诉 agent「counts 只是部分」、CLI 还会印「已提前收手」。
+                truncated = len(rows) > offset + lim
+                rows = rows[offset:offset + lim]
             else:
                 type_ph = ",".join("?" * len(_MEDIA_TYPES))
                 # 会话的 msg_key 前缀区间（`account|chat_md5|` 起头）走主键索引，只扫本会话；
@@ -361,14 +396,15 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                        f"FROM messages m WHERE +m.account=? AND m.chat_md5=? "
                        f"AND m.msg_key >= ? AND m.msg_key < ? "
                        f"AND m.msg_type IN ({type_ph}){month_sql} "
-                       f"ORDER BY m.ts DESC LIMIT ?")
+                       f"ORDER BY m.ts DESC, m.msg_key DESC LIMIT ? OFFSET ?")
+                # 多取一条只为判断「后面还有没有」：truncated / next_offset 据此是确切的，
+                # 不会给出一个翻过去是空页的 next_offset
                 rows = [dict(zip(messages.COLUMNS, r))
                         for r in con.execute(sql, [ctx.account, cm, prefix, prefix[:-1] + "}",
-                                                   *_MEDIA_TYPES, *month_args, lim])]
-                # 取回条数正好等于 limit ⇒ 库里可能还有更多。这里偏保守（恰好等于总数时也报
-                # True），与 media.MediaReport 的 `produced >= max_files` 同一取舍：宁可多报
-                # 「可能被截断」，也不能漏报一条真的没答完。
-                truncated = len(rows) >= lim
+                                                   *_MEDIA_TYPES, *month_args, lim + 1,
+                                                   offset])]
+                truncated = len(rows) > lim
+                rows = rows[:lim]
             refs = store.media_refs_by_keys(con, [r["msg_key"] for r in rows])
         except (sqlite3.Error, OSError) as exc:
             # 索引库打不开/读不了（损坏、半拷贝的 WAL、权限）：**不照抄 media_export 的降级**
@@ -377,7 +413,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
             # 的翻译路径给出单行中文（CLI）/ 错误信封（MCP），而不是一整个 traceback。
             raise errors.IndexUnavailable(
                 f"本地检索库不可用：{errors.redact(str(exc))}",
-                hint="索引库可能损坏；删除 index.db 后重跑一次导出即可重建"
+                hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出即可重建"
             ) from exc
 
     # 语音本体集合**按需**取：这个会话一条语音都没有时，不值得去开 media_*.db
@@ -400,23 +436,13 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
 
     states = [_state_of(r, refs.get(r["msg_key"]), out_root=out_root,
                         account=ctx.account, voice_keys=voice_keys) for r in rows]
-    counts = {"none": 0, "exported": 0, "exportable": 0, "gone": 0}
-    for s in states:
-        counts[s.status] += 1
-    # 池化的 counts 把本机可得率相差几个数量级的类别加在一起（语音几乎全可导出、图片视频
-    # 几乎全 gone），读起来像「这个会话的媒体大多没了」；按 kind 拆开才是实情。`none` 态
-    # 没有 kind，只进池化的 counts——**这一份拆分是两个入口唯一的真相**。
-    by_kind: dict[str, dict[str, int]] = {}
-    for s in states:
-        if s.kind is None:
-            continue
-        bucket = by_kind.setdefault(s.kind, {})
-        bucket[s.status] = bucket.get(s.status, 0) + 1
+    counts, by_kind = _tally(states)
     # `Degradation` 元组，同 recent_messages 的口径（转换归入口层）。
     return MessageMediaResult(chat_id=chat_id, out_dir=str(out_root),
                               states=states, counts=counts, by_kind=by_kind,
                               truncated=truncated, unanswered=unanswered,
-                              degraded=tuple(degraded) + ctx.drift())
+                              degraded=tuple(degraded) + ctx.drift(), offset=offset,
+                              next_offset=offset + len(states) if truncated else None)
 
 
 def _decode_extra(msg_type: int, payload: bytes) -> "msgextra.Extra | None":

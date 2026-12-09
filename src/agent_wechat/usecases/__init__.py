@@ -20,6 +20,7 @@
 | `memory` | 按会话销毁目标、回填（媒体引用 / 部件 / 位置名片） |
 | `retrieve` | 检索、上下文、向量构建与长任务 |
 | `moments` | 朋友圈导出 |
+| `foreground` | 前台写盘编排：CLI export / vector-build 的登记 + 执行、无索引时的 purge --chat |
 
 **这一层是重导出面**：外部（`cli.py` / `mcp_server.py` / 测试）继续写
 `usecases.xxx`，不必知道某个函数落在哪个子模块。新增用例请加在对应子模块，
@@ -28,13 +29,16 @@
 from __future__ import annotations
 
 from ._core import (DEGRADE_EFFECT, LIMIT_RECENT, LIMIT_SEMANTIC, LIMIT_UNBOUNDED,
-                    MAX_CANDIDATES, MEDIA_KINDS, MONTH_RE, ROSTER_TTL, Candidate, ChatContext,
-                    Degradation, ExportPlan, NeedConfirm, RecentMessages, clamp_limit,
-                    collect_degradations, to_accounts)
+                    MAX_CANDIDATES, MAX_MEDIA_KEYS, MAX_PART_KEYS, MEDIA_KINDS, MONTH_RE,
+                    ROSTER_TTL, Candidate, ChatContext, Degradation, ExportPlan, NeedConfirm,
+                    RecentMessages, check_keys_count, clamp_limit, collect_degradations,
+                    to_accounts)
 from .chat import (ChatExportResult, ChatIndexResult, ExtraPart, MessagePart,
                    MessagePartsResult, account_status, chat_export, chat_index, chats,
-                   contacts, export_history, export_plan, index_snapshot, message_parts,
-                   recent_messages, timeline, warm_up)
+                   contacts, deny_notes, export_history, export_plan, index_snapshot,
+                   message_parts, recent_messages, timeline, warm_up)
+from .foreground import (ForegroundExport, IndexlessChatPurge, build_vectors_now, export_now,
+                         purge_chat_without_index)
 from .media import (LIMIT_MEDIA, MediaExportResult, MediaRefState, MessageMediaResult,
                     media_export, message_media)
 from .memory import (appmsg_rebuild_parts, media_rebuild_refs, msgextra_rebuild,
