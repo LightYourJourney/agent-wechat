@@ -643,6 +643,7 @@ def test_chat_scoped_search_ignores_a_long_deny_list(env):
     assert gone["hits"] == []
 
 
+@requires_usearch
 def test_global_search_without_ann_and_many_denied_chats(env, monkeypatch, ann_calls):
     """够 ANN 门槛、但近似索引缺失时回落精确扫描：同样不能因拒读清单长而报错。"""
     monkeypatch.setattr(vector, "ANN_MIN_VECTORS", 40)
@@ -691,6 +692,7 @@ def test_legacy_account_without_a_state_row_is_not_reported_empty(env):
 
 # ================================================================ 验完 sha256 到打开之间被换掉
 
+@requires_usearch
 def test_ann_swapped_between_verify_and_open_is_not_used(ann_env, ann_calls, monkeypatch, tmp_path):
     from usearch.index import Index
     import numpy as np
@@ -716,6 +718,7 @@ def test_ann_swapped_between_verify_and_open_is_not_used(ann_env, ann_calls, mon
 
 # ================================================================ 重嵌失败也刷新近似索引
 
+@requires_usearch
 def test_reembed_failure_still_refreshes_the_ann(ann_env):
     con, emb = ann_env.con, ann_env.emb
     store.upsert_batch(con, [mk_row(ACCT, CHAT_A, 500, "新到的一条", ts=T1)])   # 前向扫描
