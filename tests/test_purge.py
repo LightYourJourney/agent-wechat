@@ -1821,8 +1821,12 @@ def test_execute_all_does_not_count_a_failed_path_as_removed(tmp_path, monkeypat
     assert not (set(r.removed) & failed_paths), "同一路径既报「已删除」又报「未能删除」"
     assert all(not p.exists() for p in r.removed), "removed 里混进了仍在盘上的路径"
     assert not any(p.name == "dangling.db" for p in r.removed)
+    # 删不动的树在哪取决于平台：Linux 上不可写的目录照样能改名，树在 `home.purging-*`；macOS 上
+    # 改名一个不可写的目录本身就 EACCES（要改写它的 `..`），`_rename_aside` 退回原地删，树还在 home。
     moved = list(tmp_path.glob("home.purging-*"))
-    assert len(moved) == 1 and purge.name_there(moved[0] / "dangling.db"), "悬空链接必须算「还在」"
+    assert len(moved) <= 1
+    root = moved[0] if moved else home
+    assert purge.name_there(root / "dangling.db"), "悬空链接必须算「还在」"
 
 
 def test_verify_reports_snapshots_from_tmutil(monkeypatch, tmp_path):
