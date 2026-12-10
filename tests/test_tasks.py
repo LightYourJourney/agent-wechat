@@ -402,6 +402,28 @@ def test_a_stale_running_record_is_harvested_even_if_its_pid_is_alive(tmp_path, 
     assert _wait_done(tid)["status"] == "done"
 
 
+def test_own_pid_record_older_than_this_process_is_harvested(tmp_path, monkeypatch):
+    """崩溃进程的 pid 被本进程复用：那条 running 记录开始于本进程启动之前，只能是上一个
+    进程留下的孤儿。修前本进程 pid 的记录一律当活的，新的同目标任务被它吸收（返回旧 id、
+    runner 不跑），卡 running 直到 24 小时心跳过期。"""
+    monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
+    old = int(time.time()) - 6 * 3600          # 早于本进程启动，又不到 24 小时的时间兜底
+    (tmp_path / "tasks.json").write_text(json.dumps({
+        "crashed": {"id": "crashed", "kind": "export", "status": "running", "rows": 1,
+                    "started_at": old, "updated_at": old, "error": None,
+                    "pid": os.getpid(), "account": "acct", "chat_id": None, "full": False},
+    }))
+    _simulate_restart()
+
+    ran = []
+    tid = tasks.start("export", lambda _t: ran.append(1) or 1,
+                      account="acct", chat_id=None, full=False)
+    assert tid != "crashed", "上一个进程的孤儿不许吸收新任务"
+    assert _wait_done(tid)["status"] == "done" and ran == [1]
+    st = tasks.status("crashed")
+    assert st["status"] == "failed" and st["error"] == tasks.ORPHAN_ERROR
+
+
 # ---------- 准入控制（EA-122）与它的目标键（F1）/ 原子性（F7） ----------
 
 def test_admission_absorbs_only_the_same_work(tmp_path, monkeypatch):
@@ -550,6 +572,9 @@ def test_a_long_task_heals_its_own_orphan_marking_on_the_next_progress(tmp_path,
     改回 `started_at`（或删掉 `update` 的自愈分支），两条断言各红一条。
     """
     monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
+    # 本进程已经跑了 26 小时（真·长任务只会出现在长驻进程里；否则开始时刻早于本进程启动，
+    # 按 pid 复用的孤儿收割）
+    monkeypatch.setattr(tasks, "_PROCESS_STARTED_AT", int(time.time()) - 26 * 3600)
     tid = tasks.start("export", lambda _t: 1, account="acct")
     _wait_done(tid)
     disk = json.loads((tmp_path / "tasks.json").read_text())
@@ -685,7 +710,7 @@ def test_finished_records_are_pruned_but_running_ones_never(tmp_path, monkeypatc
     recs["old"] = {"id": "old", "kind": "export", "status": "failed",
                    "started_at": 1, "finished_at": 1}
     recs["run"] = {"id": "run", "kind": "export", "status": "running", "pid": os.getpid(),
-                   "started_at": 1, "updated_at": now}
+                   "started_at": now, "updated_at": now}   # 早于本进程启动会被当孤儿收割
     (tmp_path / "tasks.json").write_text(_json.dumps(recs))
     tid = tasks.start("vector", lambda _tid: 0)
     deadline = _time.time() + 5

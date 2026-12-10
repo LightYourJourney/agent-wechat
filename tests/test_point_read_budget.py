@@ -1,6 +1,6 @@
 """按消息点读的三个工具（get_message_media / get_message_parts / get_message_context）的篇幅预算：
 与检索类工具同一个 `_fit_budget` 口径，超了截断并标 truncated；get_message_media 另有
-offset / next_offset 续取，翻完与不截断时的全集一致。keys 条数有上限。全部用合成数据。"""
+cursor / next_cursor 续取，翻完与不截断时的全集一致。keys 条数有上限。全部用合成数据。"""
 import asyncio
 import json
 
@@ -33,27 +33,29 @@ def images(wx, tmp_path):
 
 
 def _media_pages(args):
-    pages, offset = [], 0
+    pages, cursor = [], None
     for _ in range(40):
-        res = _call("get_message_media", {**args, "offset": offset})
+        res = _call("get_message_media", {**args, **({"cursor": cursor} if cursor else {})})
         assert "error" not in res, res
         pages.append(res)
-        if "next_offset" not in res:
+        if "next_cursor" not in res:
             return pages
-        assert res["next_offset"] > offset, "原地打转"
-        offset = res["next_offset"]
+        assert res["next_cursor"] != cursor, "原地打转"
+        cursor = res["next_cursor"]
     pytest.fail("40 页还没翻完")
 
 
 def test_media_over_budget_is_truncated_and_pages_back_to_the_full_set(images, monkeypatch):
     full = _call("get_message_media", {**images, "limit": 500})
-    assert full["truncated"] is False and "next_offset" not in full
+    assert full["truncated"] is False and "next_cursor" not in full
     assert len(full["messages"]) == 30
     monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 300)
     first = _call("get_message_media", {**images, "limit": 500})
     n = len(first["messages"])
     assert 0 < n < 30
-    assert first["truncated"] is True and first["next_offset"] == n and "offset" in first["hint"]
+    assert first["truncated"] is True and "cursor" in first["hint"]
+    nxt = _call("get_message_media", {**images, "limit": 500, "cursor": first["next_cursor"]})
+    assert nxt["messages"][0]["msg_key"] == full["messages"][n]["msg_key"]   # 接着实际给出的最后一条
     # counts / by_kind 只算本页给出的那些
     assert sum(first["counts"].values()) == n == first["by_kind"]["image"]["gone"]
     pages = _media_pages({**images, "limit": 500})
@@ -63,7 +65,7 @@ def test_media_over_budget_is_truncated_and_pages_back_to_the_full_set(images, m
 
 
 def test_media_limit_pages_join_up_exactly(images):
-    """按 limit 翻页（同秒的 6 条跨页也不重不漏）；最后一页恰好取尽时不再给 next_offset。"""
+    """按 limit 翻页（同秒的 6 条跨页也不重不漏）；最后一页恰好取尽时不再给 next_cursor。"""
     full = _call("get_message_media", {**images, "limit": 500})
     pages = _media_pages({**images, "limit": 6})
     assert [len(p["messages"]) for p in pages] == [6] * 5
@@ -79,11 +81,11 @@ def test_media_keys_path_pages_too(images):
         [m["msg_key"] for m in full["messages"]]
 
 
-def test_media_rejects_too_many_keys_and_negative_offset(images):
+def test_media_rejects_too_many_keys_and_a_bad_cursor(images):
     res = _call("get_message_media", {**images, "keys": ",".join(f"k{i}" for i in range(501))})
     assert "keys 最多 500" in res["error"]
-    res = _call("get_message_media", {**images, "offset": -1})
-    assert "offset" in res["error"]
+    res = _call("get_message_media", {**images, "cursor": "x"})
+    assert "cursor" in res["error"]
 
 
 def _part(key, title):
@@ -132,14 +134,18 @@ def test_context_over_budget_drops_the_farthest_and_keeps_the_target(wx, monkeyp
     assert abs((11 - got[0]) - (got[-1] - 11)) <= 1
 
 
-def test_cli_media_locate_offers_and_takes_the_next_offset(images, capsys):
+def test_cli_media_locate_offers_and_takes_the_next_cursor(images, capsys):
+    import re
+
     from agent_wechat import cli
     base = ["media", "locate", "--chat", "张三", "--account", ACCT, "--out", images["out_dir"],
             "--limit", "6"]
-    with pytest.raises(SystemExit):
-        cli.main(base)
-    assert "加 --offset 6 续取" in capsys.readouterr().out
-    with pytest.raises(SystemExit):
-        cli.main([*base, "--offset", "24"])
-    out = capsys.readouterr().out
-    assert out.count("[gone") == 6 and "--offset" not in out
+    seen, cursor = 0, None
+    for _ in range(5):
+        with pytest.raises(SystemExit):
+            cli.main([*base, *(["--cursor", cursor] if cursor else [])])
+        out = capsys.readouterr().out
+        seen += out.count("[gone")
+        m = re.search(r"加 --cursor (\S+) 续取", out)
+        cursor = m.group(1) if m else None
+    assert seen == 30 and cursor is None and "--cursor" not in out

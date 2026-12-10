@@ -1874,14 +1874,19 @@ CDN_MAX_BYTES = 200 * 1024 * 1024
 
 # `fetch_cdn_bytes` 第二项（`why`）的取值。评论表情在本次导出里的结局（`sns_media.EmojiOutcome.why`）
 # 沿用同一套，外加 `FETCH_GARBAGE`（md5 对上了但内容不是图）。只在这里定义一次，各处按名比较。
-FETCH_OK, FETCH_REFUSED, FETCH_FAILED, FETCH_TOO_LARGE, FETCH_GARBAGE = (
-    "ok", "refused", "failed", "too_large", "garbage")
+# `FETCH_GONE`：联网了，但服务端给的是确定性拒绝（重定向被拒、408 / 429 以外的 4xx）——与
+# `FETCH_FAILED` 同样计失败，只是重下也不会好，重试层（`sns_media._fetch_emoji`）不再重发。
+FETCH_OK, FETCH_REFUSED, FETCH_FAILED, FETCH_TOO_LARGE, FETCH_GARBAGE, FETCH_GONE = (
+    "ok", "refused", "failed", "too_large", "garbage", "gone")
+# 4xx 里仍值得重试的：请求超时（408）与限流（429）。与 `sns_media._RETRYABLE_4XX` 同一口径。
+_RETRYABLE_4XX = frozenset({408, 429})
 
 
 def fetch_cdn_bytes(url: str, expect_md5: str, *, timeout: float = 15.0
                      ) -> tuple[bytes | None, str]:
     """取一次并校验。→ `(字节, FETCH_OK)` / `(None, FETCH_REFUSED)` / `(None, FETCH_FAILED)` /
-    `(None, FETCH_TOO_LARGE)`（超 `CDN_MAX_BYTES`），**不抛**。
+    `(None, FETCH_GONE)`（重定向被拒、408 / 429 以外的 4xx）/ `(None, FETCH_TOO_LARGE)`
+    （超 `CDN_MAX_BYTES`），**不抛**。
 
     第二项把「**不会去取**」与「联网了但没取到」分开：前者是白名单外或 URL 畸形，发请求之前
     就返回，重试**永远无效**；后者是网络/状态码/md5 不符，重试可能有用。两者混在一起记
@@ -1900,6 +1905,11 @@ def fetch_cdn_bytes(url: str, expect_md5: str, *, timeout: float = 15.0
             if resp.status != 200:
                 return None, FETCH_FAILED
             body = resp.read(CDN_MAX_BYTES + 1)     # 多读 1 字节才分得出「正好上限」与「超了」
+    except urllib.error.HTTPError as exc:
+        # 3xx 只会是 `_AllowlistedRedirect` 拒了跨跳；普通 4xx 是服务端已清理：重下也一样
+        deterministic = 300 <= exc.code < 400 or (
+            400 <= exc.code < 500 and exc.code not in _RETRYABLE_4XX)
+        return None, FETCH_GONE if deterministic else FETCH_FAILED
     except Exception:                    # noqa: BLE001 —— 见下
         # **必须宽到 `Exception`**：`http.client.HTTPException`（`BadStatusLine` 等）与
         # `ssl.SSLError` 不是 `OSError` 的子类，按类型列举会漏；漏出去的异常违反
@@ -2032,7 +2042,9 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
     # 第一趟按 `(会话, 月, md5)` 排队，同一个 md5 出现在几个月 / 几个会话就排几次；而产物按 md5
     # 内容寻址，**一次导出只取一次件**（TOOLS §9）。这里按 md5 记下第一次的结局：落了盘的，后来者
     # 从那份产物复制到自己的 (会话, 月) 目录（本地读写，不联网）；没取到的按同样的结局计数。
-    # `why` 取 `FETCH_*`；`saved` 只在落盘成功时有值。
+    # `why` 取 `FETCH_*`；`saved` 只在落盘成功时有值。`kept_wxgf`：第一次是「重试又没转成、留了
+    # 旧 .wxgf」那条 skipped 分支——后来者自己已有 .wxgf 的同样记 skipped，不复制、不占 limit。
+    kept_wxgf = "kept_wxgf"
     outcome: dict[str, tuple[pathlib.Path | None, str]] = {}
     for cm, mon, md5 in order:
         if st.full():
@@ -2041,6 +2053,10 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
             continue
         if md5 in outcome:
             prior, prior_why = outcome[md5]
+            if prior_why == kept_wxgf and out_path(
+                    st.out_root, cm, "sticker", mon, md5, "wxgf").exists():
+                st.report.sticker.skipped += 1      # 与下方那条 skipped 分支同一约定
+                continue
             if prior is not None:
                 if save_artifact(st.out_root, cm, "sticker", mon, md5,
                                  prior.suffix.lstrip("."), prior) is None:
@@ -2102,7 +2118,7 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
                 wxgf_warned = True
             prev = out_path(st.out_root, cm, "sticker", mon, md5, "wxgf")
             if ext == "wxgf" and not st.force and prev.exists():
-                outcome[md5] = (prev, FETCH_OK)
+                outcome[md5] = (prev, kept_wxgf)
                 st.report.sticker.skipped += 1      # 重试又没转成：不重写、不占 limit（同图片分支）
                 continue
             saved = save_artifact(st.out_root, cm, "sticker", mon, md5, ext, data)

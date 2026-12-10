@@ -50,6 +50,9 @@ KEEP_FINISHED_SECONDS = 30 * 24 * 3600
 _IDENTITY_KEYS = ("account", "chat_id", "full", "rebuild")
 
 TASKS_FILE = paths.HOME_DIR / "tasks.json"
+# 本进程（约略的）启动时刻：本模块载入时取一次。任务都由载入了本模块的进程登记，所以
+# 「pid 是本进程、却开始于此刻之前」的 running 记录只能是上一个用了同一 pid 的进程留下的孤儿。
+_PROCESS_STARTED_AT = int(time.time())
 _tasks: dict[str, dict] = {}       # 本操作开头从磁盘重读的视图（见 _load_locked）
 _lock = threading.Lock()
 # 收尾没能落盘的终态（task_id → 要盖上去的字段，见 `_run`）：载入时盖回、落盘成功后清掉；
@@ -71,16 +74,19 @@ def _harvest(rec: dict, now: int) -> dict:
     F6：只看 pid 不够（pid 会被复用）。第一道是「该 pid 现在的进程**晚于任务开始**才启动」
     （`paths.pid_started_after`，与 `store.fts_bulk_interrupted` 同一判据）——起任务的进程必然
     早于 `started_at` 启动，晚于它的只能是复用者；判不出来时它答 False，于是还有第二道：
-    时间兜底（STALE_RUNNING_SECONDS）。本进程自己的记录不问 `ps`：答案恒为否，且 update 很密。
+    时间兜底（STALE_RUNNING_SECONDS）。本进程 pid 的记录不问 `ps`（答案恒为否），改比
+    `_PROCESS_STARTED_AT`：开始于本进程启动之前的，是崩溃进程的 pid 恰被本进程复用——不收割
+    的话同目标的新任务会被它吸收（返回旧 id、runner 不跑），卡 running 直到心跳过期。
     """
     if rec.get("status") != "running":
         return rec
     seen = rec.get("updated_at") or rec.get("started_at")   # 老记录没有心跳 → 回落开始时刻
     stale = isinstance(seen, int) and now - seen > STALE_RUNNING_SECONDS
     pid, started = rec.get("pid"), rec.get("started_at")
-    if (stale or not paths.pid_alive(pid)
-            or (isinstance(pid, int) and isinstance(started, int) and pid != os.getpid()
-                and paths.pid_started_after(pid, started))):
+    reused = isinstance(pid, int) and isinstance(started, int) and (
+        started < _PROCESS_STARTED_AT if pid == os.getpid()
+        else paths.pid_started_after(pid, started))
+    if stale or not paths.pid_alive(pid) or reused:
         return {**rec, "status": "failed", "error": ORPHAN_ERROR}
     return rec
 

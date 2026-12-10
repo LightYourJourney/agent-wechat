@@ -466,37 +466,57 @@ def _leaf_fields(appmsg_el: ET.Element, kind: int) -> list[tuple[str, str]]:
 
 # 引用原文开头可能夹着的不可见字符（BOM / 零宽空格 / 零宽连接符 / 词连接符）
 _INVISIBLE = "\ufeff\u200b\u200c\u200d\u2060"
-# 内层 XML 里的凭据标记：原文任何位置出现就不原样给（媒体密钥、CDN 地址、上传凭据）
+# 内层 XML 里的凭据**名字**（媒体密钥、CDN 地址、上传凭据）：`_SECRET_SEG` 的后缀规则认不出
+# `cdnthumburl` 这类以普通词结尾的名字，在这里整名补上；外加 `authkey`（公众号链接的鉴权参数）。
 _QUOTE_SECRET_MARKERS = ("aeskey", "cdnthumburl", "cdnmidimgurl", "cdnbigimgurl",
                          "cdnattachurl", "cdnurl", "fileuploadtoken", "filekey")
-
-
-# 字段表的值里出现这些标记就整条丢：叶子值可以是一段转义过的内层 XML（`<img aeskey="…"
-# cdnthumburl="…"/>`），属性形态的凭据前面是空格 / 引号 / 制表符，`_SECRET_PARAM` 只认
-# `?&;,#` 或值开头后的 `name=`，认不出来（审查合成复现）。与引用原文同一份标记，外加 `authkey`
-# （公众号链接的鉴权参数；查询串形态本来就被 `_SECRET_SEG` 拦，这里补它的属性形态）。
-# 只用于字段表：`Link.url` 与 `msgextra` 的白名单属性不走这道——普通 URL 路径里出现
-# `cdnurl` 这类子串不该让整条链接消失。
 _FIELD_SECRET_MARKERS = _QUOTE_SECRET_MARKERS + ("authkey",)
+# 叶子值 / 引用原文 / 转发子项里的凭据**形态**：属性或查询串的 `name=`（前面是值开头、空白、`<`、
+# 引号或 `?&;,#`）与元素名 `<name` / `&lt;name`。叶子值可以是一段转义过的内层 XML
+# （`<img aeskey="…" token="…"/>`），属性形态前面是空格 / 引号 / 制表符，`_SECRET_PARAM` 只认
+# `?&;,#` 后的 `name=`，认不出来（审查合成复现）。抽出名字后交给同一份判据（`_SECRET_SEG` +
+# 上面那几个整名；参数位另认 `_SECRET_PARAM_EXACT`）。**只看形态、不看子串**：此前任何位置出现
+# 标记子串就整条丢，正文里提到「How to set AESKey in nginx」的卡片摘要、名叫「cdnurl 配置说明」
+# 的转发标题都被误丢；而 `token="…"` / `sessionid="…"` 这类名字不在标记表里的属性形态反而漏了。
+# 查询串形态（值开头或 `?&;,#` 后的 `name=`）单列：引用原文 / 转发子项是用户正文，查询串凭据
+# 不对它做值过滤（`test_user_content_is_never_subject_to_the_value_filter`），只有字段表认它。
+_SECRET_ATTR_NAME = re.compile(r"""[\s<"']([A-Za-z0-9_.\-]+)\s*=""")
+_SECRET_QUERY_NAME = re.compile(r"(?:^|[?&;,#])([A-Za-z0-9_.\-]+)\s*=")
+_SECRET_ELEM_NAME = re.compile(r"(?:<|&lt;)/?([A-Za-z0-9_.\-]+)(?=[\s/>]|&gt;)")
 
 
-def _has_secret_marker(value: str) -> bool:
-    low = value.lower()
-    return any(m in low for m in _FIELD_SECRET_MARKERS)
+def _credential_name(name: str, *, param: bool) -> bool:
+    low = name.lower()
+    return (bool(_SECRET_SEG.search(name)) or low in _FIELD_SECRET_MARKERS
+            or (param and low in _SECRET_PARAM_EXACT))
+
+
+def _has_secret_marker(value: str, *, query: bool = True) -> bool:
+    """值里有没有属性 / 元素名形态（`query=True` 时另加查询串形态）的凭据（判据见
+    `_SECRET_ATTR_NAME` 的注释）。
+
+    只用于字段表（`query=True`）、引用原文与转发子项（`query=False`，经 `_xml_like`）：
+    `Link.url` 与 `msgextra` 的白名单属性不走这道。"""
+    attr = (_SECRET_ATTR_NAME, _SECRET_QUERY_NAME) if query else (_SECRET_ATTR_NAME,)
+    return (any(_credential_name(m.group(1), param=True)
+                for pat in attr for m in pat.finditer(value))
+            or any(_credential_name(m.group(1), param=False)
+                   for m in _SECRET_ELEM_NAME.finditer(value)))
 
 
 def _xml_like(s: str) -> bool:
     """引用原文是不是一段（可能带群前缀、可能被再转义过的）XML 或带着凭据，而不是人写的字。
 
     形状：去掉开头空白与不可见字符、群前缀后，以 `<` / `&lt;` / `&amp;lt;` / 数字实体
-    `&#60;` / `&#x3c;` 开头。内容：任何位置出现凭据标记（`_QUOTE_SECRET_MARKERS`）——
-    「先堆几个字再接 XML」这类形状判不出的也挡住。"""
+    `&#60;` / `&#x3c;` 开头。内容：任何位置出现凭据形态（`_has_secret_marker`：`aeskey="…"` /
+    `token=…` / `<aeskey>`）——「先堆几个字再接 XML」这类形状判不出的也挡住；只是提到
+    `AESKey` 字样的正文不算。"""
     s = s.lstrip().lstrip(_INVISIBLE).lstrip()
     s = _GROUP_PREFIX.sub("", s).lstrip().lstrip(_INVISIBLE)
     low = s.lower()
     if low.startswith(("<", "&lt;", "&amp;lt;", "&#60;", "&#x3c;", "&#060;")):
         return True
-    return any(m in low for m in _QUOTE_SECRET_MARKERS)
+    return _has_secret_marker(s, query=False)
 
 
 def _quote_content(ref: ET.Element | None) -> str | None:

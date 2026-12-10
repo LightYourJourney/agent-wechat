@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from .. import errors, export, store, tasks, vector
-from ._core import Degradation, ExportPlan, collect_degradations, to_accounts
+from ._core import Degradation, ExportPlan, pkg_call, to_accounts
 from .retrieve import ensure_indexed_account
 
 
@@ -30,7 +30,8 @@ def export_now(plan: ExportPlan, *, progress: Callable[[int], None],
     with tasks.claim("cli_export", account=plan.account, chat_id=plan.chat_id):
         n = export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
                               progress=progress,
-                              on_reader=lambda r: degraded.extend(collect_degradations(r)),
+                              on_reader=lambda r: degraded.extend(
+                                  pkg_call("collect_degradations", r)),
                               on_skipped=on_skipped)
         with store.open() as con:
             counts = store.counts(con)

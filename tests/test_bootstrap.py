@@ -195,7 +195,8 @@ def test_terminate_capture_signals_only_its_own_process_group(monkeypatch):
     monkeypatch.setattr(bootstrap.subprocess, "run", _no_pkill)
 
     bootstrap._terminate_capture(_FakeProc(pid=4242))
-    assert seen == [(4242, _signal.SIGTERM)], "只向本进程组发一次 SIGTERM（wait 返回即止）"
+    assert seen == [(4242, _signal.SIGTERM), (4242, _signal.SIGKILL)], \
+        "只向本进程组发信号：SIGTERM，bash 退出后再对本组补一刀 SIGKILL"
 
 
 def test_terminate_capture_escalates_to_sigkill_when_wait_times_out(monkeypatch):
@@ -222,7 +223,25 @@ def test_terminate_capture_escalates_to_sigkill_when_wait_times_out(monkeypatch)
     monkeypatch.setattr(bootstrap.subprocess, "run", _no_pkill)
 
     bootstrap._terminate_capture(_Stubborn(pid=7))
-    assert seen == [_signal.SIGTERM, _signal.SIGKILL], seen
+    assert seen == [_signal.SIGTERM, _signal.SIGKILL, _signal.SIGKILL], seen
+
+
+def test_terminate_capture_always_ends_with_a_group_sigkill(monkeypatch):
+    """docstring 承诺「最后无论如何再对本组补一刀 SIGKILL」。修前：SIGTERM 后 bash 一退出就
+    return，组里忽略 SIGTERM 的进程（喂 stdin 的 `sleep`、孤儿 lldb）留下。最后一刀失败
+    （组里已没人：ESRCH）照样吞掉。"""
+    import signal as _signal
+
+    seen = []
+
+    def _killpg(pgid, sig):
+        seen.append((pgid, sig))
+        if sig == _signal.SIGKILL:
+            raise ProcessLookupError(3, "No such process")
+    monkeypatch.setattr(bootstrap.os, "killpg", _killpg)
+    monkeypatch.setattr(bootstrap.subprocess, "run", _no_pkill)
+    bootstrap._terminate_capture(_FakeProc(pid=4242))       # wait 立刻返回：bash 已退出
+    assert seen[-1] == (4242, _signal.SIGKILL), seen
 
 
 def test_terminate_capture_never_pkills_even_when_nothing_works(monkeypatch):

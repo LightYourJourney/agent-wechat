@@ -60,3 +60,17 @@ def test_a_rebuilt_table_whose_anchor_row_is_missing_still_rescans(wx, monkeypat
     assert len(resets) == 1
     got = set(_contents())
     assert {(ts, text) for _lid, ts, text in new_gen} <= got
+
+
+def test_deleting_the_newest_few_marks_all_of_them_in_the_same_round(wx, monkeypatch):  # noqa: F811
+    """源表 1..4，删掉 3、4 再来 5。修前：抽查的是**最早**一条（1 号，对得上）→ 判「只删了最新
+    一条」→ 只核对水位线那一行，4 号当轮标上、3 号要等回看游标（大会话可能几十天）。
+    修后：抽查水位线下方**最近**一条已索引行（3 号）→ 对不上 → 退回整表重扫一次，3、4 当轮都标。"""
+    wx([(1, T0 + 1, "一"), (2, T0 + 2, "二"), (3, T0 + 3, "三"), (4, T0 + 4, "四")])
+    export.run_export(ACCT)
+    wx([(1, T0 + 1, "一"), (2, T0 + 2, "二"), (5, T0 + 5, "五")])
+    # 回看关掉：夹具会话只有几行，默认回看一轮就扫完整表、顺手把 3 号标上，掩盖了缺陷；
+    # 大会话里回看游标在别处，正是这个形态
+    export.run_export(ACCT, audit_rows=0)
+    assert _gone_ts() == {T0 + 3, T0 + 4}
+    assert (T0 + 5, "五") in _contents()

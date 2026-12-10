@@ -15,6 +15,7 @@ class _FakeReader:
 
     def __init__(self, rows):
         self._rows = rows
+        self._drift = []     # 真实 MessageReader 的状态：CLI 收降级（collect_degradations）会读
 
     def iter_parts_input(self):
         yield from self._rows

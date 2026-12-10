@@ -1096,7 +1096,7 @@ class MessageReader:
         `on_rebuilt(shard, chat_md5)` 让调用方把旧水位线清掉——否则它按 max 单调不降，
         下一轮还会再判一次。锚点为 None（v10 之前的水位线）不判。
         **「只删了最新一条」的抽查**（给了 `indexed_in` 时）：锚点那行**不在**（不是在但对不上），
-        且这份快照的 max(local_id) ≥ 水位线、并且索引里一条更早的未标记行 `(local_id, create_time)`
+        且这份快照的 max(local_id) ≥ 水位线、并且索引里水位线下方最近的一条未标记行 `(local_id, create_time)`
         在源表里仍对得上——就判为水位线那条被删了、表没重建：不归零、不重扫，照常增量；被删的
         那条交给下面的源库删除核对（核对区间下界放宽到水位线那一行）。任一条不满足仍按表重建：
         表尾没越过水位线时分不清（表若不是自增主键，下一条新消息会复用被删的编号，`local_id > 水位线`
@@ -1254,7 +1254,11 @@ class MessageReader:
                           earlier: Iterable[tuple[int, int]]) -> bool:
         """锚点那行不在时，判它是不是「只删了最新一条」（判据见 `iter_all` 的 docstring）。
 
-        `earlier` 是索引里水位线之前的未标记行，只抽查第一条；用完即关（它可能是挂着游标的生成器）。
+        `earlier` 是索引里水位线之前的未标记行，抽查其中**离水位线最近**的一条（local_id 最大）。
+        抽最早那条的话，连删最新几条（源表 1..4 删 3、4）会判成「只删了一条」：只有水位线那行
+        当轮被标，3 号要等回看游标绕回来（大会话可能几十天）。抽最近一条时它也被删了就对不上，
+        退回整表重扫一次、当轮标全；对表重建的判别也更强（离水位线越近，重建后越不可能同号同秒）。
+        取完即关（它可能是挂着游标的生成器）；只在锚点那行没了时才走到这里，逐行取一遍代价可接受。
         """
         if con.execute(f"SELECT 1 FROM '{table}' WHERE local_id = ?",
                        (watermark,)).fetchone() is not None:
@@ -1263,12 +1267,12 @@ class MessageReader:
             return False
         it = iter(earlier)
         try:
-            first = next(it, None)
+            nearest = max(it, default=None)     # (local_id, ts)：按 local_id 取最大
         finally:
             close = getattr(it, "close", None)
             if close is not None:
                 close()
-        return first is not None and not self._table_rebuilt(con, table, *first)
+        return nearest is not None and not self._table_rebuilt(con, table, *nearest)
 
     def _source_gone(self, con: decrypt.ReadConnection, table: str,
                      candidates: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:

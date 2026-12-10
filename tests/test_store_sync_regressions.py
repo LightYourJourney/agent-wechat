@@ -97,7 +97,9 @@ def test_harvest_keeps_this_process_running_record():
     """反向：本进程自己的 running 记录（心跳新鲜）不许被新判据误收。"""
     now = int(time.time())
     rec = {"id": "mine00000001", "kind": "export", "status": "running", "rows": 0,
-           "started_at": now - 600, "updated_at": now, "error": None, "pid": os.getpid()}
+           # 不早于本进程启动（早于的是 pid 复用的孤儿，见 tasks._harvest）
+           "started_at": tasks._PROCESS_STARTED_AT, "updated_at": now, "error": None,
+           "pid": os.getpid()}
     assert tasks._harvest(rec, now)["status"] == "running"
 
 

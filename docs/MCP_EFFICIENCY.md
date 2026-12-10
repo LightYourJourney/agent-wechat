@@ -137,7 +137,8 @@ get_recent_messages` 变成 `get_recent_messages` 一步；「找提到报销的
 - 返回文本仍是合法 JSON，`json.loads` 的结果与之前完全相同；变化的只有空白字符。
   把返回文本当字面串做逐字比较的客户端会看到不同，项目内没有这种用法。
 - 依赖 `content` 分块的客户端：返回列表的工具（`list_contacts`、`get_task_status`）仍是
-  一个元素对应一个块，structuredContent 不变。
+  一个元素对应一个块，structuredContent 不变。（`list_contacts` 后来接入篇幅预算，改为返回
+  `{contacts, truncated, …}` 对象，见 TOOLS.md §2。）
 - 不读 server instructions 的客户端会少看到跨工具的通用约定，但工具本身的行为不变：
   名字照样能用，重名时照样返回 `need_confirm`。Claude Code 会载入 instructions（`/context`
   里那 588 token 就是）。
@@ -422,6 +423,6 @@ Agent 端到端：见 §7.2。
 - `get_account_status` 的 `index` 计数仍是三次全表扫描（30 万条约 24ms）。这个工具确实需要这些数，
   而且不在热路径上。
 - server 冷启动的大头仍是 MCP SDK 自身的 import（约八成），本项目这一侧能省的已经省了。
-- **`semantic_search` 的 `offset` 最多 1000**：KNN 一次最多取 4096 个候选，还要多取三倍留给过滤；再往后明确报错，
+- **`semantic_search` 的翻页上限是 `offset + limit ≤ 4096`**（sqlite-vec 一次 KNN 的 `k` 硬上限）：越界明确报错，
   建议改用 `search_history` 穷举。
 

@@ -449,7 +449,9 @@ agent-wechat appmsg rebuild
 
 - **要解密全部分片**（引用回指需要一张账号级的 `server_id → msg_key` 表，而被引用的原文大多
   是普通文本消息），所以与其它读微信库的命令一样**需要 passphrase 缓存**（先 bootstrap）。
-  某个分片解不开时跳过该库、其余照常回填（与 `export` 同一策略，`extras rebuild` 也是）；全部解不开才报错。
+  某个分片解不开时跳过该库、其余照常回填（与 `export` 同一策略，`extras rebuild` / `media rebuild-refs` 也是），
+  跳过了哪个库印在 stderr（`⚠️  message/… 读不出来…`），退出码仍是 0；全部解不开才报错。有分片被跳过的那一轮，
+  解不出的引用回指**保留上一轮的结果**（目标可能就在没读到的库里），不清空。
 - **只写 `msg_parts` 与它的辅助检索文本**：不碰 `messages` / `messages_fts` / 水位线；引用原文变了的、
   已嵌过向量的消息进重嵌队列（向量本身由下一次 `vector-build` 重嵌）。
 - **耗时与体积（本机实测）**：37.5–38.7 s、`index.db` **+232.8 MB**。
@@ -606,8 +608,9 @@ agent-wechat media locate --chat 小李 --keys '9f2c1a0b:81234:1789046102,9f2c1a
 # 限定月份，或调高条数上限（1-500，默认 200）
 agent-wechat media locate --chat 小李 --months 2026-08,2026-09 --limit 500
 
-# 达到 --limit 时末尾提示「加 --offset N 续取」：同一组参数加上它就接着往下答（不重不漏）
-agent-wechat media locate --chat 小李 --offset 200
+# 达到 --limit 时末尾提示「加 --cursor <游标> 续取」：同一组参数原样加上它就接着往下答
+# （从上一页最后一条之后接着答，两页之间新导入或删掉了消息也不重不漏）
+agent-wechat media locate --chat 小李 --cursor m1.WzE3ODkwNDUwMDAsIm1lc3NhZ2VfMC5kYnw4MTIzNHwxNzg5MDQ1MDAwIl0
 ```
 
 > **`--keys` 的 msg_key 从哪来**：MCP 工具的返回信封（`get_recent_messages` / `search_history` /
@@ -663,11 +666,11 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 
 `--parts` 删的是 `index.db` 里 `msg_parts` 表的**全部行**（所有账号；引用 / 链接 / 文件 / 转账的
 完整 appmsg 载荷）与它的检索投影 `msg_aux_text`（引用原文 / 转发子消息正文，计划表里单列一行；删
-`msg_parts` 时触发器也会连带它，辅助全文索引开了 `secure-delete`、不留 trigram），**库文件留着**——不必为了它连 68 万向量一起
+`msg_parts` 时触发器也会连带它，辅助全文索引开了 `secure-delete`、不留 trigram；超过 5000 行时改为删完对辅助全文索引整份 optimize，同一事务），**库文件留着**——不必为了它连 68 万向量一起
 `--index` 重建。辅助文本派生的向量同一事务里一并处理：长合并转发的**分段向量**（`vec_chunks`，每段都是
 转发子消息正文的嵌入）全部删掉，带引用原文 / 转发记录的消息投进重嵌队列——它们的主向量留到下一次
 `vector-build`（或 `sync` 的向量阶段）按不含引用 / 转发的文本重算；删到分段的账号，其近似索引
-（`vector_ann/` 下该账号的文件）随之删掉，下一次构建整份重建（同 `purge --chat`）。计划表的体积列印的是**行数**；删除前开 `secure_delete`、删后尽力截断 `-wal`
+（`vector_ann/` 下该账号的文件）随之删掉，下一次构建整份重建（同 `purge --chat`）；删不掉的记为失败（退 1），核查也把与当前向量对不上的近似索引文件列为残留。计划表的体积列印的是**行数**；删除前开 `secure_delete`、删后尽力截断 `-wal`
 （同 `purge --chat`），释放量记 0（删行不缩小库文件）。要按会话删请用 `purge --chat`（它本就连
 该会话的 `msg_parts` 与检索投影一起删）。删后重跑 `appmsg rebuild` 即可回填；之后的 `export` 也会把
 新到与回看到的 appmsg 写回来。它按行删、
@@ -792,7 +795,10 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
   照常进索引。
 - **执行期间正在跑的导出任务会因写锁而失败**（spec §5.3）：本命令在读任何东西**之前**就
   `BEGIN IMMEDIATE` 取写锁（SQLite 同时只允许一个写者），于是后台那一次 `export` 的下一批
-  写入会等满 Python `sqlite3` 的默认 5 秒，然后抛 `database is locked`。任务注册表里登记过的长任务
+  写入会等满 Python `sqlite3` 的默认 5 秒，然后抛 `database is locked`。写锁持有的时长随删的行数走：
+  全文索引逐行抹零（`secure-delete`）删一行改写一遍索引段，所以一次要删的全文索引行超过 5000 时改为
+  先关掉抹零、删完对四张全文索引各做一次 optimize（整份重写，旧页随 `secure_delete` 清零）再开回，
+  同一事务——合成库 20 万行删 5 万，逐行要 171 s，这样约 20 s。任务注册表里登记过的长任务
   会被在飞任务闸门提前拒绝（见上文「拒绝执行的七种情形」），没登记的写入方（例如直接调用库函数、
   或旧版本的进程）才走到这一步。等它跑完再执行即可。反过来，
   **purge 自己拿不到写锁时**会以 `PurgeRefused` 退 1，不许接住异常继续删（spec §6）。

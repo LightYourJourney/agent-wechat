@@ -6,11 +6,28 @@ import sqlite3
 from typing import TYPE_CHECKING
 
 from .. import appmsg, errors, exclusions, messages, store
-from ._core import NeedConfirm, in_flight, pkg_context
+from ._core import NeedConfirm, in_flight, pkg_call, pkg_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from ._core import ChatContext, Degradation
 from .media import _decode_extra
+
+
+def _report_degraded(ctx: ChatContext,
+                     on_degraded: Callable[[tuple[Degradation, ...]], None] | None) -> None:
+    """回填扫描里记下的降级（典型是跳过了读不了的分片）交给调用方，有才回调一次。
+
+    三条回填命令都是「成功但有保留」：跳过一个分片照常落其余的、退出码 0，但少读了哪个库
+    必须说出来——此前只记在 reader 上，CLI 照样只印「完成」。
+    """
+    if on_degraded is None:
+        return
+    found = pkg_call("collect_degradations", ctx.reader)
+    if found:
+        on_degraded(found)
+
 
 def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] | NeedConfirm:
     """会话名 → 每个**索引里（或排除清单里）有它**的账号各一条 `{account, chat_id}`（EA-092：无 `chat_md5`）。
@@ -84,7 +101,9 @@ def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] |
 @in_flight("rebuild")
 def media_rebuild_refs(account: str | None = None,
                        progress: Callable[[int], None] | None = None,
-                       on_skipped: Callable[[int], None] | None = None) -> int:
+                       on_skipped: Callable[[int], None] | None = None,
+                       on_degraded: Callable[[tuple[Degradation, ...]], None] | None = None
+                       ) -> int:
     """全量重扫微信库，只为存量历史回填 media_refs（spec §4.5）。幂等 upsert；
     **不写 messages**（消息内容不变，只有 refs 需要补）。分钟级，同步执行。
 
@@ -92,6 +111,7 @@ def media_rebuild_refs(account: str | None = None,
     被 `purge --chat` 删掉的会话仍在微信库里，每次都会读到——`store.upsert_media_refs`
     把它们拦在写入端，这里据此把「读到的」与「入库的」分开计。
     `on_skipped`：有行被排除时回调一次，参数是本次跳过的**行数**（「成功但有保留」的出口）。
+    `on_degraded`：扫描记下了降级（如跳过了读不了的分片）时回调一次（三条回填命令同款）。
     """
     ctx = pkg_context(account)
     n = 0
@@ -105,13 +125,16 @@ def media_rebuild_refs(account: str | None = None,
                 progress(n)
     if on_skipped is not None and skipped:
         on_skipped(skipped)
+    _report_degraded(ctx, on_degraded)
     return n
 
 
 @in_flight("rebuild")
 def msgextra_rebuild(account: str | None = None,
                      progress: Callable[[int], None] | None = None,
-                     on_skipped: Callable[[int], None] | None = None) -> dict:
+                     on_skipped: Callable[[int], None] | None = None,
+                     on_degraded: Callable[[tuple[Degradation, ...]], None] | None = None
+                     ) -> dict:
     """全量重扫微信库回填 `msg_extras`（EA-041）。幂等；**只写 msg_extras**——
     不碰 messages / FTS / 向量 / 水位线 / msg_parts。
 
@@ -132,6 +155,7 @@ def msgextra_rebuild(account: str | None = None,
         里，要在这里把两者分开就得复刻那份判据——而重复的判据正是本模块一直在消的东西。
         所以它**不是 `extras` 的子集**，两个数别并排当包含关系读（`skipped` 单列）；
       · `skipped` = 被排除清单挡下的行数（`on_skipped` 有值时回调一次，「成功但有保留」的出口）。
+    `on_degraded` 同 `media_rebuild_refs`。
     """
     ctx = pkg_context(account)
     stored = empty = skipped = 0
@@ -170,13 +194,16 @@ def msgextra_rebuild(account: str | None = None,
         flush()
     if on_skipped is not None and skipped:
         on_skipped(skipped)
+    _report_degraded(ctx, on_degraded)
     return {"extras": stored - skipped, "empty": empty, "skipped": skipped}
 
 
 @in_flight("rebuild")
 def appmsg_rebuild_parts(account: str | None = None,
                          progress: Callable[[int], None] | None = None,
-                         on_skipped: Callable[[int], None] | None = None) -> dict:
+                         on_skipped: Callable[[int], None] | None = None,
+                         on_degraded: Callable[[tuple[Degradation, ...]], None] | None = None
+                         ) -> dict:
     """全量重扫微信库回填 msg_parts（spec §4.1）。幂等；**只写 msg_parts 与它的辅助检索文本**
     （`msg_aux_text`，v13：引用原文 / 合并转发子消息正文）——不碰 messages / messages_fts / 水位线。
     引用原文变了的、已嵌过向量的消息会进重嵌队列（`store.upsert_msg_parts`），向量本身不动。
@@ -206,6 +233,7 @@ def appmsg_rebuild_parts(account: str | None = None,
     （**实际落库**的条数——与 `run_export` / `media_rebuild_refs` 的返回值同款口径：
     三处都只数真正写进库的那些）。`on_skipped`：有行被排除时
     回调一次（与 `media_rebuild_refs` / `run_export` 同款，「成功但有保留」的出口）。
+    `on_degraded` 同 `media_rebuild_refs`。
     """
     ctx = pkg_context(account)
     prefix = f"{ctx.account}|"
@@ -272,9 +300,16 @@ def appmsg_rebuild_parts(account: str | None = None,
         # server_id，不限定的话别的账号里恰好同号的引用会被接到本账号的消息上。
         # 前缀比对而非 LIKE：wxid 里含 `_`，LIKE 的 `_` 是单字符通配符（同
         # `count_msg_parts`）。
+        #
+        # **有分片被跳过时，查不到的保留原值**：被跳过分片里的 server_id 进不了 sid_map，
+        # 「查不到」不再等于「目标不在了」——整表 SET 成子查询会把指向那个分片的回指（含上一轮
+        # 已解出的）全清成 NULL。所有分片都读到时照旧：查不到就是目标确实不在了，清成 NULL
+        # （回指是回填那一刻的快照）。`getattr`：测试里的 reader 桩不一定建模这份状态。
+        lookup = "(SELECT msg_key FROM sid_map WHERE server_id = msg_parts.ref_svrid)"
+        if getattr(ctx.reader, "skipped_shards", None):
+            lookup = f"COALESCE({lookup}, ref_msg_key)"
         con.execute(
-            "UPDATE msg_parts SET ref_msg_key = (SELECT msg_key FROM sid_map "
-            "WHERE server_id = msg_parts.ref_svrid) "
+            f"UPDATE msg_parts SET ref_msg_key = {lookup} "
             "WHERE ref_svrid IS NOT NULL AND substr(msg_key, 1, ?) = ?",
             (len(prefix), prefix))
         # 计数从**表的状态**算（而不是 UPDATE 的 changes）：与上面那条 UPDATE 同谓词，
@@ -287,6 +322,7 @@ def appmsg_rebuild_parts(account: str | None = None,
                         (len(prefix), prefix)).fetchone())
     if on_skipped is not None and skipped:
         on_skipped(skipped)
+    _report_degraded(ctx, on_degraded)
     # `parts` 报的是**实际落库**的条数（缓冲数 − 被排除挡下的），与另两处（`run_export` /
     # `media_rebuild_refs` 的返回值）同一口径：CLI 那句「本轮写入 msg_parts N 条」印的就是它，
     # 报缓冲数会让用户被告知写入了 N 条而实际一条没写（终审 I-3）。

@@ -67,3 +67,51 @@ def test_a_leaf_carrying_an_xml_attribute_credential_is_dropped(leaf):
     fields = dict(res.appmsg.fields)
     assert "thumbxml" not in fields, fields
     assert fields.get("sourcedisplayname") == "某公众号", "其它字段不受影响"
+
+
+# ---------------------------------------------------------------- 3. 凭据看「name=」形态，不看子串
+
+@pytest.mark.parametrize("leaf", [
+    pytest.param('<x token="T0123" sessionid="S0123" pass_ticket="P0123" signature="G0123"/>',
+                 id="通用敏感名-属性形态"),
+    pytest.param("<x a='1' access_token = 'T0123'/>", id="等号两侧带空格"),
+    pytest.param('&lt;img aeskey="AK0123"/&gt;', id="再转义一层的内层XML"),
+])
+def test_a_leaf_carrying_a_generic_attribute_credential_is_dropped(leaf):
+    """修前：只认固定的几个标记子串，`token=` / `sessionid=` 这类属性形态原样进字段表。"""
+    fields = dict(appmsg.parse(_link_with(leaf)).appmsg.fields)
+    assert "thumbxml" not in fields, fields
+
+
+def test_plain_text_that_merely_mentions_aeskey_is_kept():
+    """修前：type 33 的 des 写着 "How to set AESKey in nginx" 也被整条丢（子串命中）。
+    没有 `name=` 形态的普通正文要保留。"""
+    raw = ('<msg><appmsg><title>小程序</title><type>33</type>'
+           '<des>How to set AESKey in nginx</des></appmsg></msg>')
+    fields = dict(appmsg.parse(raw).appmsg.fields)
+    assert fields.get("des") == "How to set AESKey in nginx", fields
+
+
+def test_forward_item_text_that_mentions_a_marker_is_kept():
+    """转发子项的标题 / 发送人经 `_credential_shaped` 走同一判据：只是提到 cdnurl / aeskey
+    的字不是凭据，不该被丢；真带 `name=` 形态的照丢。"""
+    import html
+    inner = ('<recordinfo><datalist>'
+             '<dataitem datatype="5"><datatitle>cdnurl 配置说明</datatitle>'
+             '<sourcename>AESKey 小组</sourcename><sourcetime>2026-01-01 10:00</sourcetime>'
+             '</dataitem>'
+             '<dataitem datatype="5"><datatitle>看 &lt;img aeskey="AK0123"/&gt;</datatitle>'
+             '<sourcename>某人 token="T0123"</sourcename><sourcetime>2026-01-01</sourcetime>'
+             '</dataitem></datalist></recordinfo>')
+    raw = ('<msg><appmsg><title>聊天记录</title><type>19</type>'
+           f'<recorditem>{html.escape(inner)}</recorditem></appmsg></msg>')
+    kept, dropped = appmsg.parse(raw).appmsg.children
+    assert kept.text == "[链接] cdnurl 配置说明" and kept.sender == "AESKey 小组"
+    assert dropped.text == "[链接]" and dropped.sender is None
+
+
+def test_system_quote_that_mentions_aeskey_is_given_verbatim():
+    import xml.etree.ElementTree as ET
+    ref = ET.fromstring("<refermsg><type>10000</type><content/></refermsg>")
+    ref.find("content").text = "AESKey 是什么意思"
+    assert appmsg._quote_content(ref) == "AESKey 是什么意思"

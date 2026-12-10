@@ -254,6 +254,7 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
   → 按 chat_filter（作者）与 months（本地月份）过滤，产出**最新在前**（createTime 降序）
        ↓ with_media=False（默认，零网络）
   → 未下载的媒体以占位说明标注：图片 / 视频标「远程，未下载」，`kind=other` 标「外部链接媒体」
+    （纯本地探测 `out_dir` 里上次导出已下载的产物并引用，计 `media_downloaded`；探不到的才标占位）
        ↓ with_media=True（本次新增的联网例外）
   → sns_media.build_url → 直连（不走代理）微信 CDN 白名单（后缀 `*.qpic.cn` / `*.video.qq.com`
      + 精确主机 `wxapp.tc.qq.com`）→ WX-ISAAC64 解密

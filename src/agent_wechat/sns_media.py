@@ -586,8 +586,8 @@ def resolve_comment_media(p: moments.SnsPost, out_root: pathlib.Path,
 @dataclasses.dataclass(frozen=True)
 class EmojiOutcome:
     """一个表情地址在本次导出里的结局。`why`：`media.FETCH_OK`（`saved` 是落盘的产物）/
-    `FETCH_REFUSED` / `FETCH_GARBAGE` / `FETCH_FAILED`。只在内存里、随本次导出结束（地址里有
-    `filekey`，不落盘）。"""
+    `FETCH_REFUSED` / `FETCH_GARBAGE` / `FETCH_GONE` / `FETCH_FAILED`。只在内存里、随本次导出
+    结束（地址里有 `filekey`，不落盘）。"""
     md5: str
     saved: pathlib.Path | None
     why: str
@@ -689,9 +689,10 @@ _EMOJI_ATTEMPTS, _EMOJI_SLEEP, _EMOJI_TIMEOUT = 3, 2.0, 20.0
 
 
 def _fetch_emoji(url: str, md5: str) -> tuple[bytes | None, str]:
-    """`media.fetch_cdn_bytes` 加一层重试。只重试 `FETCH_FAILED`（网络 / 状态码 / md5 不符，重下
-    可能有用）；`FETCH_REFUSED`（白名单外，发请求前就拒）与 `FETCH_TOO_LARGE`（同一件重下还是这么大）
-    是确定性结果，原样返回、不再外发请求。"""
+    """`media.fetch_cdn_bytes` 加一层重试。只重试 `FETCH_FAILED`（网络 / 5xx / 408 / 429 / md5 不符，
+    重下可能有用）；`FETCH_REFUSED`（白名单外，发请求前就拒）、`FETCH_GONE`（重定向被拒 / 其余 4xx，
+    与 `fetch` 同一口径）与 `FETCH_TOO_LARGE`（同一件重下还是这么大）是确定性结果，原样返回、
+    不再外发请求。"""
     why = media.FETCH_FAILED
     for i in range(_EMOJI_ATTEMPTS):
         data, why = media.fetch_cdn_bytes(url, md5, timeout=_EMOJI_TIMEOUT)

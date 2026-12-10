@@ -122,8 +122,8 @@ def test_chat_row_counts_refuses_when_vec_extension_not_loaded(_vec_index_db):
             store.chat_row_counts(plain, "a", VICTIM)
     assert isinstance(ei.value.__cause__, sqlite3.OperationalError), \
         "必须 `from e` 保住病因，否则排查时看不到 no such module: vec0"
-    assert ei.value.hint and "vector.connect()" in ei.value.hint, \
-        "hint 必须给出可执行的修法：改用 vector.connect() 开连接"
+    assert ei.value.hint and "uv sync" in ei.value.hint and "INSTALL.md" in ei.value.hint, \
+        "hint 必须给出可执行的修法：purge 已尽力加载 sqlite-vec，仍走到这里就是依赖没装好"
 
 
 def test_delete_chat_refuses_when_vec_extension_not_loaded(_vec_index_db):

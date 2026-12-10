@@ -11,7 +11,7 @@ import re
 
 import pytest
 
-from agent_wechat import migrations, paths, purge, retrieval, store, vector
+from agent_wechat import errors, migrations, paths, purge, retrieval, store, vector
 
 from helpers import mk_row
 from test_semantic_search_ann import (ACCT, CHAT_A, CHAT_B, E0, N_ANN, T0, T1, MapEmbedder,  # noqa: F401
@@ -282,6 +282,39 @@ def test_too_many_changes_fall_back_to_a_full_rebuild(ann_env, full_builds, monk
     _add_and_build(ann_env, 602, "超出比例的一条")
     assert full_builds == [ACCT]
     assert _ann_meta()["count"] == N_ANN + 1
+
+
+def test_too_many_changes_do_not_read_the_changed_vectors(ann_env, full_builds, monkeypatch):
+    """超过整份重建的比例就不该先把变更行的向量读进内存（一次大批新增约 300 MB）再丢掉。"""
+    monkeypatch.setattr(vector, "ANN_INCREMENTAL_MAX_FRACTION", 0.01)
+    fetched: list[int] = []
+    real = vector._fetch_vectors
+
+    def spy(con, acct, ids):
+        fetched.extend(ids)
+        return real(con, acct, ids)
+    monkeypatch.setattr(vector, "_fetch_vectors", spy)
+    _add_and_build(ann_env, 604, "超出比例的又一条")
+    assert full_builds == [ACCT]
+    assert fetched == []
+
+
+def test_forward_scan_failure_still_refreshes_the_ann_of_committed_accounts(ann_env):
+    """targets=[A, B]：A 的新向量已提交，B 的前向扫描嵌入出错——A 的近似索引照样刷新，再抛错。"""
+    con, emb = ann_env.con, ann_env.emb
+    store.upsert_batch(con, [mk_row(ACCT, CHAT_A, 500, "新到的一条", ts=T1),
+                             mk_row(SMALL, CHAT_A, 1, "嵌不了的一条", ts=T1)])
+
+    class Poison(MapEmbedder):
+        def embed(self, texts):
+            if any("嵌不了" in t for t in texts):
+                raise errors.VectorError("嵌入模型坏了")
+            return super().embed(texts)
+
+    with pytest.raises(errors.VectorError, match="嵌入模型坏了"):
+        vector.build_index([ACCT, SMALL], embedder=Poison(emb.mapping))
+    assert vector._ann_status(con, ACCT).head["token"] == _state_token(con)
+    assert _vectors(con) == N_ANN + 1
 
 
 @pytest.mark.parametrize("damage", ["db_generation", "format", "model", "file"])

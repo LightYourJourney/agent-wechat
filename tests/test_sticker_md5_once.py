@@ -87,3 +87,27 @@ def test_refused_md5_counts_missing_without_requests(tmp_path, monkeypatch):
     rep = _export(account, tmp_path, ["wxid_x"])
     assert len(fetched) == 1
     assert rep.sticker.missing == 3
+
+
+def test_kept_old_wxgf_is_not_copied_over_later_months(tmp_path, monkeypatch):
+    """有 ffmpeg 但这次 wxgf 又没转成：第一个（会话, 月）已有旧 .wxgf → 记 skipped、不重写、
+    不占 limit。同 md5 的后来者此前却把那份 .wxgf 复制过来、记 ok、占 limit，还重写了它们
+    自己已有的 .wxgf。按同一约定，后来者已有 .wxgf 的也记 skipped；没有的才复制、记 ok。"""
+    from test_media import WXGF_BLOB
+    _, account = make_tree(tmp_path, monkeypatch)
+    fetched = _stub(monkeypatch, ["wxid_x"], (WXGF_BLOB, media.FETCH_OK))
+    monkeypatch.setattr(media, "_find_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(media, "_wxgf_to_jpeg", lambda data, dest: False)
+    cm = messages.md5_of("wxid_x")
+    mon_dir = [tmp_path / "media" / cm / "sticker" / f"{y:04d}-{m:02d}" for y, m in MONTHS]
+    olds = {}
+    for d in mon_dir[:2]:                       # 前两个月已有旧容器，第三个月没有
+        d.mkdir(parents=True)
+        olds[d] = WXGF_BLOB + d.name.encode()   # 各自内容不同，才看得出被重写
+        (d / f"{MD5}.wxgf").write_bytes(olds[d])
+    rep = _export(account, tmp_path, ["wxid_x"])
+    assert len(fetched) == 1
+    assert (rep.sticker.skipped, rep.sticker.ok) == (2, 1), rep.sticker
+    for d, old in olds.items():
+        assert (d / f"{MD5}.wxgf").read_bytes() == old, f"{d.name} 的旧 .wxgf 被重写了"
+    assert (mon_dir[2] / f"{MD5}.wxgf").exists()          # 没有的照旧从那份复制

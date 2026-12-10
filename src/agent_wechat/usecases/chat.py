@@ -1,6 +1,7 @@
 """会话类用例：账号状态、联系人、时间线、导出、会话导出与总目录页。"""
 from __future__ import annotations
 
+import os
 import pathlib
 import sqlite3
 from collections.abc import Sequence
@@ -64,31 +65,64 @@ def index_snapshot() -> tuple[dict, list[str]]:
     return index, schema_notes
 
 
-def deny_notes() -> list[str]:
-    """`AGENT_WECHAT_DENY` 里**既不像 chat_id、索引里也查不到**的条目各一句提示（`get_account_status`
-    与 CLI `status` 共用）。读取范围按 chat_id / chat_md5 判，写成展示名的条目永远对不上，静默失效。
+# 条目尾句：两种提示（查不到 / 无法核实）共用
+_DENY_TAIL = "这里要写 username（wxid_… / …@chatroom / 自定义微信号），不是展示名"
 
-    自定义微信号也不像 chat_id，所以还要问索引：任一账号下有这个会话（真名或退化 `md5:` 形态）
-    就不提示。只在有可疑条目时才查（`DISTINCT account` 要扫一遍索引）；索引读不出来时判不了，
-    不猜（`index_snapshot` 另有说明）。条目是用户自己写的配置，原样回显。只读，不建库。"""
-    suspects = sorted(e for e in retrieval.denied_chat_ids() if not reader.is_chat_id(e))
+
+def _deny_suspects() -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """`AGENT_WECHAT_DENY` 里不像 chat_id 的条目，分成 (查不到的, 无法核实的)，各为 [(序号, 条目)]。
+
+    序号从 1 起、按用户写的顺序（解析规则同 `retrieval.denied_chat_ids`，那边是无序集合）。
+    自定义微信号也不像 chat_id，所以要问索引：任一账号下有这个会话（真名或退化 `md5:` 形态），
+    或联系人名册（`display_names.member_key`，含从没导出过消息的联系人）里有这个 username，
+    就不算可疑。名册一行都没有（没有索引、名册没刷过、或库读不出来）时剩下的条目判不了，
+    归「无法核实」——不下「挡不住」的结论：`get_recent_messages` 直接读微信库，合法的自定义
+    微信号照样拦得住。只读，不建库。"""
+    entries = [x.strip() for x in os.environ.get("AGENT_WECHAT_DENY", "").split(",") if x.strip()]
+    suspects = [(i, e) for i, e in enumerate(entries, 1) if not reader.is_chat_id(e)]
     if not suspects:
-        return []
+        return [], []
     found: set[str] = set()
+    has_roster = False
     if store.DB_PATH.exists():
         try:
             with store.open_readonly() as con:
                 accts = [a for (a,) in con.execute("SELECT DISTINCT account FROM messages")]
-                for e in suspects:
+                has_roster = con.execute("SELECT 1 FROM display_names LIMIT 1").fetchone() is not None
+                for e in {e for _, e in suspects}:
                     ids = (e, messages.MD5_PREFIX + messages.chat_md5(e))
-                    if any(con.execute("SELECT 1 FROM messages WHERE account=? AND chat_id IN (?,?) "
-                                       "LIMIT 1", (a, *ids)).fetchone() for a in accts):
+                    if (any(con.execute("SELECT 1 FROM messages WHERE account=? AND chat_id IN (?,?) "
+                                        "LIMIT 1", (a, *ids)).fetchone() for a in accts)
+                            or con.execute("SELECT 1 FROM display_names WHERE member_key=? LIMIT 1",
+                                           (e,)).fetchone()):
                         found.add(e)
         except (errors.AgentWeChatError, sqlite3.Error, OSError):
-            return []
-    return [f"AGENT_WECHAT_DENY 里的「{e}」不像会话 id，索引里也没有这个会话：它挡不住任何会话。"
-            "这里要写 username（wxid_… / …@chatroom / 自定义微信号），不是展示名"
-            for e in suspects if e not in found]
+            found, has_roster = set(), False      # 库读不出来：一律判不了（`index_snapshot` 另有说明）
+    left = [(i, e) for i, e in suspects if e not in found]
+    return (left, []) if has_roster else ([], left)
+
+
+def deny_notes(*, show_entries: bool = False) -> list[str]:
+    """`AGENT_WECHAT_DENY` 里可疑条目的提示（`get_account_status` 与 CLI `status` 共用）。读取范围
+    按 chat_id / chat_md5 判，写成展示名的条目永远对不上，静默失效。判据见 `_deny_suspects`。
+
+    `show_entries`：CLI 在本机终端逐条**原样回显**；MCP 不传，只报序号——条目常是展示名，
+    名字与「要屏蔽谁」的意图不该进模型上下文。"""
+    missing, unverified = _deny_suspects()
+    out: list[str] = []
+    for items, why in (
+            (missing, "可能写错（既不像会话 id、索引与联系人名册里也查不到）："
+                      "多半是写成了展示名，那样挡不住任何会话。"),
+            (unverified, "不像会话 id，而索引里还没有可用的联系人名册、无法核实："
+                         "若写的是展示名，它挡不住任何会话。")):
+        if not items:
+            continue
+        if show_entries:
+            out += [f"AGENT_WECHAT_DENY 里的「{e}」{why}{_DENY_TAIL}" for _, e in items]
+        else:
+            nums = "、".join(str(i) for i, _ in items)
+            out.append(f"AGENT_WECHAT_DENY 的第 {nums} 个条目{why}{_DENY_TAIL}")
+    return out
 
 
 def account_status(account: str | None = None) -> dict:
@@ -112,10 +146,13 @@ def account_status(account: str | None = None) -> dict:
 
 
 def contacts(query: str = "", limit: int = 200,
-             account: str | None = None) -> list[dict]:
-    """联系人模糊搜索。limit 默认 200 是 reader 的默认值：MCP 传 20，CLI 不传。"""
-    return pkg_context(account).reader.contacts(query=query or None,
-                                                limit=pkg_clamp_limit(limit))
+             account: str | None = None, offset: int = 0) -> list[dict]:
+    """联系人模糊搜索。limit 默认 200 是 reader 的默认值：MCP 传 20，CLI 不传。
+    offset：跳过前面多少条（MCP 截断后续取用；负数按 0）。"""
+    off = pkg_clamp_limit(offset, (0, None))
+    rows = pkg_context(account).reader.contacts(query=query or None,
+                                                limit=off + pkg_clamp_limit(limit))
+    return rows[off:]
 
 
 def timeline(chat_id: str, *, account: str | None = None,

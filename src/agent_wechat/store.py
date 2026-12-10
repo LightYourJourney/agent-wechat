@@ -217,7 +217,7 @@ AUX_BACKFILL_DDL = (
 # - 十六进制只含 [0-9a-f]：`ascii` 分词器按空白切开即得原样词元，标点、空白、emoji 都不会被当成
 #   分隔符吞掉（unicode61 / ascii 直接切正文会丢它们）。
 # - `content=''`（无内容表，不存第二份正文）+ `detail=none`（只记「哪些行含这个词元」，不记位置）：
-#   合成 10 万条中文为主的数据上体积约为 trigram（`messages_fts`）的 0.56 倍（见 DATA_MODEL）。
+#   合成 10 万条中文为主的数据上体积约为 trigram（`messages_fts`）的 0.49 倍（见 DATA_MODEL）。
 # - 切分只用 SQL 写（`_short_tokens`）：触发器里只能跑 SQL，而无内容表删除时必须交回**与写入时
 #   一模一样**的词元（FTS5 的 'delete' 命令），写入、删除、补建、查询四处共用这一份表达式。
 #   不用 `contentless_delete=1`：那种表的删除只记墓碑、不理 secure-delete，被删正文的词元会一直
@@ -491,6 +491,11 @@ FTS_SECURE_DELETE: tuple[str, ...] = (
 SHORT_SECURE_DELETE: tuple[str, ...] = (
     "INSERT INTO msg_short_fts(msg_short_fts, rank) VALUES('secure-delete', 1)",
 ) if FTS_SECURE_DELETE_SUPPORTED else ()
+# purge 一次删的 FTS 行数超过它，就不逐行抹零（见 `fts_bulk_delete`）。逐行的 secure-delete 每删一行
+# 改写一遍段页：合成库 20 万行删 5 万要 171 s，期间写锁一直持着；先关掉、删完在 `PRAGMA secure_delete=ON`
+# 下 optimize 同样数据 20 s（审查实测）。optimize 的代价随**整张 FTS 表**的体积走、与删多少无关，
+# 所以小批量仍逐行抹零。
+FTS_BULK_PURGE_ROWS = 5000
 
 # v10：旧 4 段 msg_key → `…|local_id|create_time`（`messages.row_key`）。
 # - **先改旁表、后改 messages**：旁表靠旧键去 messages 取 ts，messages 先改就对不上了。
@@ -862,6 +867,9 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
         migrations.apply(con, scope=migrations.SCOPE_EXCLUSIONS, migrations=(),
                          table=migrations.EXCLUSIONS_TABLE)
         con.execute("PRAGMA synchronous=NORMAL")
+        # 写入期间的页重排会把旧单元副本留在活页的未分配区（逐行抹零碰不到）；FAST 在不增加 IO
+        # 时就地清零，之后的写入不再留这种副本。purge 删除前另设 ON（更彻底）。
+        con.execute("PRAGMA secure_delete=FAST")
         _ensure_fts_triggers(con)
         _ensure_fts_secure_delete(con)
     except (errors.SchemaMigrationError, errors.IndexUnavailable):
@@ -1193,6 +1201,36 @@ def _ensure_fts_triggers(con: sqlite3.Connection) -> None:
         raise index_unavailable(exc) from exc
 
 
+@contextlib.contextmanager
+def fts_bulk_delete(con: sqlite3.Connection, tables: Sequence[str], rows: int) -> Iterator[None]:
+    """purge 删除段的包装：`rows`（这次要删的 FTS 行数）超过 `FTS_BULK_PURGE_ROWS` 时，`tables` 的
+    secure-delete 先关掉，块内删完后各跑一次 'optimize'（整份重写段数据：被删行的词元不进新段，旧段
+    的页在 `PRAGMA secure_delete=ON` 下释放即清零），再开回来；不超过就什么都不做（逐行抹零）。
+
+    **调用方负责**：已在 `BEGIN IMMEDIATE` 里、连接已开 `PRAGMA secure_delete=ON`（purge 两条删除路径
+    本就如此）。关、删、optimize、开回在同一事务里：别的连接看不到关着的那一刻，回滚即恢复；块内抛错
+    时这里照样把配置开回（尽力，失败不盖住原异常），调用方吞掉异常照提交也不会把「关着」写进库。
+    再兜一层：`connect()` 每次核一遍（`_ensure_fts_secure_delete`）。"""
+    if not FTS_SECURE_DELETE_SUPPORTED or rows <= FTS_BULK_PURGE_ROWS:
+        yield
+        return
+    for t in tables:
+        con.execute(f"INSERT INTO {t}({t}, rank) VALUES('secure-delete', 0)")
+    done = False
+    try:
+        yield
+        for t in tables:
+            con.execute(f"INSERT INTO {t}({t}) VALUES('optimize')")
+        done = True
+    finally:
+        try:
+            for t in tables:
+                con.execute(f"INSERT INTO {t}({t}, rank) VALUES('secure-delete', 1)")
+        except sqlite3.Error:
+            if done:
+                raise
+
+
 def _ensure_fts_secure_delete(con: sqlite3.Connection) -> None:
     """`connect()` 的收尾：SQLite 支持 secure-delete 时，`SECURE_DELETE_FTS` 里缺这项配置的表补上。
 
@@ -1369,8 +1407,8 @@ def _vec_exec(con: sqlite3.Connection, sql: str, args: tuple = ()) -> sqlite3.Cu
             raise
         raise errors.PurgeRefused(
             f"无法访问向量表 vec_messages：{e}",
-            hint="这条连接没加载 sqlite-vec；purge 路径应改用 vector.connect() 开连接"
-                 "（store.connect() 不加载扩展）") from e
+            hint="装过向量索引的库要 sqlite-vec 才能删向量表：在本工具的仓库目录重跑 `uv sync`"
+                 "（要语义检索时用 `uv sync --extra semantic`，见 docs/INSTALL.md）后重试") from e
 
 
 def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
@@ -1591,6 +1629,16 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     而且消息行早就不在了的**孤儿行照样盖得住**（子查询版会漏掉孤儿，见 `chat_row_counts`）。
     """
     before = chat_row_counts(con, account, chat_id)
+    # 四张 FTS 都由这里的删除带动（正文两张、派生、辅助）：删得多就整表 optimize，不逐行抹零
+    with fts_bulk_delete(con, SECURE_DELETE_FTS,
+                         before["messages"] + before["aux"] + before["derived"]):
+        _delete_chat_rows(con, account, chat_id, before)
+    return before
+
+
+def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
+                      before: dict[str, int]) -> None:
+    """`delete_chat` 的删除段（顺序与谓词的约束见那里）。"""
     # `ident` 是全部派生值的唯一来源：`md5` 不再单独算一遍（此前这里算两次）。
     ident = messages.ChatIdentity.of(account, chat_id)
     md5 = ident.md5
@@ -1673,7 +1721,6 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     # 那种状态只在手工建表的测试夹具里出现）。
     if has_table(con, "vec_messages") and has_table(con, "vector_meta"):
         _vec_exec(con, "UPDATE vector_meta SET embedded = (SELECT count(*) FROM vec_messages)")
-    return before
 
 
 def chat_md5_in_index(con: sqlite3.Connection, account: str) -> set[str]:

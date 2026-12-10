@@ -91,9 +91,11 @@ def _terminate_capture(proc: subprocess.Popen) -> None:
             _killpg_quiet(pgid, sig)
             try:
                 proc.wait(timeout=3)
-                return
+                break                              # bash 退了：仍落到下面的最后一刀
             except Exception:                      # noqa: BLE001 — 兜底路径要吞遍所有失败
                 continue
+    # 最后一刀**无条件**：bash 收到 SIGTERM 退出不等于组里都退了——忽略 SIGTERM 的成员
+    # （喂 stdin 的 `sleep`、孤儿 lldb）只有它收得掉。组里没人时的 ESRCH 由 `_killpg_quiet` 吞掉。
     _killpg_quiet(pgid, signal.SIGKILL)
 
 

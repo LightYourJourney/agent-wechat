@@ -206,29 +206,38 @@ def _table_rows(a: Artifact) -> int | None:
         con.close()
 
 
-def _purge_table(a: Artifact) -> bool:
+def _purge_table(a: Artifact, failed: list[tuple[pathlib.Path, str]]) -> bool:
     """按行删一个表产物，返回是否删掉了行。库文件不在就什么都不做——**不许**经 `store.open()`
     把刚被 `--index` 删掉（或从没建过）的库连 schema 建回来。
 
     `secure_delete` 与随后的 checkpoint 同 `purge --chat`（`_execute_chat_locked`）：被删行所在的
-    页当场清零、`-wal` 里的旧帧尽力截断；另一个进程持着库时 checkpoint 会失败，忽略。
+    页当场清零、`-wal` 里的旧帧尽力截断；另一个进程持着库时 checkpoint 会失败，忽略。辅助文本多时
+    辅助 FTS 不逐行抹零、删完整表 optimize（`store.fts_bulk_delete`，同一事务）。
 
     `parts` 范围的两张表另有连带（`store.drop_aux_vectors`，与删行同一事务、在删之前）：辅助文本
-    派生的分段向量删掉、受影响的消息进重嵌队列；删到分段的账号，其 ANN 文件随后删掉（同 `--chat`）。
+    派生的分段向量删掉、受影响的消息进重嵌队列；删到分段的账号，其 ANN 文件随后删掉（同 `--chat`），
+    删不掉的记进 `failed`（行已删掉、照样算删了；核查另由 `verify` 的 ANN 残留一项报出）。
     两张表各调一次：第二次通常是空操作，只兜住两步之间新写进来的辅助文本。"""
     if not name_there(a.path):
         return False
+    parts = a.scope == "parts"
     with _open_index() as con:                       # 加载 sqlite-vec：parts 要碰 vec_chunks
         con.execute("PRAGMA secure_delete=ON")       # 必须在 DELETE 之前
         con.execute("BEGIN IMMEDIATE")
-        ann_accts = store.drop_aux_vectors(con) if a.scope == "parts" else []
-        n = con.execute(f'DELETE FROM "{a.table}"').rowcount
+        ann_accts = store.drop_aux_vectors(con) if parts else []
+        # 两张表删哪张都带走全部辅助文本（`msg_parts` 由触发器连带）
+        aux = con.execute(f"SELECT count(*) FROM {store.AUX_TABLE}").fetchone()[0] if parts else 0
+        with store.fts_bulk_delete(con, ("msg_aux_fts",), aux):
+            n = con.execute(f'DELETE FROM "{a.table}"').rowcount
         con.commit()
         with contextlib.suppress(sqlite3.Error):
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    for acct in ann_accts:                           # 删不掉的由 ANN 的过期判据兜住（token 已换）
-        with contextlib.suppress(OSError):
+    for acct in ann_accts:                           # int8 向量里有转发子消息的嵌入：删不掉不能静默
+        try:
             vector.drop_ann(acct)
+        except OSError as exc:
+            failed.append((pathlib.Path(exc.filename) if exc.filename else vector.ann_dir(),
+                           f"近似索引没删掉（{acct}）：{exc}"))
     return n > 0 or bool(ann_accts)
 
 
@@ -859,10 +868,12 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
         # 释放量不计：删行不缩小库文件（要缩只能 VACUUM 或 `--index` 重建）。
         for item in tables:
             try:
-                if _purge_table(item.artifact):
+                if _purge_table(item.artifact, failed):
                     removed.append(item.artifact.path)
             except (sqlite3.Error, OSError, errors.AgentWeChatError) as exc:
-                failed.append((item.artifact.path, f"{item.artifact.table} 表：{exc}"))
+                hint = getattr(exc, "hint", None)          # 修法只在 hint 里（如向量依赖没装）
+                failed.append((item.artifact.path, f"{item.artifact.table} 表：{exc}"
+                               + (f"（{hint}）" if hint else "")))
 
     home_removed = False
     if plan.all_:
@@ -1022,7 +1033,7 @@ class ResidueReport:
     tmp_leaks: tuple[str, ...]              # $TMPDIR 下的 awcap_*
     tm_excluded: str
     snapshots: str
-    rows_left: tuple[str, ...] = ()         # 表产物（`--parts`）核查后仍有的行：「<库> 的 <表>：N 行」
+    rows_left: tuple[str, ...] = ()         # 表产物（`--parts`）核查后仍有的行「<库> 的 <表>：N 行」与 ANN 文件
 
 
 def _tmutil(args: list[str]) -> str:
@@ -1039,6 +1050,27 @@ def _tmutil(args: list[str]) -> str:
         detail = (r.stderr or "").strip().splitlines()
         return f"无法判定（tmutil 退出码 {r.returncode}：{detail[0] if detail else '无 stderr'}）"
     return (r.stdout or "").strip() or "无输出"
+
+
+def _ann_left(db: pathlib.Path) -> list[str]:
+    """`--parts` 的 ANN 核查：各有向量的账号里，与当前向量状态对不上的 ANN 文件（同 `verify_chat`，
+    `vector.ann_residue`）。删到分段的账号 token 已换，它的 ANN 文件没删掉就在这里现形。
+    **只读打开**（同 `_table_rows`）；库不在（同时给了 `--index`）就无从对照，不报。"""
+    if not name_there(db):
+        return []
+    try:
+        con = sqlite3.connect(paths.sqlite_ro_uri(db), uri=True)
+        try:
+            if not store.has_table(con, "vector_state"):
+                return []
+            accts = [r[0] for r in con.execute("SELECT account FROM vector_state ORDER BY account")]
+            return [f"{acct}: 近似索引 {p}" for acct in accts for p in vector.ann_residue(con, acct)]
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError) as exc:
+        raise errors.PurgeRefused(
+            f"核查失败，本次结果不可信：近似索引核对不了（{exc}）",
+            hint="确认 index.db 与 vector_ann/ 可读后重跑核查") from exc
 
 
 def verify(plan: PurgePlan) -> ResidueReport:
@@ -1085,6 +1117,10 @@ def verify(plan: PurgePlan) -> ResidueReport:
                 hint="确认 index.db 可读、且没有别的进程正长时间持有写锁后重跑核查") from exc
         if n:
             rows_left.append(f"{i.artifact.path} 的 {i.artifact.table} 表：{n} 行")
+    parts_db = next((i.artifact.path for i in plan.items
+                     if i.artifact.kind == "table" and i.artifact.scope == "parts"), None)
+    if parts_db is not None:
+        rows_left += _ann_left(parts_db)
 
     held = {i.artifact.path.name: pids
             for i in plan.items

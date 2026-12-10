@@ -465,6 +465,9 @@ def test_tasks_running_sees_beyond_the_ten_item_display_window(tmp_path, monkeyp
     # `conftest` 的 autouse `_isolate_index_db` 已把 `TASKS_FILE` 指到本用例的 tmp_path，
     # 不必再 patch；`json` / `tasks` 也已在模块顶部导入。
     f = tasks.TASKS_FILE
+    # 「long」开始得最早（started_at=1）才落在展示窗口外；当本进程从那时就在跑，免得按 pid
+    # 复用的孤儿被收割（见 tasks._harvest）
+    monkeypatch.setattr(tasks, "_PROCESS_STARTED_AT", 0)
 
     # `status()` 每次都会 `_load_locked()` 重读磁盘，所以夹具必须**落到文件里**。
     recs = {f"done{i}": {"task_id": f"done{i}", "status": "succeeded", "started_at": 1000 + i}

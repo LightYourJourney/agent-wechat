@@ -977,25 +977,26 @@ def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
         scanned_texts: dict[str, tuple[str, ...] | None] = dict.fromkeys(
             k for (k,) in con.execute("SELECT msg_key FROM pending_reembed"))
         embedded = skipped = 0
-        for acct in targets:
-            # 进度带偏移：_build_account 的计数是每账号局部的（各自从 0 起），直接
-            # 透传会让多账号构建时 rows 在切换账号处从大跳回小。TOOLS.md 把 rows 定
-            # 为「本轮已嵌入行数」，所以补上前序账号的累计，保证本轮内单调递增。
-            base = embedded
-            e, s = _build_account(con, acct, embedder,
-                                  (lambda n: progress(base + n)) if progress else None,
-                                  batch=batch, commit_rows=commit_rows,
-                                  scanned_texts=scanned_texts)
-            embedded += e
-            skipped += s
-        # 消费 Phase 02 投递的脏队列：历史改写只重嵌**改动的那几条**（外加后继一条
-        # 因前缀依赖而过时的）。手动构建清空为止；同步按 `dirty_budget_s` 限时（至少一批）。
-        # 嵌入失败（`VectorError`，失败已记账、队列保留）先记下，下面照样记向量数、刷新近似索引
-        # （前向扫描刚写的向量要进 ANN），最后再抛——此前直接中止，ANN 一直过期到嵌入恢复为止。
-        dirty_error: VectorError | None = None
-        if targets:
-            started = time.monotonic()
-            try:
+        # 嵌入失败（`VectorError`；重嵌的失败已记账、队列保留）先记下，下面照样记向量数、刷新近似索引
+        # （之前已提交的向量要进 ANN），最后再抛——此前直接中止，ANN 一直过期到嵌入恢复为止。
+        # 前向扫描也在内：targets=[A, B] 时 B 嵌入出错，A 刚提交的新向量同样要进 ANN。
+        embed_error: VectorError | None = None
+        try:
+            for acct in targets:
+                # 进度带偏移：_build_account 的计数是每账号局部的（各自从 0 起），直接
+                # 透传会让多账号构建时 rows 在切换账号处从大跳回小。TOOLS.md 把 rows 定
+                # 为「本轮已嵌入行数」，所以补上前序账号的累计，保证本轮内单调递增。
+                base = embedded
+                e, s = _build_account(con, acct, embedder,
+                                      (lambda n: progress(base + n)) if progress else None,
+                                      batch=batch, commit_rows=commit_rows,
+                                      scanned_texts=scanned_texts)
+                embedded += e
+                skipped += s
+            # 消费 Phase 02 投递的脏队列：历史改写只重嵌**改动的那几条**（外加后继一条
+            # 因前缀依赖而过时的）。手动构建清空为止；同步按 `dirty_budget_s` 限时（至少一批）。
+            if targets:
+                started = time.monotonic()
                 while True:
                     dirty = apply_dirty(con, accounts=targets, embedder=embedder,
                                         covered_above=wm_before, scanned_texts=scanned_texts)
@@ -1005,17 +1006,17 @@ def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
                         break      # 队列已空（或只剩失败 / 嵌入期间又被改的，留给下一轮）
                     if dirty_budget_s is not None and time.monotonic() - started >= dirty_budget_s:
                         break
-            except VectorError as exc:
-                dirty_error = exc
-        meta = _meta(con)       # 恒非空（开头 `_ensure_meta` 写过）；None 分支只为类型收窄
+        except VectorError as exc:
+            embed_error = exc
+        meta = _meta(con)      # 恒非空（开头 `_ensure_meta` 写过）；None 分支只为类型收窄
         prev_skipped = meta["skipped"] if meta is not None else 0
         total = con.execute("SELECT count(*) FROM vec_messages").fetchone()[0]
         _write_meta(con, embedded=total, skipped=prev_skipped + skipped)
         # ANN 的条数是全部向量：主向量 + 长转发的分段
         _refresh_ann(con, targets,
                      total + con.execute("SELECT count(*) FROM vec_chunks").fetchone()[0])
-        if dirty_error is not None:
-            raise dirty_error
+        if embed_error is not None:
+            raise embed_error
         return {"embedded_this_run": embedded, "skipped_this_run": skipped}
     except sqlite3.Error as exc:
         # 增量段（建 meta、逐批写向量、推水位线）的裸 sqlite3 异常此前直接逃出 core：
@@ -1654,15 +1655,17 @@ def _state_vectors(con: sqlite3.Connection, account: str) -> int | None:
 
 
 def _account_has_vectors(con: sqlite3.Connection, account: str) -> bool:
-    """该账号有没有向量（`vector_state`）。账号没有这一行而别的账号有 = 它一条向量都没写过（写向量时
-    建行，构建末尾核对）；整张表空着 = 旧版本建的库还没跑过构建，说不清，按有算（全库已判非空）。
+    """该账号有没有向量（`vector_state`）。写向量时建行，构建末尾给每个目标账号核对出一行（一条都没有
+    的记 0）。账号没有这一行：整张表空着、或它有水位线（旧版本建的向量，表是后来才有的——别的账号先
+    有了行，它还没轮到构建）= 说不清，按有算（全库已判非空）；都不是 = 它一条向量都没写过。
     `vectors` 为 NULL（建了行、还没数过）同样按有算。"""
     if not store.has_table(con, "vector_state"):
         return True
     row = con.execute("SELECT vectors FROM vector_state WHERE account=?", (account,)).fetchone()
     if row is not None:
         return row[0] is None or row[0] > 0
-    return con.execute("SELECT 1 FROM vector_state LIMIT 1").fetchone() is None
+    return (con.execute("SELECT 1 FROM vector_state LIMIT 1").fetchone() is None
+            or _vector_watermark(con, account) > 0)
 
 
 def _ann_row(con: sqlite3.Connection, account: str) -> sqlite3.Row | tuple | None:
@@ -1962,6 +1965,12 @@ def _recount_vectors(con: sqlite3.Connection, accounts: Sequence[str], total: in
     时才记、低于门槛的那一支还直接返回——跌破门槛后计数停在旧值，查询侧永远说「近似索引还没建」。"""
     known = dict(con.execute("SELECT account, vectors FROM vector_state").fetchall())
     if None not in known.values() and sum(known.values()) == total:
+        # 一条向量都没有的目标账号也记一行 0：`_account_has_vectors` 据「没有行」判旧库（看水位线），
+        # 消息全不可嵌入的账号水位线同样 > 0，没有这一行会被当成有向量
+        for acct in set(accounts) - known.keys():
+            con.execute("INSERT OR IGNORE INTO vector_state(account, token, vectors) VALUES (?, ?, 0)",
+                        (acct, secrets.token_hex(8)))
+        _commit(con)
         return {a: known.get(a, 0) for a in {*known, *accounts}}
     counts: dict[str, int] = {}
     for t in ("vec_messages", "vec_chunks"):                # 向量数 = 主向量 + 长转发的分段
@@ -2131,9 +2140,11 @@ class _Changes(NamedTuple):
     vectors: dict[int, bytes]      # `changed` 里现存行的当前向量
 
 
-def _read_changes(con: sqlite3.Connection, acct: str, base_seq: int, tomb: set[int]) -> _Changes:
+def _read_changes(con: sqlite3.Connection, acct: str, base_seq: int, tomb: set[int],
+                  max_changed: float) -> _Changes:
     """与 `build_ann_index` 同一纪律：token、日志位置、变过的行与它们的当前向量、向量数都在**一个
-    读快照**里读，彼此一致。"""
+    读快照**里读，彼此一致。变过的行超过 `max_changed`（调用方要整份重建）就不读向量：一次大批
+    新增（如 15 万条）的向量约 300 MB，读进来也是丢掉。"""
     con.execute("BEGIN")
     try:
         token = _state_token(con, acct)
@@ -2143,7 +2154,7 @@ def _read_changes(con: sqlite3.Connection, acct: str, base_seq: int, tomb: set[i
             "SELECT DISTINCT msg_rowid FROM vector_changes WHERE account=? AND seq>? AND seq<=?",
             (acct, base_seq, seq))}
         changed = sorted(tomb | new)
-        vectors = _fetch_vectors(con, acct, changed)
+        vectors = _fetch_vectors(con, acct, changed) if len(changed) <= max_changed else {}
     finally:
         con.commit()                                    # 只读事务：结束快照
     return _Changes(token, seq, expected, changed, len(new), vectors)
@@ -2277,10 +2288,10 @@ def _refresh_on_base(con: sqlite3.Connection, acct: str, st: AnnState) -> bool:
     base = _ann_base(con, acct, st)
     if base is None or st.main is None:
         return False
-    ch = _read_changes(con, acct, *base)
+    size = st.main.get("count") or 0
+    ch = _read_changes(con, acct, *base, ANN_INCREMENTAL_MAX_FRACTION * size)
     if ch.fresh == 0 and st.state != ANN_PRESENT:
         return False                    # 过期却没有日志可补 = 有不记日志的写入，不敢信
-    size = st.main.get("count") or 0
     if len(ch.changed) > ANN_INCREMENTAL_MAX_FRACTION * size:
         return False
     gen = secrets.token_hex(8)

@@ -92,7 +92,7 @@ MCP 与 CLI 两个入口共享的一层：参数归一化、账号/会话解析�
 本进程下一次 `status()` / `running()`（`get_task_status` 走这里）、任何注册表写入或（常驻 MCP 进程）任何一次工具调用时补写落盘。**任务登记归 usecases / 运维编排**，
 core 管道只负责执行。同步执行的写盘工作（`media_export` / `chat_export` / `moments_export` / `chat_index` /
 `cli_export` / `cli_vector` / `rebuild` / `sync` / `derived_ingest`）经 `tasks.claim` 登记在飞记录，每 10 分钟自刷心跳（退出时删记录失败，就把 `done` / `failed` 终态记进上面那份内存待补写，不让常驻进程名下的 `running` 残留挡住销毁类 24 小时）；销毁类（`purge` /
-`purge_chat`）与它们**双向互斥**——一方在跑时另一方拒绝开始。出处：`tasks.py`、`usecases/chat.py`、`usecases/retrieve.py`。
+`purge_chat`）与它们**双向互斥**——一方在跑时另一方拒绝开始。出处：`tasks.py`、`usecases/chat.py`、`usecases/retrieve.py`、`usecases/foreground.py`（`cli_export` / `cli_vector`）、`usecases/memory.py`（`rebuild`）、`usecases/moments.py`（`moments_export`）。
 
 ## 源库删除标记（source_gone）
 索引里还留着、微信源库里已经找不到的消息。磁盘列 `messages.source_gone_at`（首次发现的时间，

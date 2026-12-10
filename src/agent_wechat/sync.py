@@ -228,10 +228,13 @@ def diagnose(account: str | None = None) -> dict:
     except errors.AgentWeChatError as exc:
         out["problems"].append(f"源目录读不了：{exc}")
     out["source"]["container"] = paths.XWECHAT_FILES.exists()
-    # 给了账号就看**该账号**有没有缓存的密钥：缓存文件在、里面却没有这个账号时，导出照样要先 bootstrap
+    # 看**该账号**有没有缓存的密钥：缓存文件在、里面却没有这个账号（或文件损坏）时，导出照样要先
+    # bootstrap。没给 --account 就按当前登录账号判（与其它子命令「省略即当前登录账号」同口径）；
+    # 连登录账号都判不出时才退回只看文件在不在——没有账号可比对，只能说「有没有缓存」。
+    who = account or st.current
     try:
-        out["key"]["cached"] = (keys.load_cached_hex(paths.bare_wxid(account)) is not None
-                                if account else keys.CACHE_FILE.exists())
+        out["key"]["cached"] = (keys.load_cached_hex(paths.bare_wxid(who)) is not None
+                                if who else keys.CACHE_FILE.exists())
     except errors.AgentWeChatError as exc:
         out["problems"].append(f"密钥缓存读不了：{exc}")
     # 解密后端（Phase 02）：进程内是默认；回退到 CLI 时没有 sqlcipher 命令就什么都读不了

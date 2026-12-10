@@ -359,15 +359,26 @@ def get_account_status(account: str | None = None) -> dict:
 
 @server.tool(annotations=_READ_ONLY)
 @_guard
-def list_contacts(query: str = "", limit: int = 20,
-                  account: str | None = None) -> list[dict] | dict:
-    """按备注/昵称/微信号模糊查找联系人，返回 username（稳定 id）、展示名与
+def list_contacts(query: str = "", limit: int = 20, offset: int = 0,
+                  account: str | None = None) -> dict:
+    """按备注/昵称/微信号模糊查找联系人，contacts 里给 username（稳定 id）、展示名与
     kind（direct=私聊 / group=群聊 / official=公众号）。
 
     其它工具的 contact 可以直接填名字，**不必**先用本工具；它用于列举、按片段找人，
     或在 need_confirm 时帮用户挑出是哪一位（重名让用户确认，不要猜）。
+    还有更多时给 next_offset（传 offset 续取）；过大截断标 truncated。
     """
-    return usecases.contacts(query=query, limit=limit, account=account)
+    lim, off = usecases.clamp_limit(limit), usecases.clamp_limit(offset, (0, None))
+    rows = usecases.contacts(query=query, limit=lim + 1, offset=off, account=account)
+    more = len(rows) > lim                      # 多取一条：只为答「后面还有没有」
+    rows = rows[:lim]
+    keep = _fit_budget(rows, newest_first=True)  # limit 不设上界：篇幅靠预算兜住
+    out: dict[str, Any] = {"contacts": rows[:keep], "truncated": keep < len(rows)}
+    if more or keep < len(rows):
+        out["next_offset"] = off + keep
+    if keep < len(rows):
+        out["hint"] = "结果过大，只给了前一部分：用 query 缩小范围，或传 offset=next_offset 续取"
+    return out
 
 
 @server.tool(annotations=_READ_ONLY)
@@ -607,7 +618,7 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
 @_guard
 @_needs_index
 def get_message_media(contact: str, keys: str | None = None, months: str | None = None,
-                      limit: int = 200, offset: int = 0, out_dir: str | None = None,
+                      limit: int = 200, cursor: str | None = None, out_dir: str | None = None,
                       account: str | None = None) -> dict:
     """查消息媒体的状态：有没有、什么类型、在不在本机、在哪。
 
@@ -617,7 +628,7 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
     常态，导出更多历史比「修复」有用；贴纸的 gone 是取不出来，唯一出路是
     export_chat_media(kinds 含 sticker, with_cdn=true)）/ none（本功能不覆盖的类型，不是「没有媒体」）。
     看 by_kind 而不只看 counts；video 的 exportable 可能只有缩略图。
-    truncated=true 时 counts/by_kind 只算本页，传 offset=next_offset 续取。
+    truncated=true 时 counts/by_kind 只算本页，传 cursor=next_cursor 续取。
     """
     paths.refuse_mcp_out(out_dir)
     key_list = [k.strip() for k in keys.split(",") if k.strip()] if keys else None
@@ -626,13 +637,13 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
         contact,
         keys=key_list,
         months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
-        limit=limit, offset=offset, out_dir=out_dir, account=account,
+        limit=limit, cursor=cursor, out_dir=out_dir, account=account,
         deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     msgs = [{"msg_key": s.msg_key, "time": s.ts, "kind": s.kind, "status": s.status,
              "path": s.path} for s in res.states]
-    # 篇幅预算与检索类工具同一口径；超了只留前面的，counts / by_kind / next_offset 由用例按
+    # 篇幅预算与检索类工具同一口径；超了只留前面的，counts / by_kind / next_cursor 由用例按
     # 留下的那些重算（翻页逻辑只在用例层一处）
     keep = _fit_budget(msgs, newest_first=True)
     over = keep < len(msgs)
@@ -643,10 +654,10 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
         "chat_id": res.chat_id, "out_dir": res.out_dir,
         "counts": res.counts, "by_kind": res.by_kind, "truncated": res.truncated,
         "messages": msgs[:keep], "degraded": [d.envelope() for d in res.degraded]}
-    if res.next_offset is not None:
-        payload["next_offset"] = res.next_offset
+    if res.next_cursor is not None:
+        payload["next_cursor"] = res.next_cursor
     if over:
-        payload["hint"] = "结果过大，只给了前一部分：传 offset=next_offset 续取"
+        payload["hint"] = "结果过大，只给了前一部分：传 cursor=next_cursor 续取"
     if keys:
         payload["unanswered"] = list(res.unanswered)
     if not res.states and not usecases.index_ready():
@@ -668,7 +679,7 @@ def export_moments(contact: str | None = None, months: str | None = None,
     index.html（不回传文件清单）。
 
     contact 按**作者**筛选（省略=不限作者，含自己）；months 逗号分隔 YYYY-MM。with_media=false
-    （默认）零网络，媒体标为未下载；true 时从微信 CDN 下载并解密（可达数百 MB；表情走明文 HTTP、
+    （默认）零网络，只引用已下好的媒体（计入 downloaded）；true 时从微信 CDN 下载并解密（可达数百 MB；表情走明文 HTTP、
     URL 带 filekey）。counts.media_failed 是**失败次数**（约一成失败是常态）；白名单外的计
     media_not_downloaded，不算失败；comment_media_* 是评论里的表情/图片，同一口径。counts.failed
     是动态解析失败数：接近 posts 总数多半是微信改了 XML 结构。window 是本地缓存覆盖的时间跨度，

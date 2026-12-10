@@ -81,8 +81,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     _, notes = usecases.index_snapshot()
     for note in notes:
         print(f"索引库: {note}")
-    # AGENT_WECHAT_DENY 写成展示名时静默失效（CLI 不按它过滤，但 MCP 按它；status 是排查入口）
-    for note in usecases.deny_notes():
+    # AGENT_WECHAT_DENY 写成展示名时静默失效（CLI 不按它过滤，但 MCP 按它；status 是排查入口）。
+    # 本机终端原样回显条目；MCP 那边只报序号
+    for note in usecases.deny_notes(show_entries=True):
         print(f"读取范围: {note}")
     return 0
 
@@ -595,9 +596,11 @@ def cmd_media_rebuild_refs(args: argparse.Namespace) -> int:
     def progress(n: int) -> None:
         print(f"  已回填 {n} 条媒体引用…", flush=True)
 
+    degraded: list = []
     n = usecases.media_rebuild_refs(account=args.account, progress=progress,
-                                    on_skipped=_note_skipped)
+                                    on_skipped=_note_skipped, on_degraded=degraded.extend)
     print(f"完成：media_refs 共 {n} 条")
+    _render_degradations(degraded)          # stderr：跳过了读不了的分片等（成功但有保留）
     return 0
 
 
@@ -607,13 +610,15 @@ def cmd_appmsg_rebuild(args: argparse.Namespace) -> int:
     def progress(n: int) -> None:
         print(f"  已回填 {n} 条 appmsg…", flush=True)
 
+    degraded: list = []
     res = usecases.appmsg_rebuild_parts(account=args.account, progress=progress,
-                                        on_skipped=_note_skipped)
+                                        on_skipped=_note_skipped, on_degraded=degraded.extend)
     # 两组计数分母不同（见 usecases.appmsg_rebuild_parts 的 docstring）：`parts` 是本轮写入，
     # `resolved` / `unresolved` 是该账号整表。印出来时各自标清，免得被当同一个分母读。
     print(f"完成：本轮写入 msg_parts {res['parts']} 条；"
           f"该账号回指解析 {res['resolved']} / 未解析 {res['unresolved']}；"
           f"拒绝 {res['rejected']}；解不开 {res['malformed']}")
+    _render_degradations(degraded)
     return 0
 
 
@@ -623,13 +628,15 @@ def cmd_extras_rebuild(args: argparse.Namespace) -> int:
     def progress(n: int) -> None:
         print(f"  已回填 {n} 条位置/名片…", flush=True)
 
+    degraded: list = []
     res = usecases.msgextra_rebuild(account=args.account, progress=progress,
-                                    on_skipped=_note_skipped)
+                                    on_skipped=_note_skipped, on_degraded=degraded.extend)
     # `empty` **不是** `extras` 的子集（它含被排除清单挡下的行，判据只有一处、在
     # `upsert_extras` 里，见 `msgextra_rebuild` 的 docstring），所以措辞写成并列的两句，
     # **不用「其中」**——那个词会把它读成包含关系。
     print(f"完成：本轮写入 msg_extras {res['extras']} 条；"
           f"扫到的位置/名片里 {res['empty']} 条没有可读字段")
+    _render_degradations(degraded)
     return 0
 
 
@@ -645,7 +652,7 @@ def cmd_media_locate(args: argparse.Namespace) -> int:
     months = ([m.strip() for m in args.months.split(",") if m.strip()]
               if args.months else None)
     res = usecases.message_media(args.chat, keys=keys, months=months, limit=args.limit,
-                                 offset=args.offset, out_dir=args.out, account=args.account)
+                                 cursor=args.cursor, out_dir=args.out, account=args.account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.chat, res)
     print(f"会话 {res.chat_id}    产物根 {res.out_dir}")
@@ -668,7 +675,7 @@ def cmd_media_locate(args: argparse.Namespace) -> int:
         print(f"  按类型 {kind:5s} {stats}")
     if res.truncated:
         # 没有这行，「就这些」与「我在 --limit 处停了」分不出来：明细与计数只是答完的这些
-        more = f"；加 --offset {res.next_offset} 续取" if res.next_offset is not None else ""
+        more = f"；加 --cursor {res.next_cursor} 续取" if res.next_cursor is not None else ""
         print(f"（达到 --limit 上限，已提前收手；以上计数只是答完的这些{more}）")
     if c["gone"]:
         # 主因先写：微信只为**近期（尚未导出）**的消息保留本体（MCP 工具描述与 TOOLS.md §11
@@ -1507,8 +1514,8 @@ def main(argv: list[str] | None = None) -> None:
     msp.add_argument("--months", default=None, help="逗号分隔的 YYYY-MM")
     msp.add_argument("--out", default=None, help="产物根（默认 ~/.agent-wechat/media/）")
     msp.add_argument("--limit", type=int, default=200, help="最多回答几条（1-500）")
-    msp.add_argument("--offset", type=_non_negative_int, default=0,
-                     help="从第几条起答（翻页：上一页末尾提示的那个数）")
+    msp.add_argument("--cursor", default=None,
+                     help="翻页游标（上一页末尾提示的那一串，原样传入）")
     msp.add_argument("--account")
     msp.set_defaults(fn=cmd_media_locate)
     msp = media_sub.add_parser("rebuild-refs", help="全量重扫微信库回填 media_refs 索引")

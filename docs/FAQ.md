@@ -61,12 +61,13 @@ MCP（stdio）均无网络路径，MCP 只在你的 Agent 客户端与本地 Ser
    `*.video.qq.com`，加精确主机 `wxapp.tc.qq.com`（**不含子域**）；不指定则一个网络
    请求都不发。请求只携带微信自己签发的媒体 `token`、固定 `User-Agent`
    （`MicroMessenger Client`）与 `Accept: */*`，**不含本机任何聊天 / 索引内容**，无请求体；
-   **不使用代理**，一律直连。⚠️ 目标主机受白名单约束，但**端口不受约束**（见 SECURITY.md §1）。
+   **不使用代理**，一律直连。⚠️ 目标主机受白名单约束，端口也同样约束——**只放行缺省或 80/443**，
+   其余端口与畸形端口写法一律不请求（首跳与每一跳重定向同一判据，见 SECURITY.md §1）。
 
 3. **贴纸 CDN 取件**：只有显式指定 `--with-cdn`（CLI `media export`）/ `with_cdn=True`
    （MCP `export_chat_media`）时才把该贴纸的 `filekey` 发往腾讯 CDN——后缀 `*.tc.qq.com`
    / `*.qpic.cn` / `*.wechat.com`（`wxapp.tc.qq.com` 由第一个后缀覆盖，贴纸侧**没有**
-   朋友圈那套「精确主机」机制）；不上传任何聊天 / 索引内容；同样**端口不受约束**
+   朋友圈那套「精确主机」机制）；不上传任何聊天 / 索引内容；端口同样**只放行缺省或 80/443**
    （见 SECURITY.md §1）。
 
 第 2、3 两条是本项目零网络红线上**本次新增的**显式例外，详见 SECURITY.md §1「零网络例外」。
@@ -169,7 +170,9 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 后来才导出进索引时，重跑回填才能跳转（**被引用的原文不受影响**，它一直带在 appmsg 里，见
 DATA_MODEL.md §3）。
 
-还有一件事：`get_message_parts` 少了一个 key 时，成因可能是「未回填」（只有这一种信封会
-点名——`degraded` + `hint`）、「回填跑在它之前」、「这条本来就不是 appmsg」三者之一。
-**后两种彼此逐字节相同**且都不带 `degraded`（`backfilled` 是账号级的，答案是按 key 的）。
+**空答案有三种成因，信封分得开**（判据与文案见 TOOLS.md §13，这里只说要点）：**表里一行都没有**
+（账号级）、**这条本来就不是 appmsg**（只列 `unanswered`，不带回填相关的 `degraded` / `hint`），
+以及**缺内容的 appmsg**——按**索引里这条消息的类型**判，`degraded` 多一条 `msg_parts` 并给 hint
+（成因是导出写 `msg_parts` 之前入库的历史，或载荷本身为空 / 解不开 / 被守卫拒绝；跑一次
+`agent-wechat appmsg rebuild` 后仍没有的就是后者）。
 用法见 USAGE.md §7 的 `appmsg` 与 `chat` 两节。

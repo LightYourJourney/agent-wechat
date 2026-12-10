@@ -1,8 +1,10 @@
 """媒体用例：导出、按消息查媒体状态、appmsg 部件解码。"""
 from __future__ import annotations
 
+import base64
 import contextlib
 import dataclasses
+import json
 import pathlib
 import sqlite3
 import zlib
@@ -106,8 +108,39 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
 
 
 LIMIT_MEDIA = (1, 500)
-# 翻页起点的上界：绑定进 SQLite 的 OFFSET 超出 int64 会抛裸 OverflowError；留在 int32 内
-MAX_OFFSET = (1 << 31) - 1
+
+# 翻页游标：`m1.` + base64url(JSON `[ts, msg_key 去掉会话前缀的部分]`)。编码的是本页**最后一条**
+# 的排序键，与 SQL 的 `ORDER BY ts DESC, msg_key DESC` 同一个全序（同一会话里前缀恒同，比后缀
+# 与比整键等价）；续取只要排在它后面的，两页之间增删了消息也不重不漏（offset 做不到）。
+# 前缀 `m1.` 是版本号，也让游标不以 `-` 开头（CLI 的 `--cursor` 不会被当成选项）。
+_CURSOR_TAG = "m1."
+_INT64 = (-(1 << 63), (1 << 63) - 1)
+
+
+def _encode_cursor(state: MediaRefState) -> str:
+    suffix = state.msg_key.split("|", 2)[2]     # 去掉 `account|chat_md5|`：不必把账号放进游标
+    raw = json.dumps([state.ts, suffix], ensure_ascii=False, separators=(",", ":"))
+    return _CURSOR_TAG + base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str, prefix: str) -> tuple[int, str]:
+    """→ `(ts, 完整 msg_key)`。不是本函数编出来的形状一律报参数错误（不抛裸异常）。"""
+    try:
+        if not cursor.startswith(_CURSOR_TAG):
+            raise ValueError
+        body = cursor[len(_CURSOR_TAG):]
+        raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+        ts, suffix = json.loads(raw.decode())
+        if (type(ts) is not int or not _INT64[0] <= ts <= _INT64[1]
+                or not isinstance(suffix, str) or not suffix):
+            raise ValueError
+        suffix.encode()                          # 孤立代理字符绑不进 SQLite
+    except (ValueError, TypeError):              # 含 binascii.Error / UnicodeError / JSONDecodeError
+        raise errors.SearchInputError(
+            "cursor 无效：请原样传上一页返回的 next_cursor",
+            hint="从第一页重新翻：不传 cursor 即可") from None
+    return ts, prefix + suffix
+
 
 _VOICE_TYPE = messages.TYPE_VOICE
 # `message_media` 答的是「这些 msg_type 的消息算媒体」——贴纸在列（它有类型、有身份）。
@@ -156,20 +189,20 @@ class MessageMediaResult:
     # 给了 keys 时，**索引里查不到**的那些（原样、去重保序）：别的会话的、未导出的、不在所选月份
     # 的。被 limit 截掉的不在此列（那是 truncated）。
     unanswered: tuple[str, ...] = ()
-    # 翻页：本页从第几条起（`offset`），还有没答的时下一页从哪起（`next_offset`，同一组参数
-    # 换 offset 重调即可续取；没有更多时为 None）。
-    offset: int = 0
-    next_offset: int | None = None
+    # 翻页：还有没答的时，下一页的游标（编码本页最后一条的排序键，同一组参数加 cursor 重调即
+    # 续取；没有更多时为 None）。
+    next_cursor: str | None = None
 
     def head(self, n: int) -> MessageMediaResult:
         """只留本页前 n 条（入口按篇幅预算截断时用）：counts / by_kind 按留下的重算，
-        `truncated=True`，`next_offset` 接着第 n+1 条——翻页逻辑与 limit 截断同一口径。"""
+        `truncated=True`，`next_cursor` 指向留下的最后一条——翻页逻辑与 limit 截断同一口径。"""
         if n >= len(self.states):
             return self
         states = self.states[:n]
         counts, by_kind = _tally(states)
         return dataclasses.replace(self, states=states, counts=counts, by_kind=by_kind,
-                                   truncated=True, next_offset=self.offset + n)
+                                   truncated=True,
+                                   next_cursor=_encode_cursor(states[-1]) if states else None)
 
 
 def _tally(states: Sequence[MediaRefState]) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
@@ -317,7 +350,7 @@ def _resolve_out(out_dir: str | None) -> pathlib.Path:
 def message_media(contact: str, *, keys: Sequence[str] | None = None,
                   months: list[str] | None = None, limit: int = 200,
                   out_dir: str | None = None, account: str | None = None,
-                  offset: int = 0,
+                  cursor: str | None = None,
                   _ctx: ChatContext | None = None,
                   _con: sqlite3.Connection | None = None,
                   _voice_memo: dict | None = None,
@@ -328,13 +361,14 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     ——按 msg_type 而非按 ref 筛选：索引内实测有 259 条媒体消息拿不到 ref，
     按 ref 筛会把它们谎报成「没有媒体」。给了 keys → 只答这些，查不到的列在 `unanswered`。
     months 在 SQL 里筛（不是取回后再滤）：limit 卡的必须是**命中月份**的条数。
-    truncated=True 表示 limit 截断了答案，别把它当成「那个月没有媒体」；此时 `next_offset`
-    给出下一页的起点（顺序按 ts、msg_key 倒序，同一组参数换 offset 重调即续取，不重不漏）。
+    truncated=True 表示 limit 截断了答案，别把它当成「那个月没有媒体」；此时 `next_cursor`
+    给出下一页的游标（顺序按 ts、msg_key 倒序，同一组参数加 cursor 重调即续取；只答排在游标
+    之后的，两页之间索引增删了消息也不重不漏）。
     `_voice_memo`：调用方给一个空 dict，同一个 dict 跨多次调用复用语音本体集合（会话导出按 500
     条一批调本函数：每批都去快照、打开全部 `media_*.db` 是白付的）。只在第一次真的需要时取。
     """
-    if not 0 <= offset <= MAX_OFFSET:
-        raise errors.SearchInputError(f"offset 应在 0–{MAX_OFFSET} 之间")
+    if cursor is not None:
+        _decode_cursor(cursor, "")               # 形状先验（在解析会话之前叫停）
     ctx = _ctx or pkg_context(account)
     chat_id = ctx.resolve(contact)
     if isinstance(chat_id, NeedConfirm):
@@ -342,6 +376,8 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     retrieval.ensure_allowed(chat_id, deny)      # 读取范围（MCP 入口传入，CLI 不传）
     validate_months(months)         # 与 media_export / moments_export 同一口径
     cm = messages.chat_md5(chat_id)
+    prefix = messages.msg_key_prefix(ctx.account, cm)
+    after = _decode_cursor(cursor, prefix) if cursor is not None else None
     # 绝对化：`--out 相对路径` 会让 states[].path 变成 MCP 客户端用不了的相对路径。
     # `.resolve()` 是纯路径运算，不碰微信数据（红线不受影响）。
     out_root = _resolve_out(out_dir)
@@ -380,29 +416,33 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                 rows = [r for r in rows if r["account"] == ctx.account]
                 found = {r["msg_key"] for r in rows}
                 unanswered = tuple(k for k in given if full_of[k] not in found)
+                if after is not None:            # 游标之后的（排在前面的已经答过，不算 unanswered）
+                    rows = [r for r in rows if (r["ts"], r["msg_key"]) < after]
                 # **`>` 而不是 `>=`**：这条路（keys 分支）没有 SQL `LIMIT`，`rows` 就是候选
                 # 全量，只在**超过**本页末尾时才真的丢东西。用 `>=` 时「key 数恰好等于 limit」
                 # （真机常见：200 个 key + 默认 limit 200）会一条不丢地报 `truncated=True`，
                 # MCP 于是告诉 agent「counts 只是部分」、CLI 还会印「已提前收手」。
-                truncated = len(rows) > offset + lim
-                rows = rows[offset:offset + lim]
+                truncated = len(rows) > lim
+                rows = rows[:lim]
             else:
                 type_ph = ",".join("?" * len(_MEDIA_TYPES))
                 # 会话的 msg_key 前缀区间（`account|chat_md5|` 起头）走主键索引，只扫本会话；
                 # `+m.account` 让规划器别为了 ORDER BY 选 idx_msg_ts——那会把整个账号的消息
                 # 按时间倒序扫一遍（30 万条约 70ms，前缀区间约 1ms）。两个列谓词照留。
-                prefix = messages.msg_key_prefix(ctx.account, cm)
+                # 游标：只要排序键 `(ts, msg_key)` 严格小于它的——与 ORDER BY 同一个全序
+                after_sql = " AND (m.ts < ? OR (m.ts = ? AND m.msg_key < ?))" if after else ""
+                after_args = [after[0], after[0], after[1]] if after else []
                 sql = (f"SELECT {messages.column_list(*messages.COLUMNS, prefix='m.')} "
                        f"FROM messages m WHERE +m.account=? AND m.chat_md5=? "
                        f"AND m.msg_key >= ? AND m.msg_key < ? "
-                       f"AND m.msg_type IN ({type_ph}){month_sql} "
-                       f"ORDER BY m.ts DESC, m.msg_key DESC LIMIT ? OFFSET ?")
-                # 多取一条只为判断「后面还有没有」：truncated / next_offset 据此是确切的，
-                # 不会给出一个翻过去是空页的 next_offset
+                       f"AND m.msg_type IN ({type_ph}){month_sql}{after_sql} "
+                       f"ORDER BY m.ts DESC, m.msg_key DESC LIMIT ?")
+                # 多取一条只为判断「后面还有没有」：truncated / next_cursor 据此是确切的，
+                # 不会给出一个翻过去是空页的 next_cursor
                 rows = [dict(zip(messages.COLUMNS, r))
                         for r in con.execute(sql, [ctx.account, cm, prefix, prefix[:-1] + "}",
-                                                   *_MEDIA_TYPES, *month_args, lim + 1,
-                                                   offset])]
+                                                   *_MEDIA_TYPES, *month_args, *after_args,
+                                                   lim + 1])]
                 truncated = len(rows) > lim
                 rows = rows[:lim]
             refs = store.media_refs_by_keys(con, [r["msg_key"] for r in rows])
@@ -441,8 +481,9 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     return MessageMediaResult(chat_id=chat_id, out_dir=str(out_root),
                               states=states, counts=counts, by_kind=by_kind,
                               truncated=truncated, unanswered=unanswered,
-                              degraded=tuple(degraded) + ctx.drift(), offset=offset,
-                              next_offset=offset + len(states) if truncated else None)
+                              degraded=tuple(degraded) + ctx.drift(),
+                              next_cursor=_encode_cursor(states[-1])
+                              if truncated and states else None)
 
 
 def _decode_extra(msg_type: int, payload: bytes) -> "msgextra.Extra | None":

@@ -665,6 +665,18 @@ def test_account_whose_messages_are_all_unembeddable_says_the_index_is_empty(env
         vector.semantic_search("别的账号的一句", account=ACCT, embedder=emb)
 
 
+def test_legacy_account_without_a_state_row_is_not_reported_empty(env):
+    """向量建于有 `vector_state` 之前（整张表空），之后别的账号先有了行（对它 purge --chat、构建被打断）：
+    没有行的旧账号仍有向量，不能报「请先构建」。"""
+    emb = _seed(env, [(CHAT_A, 1, "旧账号的一句", T0)])
+    _seed(env, [(CHAT_A, 1, "别的账号的一句", T0)], acct="acct_other")
+    env.execute("DELETE FROM vector_state")
+    store.bump_vector_state(env, "acct_other")
+    env.commit()
+    res = vector.semantic_search("旧账号的一句", account=ACCT, embedder=emb)
+    assert _contents(res)[0] == "旧账号的一句"
+
+
 # ================================================================ 验完 sha256 到打开之间被换掉
 
 def test_ann_swapped_between_verify_and_open_is_not_used(ann_env, ann_calls, monkeypatch, tmp_path):
