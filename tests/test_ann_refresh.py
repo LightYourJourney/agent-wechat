@@ -294,6 +294,7 @@ def test_too_many_changes_fall_back_to_a_full_rebuild(ann_env, full_builds, monk
     assert _ann_meta()["count"] == N_ANN + 1
 
 
+@requires_usearch
 def test_too_many_changes_do_not_read_the_changed_vectors(ann_env, full_builds, monkeypatch):
     """超过整份重建的比例就不该先把变更行的向量读进内存（一次大批新增约 300 MB）再丢掉。"""
     monkeypatch.setattr(vector, "ANN_INCREMENTAL_MAX_FRACTION", 0.01)
@@ -309,6 +310,7 @@ def test_too_many_changes_do_not_read_the_changed_vectors(ann_env, full_builds, 
     assert fetched == []
 
 
+@requires_usearch
 def test_forward_scan_failure_still_refreshes_the_ann_of_committed_accounts(ann_env):
     """targets=[A, B]：A 的新向量已提交，B 的前向扫描嵌入出错——A 的近似索引照样刷新，再抛错。"""
     con, emb = ann_env.con, ann_env.emb
