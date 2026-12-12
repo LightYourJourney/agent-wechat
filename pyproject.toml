@@ -37,7 +37,7 @@ dependencies = [
 # tokenizers 等约 130 MB，另有首次构建时下载的 ~95 MB 模型。不装时关键词检索照常，semantic 明确降级。
 # usearch：向量数 ≥ 5 万的账号做全局语义检索时用的近似近邻（int8 HNSW）候选层，距离仍由 sqlite-vec
 # 精确重算；不装时一律走 sqlite-vec 精确检索（达到门槛才在 degraded 里提示）。
-semantic = ["fastembed==0.8.*", "usearch==2.26.*"]
+semantic = ["fastembed>=0.9.1,<0.10", "usearch==2.26.*"]
 
 [project.scripts]
 agent-wechat = "agent_wechat:main"
@@ -62,7 +62,7 @@ packages = ["src/agent_wechat"]
 [tool.hatch.build.targets.sdist]
 include = [
     "src/agent_wechat",
-    "pyproject.toml",
+    "/pyproject.toml",
     "/README.md",
     "/LICENSE",
 ]

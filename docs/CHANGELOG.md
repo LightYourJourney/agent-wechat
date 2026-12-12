@@ -3,6 +3,11 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 依赖与构建（2026-12-13）
+
+- 更新锁文件中的 certifi、filelock、opentelemetry-api、Pillow、PyJWT 和 urllib3。语义检索使用 fastembed 0.9.1 及同系列后续补丁版，以兼容 Pillow 13。
+- 源码包仅包含根目录的 `pyproject.toml`，排除历史实验目录里的同名文件。
+
 ### 检索、工作台与任务可靠性修复（2026-12-13）
 
 - 工作台切换账号或会话时清空旧数据并取消旧请求。会话选择器在 SQL 限条前排除拒读会话。
