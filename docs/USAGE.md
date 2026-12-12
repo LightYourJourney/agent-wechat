@@ -613,8 +613,8 @@ agent-wechat media locate --chat 小李 --months 2026-08,2026-09 --limit 500
 agent-wechat media locate --chat 小李 --cursor m1.WzE3ODkwNDUwMDAsIm1lc3NhZ2VfMC5kYnw4MTIzNHwxNzg5MDQ1MDAwIl0
 ```
 
-> **`--keys` 的 msg_key 从哪来**：MCP 工具的返回信封（`get_recent_messages` / `search_history` /
-> `semantic_search` / `search_messages` 每条都带短键 `<会话前缀8位hex>:<local_id>:<create_time>`），
+> **`--keys` 的 msg_key 从哪来**：MCP 工具的返回信封（`search_history` /
+> `semantic_search` / `search_messages` 每条都带、`get_recent_messages` 只有非文本消息带，文字消息没有键，短键 `<会话前缀8位hex>:<local_id>:<create_time>`），
 > 或 CLI `retrieve` / `context` 的 JSON 输出（完整键 `account|chat_md5|shard|local_id|create_time`）。
 > CLI 的 `recent` / `search` / `semantic` 不打印它；只用 `--chat` 时不需要 key（它答该会话全部媒体类型的消息）。
 

@@ -246,12 +246,13 @@ def test_message_items_drop_derivable_fields(wx):
     assert all("time" not in m and "is_self" not in m for m in msgs)
     assert "type" not in msgs[0] and msgs[2]["type"] != "text"
 
-    assert all("msg_key" in m for m in msgs)
+    assert "msg_key" not in msgs[0] and "msg_key" in msgs[2]   # 文字消息无键，图片有
     key = _call("search_messages", {"query": "对方说的", "mode": "keyword"})["hits"][0]["msg_key"]
     ctx = _call("get_message_context", {"contact": "张三", "msg_key": key})
     assert ctx["untrusted"] is True                                # 顶层仍标不可信
     assert ctx["messages"][1]["sender"] == "我"                    # 自己发的：sender 换成「我」
-    assert all(set(m) <= {"msg_key", "when", "sender", "content", "type"} for m in ctx["messages"])
+    assert all(set(m) <= {"msg_key", "when", "sender", "content", "type", "target"}
+               for m in ctx["messages"])
     assert [m.get("type") for m in ctx["messages"]] == [m.get("type") for m in msgs]  # 同 recent 口径
 
     hits = _call("search_history", {"query": "说的"})["hits"]

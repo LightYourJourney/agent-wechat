@@ -138,10 +138,31 @@ def _media_hint(t: int, content: str | None) -> str | None:
 
 # 常驻的 MCP server 里跨工具调用复用 contact.db 的读取结果（联系人查询、单个会话的名册、
 # 显示名）。签名是库文件与 -wal 的 (inode, 大小, mtime_ns)：微信一写库签名就变，整份作废。
-# 只放一个账号；条目数设上限，满了清空（查询串五花八门，不必做 LRU）。
-_CONTACT_CACHE_MAX = 64
+# 只放一个账号；条目数设上限，按 LRU 淘汰（`items` 是普通 dict，靠插入序：命中时移到末尾，
+# 超限时删最前面那条）。此前「满了整份清空」在检索批量取名之后会周期性地把名册也一起清掉。
+_CONTACT_CACHE_MAX = 256
 _contact_cache: dict[str, Any] = {"sig": None, "items": {}}
 _contact_lock = threading.Lock()
+
+
+def _cache_get(sig: tuple, key: tuple) -> tuple[bool, Any]:
+    """取缓存（调用方持锁）：签名不符或没有返回 `(False, None)`；命中时把它移到最近使用的一端。"""
+    items = _contact_cache["items"]
+    if _contact_cache["sig"] != sig or key not in items:
+        return False, None
+    items[key] = items.pop(key)
+    return True, items[key]
+
+
+def _cache_put(sig: tuple, key: tuple, val: Any) -> None:
+    """写缓存（调用方持锁）：签名变了先整份作废；超过上限淘汰最久没用的。"""
+    if _contact_cache["sig"] != sig:
+        _contact_cache["sig"], _contact_cache["items"] = sig, {}
+    items = _contact_cache["items"]
+    items.pop(key, None)
+    items[key] = val
+    while len(items) > _CONTACT_CACHE_MAX:
+        del items[next(iter(items))]
 
 
 def _file_sig(db: pathlib.Path) -> tuple:
@@ -488,15 +509,14 @@ class MessageReader:
         """
         sig = _file_sig(paths.db_storage(self.acct) / "contact/contact.db")
         with _contact_lock:
-            if _contact_cache["sig"] == sig and key in _contact_cache["items"]:
-                return _contact_cache["items"][key]
+            hit, val = _cache_get(sig, key)
+        if hit:
+            return val
         notes = len(self._drift) + len(self._source_notes)
         val = compute()
         if len(self._drift) + len(self._source_notes) == notes:
             with _contact_lock:
-                if _contact_cache["sig"] != sig or len(_contact_cache["items"]) >= _CONTACT_CACHE_MAX:
-                    _contact_cache["sig"], _contact_cache["items"] = sig, {}
-                _contact_cache["items"][key] = val
+                _cache_put(sig, key, val)
         return val
 
     @property
@@ -722,9 +742,12 @@ class MessageReader:
         if self._contacts_all is not None or len(ids) <= 1:
             return {c: self.display_name(c) for c in ids}
         sig = _file_sig(paths.db_storage(self.acct) / "contact/contact.db")
+        out: dict[str, str] = {}
         with _contact_lock:
-            items = _contact_cache["items"] if _contact_cache["sig"] == sig else {}
-            out = {c: items[("display", c)] for c in ids if ("display", c) in items}
+            for c in ids:
+                hit, name = _cache_get(sig, ("display", c))
+                if hit:
+                    out[c] = name
         missing = [c for c in ids if c not in out]
         if not missing:
             return out
@@ -732,11 +755,8 @@ class MessageReader:
         got = self._displays_uncached(missing)
         if len(self._drift) + len(self._source_notes) == notes:
             with _contact_lock:
-                if (_contact_cache["sig"] != sig
-                        or len(_contact_cache["items"]) + len(got) > _CONTACT_CACHE_MAX):
-                    _contact_cache["sig"], _contact_cache["items"] = sig, {}
                 for c, name in got.items():
-                    _contact_cache["items"][("display", c)] = name
+                    _cache_put(sig, ("display", c), name)
         out.update(got)
         return {c: out[c] for c in ids}
 

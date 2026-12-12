@@ -39,9 +39,10 @@ _INSTRUCTIONS = "\n".join((
     "- account 省略即当前登录账号（build_vector_index 例外：省略=全部账号）。",
     "- 出错返回 {\"error\"[, \"hint\"]}，照 hint 处理；degraded: [{capability, effect}] 是"
     "微信库结构变化导致的能力降级，不是错误。",
-    "- msg_key 是消息的稳定标识（来自 get_recent_messages / search_*），形如 "
-    "<会话前缀>:<local_id>:<create_time>，原样交给 get_message_context / get_message_media / "
-    "get_message_parts 即可（完整的 | 分隔长键也照收）。",
+    "- msg_key 是消息的稳定标识（来自 search_*，以及 get_recent_messages / get_message_context "
+    "里的非文字消息），形如 <会话前缀>:<local_id>:<create_time>，原样交给 get_message_context / "
+    "get_message_media / get_message_parts 即可（完整的 | 分隔长键也照收）。文字消息没有键："
+    "要它的上下文就用 get_message_context(contact, at=它的 when，带完整日期)。",
     f"- ts 是 unix 秒；when 是本机时间（{_TZ}，精确到分钟），秒级时间在 msg_key 末段。"
     "消息条目与检索命中里为空的字段不出现。",
     "- 检索、上下文与媒体查询读本地索引：索引为空先跑 export_full_history。"
@@ -128,7 +129,7 @@ def _when(ts: int) -> str:
         return ""
 
 
-def _slim_message(d: dict) -> dict:
+def _slim_message(d: dict, *, drop_text_key: bool = False) -> dict:
     """get_recent_messages / get_message_context 的消息条目省掉可推导或为空的字段（只改 MCP
     返回形态，CLI 不变）：
 
@@ -136,10 +137,14 @@ def _slim_message(d: dict) -> dict:
     - 不给 `is_self`：自己发的 `sender` 就是「我」。对方的名字恰好也叫「我」时补一个
       `is_self: false`，免得认错。
     - `type` 为 text 时省略；值为 null 的字段省略；每条的 `untrusted` 省略（结果顶层仍有）。
+    - `drop_text_key`：纯文字消息再省 `msg_key`（文字消息要上下文走 `at`；非文字消息仍要键去
+      取媒体 / 解析）。调用方对目标消息不传它。
     """
     out: dict[str, Any] = {}
+    no_key = drop_text_key and d.get("type") == "text"
     for k, v in d.items():
-        if v is None or k in ("is_self", "untrusted") or (k == "type" and v == "text"):
+        if (v is None or k in ("is_self", "untrusted") or (k == "type" and v == "text")
+                or (k == "msg_key" and no_key)):
             continue
         if k == "time":
             if isinstance(v, int) and v > 0 and (w := _when(v)):
@@ -461,7 +466,8 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
     """读与某联系人/群聊的最近 limit 条消息（时间正序），用于概括近况、生成回复建议。
 
     每条含 when（同一天只有第一条带日期，其余只写 HH:MM）、sender（自己发的是「我」）、content
-    （非文本为 [image] 等提示），每条带 msg_key，非文本消息另有 type。before_ts（unix 秒，不含）只取它之前的消息。可能还有更早的消息时返回
+    （非文本为 [image] 等提示）；只有非文本消息带 msg_key 与 type，文字消息没有键——要它的上下文用
+    get_message_context(contact, at=它的 when，补全日期)。before_ts（unix 秒，不含）只取它之前的消息。可能还有更早的消息时返回
     next_before_ts，往前翻页就传它：每页以整秒为界（可能超过 limit），页与页不重不漏。
     结果过大时丢掉最早的部分并标 truncated=true。
     """
@@ -469,7 +475,7 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
                                    deny=retrieval.denied_chat_ids(), whole_second=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
-    msgs = [_slim_message(_msg_dict(m)) for m in res.messages]
+    msgs = [_slim_message(_msg_dict(m), drop_text_key=True) for m in res.messages]
     ts = [m.ts for m in reversed(res.messages)]            # 新 → 旧
     # 留下的是最新的那些（与「最近 N 条」的语义一致）；用例已保证页尾是完整的整秒
     keep = _whole_second(ts, _fit_budget(msgs, newest_first=False))
@@ -525,6 +531,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     适合精确关键词/人名且需要原文时；只要证据片段、或想关键词+语义融合，用更省上下文的
     search_messages。contact 可选限定会话。hits 每条含 msg_key、when、sender_name（自己发的是
     「我」）、content、snip 等（为空的字段省略；不限会话时另有 chat_id，顶层 chats 给各会话显示名）；
+    不限会话的第一页另有 chat_hits（各会话的全部命中数，不止本页）与 chats_complete；
     只在引用原文 / 合并转发子消息里命中时带 matched_in。有 degraded 时 sender_name 可能回落成 wxid，别当成真名。命中从新到旧；可能还有
     更早的命中时返回 next_before_ts，传作 before_ts 续搜（页与页不重不漏）。
     """
@@ -544,15 +551,16 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     more = res.pop("more", False)                   # 用例：还有更早的命中（边界那一秒已给全）
     keep = _whole_second(ts, _fit_budget(hits, newest_first=True))
     res["hits"], res["total"], res["truncated"] = hits[:keep], keep, keep < len(hits)
-    if "chats" in res:      # 只留还在结果里的会话（被预算截掉的命中不带出它们的名字）
-        shown = {h["chat_id"] for h in res["hits"]}
+    if "chats" in res:      # 只留还在结果里的会话与 chat_hits 列出的会话（被预算截掉的命中不带出它们的名字）
+        shown = {h["chat_id"] for h in res["hits"]} | set(res.get("chat_hits", ()))
         res["chats"] = {c: n for c, n in res["chats"].items() if c in shown}
     # 页尾停在整秒边界上：从本页最早那一秒之前接着搜，与 get_recent_messages 同一口径
     if more or keep < len(hits):
         res["next_before_ts"] = ts[keep - 1]
     if keep < len(hits):
         # 说明放在截断时的结果里而不是工具描述里：只在真截断时才付这几十个 token
-        res["hint"] = "结果过大，只给了较新的命中：传 before_ts=next_before_ts 续搜更早的"
+        cut = "结果过大，只给了较新的命中：传 before_ts=next_before_ts 续搜更早的"
+        res["hint"] = f"{cut}；{res['hint']}" if res.get("hint") else cut   # 不盖掉 chat_hits 的提示
     res["untrusted"] = True
     if res["total"] == 0 and not usecases.index_ready():
         # MCP 专属提示（文案里是工具名 export_full_history）；CLI 侧不打印，故不放用例层
@@ -620,6 +628,7 @@ def search_messages(query: str, contact: str | None = None,
     truncated=true：片段被截断，或命中多于 limit（candidates 是去重后的命中数）。
     没有向量索引时 hybrid 退化成关键词、semantic 返回空结果，都在 degraded 里说明（不报错）。
     顶层 chats 给命中所在会话的显示名。时间窗：after_ts 含下界、before_ts 不含上界（unix 秒）。
+    keyword/hybrid 且不限会话时另有 chat_hits（各会话的关键词命中数，按时间窗、不止本页）与 chats_complete。
     """
     res = usecases.search_messages(query, contact=contact, account=account,
                                    after_ts=after_ts, before_ts=before_ts,
@@ -637,28 +646,38 @@ def search_messages(query: str, contact: str | None = None,
 @server.tool(annotations=_READ_ONLY)
 @_guard
 @_needs_index
-def get_message_context(contact: str, msg_key: str, before: int = 2, after: int = 2,
-                        account: str | None = None) -> dict:
-    """按 msg_key 取完整原文与同会话前后各 before/after 条（各 ≤10）。
+def get_message_context(contact: str, msg_key: str | None = None, before: int = 2,
+                        after: int = 2, account: str | None = None,
+                        at: str | None = None) -> dict:
+    """取完整原文与同会话前后各 before/after 条（各 ≤10）。msg_key 与 at 二选一（必须恰好给一个）。
 
-    contact 用来校验归属（msg_key 不属于该会话时报错）；被 purge --chat 销毁过的消息拒绝返回。
-    messages 每条的形态同 get_recent_messages。结果过大时丢掉离目标最远的几条并标 truncated=true。
+    msg_key：search_* 或非文字消息给的键。at：消息的 when 原文（YYYY-MM-DD HH:MM，同一天只有第一条
+    带日期，要补全），文字消息用它；它定位那一整分钟：该分钟内该会话的每一条都是目标，before/after
+    从第一条/最后一条目标往外数。contact 用来校验归属；被 purge --chat 销毁过的消息拒绝返回。
+    messages 每条的形态同 get_recent_messages（文字消息无 msg_key），目标条带 msg_key 与 target: true。
+    结果过大时丢掉离目标最远的几条并标 truncated=true（目标都保留）。
     """
     res = usecases.message_context(msg_key, contact=contact, before=before,
-                                   after=after, account=account)
+                                   after=after, account=account, at=at)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     res.pop("notice", None)       # 提醒不可信的那段话与顶层 untrusted 重复（instructions 里也有）
-    msgs = [_slim_message(m) for m in res["messages"]]
-    # 篇幅预算（与检索类工具同一口径）：目标那条必留，从离它最远的两头往里丢
-    at = next((i for i, m in enumerate(res["messages"]) if m["msg_key"] == res["msg_key"]), 0)
-    near = sorted(range(len(msgs)), key=lambda i: abs(i - at))
-    kept = set(near[:_fit_budget([msgs[i] for i in near], newest_first=True)])
+    # 目标：msg_key 路径是那一条，at 路径由核心标了 target（整分钟的每一条）
+    for m in res["messages"]:
+        if m["msg_key"] == res.get("msg_key"):
+            m["target"] = True
+    msgs = [_slim_message(m, drop_text_key=not m.get("target")) for m in res["messages"]]
+    # 篇幅预算（与检索类工具同一口径）：目标必留，从离最近一条目标最远的两头往里丢
+    anchors = [i for i, m in enumerate(res["messages"]) if m.get("target")] or [0]
+    near = sorted(range(len(msgs)), key=lambda i: min(abs(i - a) for a in anchors))
+    keep = max(_fit_budget([msgs[i] for i in near], newest_first=True), len(anchors))
+    kept = set(near[:keep])
     res["messages"] = [m for i, m in enumerate(msgs) if i in kept]
     if len(kept) < len(msgs):
         res["truncated"] = True
-        res["hint"] = (f"结果过大，丢掉了离目标最远的 {len(msgs) - len(kept)} 条："
-                       "缩小 before/after 重试")
+        note = (f"结果过大，丢掉了离目标最远的 {len(msgs) - len(kept)} 条："
+                "缩小 before/after 重试")
+        res["hint"] = f"{res['hint']}；{note}" if res.get("hint") else note
     return res
 
 

@@ -51,7 +51,10 @@
   **索引里还在、微信里已经没有了**（删了或被缓存淘汰）。**只在为真时出现**，没有这个键 = 未发现缺失（不等于
   确认还在：发现靠导出的回看逐段核对，有延迟，分片读不到时也不标，判据见 ARCHITECTURE.md §7）。它不改变检索
   的排序与是否返回。`get_recent_messages` 读的是微信本身（实时），返回的消息都在源里，不带这个键。
-- **`msg_key`**：MCP 返回的是短形态 `<chat_md5 前 8 位>:<local_id>:<create_time>`（如
+- **`msg_key`**：只有 `search_*` / `semantic_search` 的命中、`get_message_media` 的条目，以及
+  `get_recent_messages` / `get_message_context` 里的**非文本**消息（与上下文里的目标消息）带它；这两个工具里的
+  **文字消息没有键**（每条省约 30% token），要某条文字消息的上下文改用 `get_message_context(contact, at=…)`
+  （见 §15）。MCP 返回的是短形态 `<chat_md5 前 8 位>:<local_id>:<create_time>`（如
   `0123abcd:22415:1789045400`），`ref_msg_key` 同。完整形态 `account|chat_md5|shard|local_id|create_time`
   只用于存储、墓碑、CLI 输出与导出产物（见 DATA_MODEL.md）。凡是接收 msg_key 的工具，短形态、完整
   形态与 v10 之前的 4 段旧键都照收：短键由 account 补出账号、靠 create_time 区分分片，换回完整键后
@@ -191,8 +194,10 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
 }
 ```
 
-每条消息的字段：`msg_key`、`when`、`sender`、`content`，非文本消息另有 `type`（`image` / `voice` /
-`video` / `sticker` / `location` / `system` / `revoke` 等；文本消息省略）。
+每条消息的字段：`when`、`sender`、`content`；**非文本**消息另有 `msg_key` 与 `type`（`image` / `voice` /
+`video` / `sticker` / `location` / `system` / `revoke` 等），**文本消息两者都省略**——文字消息没有 `msg_key`，
+要它的上下文把它的 `when` 填进 `get_message_context` 的 `at`（`when` 按天分组、非首条只写 `HH:MM`，所以
+`at` 要补上那一天的完整日期）。
 **`when` 按天分组**：输出顺序里每个日历日的**第一条**带完整的 `YYYY-MM-DD HH:MM`，同一天后面的只写
 `HH:MM`；分组在体积预算截断**之后**做（截断后每天的第一条仍带日期），翻页时每页独立。
 没有名字的类型给 `type<数字>`：
@@ -200,8 +205,8 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 对方的展示名恰好也叫「我」时，那几条会带 `"is_self": false` 以免认错。本工具直接读微信（不读本地索引），
 返回的消息都还在微信里，所以**没有** `source_deleted`（那是读索引的工具才有的标注，见「通用约定」）。
 
-> `msg_key` 是消息的稳定标识（短形态，见「通用约定」），跨导出保持不变；后续 `get_message_media` /
-> `get_message_parts` / `get_message_context` 靠它指认消息。
+> 非文本消息的 `msg_key` 是消息的稳定标识（短形态，见「通用约定」），跨导出保持不变；后续
+> `get_message_media` / `get_message_parts` / `get_message_context` 靠它指认消息。文字消息用 `at`（§15）。
 
 **体积上限**：返回设了体积预算：约 18k token（按字符类别估算，对 Claude 实际计数标定过，合成工具结果上
 误差 ±4%）且不超过 4 万字符，留在 Claude Code 单个工具结果的两道默认上限（25k token、5 万字符）之内。超出时**丢掉最早的那部分**，留下最新的消息，并返回 `"truncated": true`。
@@ -348,7 +353,9 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
   "truncated": false,
   "degraded": [],
   "untrusted": true,
-  "chats": { "wxid_abc123def456": "小李（产品）" },
+  "chats": { "wxid_abc123def456": "小李（产品）", "12345678@chatroom": "爬山群" },
+  "chat_hits": { "12345678@chatroom": 14, "wxid_abc123def456": 2 },
+  "chats_complete": true,
   "hits": [
     { "msg_key": "01234567:22415:1789045400",
       "chat_id": "wxid_abc123def456", "when": "2026-09-10 21:03",
@@ -361,9 +368,19 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 
 MCP 返回的命中比 CLI / 核心少几样（只改 MCP 形态）：没有 `ts`（`when` 到分钟，秒级时间在 `msg_key` 末段）、
 `msg_type`、`sender_id`、`is_self`——**自己发的 `sender_name` 是「我」**（口径同 §3；对方的展示名恰好也叫「我」时
-那条带 `"is_self": false`）。**`chats`**（不限会话时）= `{chat_id: 显示名}`，只含本次命中里出现过的会话（被预算
-截掉的命中不算），取不到名字时值就是 `chat_id`；被 `AGENT_WECHAT_DENY` 拒的会话本来就不会命中，所以也不会出现在
-里面。**限定了 `contact` 时**每条命中不再重复 `chat_id`，改在顶层给一个 `chat_id`。
+那条带 `"is_self": false`）。**`chats`**（不限会话时）= `{chat_id: 显示名}`，含本次命中里出现过的会话
+与 `chat_hits` 列出的全部会话（翻页时没有 `chat_hits`，只含本页命中，被预算截掉的命中不算），取不到名字时值就是
+`chat_id`；被 `AGENT_WECHAT_DENY` 拒的会话本来就不会命中，所以也不会出现在里面。**限定了 `contact` 时**每条命中
+不再重复 `chat_id`，改在顶层给一个 `chat_id`。
+
+**`chat_hits` / `chats_complete`**（一次调用答「哪些会话提到了 X」；只在**不限会话的第一页**，即不传 `contact`
+且不传 `before_ts`）：`chat_hits` = `{chat_id: n}`，n 是该会话里**全部**关键词命中的消息数（不止本页），按 n 从多到少；
+`chats_complete` 说明这份清单是否完整。口径与本工具的命中一致：正文 + 引用原文 / 合并转发子消息，按消息去重
+（正文与辅助文本同时命中只算一条），同一组账号 / `AGENT_WECHAT_DENY` / 墓碑过滤，同一会话的真名与退化
+`md5:<hex>` 两种 `chat_id` 归并成一个（键用真名）。**两道上限**：最多扫 5000 条命中、最多列 50 个会话；任一触顶则
+`chats_complete=false`，并在 `hint` 里追加一句「各会话命中数不完整…用 `contact` 限定会话、缩小时间窗或换更具体的
+检索词」（已有的 `hint` 不被覆盖）；会话超过 50 个且扫描完整时另给 `chat_hits_omitted`（没列出的会话数，扫描触顶时
+这个数未知、不给）。CLI `search` 不带这些键。
 
 **说明**：
 - `mode`: `fts`（trigram 命中，含高亮 `snip`）| `short`（1-2 字走短词索引，schema v14，不含 `snip`；命中集合与
@@ -1169,8 +1186,11 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `account` | string | 否 | null | 同通用约定 |
 
 **返回**：`mode / total / candidates / truncated / chats / degraded / hits / untrusted`（CLI `retrieve` 另有
-`budget{…}`，MCP 不给：它的 `approx_tokens` 严重偏低、会误导）；`chats` = `{chat_id: 显示名}`，只含命中里出现过的会话
-（取不到名字时值是 `chat_id`；被 `AGENT_WECHAT_DENY` 拒的会话不会命中，也不会出现；CLI 无此键）。
+`budget{…}`，MCP 不给：它的 `approx_tokens` 严重偏低、会误导）；`chats` = `{chat_id: 显示名}`，含命中里出现过的会话
+与 `chat_hits` 列出的会话（取不到名字时值是 `chat_id`；被 `AGENT_WECHAT_DENY` 拒的会话不会命中，也不会出现；CLI 无此键）。
+**`chat_hits` / `chats_complete`**（`mode` 为 `keyword` / `hybrid` 且不传 `contact` 时；口径、上限与 `hint` 同 §6）：
+各会话的**关键词**命中条数（不止本页，按 `after_ts` / `before_ts` 时间窗；`hybrid` 下的语义与 OCR/ASR 派生命中不计入，
+所以 `chat_hits` 里的会话可能少于 `hits` 里的）。`semantic` 没有「全部命中」的概念，不给；CLI `retrieve` 也不给。
 每条 hit 有 `msg_key / chat_id / when / sender / snippet`（没有 `ts`：秒级时间在 `msg_key` 末段；**自己发的
 `sender` 是「我」**，所以不再单给 `is_self`，对方恰好也叫「我」时那条带 `"is_self": false`，口径同 §3），`hybrid` 下另有
 `sources / ranks`（命中自哪几路、各路名次；单路模式下它们恒为那一路，MCP 不返回），语义命中另有
@@ -1203,29 +1223,45 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 
 ## 15. get_message_context 🆕（Phase 05）
 
-**用途**：两阶段披露的第二阶段——按 `msg_key` 取完整正文与同会话上下文。
+**用途**：两阶段披露的第二阶段——按 `msg_key`（检索命中、非文本消息）**或** `at`（文字消息的 `when`）
+取完整正文与同会话上下文。
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
-| `contact` | string | **是** | — | 校验 `msg_key` 属于该会话；不属于则报错 |
-| `msg_key` | string | **是** | — | 来自 §14 / §6 / §8 的检索结果 |
-| `before` | int | 否 | 2 | 向前取几条（0–10） |
-| `after` | int | 否 | 2 | 向后取几条（0–10） |
+| `contact` | string | **是** | — | 校验 `msg_key` 属于该会话（不属于则报错）；`at` 只在这个会话里找 |
+| `msg_key` | string | 与 `at` 二选一 | null | 来自 §14 / §6 / §8 的检索结果，或 §3 / 本工具里非文本消息的键 |
+| `at` | string | 与 `msg_key` 二选一 | null | 消息 `when` 的原文，`YYYY-MM-DD HH:MM`（本机时间，**要带完整日期**；§3 里非首条只写 `HH:MM`，要补上日期）。定位**那一整分钟** `[t0, t0+60)`：该会话在这一分钟内的**每一条**消息都是目标 |
+| `before` | int | 否 | 2 | 向前取几条（0–10），从第一条目标往前数 |
+| `after` | int | 否 | 2 | 向后取几条（0–10），从最后一条目标往后数 |
 | `account` | string | 否 | null | 同通用约定 |
 
-**返回**：`chat_id / msg_key / messages[{msg_key,when,sender,type?,content,source_deleted?}] / untrusted`
+`msg_key` 与 `at` 必须**恰好给一个**：两个都给或都不给返回输入错误（带 hint；空串当作没给）。
+`msg_key` 保持第二个位置参数，旧调用不受影响。
+
+**返回**：`chat_id / msg_key? / messages[{msg_key?,when,sender,type?,content,target?,source_deleted?}] / untrusted`
 （CLI `context` 另有一段 `notice` 文字；MCP 不给，顶层 `untrusted: true` 与 server instructions 已说明）。
 `source_deleted: true` 只出现在微信里已删除（索引里还留着）的那几条上（见「通用约定」）。
-消息条目的形态同 §3：非文本消息带 `type`（取值口径同 §3，文本省略）；自己发的 `sender` 是「我」；秒级时间在
-`msg_key` 末段；顶层 `untrusted: true` 覆盖全部消息（CLI `context` 的每条消息仍带 `time / is_self / type / untrusted`）。
-只返回**同账号同会话**；被 `purge --chat` 销毁的消息**拒绝返回**（`{"error": "该消息已被销毁…"}`），
+- **目标消息**（`msg_key` 路径是那一条，`at` 路径是那一分钟里的每一条）带 `msg_key` 与 `"target": true`；
+  顶层 `msg_key` 只在 `msg_key` 路径给，`at` 路径没有（目标可能有多条）。
+- **邻居消息**的形态同 §3：非文本带 `msg_key` 与 `type`（取值口径同 §3），**文本两者都省略**；自己发的 `sender` 是「我」；
+  每条的 `when` 都带完整日期（不做 §3 的按天分组）；顶层 `untrusted: true` 覆盖全部消息
+  （CLI `context` 的每条消息仍带 `time / is_self / type / untrusted`，也都带 `msg_key`）。
+只返回**同账号同会话**；被 `purge --chat` 销毁的消息**拒绝返回**（`msg_key` 路径：`{"error": "该消息已被销毁…"}`；
+`at` 路径：墓碑消息不当目标也不当邻居，那一分钟只剩墓碑时按「没有消息」答），
 前后文里已立墓碑的邻居也不返回（墓碑先落、删行在后，两步之间行还在；同会话里墓碑之外的消息照常给）。
 同一会话在索引里的两种 id 形态（真名与退化 `md5:<hex>`）的邻居都取。
 `contact` 的归属校验按会话的 `chat_md5` 比，索引里会话名是真名还是退化形态 `md5:<hex>` 都认；不属于时返回
 `{"error": "msg_key 不属于该联系人", "hint": "核对 contact 是否就是该 msg_key 所属的会话"}`。
-会话在 `AGENT_WECHAT_DENY` 里时拒绝（同样按 `chat_md5` 判，见「通用约定」）。
-结果超过篇幅预算（与 §3 / §6 / §8 同一个预算）时目标那条必留、从离它最远的两头往里丢，另带
+会话在 `AGENT_WECHAT_DENY` 里时拒绝（同样按 `chat_md5` 判，见「通用约定」；`at` 路径查询前就拒）。
+结果超过篇幅预算（与 §3 / §6 / §8 同一个预算）时**所有目标必留**、从离最近一条目标最远的两头往里丢，另带
 `truncated: true` 与 `hint`（缩小 `before` / `after` 重试）；没截断时这两个键不出现。CLI `context` 不截断。
+
+**`at` 的错误**：
+- 格式不对（不是 `YYYY-MM-DD HH:MM`、带秒、日期不存在）→ 输入错误，hint 给出格式。
+- 那一分钟该会话没有消息 → `{"error": "该会话在 … 这一分钟没有消息", "hint": …}`：核对 `at`（`when` 是本机时间、
+  精确到分钟，且同一天只有第一条带日期），也可能是还没导出（先 `export_full_history`）。
+- 一分钟内目标超过 50 条时只取前 50 条当目标，**如实**标 `truncated: true` 与 `hint`（其余消息只在 `after` 里按序出现一部分）；
+  要看全用 §3 的 `before_ts` 翻页。
 
 ## 附：本地工作台与工具的关系
 

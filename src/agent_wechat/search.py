@@ -151,6 +151,35 @@ def check_text(query: str) -> None:
             hint="去掉这个字符后重试；命令行请在 UTF-8 终端里输入") from exc
 
 
+def _check_and_where(query: str, account: str, after_ts: int | None,
+                     before_ts: int | None, exclude_chats: Collection[str]
+                     ) -> tuple[list[str], list[object]]:
+    """入参闸 + 公共 WHERE 片段（账号、时间窗、DENY）与参数。`search` 与 `chat_hit_counts` 共用，
+    两处的过滤口径不会漂开；墓碑与会话片段要查库，由各自在开库后追加。"""
+    if not query.strip():
+        # EA-073：空/全空白 query 曾退化成 LIKE '%%'（全表匹配）——在入口直接拒绝，
+        # 别让一次手滑变成全表扫。
+        raise SearchInputError("检索串不能为空（或全空白）")
+    if "\x00" in query:
+        # F6：NUL 是**入参**问题（FTS 的 MATCH 会拒它）——按入参拒，不混进「库侧失败」。
+        raise SearchInputError("检索串不能包含 NUL 字符")
+    check_text(query)
+    check_ts("after_ts", after_ts)
+    check_ts("before_ts", before_ts)
+    where: list[str] = ["m.account = ?"]
+    args: list[object] = [account]
+    if after_ts is not None:
+        where.append("m.ts >= ?")
+        args.append(int(after_ts))
+    if before_ts is not None:
+        where.append("m.ts < ?")
+        args.append(int(before_ts))
+    if exclude_chats:
+        where.append(f"m.chat_md5 NOT IN ({','.join('?' * len(exclude_chats))})")
+        args.extend(messages.chat_md5(c) for c in exclude_chats)
+    return where, args
+
+
 def search(query: str, chat_id: str | None = None, limit: int = 20,
            account: str | None = None, *,
            after_ts: int | None = None, before_ts: int | None = None,
@@ -177,27 +206,7 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
     """
     if not account:
         raise SearchInputError("search 需要显式 account（多账号索引隔离）")
-    if not query.strip():
-        # EA-073：空/全空白 query 曾退化成 LIKE '%%'（全表匹配）——在入口直接拒绝，
-        # 别让一次手滑变成全表扫。
-        raise SearchInputError("检索串不能为空（或全空白）")
-    if "\x00" in query:
-        # F6：NUL 是**入参**问题（FTS 的 MATCH 会拒它）——按入参拒，不混进「库侧失败」。
-        raise SearchInputError("检索串不能包含 NUL 字符")
-    check_text(query)
-    check_ts("after_ts", after_ts)
-    check_ts("before_ts", before_ts)
-    where: list[str] = ["m.account = ?"]
-    args: list[object] = [account]
-    if after_ts is not None:
-        where.append("m.ts >= ?")
-        args.append(int(after_ts))
-    if before_ts is not None:
-        where.append("m.ts < ?")
-        args.append(int(before_ts))
-    if exclude_chats:
-        where.append(f"m.chat_md5 NOT IN ({','.join('?' * len(exclude_chats))})")
-        args.extend(messages.chat_md5(c) for c in exclude_chats)
+    where, args = _check_and_where(query, account, after_ts, before_ts, exclude_chats)
 
     notes: list[dict] = []
     with store.open() as con:
@@ -406,14 +415,18 @@ def _like_pattern(q: str) -> str:
 
 
 def _short_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit: int,
-                notes: list[dict]) -> list[sqlite3.Row] | None:
+                notes: list[dict], *, count_only: bool = False) -> list[sqlite3.Row] | None:
     """1–2 字查询走短词索引（v14，`store.SHORT_FTS`）；用不了时返回 None 并把原因记进 `notes`。
 
     WHERE 片段与 LIKE 路**是同一个**（`w` / `args`）：账号、会话、时间窗、DENY、墓碑一处判。
     排序 `ts DESC, id DESC`：LIKE 路走 `(account, ts)` 索引倒序扫，同一秒里恰是 id 从大到小。
     没有高亮片段（无内容表不存正文，`snippet()` 用不了），与 LIKE 路一样给 NULL。
+    `count_only`（`chat_hit_counts` 用）：只取 `m.id, m.chat_md5, m.chat_id`，不连名册、不排序。
     """
     f = store.SHORT_FTS
+    cols = "m.id, m.chat_md5, m.chat_id" if count_only else f"{_HIT_COLUMNS}, NULL AS snip"
+    sj = "" if count_only else f" {store._SENDER_JOIN}"
+    order = "" if count_only else " ORDER BY m.ts DESC, m.id DESC"
     try:
         if not store.short_index_ready(con):
             p = store.short_index_progress(con)
@@ -426,16 +439,15 @@ def _short_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
         n = con.execute(f"SELECT count(*) FROM (SELECT 1 FROM {f} WHERE {f} MATCH ? LIMIT ?)",
                         (match, _SHORT_DENSE)).fetchone()[0]
         if n < _SHORT_FEW:       # CROSS JOIN 钉住连接顺序：先取索引命中，再按 rowid 回表
-            src = (f"FROM {f} CROSS JOIN messages m ON m.id = {f}.rowid {store._SENDER_JOIN} "
+            src = (f"FROM {f} CROSS JOIN messages m ON m.id = {f}.rowid{sj} "
                    f"WHERE {f} MATCH ?")
         elif n < _SHORT_DENSE:
-            src = (f"FROM messages m {store._SENDER_JOIN} "
+            src = (f"FROM messages m{sj} "
                    f"WHERE m.id IN (SELECT rowid FROM {f} WHERE {f} MATCH ?)")
         else:
-            src = f"FROM messages m {store._SENDER_JOIN} WHERE m.content LIKE ? ESCAPE '\\'"
+            src = f"FROM messages m{sj} WHERE m.content LIKE ? ESCAPE '\\'"
             match = _like_pattern(q)
-        rows = con.execute(f"SELECT {_HIT_COLUMNS}, NULL AS snip {src} AND {w} "
-                           "ORDER BY m.ts DESC, m.id DESC LIMIT ?",
+        rows = con.execute(f"SELECT {cols} {src} AND {w}{order} LIMIT ?",
                            [match, *args, limit]).fetchall()
         if not rows and store.short_index_empty_but_messages_not(con):
             notes.append({"capability": "search_short",
@@ -454,7 +466,7 @@ def _short_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
 
 
 def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit: int,
-              notes: list[dict]) -> list[sqlite3.Row]:
+              notes: list[dict], *, count_only: bool = False) -> list[sqlite3.Row]:
     """辅助文本那一路：引用原文 / 合并转发子消息正文（`msg_aux_text`，v13）。
 
     WHERE 片段与正文那一路**是同一个**（`w` / `args`，别名 `m` 指向 messages）：墓碑、DENY、
@@ -463,11 +475,15 @@ def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit
     合并转发那一小部分消息（量级是正文的百分之几），整表扫一遍是毫秒级，不值得再建一份短词索引
     （还要多一套触发器与补建）。
     结构不完整（极老的库、表被手工删）时降级、不报错；其余库侧失败与正文那一路同样翻成项目异常。
+    `count_only`（`chat_hit_counts` 用）：只取 `m.id, m.chat_md5, m.chat_id`，不连名册、不排序。
     """
     # CROSS JOIN 钉住连接顺序：先过辅助文本、再按 msg_key 回表。写成普通 JOIN 时 1–2 字（LIKE）
     # 那一支会被规划成「按时间索引扫整张 messages、逐行回查辅助表」（为了省掉排序），等于整表
     # 扫描——20 万行合成库实测每次 150–200 ms，比正文那一路还慢。
-    base = (f"SELECT {_HIT_COLUMNS}, {{snip}} AS snip, a.kind AS matched_in, "
+    base = ("SELECT m.id, m.chat_md5, m.chat_id FROM {src} "
+            f"CROSS JOIN messages m ON m.msg_key = a.msg_key WHERE {{match}} AND {w} LIMIT ?"
+            if count_only else
+            f"SELECT {_HIT_COLUMNS}, {{snip}} AS snip, a.kind AS matched_in, "
             f"a.text AS matched_text FROM {{src}} "
             f"CROSS JOIN messages m ON m.msg_key = a.msg_key {store._SENDER_JOIN} "
             f"WHERE {{match}} AND {w} ORDER BY m.ts DESC LIMIT ?")
@@ -492,6 +508,103 @@ def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit
                       "effect": f"引用原文 / 转发记录的检索表不完整（{msg}）——这部分没有搜；"
                                 "重跑一次导出即可重建"})
         return []
+
+
+# 「各会话命中数」（`chat_hit_counts`）的两道上限：最多扫这么多条命中、最多报这么多个会话。
+# 模块常量而不是默认值写死：测试把它们调小来触发「不完整」。
+CHAT_HITS_MAX_ROWS = 5000
+CHAT_HITS_MAX_CHATS = 50
+
+
+def _body_match_rows(con: sqlite3.Connection, q: str, w: str, args: list[object],
+                     limit: int) -> list[sqlite3.Row]:
+    """正文那一路的命中（只取 `m.id, m.chat_md5, m.chat_id`），**与 `search` 同一套选路**：
+    ≥3 字走 `messages_fts`（MATCH 限定 content 列）；1–2 字走短词索引；FTS 无结果而首次导出的
+    批量路径还没建完索引（`fts_bulk_pending`）、索引结构不完整、短词索引用不了时，退回逐行
+    LIKE / 折叠兜底。降级说明已由同一次检索的 `search` 报过，这里不重复记。"""
+    short = len(q) <= 2
+    rows: list[sqlite3.Row] = []
+    like = bulk = False
+    try:
+        if not short:
+            rows = con.execute(
+                "SELECT m.id, m.chat_md5, m.chat_id FROM messages_fts "
+                "JOIN messages m ON m.id = messages_fts.rowid "
+                f"WHERE messages_fts MATCH ? AND {w} LIMIT ?",
+                ["{content} : " + fts_phrase(q), *args, limit]).fetchall()
+        bulk = (not rows and con.execute(
+            "SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone() is not None)
+    except sqlite3.DatabaseError as exc:
+        if not _is_structural(str(exc)):
+            raise _runtime_failure(str(exc)) from exc
+        rows, like = [], True
+    if rows:
+        return rows
+    if short and not like and not bulk:
+        found = _short_rows(con, q, w, args, limit, [], count_only=True)
+        if found is not None:
+            return found
+    if not (short or like or bulk):
+        return []
+    try:
+        if len(q) >= 3:
+            match, needle = folded_contains(con, "m.content"), fts_fold(q)
+        else:
+            match, needle = "m.content LIKE ? ESCAPE '\\'", _like_pattern(q)
+        return con.execute("SELECT m.id, m.chat_md5, m.chat_id FROM messages m "
+                           f"WHERE {match} AND {w} LIMIT ?", [needle, *args, limit]).fetchall()
+    except sqlite3.DatabaseError as exc:
+        if not _is_structural(str(exc)):
+            raise _runtime_failure(str(exc)) from exc
+        return []
+
+
+def chat_hit_counts(query: str, *, account: str | None, after_ts: int | None = None,
+                    before_ts: int | None = None, exclude_chats: Collection[str] = (),
+                    max_rows: int | None = None, max_chats: int | None = None) -> dict:
+    """关键词命中**按会话**的条数，回答「哪些会话提到了 X」：不限会话、不受翻页与 `limit` 影响。
+
+    命中口径与 `search` 完全一致——正文一路（`_body_match_rows`）加辅助文本一路（`_aux_rows`，
+    引用原文 / 合并转发子消息），同一组 WHERE（账号、时间窗、DENY、墓碑，见 `_check_and_where`），
+    按消息去重：正文与辅助文本同时命中的消息只算一次。
+
+    会话按 `chat_md5` 归并（同一会话的真名与退化 `md5:<hex>` 两种 `chat_id` 合成一个），
+    键用真名（两种都有时），否则用索引里有的那一种。
+    上限（模块常量 `CHAT_HITS_MAX_ROWS` / `CHAT_HITS_MAX_CHATS`）：最多扫 `max_rows` 条命中、
+    最多列 `max_chats` 个会话；任何一道触顶都 `complete=False`，**不静默截断**。
+
+    返回 `{"chat_hits": {chat_id: n}（命中数从多到少）, "complete": bool,
+    "omitted_chats": 没列出的会话数（只在扫描完整时才是准数，扫描触顶时为 None）}`。
+    """
+    max_rows = CHAT_HITS_MAX_ROWS if max_rows is None else max_rows
+    max_chats = CHAT_HITS_MAX_CHATS if max_chats is None else max_chats
+    if not account:
+        raise SearchInputError("search 需要显式 account（多账号索引隔离）")
+    where, args = _check_and_where(query, account, after_ts, before_ts, exclude_chats)
+    q = query.strip()
+    with store.open() as con:
+        try:
+            where.extend(tombstone_filter(con, account))
+        except sqlite3.DatabaseError as exc:
+            raise _runtime_failure(str(exc)) from exc
+        w = " AND ".join(where)
+        body = _body_match_rows(con, q, w, args, max_rows + 1)
+        aux = _aux_rows(con, q, w, args, max_rows + 1, [], count_only=True)
+    scanned_all = len(body) <= max_rows and len(aux) <= max_rows
+    seen: dict[int, tuple[str, str]] = {}             # 消息 id -> (chat_md5, chat_id)，按消息去重
+    for r in (*body[:max_rows], *aux[:max_rows]):
+        seen.setdefault(r[0], (r[1], r[2]))
+    counts: dict[str, int] = {}
+    ident: dict[str, str] = {}
+    for md5, cid in seen.values():
+        counts[md5] = counts.get(md5, 0) + 1
+        if md5 not in ident or ident[md5].startswith(messages.MD5_PREFIX):
+            ident[md5] = cid                           # 真名优先于退化 id
+    ranked = sorted(((ident[m], n) for m, n in counts.items()), key=lambda t: (-t[1], t[0]))
+    omitted = max(0, len(ranked) - max_chats)
+    return {"chat_hits": dict(ranked[:max_chats]),
+            "complete": scanned_all and not omitted,
+            "omitted_chats": omitted if scanned_all else None}
 
 
 def messages_in_range(chat_id: str, *, account: str,

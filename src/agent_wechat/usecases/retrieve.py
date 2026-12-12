@@ -14,13 +14,15 @@ LIMIT_HISTORY = (1, 1000)
 
 
 def _add_chat_names(ctx, res: dict) -> bool:
-    """MCP 用：给检索结果的顶层补 `chats` = {chat_id: 显示名}，只含这批命中出现过的会话，
-    省得 Agent 回答「是哪个群」时再调一次工具。被拒会话本来就不在命中里，这里只看命中，不会带出它们。
+    """MCP 用：给检索结果的顶层补 `chats` = {chat_id: 显示名}，含这批命中出现过的会话与
+    `chat_hits`（`_add_chat_hits`）里列出的会话，省得 Agent 回答「是哪个群」时再调一次工具。
+    被拒会话本来就不在命中里（`chat_hits` 同样在 SQL 里排除了它们），这里只看这两处，不会带出它们。
 
     取名是**富化**（与 `semantic_search` 同一口径）：读不了 contact.db 时名字回落成 chat_id，
     检索的数据源是本地索引，不该因为取名失败而整个失败。返回「有没有回落」，调用方在收完降级说明
     后用 `_note_roster_fallback` 补自证。"""
-    cids = list(dict.fromkeys(h["chat_id"] for h in res.get("hits", []) if h.get("chat_id")))
+    cids = list(dict.fromkeys([h["chat_id"] for h in res.get("hits", []) if h.get("chat_id")]
+                              + list(res.get("chat_hits", {}))))
     fell_back = False
     try:                       # 一次读 contact.db 取齐（逐个取每个会话都要开一次库）
         chats = ctx.reader.display_names(cids)
@@ -30,6 +32,23 @@ def _add_chat_names(ctx, res: dict) -> bool:
         chats, fell_back = {c: c for c in cids}, True
     res["chats"] = chats
     return fell_back
+
+
+def _add_chat_hits(res: dict, query: str, *, account: str, after_ts: int | None = None,
+                   before_ts: int | None = None, deny: frozenset[str] = frozenset()) -> None:
+    """MCP 用：不限会话的关键词检索，顶层补各会话的命中条数 `chat_hits`（覆盖**全部**命中、
+    不止本页）与 `chats_complete`——一次调用答「哪些会话提到了 X」。口径与上限见
+    `search.chat_hit_counts`；不完整（扫描触顶或会话太多）时给 `hint` 说清楚怎么继续，
+    会话被截掉的个数（知道时）放 `chat_hits_omitted`。`hint` 追加在已有的之后，不覆盖。"""
+    cnt = search.chat_hit_counts(query, account=account, after_ts=after_ts,
+                                 before_ts=before_ts, exclude_chats=deny)
+    res["chat_hits"], res["chats_complete"] = cnt["chat_hits"], cnt["complete"]
+    if cnt["omitted_chats"]:
+        res["chat_hits_omitted"] = cnt["omitted_chats"]
+    if not cnt["complete"]:
+        note = ("各会话命中数不完整（命中太多或会话太多，只统计了一部分）："
+                "用 contact 限定会话、缩小时间窗或换更具体的检索词再查")
+        res["hint"] = f"{res['hint']}；{note}" if res.get("hint") else note
 
 
 def _note_roster_fallback(res: dict) -> None:
@@ -54,7 +73,8 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     页尾那一秒是否被 limit 切开——切开了就把这一秒的命中全部取回（可能超过 limit），并在
     `more` 里答「还有没有更早的」；于是下一页传「本页最早一条的秒」既不重复也不漏。
 
-    `with_chats`（MCP 用，CLI 不传）：不限会话时顶层补 `chats`（见 `_add_chat_names`）；限定会话时
+    `with_chats`（MCP 用，CLI 不传）：不限会话时顶层补 `chats`（见 `_add_chat_names`）；第一页
+    （`before_ts` 为空）另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`）；限定会话时
     补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
     ctx = pkg_context(account)
     chat_id = ctx.resolve_optional(contact)
@@ -87,6 +107,8 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
         if chat_id:
             res["chat_id"] = chat_id
         else:
+            if before_ts is None:
+                _add_chat_hits(res, query, account=ctx.account, deny=deny)
             fell_back = _add_chat_names(ctx, res)   # 先取名、后收降级：取名漂移的说明也要带出去
     res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]   # EA-013：合并 FTS 降级说明
     if fell_back:
@@ -127,7 +149,9 @@ def search_messages(query: str, *, contact: str | None = None,
                     with_chats: bool = False) -> dict | NeedConfirm:
     """Phase 05 统一检索（关键词 / 语义 / RRF 融合）。返回**片段 + msg_key**。
 
-    `with_chats`（MCP 用，CLI 不传）：顶层补 `chats`（见 `_add_chat_names`）。"""
+    `with_chats`（MCP 用，CLI 不传）：顶层补 `chats`（见 `_add_chat_names`）；`keyword` / `hybrid`
+    且不限会话时另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`，按时间窗；`semantic`
+    没有「全部命中」的概念，不补）。"""
     ctx = pkg_context(account)
     chat_id = ctx.resolve_optional(contact)
     if isinstance(chat_id, NeedConfirm):
@@ -137,21 +161,42 @@ def search_messages(query: str, *, contact: str | None = None,
         query, account=ctx.account, chat_id=chat_id,
         after_ts=after_ts, before_ts=before_ts,
         limit=pkg_clamp_limit(limit, LIMIT_RETRIEVAL), mode=mode)
-    fell_back = _add_chat_names(ctx, res) if with_chats else False
+    fell_back = False
+    if with_chats:
+        if not chat_id and mode in ("keyword", "hybrid"):
+            _add_chat_hits(res, query, account=ctx.account, after_ts=after_ts,
+                           before_ts=before_ts, deny=retrieval.denied_chat_ids())
+        fell_back = _add_chat_names(ctx, res)
     res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]
     if fell_back:
         _note_roster_fallback(res)
     return res
 
 
-def message_context(msg_key: str, *, contact: str | None = None,
+def message_context(msg_key: str | None = None, *, contact: str | None = None,
                     before: int = 2, after: int = 2,
-                    account: str | None = None) -> dict | NeedConfirm:
-    """Phase 05 第二阶段：按 `msg_key` 取完整原文与同会话上下文。"""
+                    account: str | None = None, at: str | None = None) -> dict | NeedConfirm:
+    """Phase 05 第二阶段：按 `msg_key` 取完整原文与同会话上下文。
+
+    也可改按 `at`（`YYYY-MM-DD HH:MM`，本机时间）定位那一分钟里该会话的每一条消息
+    （`retrieval.get_context_at`，要求给 contact）；`msg_key` 与 `at` 二选一。"""
+    msg_key, at = msg_key or None, at or None       # 空串当作没给（模型常把没用的参数填成 ""）
+    if (msg_key is None) == (at is None):
+        raise errors.SearchInputError(
+            "msg_key 与 at 必须二选一" + ("（两个都给了）" if msg_key else "（两个都没给）"),
+            hint="有 msg_key（search_* 或非文字消息给的）就传 msg_key；文字消息没有键，"
+                 "传 at=它的 when（带完整日期，YYYY-MM-DD HH:MM）")
     ctx = pkg_context(account)
     chat_id = ctx.resolve_optional(contact)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
+    if at is not None:
+        if not chat_id:
+            raise errors.SearchInputError("按 at 定位必须给 contact",
+                                          hint="at 只在一个会话里找：传 contact")
+        return retrieval.get_context_at(chat_id, at, account=ctx.account,
+                                        before=before, after=after)
+    assert msg_key is not None
     res = retrieval.get_context(msg_key, account=ctx.account,
                                 before=before, after=after)
     # 按 chat_md5 比：索引里的会话名可能退化成 `md5:<hex>`，而 contact 解析出的是真名

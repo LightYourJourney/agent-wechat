@@ -160,21 +160,23 @@ def test_day_grouping_follows_the_truncated_page_not_the_full_history(wx, monkey
     assert len(more["messages"][0]["when"]) == 16
 
 
-def test_every_message_type_carries_a_msg_key(wx):
+def test_only_non_text_messages_carry_a_msg_key(wx):
     _shard([(1, 1, 1, T0 + 60, "文字"), (2, 3, 1, T0 + 120, None),
             (3, 49, 1, T0 + 180, "<msg><appmsg><type>57</type><title>引用</title></appmsg></msg>")])
     export.run_export(ACCT)
     msgs = _call("get_recent_messages", {"contact": "张三"})["messages"]
-    assert [("msg_key" in m) for m in msgs] == [True, True, True]   # 评测后恢复：文字消息也带键
+    # 文字消息不带键（要上下文走 get_message_context 的 at）；非文字消息留键与 type，供媒体 / 解析用
+    assert [("msg_key" in m) for m in msgs] == [False, True, True]
+    assert "type" not in msgs[0] and msgs[1]["type"] == "image"
     assert msgs[0]["content"] == "文字"
 
 
 def test_a_text_message_context_is_reachable_through_search(wx):
-    """文字消息的上下文两条路都通：最近消息里直接拿键，或搜它的正文拿键。"""
+    """文字消息的上下文两条路都通：搜它的正文拿键，或拿最近消息里的 when 走 at。"""
     _shard([(i, 1, 1, T0 + i * 60, f"第{i}条") for i in range(1, 6)])
     export.run_export(ACCT)
     recent = _call("get_recent_messages", {"contact": "张三"})["messages"]
-    assert all("msg_key" in m for m in recent)
+    assert all("msg_key" not in m for m in recent)
     hit = _call("search_messages", {"query": "第3条", "contact": "张三", "mode": "keyword"})["hits"][0]
     ctx = _call("get_message_context", {"contact": "张三", "msg_key": hit["msg_key"]})
     assert [m["content"] for m in ctx["messages"]] == [f"第{i}条" for i in range(1, 6)]
@@ -193,11 +195,13 @@ def test_chats_is_left_out_for_a_search_pinned_to_one_chat(indexed):
 
 
 def test_chats_only_names_chats_that_survive_the_budget_cut(wx, monkeypatch):
+    """翻页（没有 chat_hits）：被预算截掉的命中不带出它们的会话名；第一页的 chats 还要覆盖
+    chat_hits 里的全部会话（见 test_mcp_chat_hits）。"""
     wx([(1, T0, "x")])
     _index([mk_row(ACCT, FRIEND, 1, "会议" + "长" * 400, ts=T0 + 100, sender_id=FRIEND),
             mk_row(ACCT, OTHER, 1, "会议" + "长" * 400, ts=T0 + 10, sender_id=OTHER)])
     monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 600)
-    res = _call("search_history", {"query": "会议"})
+    res = _call("search_history", {"query": "会议", "before_ts": T0 + 1000})
     assert res["truncated"] is True and len(res["hits"]) == 1
     assert res["chats"] == {FRIEND: "张三"}
 

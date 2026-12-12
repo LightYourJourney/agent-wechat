@@ -518,10 +518,54 @@ progress 通知、批量取上下文（并行的只读调用本来就能同回�
 
 ### 11.5 本轮剩余问题
 
-- **`get_recent_messages` 里 `msg_key` 仍占约三成**：评测证明 Agent 确实会拿它去取上下文，砍掉得不偿失；要再压，
+- **（已在 §12 处理）`get_recent_messages` 里 `msg_key` 仍占约三成**：评测证明 Agent 确实会拿它去取上下文，砍掉得不偿失；要再压，
   得让 `get_message_context` 能凭更短的定位（如会话 + 时间）指认消息，这是接口新增，留到下一轮评估。
 - **撤回后没有重跑真实模型评测**：本轮评测名义费用已接近授权上限（约 $4.6，含一次因重启丢失的运行估算）。
-- **`chats` 只能映射本页命中的会话**：问「一共有哪些会话提到 X」时，模型仍会用 `list_contacts` / `get_account_status`
+- **（已在 §12 处理）`chats` 只能映射本页命中的会话**：问「一共有哪些会话提到 X」时，模型仍会用 `list_contacts` / `get_account_status`
   确认总数。
-- **联系人缓存满了整份清空**（64 条）：批量取名让一页命中只读一次 contact.db，但缓存被各种查询挤满时仍会周期性地
+- **（已在 §12 处理）联系人缓存满了整份清空**（64 条）：批量取名让一页命中只读一次 contact.db，但缓存被各种查询挤满时仍会周期性地
   全部重读。
+
+## 12. 第六轮：按时间取上下文、命中会话统计、联系人缓存 LRU（2026-12-12）
+
+处理 §11.5 留下的三件事。方案的取舍由用户拍板：`at` 定位整分钟、去掉最近消息与上下文邻居里文字消息的
+`msg_key`、两个检索工具都自动给命中会话统计、缓存容量 256。
+
+### 12.1 改了什么
+
+| 改动 | 位置 | 说明 |
+|---|---|---|
+| `get_message_context` 新增 `at` | `retrieval.get_context_at` / `usecases.message_context` / `mcp_server.get_message_context` | 填消息 `when` 的原文（`YYYY-MM-DD HH:MM`），那一分钟该会话的每一条都是目标（带 `target: true`，最多 50 条，超出标 `truncated` + `hint`），before/after 从首尾目标往外数。`msg_key` 与 `at` 恰好给一个。账号隔离、`AGENT_WECHAT_DENY`（查询前就拒）、墓碑过滤与 `msg_key` 路径同一套。 |
+| 文字消息不带 `msg_key` | `mcp_server._slim_message(drop_text_key=)` | `get_recent_messages` 与 `get_message_context` 邻居里的纯文字消息省 `msg_key`；非文字消息照旧带（取媒体 / 解析要用），上下文的目标消息始终带。instructions 那一行改成「文字消息没有键，用 at」。 |
+| 命中会话统计 | `search.chat_hit_counts` / `usecases._add_chat_hits` | 不限会话时，`search_history`（第一页）与 `search_messages`（keyword / hybrid，按时间窗）顶层给 `chat_hits`（各会话**全部**关键词命中数，不止本页）与 `chats_complete`；`chats` 覆盖 `chat_hits` 里的每个会话。正文与引用 / 合并转发两路按消息去重，过滤口径与 `search` 共用 `_check_and_where`。上限：每路扫 5000 条、列 50 个会话，触顶时 `chats_complete: false` 并在 `hint` 里说怎么缩小范围，会话超过 50 个时给 `chat_hits_omitted`。hybrid 只统计关键词那一路。 |
+| 联系人缓存改 LRU | `reader._cache_get` / `_cache_put` | 命中移到最近端、超限只删最久没用的那条；容量 64 → 256。此前满了整份清空，批量取名之后连名册一起重读。 |
+
+### 12.2 对比（合成库 20 × 1,500；与上一提交 6c11666 交替各跑 5 轮，load 11–43）
+
+| 项目 | 6c11666 | 本轮 |
+|---|---:|---:|
+| 工具定义（估算 token） | 4,208 | 4,461（+253：`at` 与 `chat_hits` 的说明） |
+| instructions（估算 token） | 638 | 693 |
+| `get_recent_messages`（50 条，实测 token） | 3,039 | 1,984（**−35%**） |
+| `get_recent_messages`（500 条，预算截断） | 16,094，回溯到 …73920 | 15,223，回溯到 …66420（同一预算装下更多条） |
+| `get_message_context`（msg_key） | 385 | 306 |
+| `get_message_context`（at） | — | 285 |
+| `search_history`（20 条） | 2,006 | 2,208（+202：`chat_hits`） |
+| `search_messages` | 1,959 | 2,161（+202） |
+| `search_history` 中位延迟（5 轮最小值） | 8.7 ms | 23.9 ms |
+| `search_messages` 中位延迟（5 轮最小值） | 8.8 ms | 22.6 ms |
+| `get_message_context#at` 中位延迟 | — | 6.0 ms |
+
+- 检索多出的约 15 ms 是 `chat_hit_counts` 多扫一遍命中（合成库的检索词命中面广）；罕见词约 3 ms。换来的是
+  「哪些会话提到 X」不必再调 `list_contacts` / `get_account_status` 确认名单（每次调用在 Claude Code 里是秒级、
+  上万 token 的上下文重读）。
+- 本轮跑的时候机器负载高（另一个项目在跑测试），延迟只取 5 轮里的最小值作对比，绝对值偏大。
+- 工具定义多了 253 token（每个会话付一次）；最近消息每 50 条省约 1,050 token，读一次最近消息就回本。
+
+### 12.3 剩余问题
+
+- **没有重跑真实模型评测**：上一轮授权的 $5 已用掉约 $4.6；`at` 是否让 Opus 在「取某条文字消息的前后文」上回到
+  2 次调用，需要另行授权复测。
+- `chat_hits` 只计关键词命中：hybrid 下语义那一路命中的会话会出现在 `hits` / `chats` 里，但不在 `chat_hits` 里。
+- `at` 依赖 `when` 的日期：最近消息按天折叠后只有每天第一条带日期，模型要自己补全；跨午夜时可能补错（补错会得到
+  「那一分钟没有消息」的错误和 hint，不会静默给错的上下文）。

@@ -93,7 +93,7 @@ def test_mcp_returns_short_keys_and_when_and_takes_them_back(wx):
     assert res["truncated"] is False and res["next_before_ts"] == T0 + 180
     first = res["messages"][0]
     assert first["when"] == time.strftime("%Y-%m-%d %H:%M", time.localtime(T0 + 180))
-    assert list(first) == ["msg_key", "when", "sender", "content"]   # time/is_self/type=text 省略
+    assert list(first) == ["when", "sender", "content"]   # time/is_self/type=text 与文字消息的 msg_key 省略
     # 文字消息的键从检索拿（get_recent_messages 不给）
     key = _call("search_messages", {"query": "第3条", "mode": "keyword"})["hits"][0]["msg_key"]
     assert key == f"{md5(FRIEND)[:8]}:3:{T0 + 180}"

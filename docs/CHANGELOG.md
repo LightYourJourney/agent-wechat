@@ -3,6 +3,20 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### MCP 第六轮效率优化（2026-12-12）
+
+实测见 docs/MCP_EFFICIENCY.md §12。只改 MCP 返回，CLI 输出不变。
+
+**接口变化（MCP）**
+
+- `get_message_context` 新增 `at`（消息 `when` 的原文，`YYYY-MM-DD HH:MM`）：定位那一分钟该会话的全部消息，与 `msg_key` 二选一；`msg_key` 变为可选。目标消息带 `target: true`。
+- `get_recent_messages` 与 `get_message_context` 邻居里的纯文字消息不再带 `msg_key`（非文字消息照旧带）；最近消息 50 条约省 35% token。
+- `search_history`（不限会话的第一页）与 `search_messages`（keyword / hybrid、不限会话）新增 `chat_hits`（各会话全部关键词命中数）与 `chats_complete`，`chats` 覆盖其中每个会话；统计不完整时给 `hint`，会话超过 50 个时给 `chat_hits_omitted`。
+
+**行为变化**
+
+- contact.db 读取缓存改为 LRU（容量 64 → 256），满了只淘汰最久没用的条目，不再整份清空。
+
 ### MCP 第五轮效率优化（2026-12-12）
 
 审计、实测与真实模型评测见 docs/MCP_EFFICIENCY.md §11。只改 MCP 返回，CLI 输出不变。
