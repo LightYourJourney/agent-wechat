@@ -17,8 +17,12 @@ KEY = messages.row_key(ACCT, md5(FRIEND), "message_0.db", 59, T0 + 59)
 
 
 def _ts(m):
-    """消息条目不再带 time：秒级时间取 msg_key 末段。"""
-    return int(m["msg_key"].rsplit(":", 1)[1])
+    """消息条目没有 time、when 按天省日期：这些用例把秒级时间写在正文开头（10 位）。"""
+    return int(m["content"][:10])
+
+
+def _body(ts):
+    return f"{ts}" + "长" * 400
 
 
 def _call(name, args):
@@ -88,29 +92,30 @@ def test_mcp_returns_short_keys_and_when_and_takes_them_back(wx):
     # 条数到 limit：可能还有更早的，给 next_before_ts——本页最早那一秒是完整的，从它之前续读
     assert res["truncated"] is False and res["next_before_ts"] == T0 + 180
     first = res["messages"][0]
-    assert first["msg_key"] == f"{md5(FRIEND)[:8]}:3:{T0 + 180}"
     assert first["when"] == time.strftime("%Y-%m-%d %H:%M", time.localtime(T0 + 180))
     assert list(first) == ["msg_key", "when", "sender", "content"]   # time/is_self/type=text 省略
+    # 文字消息的键从检索拿（get_recent_messages 不给）
+    key = _call("search_messages", {"query": "第3条", "mode": "keyword"})["hits"][0]["msg_key"]
+    assert key == f"{md5(FRIEND)[:8]}:3:{T0 + 180}"
 
-    ctx = _call("get_message_context", {"contact": "张三", "msg_key": first["msg_key"]})
-    assert ctx["msg_key"] == first["msg_key"]
+    ctx = _call("get_message_context", {"contact": "张三", "msg_key": key})
+    assert ctx["msg_key"] == key
     assert [m["content"] for m in ctx["messages"]] == ["第1条", "第2条", "第3条", "第4条", "第5条"]
     assert all("when" in m for m in ctx["messages"])
 
     hits = _call("search_messages", {"query": "第4条", "mode": "keyword"})["hits"]
     assert hits[0]["msg_key"] == f"{md5(FRIEND)[:8]}:4:{T0 + 240}" and "when" in hits[0]
-    media = _call("get_message_media", {"contact": "张三", "keys": first["msg_key"]})
+    media = _call("get_message_media", {"contact": "张三", "keys": key})
     assert media["counts"] == {"none": 1, "exported": 0, "exportable": 0, "gone": 0}
-    assert media["messages"][0]["msg_key"] == first["msg_key"]
+    assert media["messages"][0]["msg_key"] == key
     # 完整键照收
     full = messages.row_key(ACCT, md5(FRIEND), "message_0.db", 3, T0 + 180)
     # get_message_parts：短键要先换回完整键再按会话前缀过滤（先过滤会把短键全滤掉）
     with store.open() as c:
         store.upsert_msg_parts(c, [(full, 5, None, None, zlib.compress(b"not xml"))])
         c.commit()
-    assert _call("get_message_parts", {"contact": "张三", "keys": first["msg_key"]})["unparsed"] == 1
-    assert _call("get_message_context", {"contact": "张三", "msg_key": full})["msg_key"] \
-        == first["msg_key"]
+    assert _call("get_message_parts", {"contact": "张三", "keys": key})["unparsed"] == 1
+    assert _call("get_message_context", {"contact": "张三", "msg_key": full})["msg_key"] == key
 
 
 def test_recent_messages_pages_with_before_ts(wx):
@@ -120,7 +125,7 @@ def test_recent_messages_pages_with_before_ts(wx):
 
 
 def test_recent_messages_over_budget_keeps_the_newest_and_says_where_to_continue(wx, monkeypatch):
-    wx([(i, T0 + i * 60, "长" * 400) for i in range(1, 11)])
+    wx([(i, T0 + i * 60, _body(T0 + i * 60)) for i in range(1, 11)])
     monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
     res = _call("get_recent_messages", {"contact": "张三", "limit": 10})
     got = [_ts(m) for m in res["messages"]]
@@ -135,8 +140,8 @@ def test_recent_messages_over_budget_keeps_the_newest_and_says_where_to_continue
 def test_next_before_ts_stops_on_a_whole_second_boundary(wx, monkeypatch):
     """预算把页尾切在同一秒上：那一秒整块留下（超预算也给），续读位置从它之前开始——
     下一页既不重复也不漏（以前只能给「该秒 + 1」，这一页的同秒消息会在下一页重复）。"""
-    wx([(1, T0, "长" * 400), (2, T0 + 60, "长" * 400), (3, T0 + 60, "长" * 400),
-        (4, T0 + 120, "长" * 400)])
+    wx([(1, T0, _body(T0)), (2, T0 + 60, _body(T0 + 60)), (3, T0 + 60, _body(T0 + 60)),
+        (4, T0 + 120, _body(T0 + 120))])
     monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1100)
     res = _call("get_recent_messages", {"contact": "张三", "limit": 4})
     assert [_ts(m) for m in res["messages"]] == [T0 + 60, T0 + 60, T0 + 120]
@@ -148,13 +153,13 @@ def test_next_before_ts_stops_on_a_whole_second_boundary(wx, monkeypatch):
 
 
 def test_pages_never_repeat_when_the_boundary_is_a_whole_second(wx):
-    """不同秒的消息按 limit 翻页：下一页从上一页最早那一秒之前开始，两页没有重复的 msg_key。"""
+    """不同秒的消息按 limit 翻页：下一页从上一页最早那一秒之前开始，两页没有重复的消息。"""
     wx([(i, T0 + i * 60, f"第{i}条") for i in range(1, 6)])
     first = _call("get_recent_messages", {"contact": "张三", "limit": 2})
     second = _call("get_recent_messages", {"contact": "张三", "limit": 2,
                                            "before_ts": first["next_before_ts"]})
-    a = {m["msg_key"] for m in first["messages"]}
-    b = {m["msg_key"] for m in second["messages"]}
+    a = {m["content"] for m in first["messages"]}
+    b = {m["content"] for m in second["messages"]}
     assert a and b and not (a & b)
 
 

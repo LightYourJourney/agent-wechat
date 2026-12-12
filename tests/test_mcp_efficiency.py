@@ -32,8 +32,8 @@ def test_input_schemas_carry_no_generated_titles_but_keep_everything_else():
     s = tools["search_messages"].input_schema
     assert s["required"] == ["query"]
     assert s["properties"]["limit"] == {"default": 20, "type": "integer"}
-    assert s["properties"]["contact"] == {
-        "anyOf": [{"type": "string"}, {"type": "null"}], "default": None}
+    # 可选参数广播成 {"type": X}（不带 null 联合与 default null，见 test_mcp_shape_round5）
+    assert s["properties"]["contact"] == {"type": "string"}
 
 
 def test_strip_titles_only_touches_schema_keywords():

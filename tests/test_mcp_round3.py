@@ -137,6 +137,26 @@ def test_display_name_reads_one_contact_instead_of_the_whole_table(env, monkeypa
     assert reader.MessageReader(ACCT).display_name("wxid_otherchat") == "wxid_otherchat"
 
 
+def test_display_names_reads_contact_db_once_for_many_chats(env, monkeypatch):
+    """检索结果的 `chats` 一页常跨十几个会话：批量取名只开一次 contact.db，结果与逐个取一致。"""
+    reader._contact_cache.update(sig=None, items={})
+    opened: list[str] = []
+    real = reader.MessageReader._open
+
+    def counting(self, rel, *a, **k):
+        opened.append(rel)
+        return real(self, rel, *a, **k)
+    monkeypatch.setattr(reader.MessageReader, "_open", counting)
+    ids = [FRIEND, GROUP, "wxid_otherchat"]
+    got = reader.MessageReader(ACCT).display_names(ids)
+    assert opened.count("contact/contact.db") == 1
+    assert got == {c: reader.MessageReader(ACCT).display_name(c) for c in ids}
+    assert got[FRIEND] == "张三" and got["wxid_otherchat"] == "wxid_otherchat"
+    opened.clear()
+    assert reader.MessageReader(ACCT).display_names(ids) == got      # 第二次全走缓存
+    assert opened == []
+
+
 def test_a_degraded_roster_is_not_cached(tmp_path, monkeypatch, env):
     """漂移的说明挂在 reader 实例上：命中缓存的下一次调用会丢掉它，所以降级了就不缓存。"""
     wx_copy = tmp_path / "wx"
@@ -226,7 +246,9 @@ def test_message_items_drop_derivable_fields(wx):
     assert all("time" not in m and "is_self" not in m for m in msgs)
     assert "type" not in msgs[0] and msgs[2]["type"] != "text"
 
-    ctx = _call("get_message_context", {"contact": "张三", "msg_key": msgs[0]["msg_key"]})
+    assert all("msg_key" in m for m in msgs)
+    key = _call("search_messages", {"query": "对方说的", "mode": "keyword"})["hits"][0]["msg_key"]
+    ctx = _call("get_message_context", {"contact": "张三", "msg_key": key})
     assert ctx["untrusted"] is True                                # 顶层仍标不可信
     assert ctx["messages"][1]["sender"] == "我"                    # 自己发的：sender 换成「我」
     assert all(set(m) <= {"msg_key", "when", "sender", "content", "type"} for m in ctx["messages"])

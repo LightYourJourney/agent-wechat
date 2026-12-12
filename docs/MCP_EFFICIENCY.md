@@ -426,3 +426,102 @@ Agent 端到端：见 §7.2。
 - **`semantic_search` 的翻页上限是 `offset + limit ≤ 4096`**（sqlite-vec 一次 KNN 的 `k` 硬上限）：越界明确报错，
   建议改用 `search_history` 穷举。
 
+
+## 11. 第五轮：返回瘦身、名字精确匹配、批量取名（2026-12-12）
+
+### 11.1 审计结论（合成库，`mcp_bench.py`，机器空闲时测）
+
+- **服务端延迟仍不是瓶颈**：各工具中位数 0.1–10 ms，冷启动 `initialize` 约 0.31 s，预热后首调约 4–5 ms。
+- **动态开销的大头是重复字段**：`get_recent_messages` 的 50 条里 `msg_key` 占 32%、`when` 占 22%，正文只占 35%；
+  `search_history` 每条同时带 `ts`、`when`、`msg_key`（三处都是时间）外加 `msg_type`、`sender_id`、`is_self`；
+  `search_messages` 带一个估算偏低的 `budget` 块；`get_message_media` 每条同时带 `time` 和 `when`。
+- **多余往返**：名字解析只做子串匹配，「同事1」与同事10–19 一起返回 `need_confirm`，昵称、微信号搜不到；
+  增量导出几秒就完，仍要紧跟一次 `get_task_status`；检索命中只给会话 id，答「在哪个会话」可能要再查。
+- **固定开销**：FastMCP 由签名生成的 schema 里，35 处可选参数写成 `anyOf [X, null] + default null`。
+- **首调延迟**：没有向量的账号，第一次 `search_messages`（hybrid）也会 `import sqlite_vec`（约 145 ms）。
+- **传输**：除 `get_task_status` 外工具都只发一个紧凑 JSON 文本块，没有 `content` 与 `structuredContent` 双发。
+
+### 11.2 改了什么
+
+| 改动 | 位置 | 兼容性 |
+|---|---|---|
+| `search_history` 每条去掉 `ts`、`msg_type`、`sender_id`、`is_self`，自己发的 sender 写「我」；限定会话时 `chat_id` 只在顶层给一次 | `mcp_server._slim_hit` / `_fold_self` | 返回字段变化（CLI 不变） |
+| `search_messages` 去掉 `budget` 块与每条的 `ts`，自己发的 sender 写「我」 | 同上 | 同上 |
+| `get_message_media` 每条去掉 `time`（保留 `when`），不给值为 null 的键 | `mcp_server.get_message_media` | 同上 |
+| `get_message_context` 去掉 notice（顶层 `untrusted: true` 保留） | `mcp_server.get_message_context` | 同上 |
+| `get_recent_messages`：`when` 按天分组（每天第一条带日期，其余只写「时:分」，在预算截断之后渲染） | `mcp_server._fold_days` | 同上 |
+| `search_history`（不限会话时）与 `search_messages` 顶层加 `chats: {chat_id: 显示名}` | `usecases/retrieve._add_chat_names` | 新增字段；被拒会话不会命中，也就不会出现在里面 |
+| 批量取名：一次读 contact.db 取齐一页命中的会话名 | `reader.MessageReader.display_names` | 内部；逐个取名在联系人缓存被别的调用挤满时，每次 `search_history` 要多 60 ms |
+| `export_full_history(wait)`：最多等 `wait` 秒，结束就带上最终状态 | `mcp_server._await_task` | 新增参数，默认 0 = 旧行为 |
+| 对外广播的 inputSchema 把 `anyOf [X, null], default null` 写成 `{"type": X}` | `mcp_server._slim_schema`（只在 `list_tools`） | 服务端仍按原模型校验，传 null 照样接受（有测试） |
+| 名字解析：与某个备注 / 昵称 / 微信号 / username **完全相同**且只有一个时直接选中；昵称与微信号也参与匹配 | `reader.resolve_chat` / `resolve_one` | CLI 与 MCP 一起变；`AGENT_WECHAT_DENY` 仍在解析后检查 |
+| 没有向量时不导入 sqlite_vec：先在裸连接上判空 | `vector.semantic_search`、`_attach_vec` | 结果不变；空索引时不再顺手建出向量表 |
+| 评测脚本默认 `MCP_TIMEOUT=180000` | `scripts/mcp_agent_eval.py` | 机器忙时 server 来不及启动，模型会只看到「没有工具」 |
+
+**评测后撤回的**：`get_recent_messages` 里普通文字消息不给 `msg_key`（50 条再省约 31%）。Opus 评测里「某条文字消息
+的前后文」要先多搜一次正文拿键（2 次调用 → 3 次、45.5k → 57.6k token），见 §11.4，所以恢复了。
+
+**评估后放弃的**（理由见审计）：改 msg_key 编码（只省 7%，还要另立一套解析）、outputSchema / resources、
+progress 通知、批量取上下文（并行的只读调用本来就能同回合发出）、媒体路径改相对路径（Agent 要自己拼，易错）、
+省掉空的 `degraded`（只省约 0.4%，还破坏「degraded 总在」的约定）。
+
+### 11.3 对比（合成库 20 × 1,500，新旧版本交替各跑两轮，load 约 6）
+
+| 场景 | 改前 | 改后 |
+|---|---:|---:|
+| 工具定义（`mcp_bench` 旧口径估算） | 4,661 | **4,208**（−10%） |
+| 其中参数 schema 字符数 | 4,939 | **3,302**（−33%） |
+| server instructions | 638 | 638 |
+| `get_recent_messages`（50 条） | 3,392 token | **3,039**（−10%） |
+| `get_recent_messages`（500 条） | 18,023（顶到预算、被截断） | **16,094**（预算内全部给出） |
+| `search_history`（20 条） | 2,394 | **2,006**（−16%） |
+| `search_messages`（keyword） | 2,121 | **1,959**（−8%） |
+| `get_message_context` | 438 | **385**（−12%） |
+| 各工具中位延迟 | 0.1–9.8 ms | 0.1–11.1 ms（噪声内） |
+| 冷启动 `initialize` | 313 ms | 313–328 ms |
+| 没有向量时第一次 hybrid 检索（199 条小库，load 约 113） | 中位约 120 ms | 约 9 ms |
+
+`get_message_media` 在这份合成库上只有几条媒体，体积没变；代理在 40 条图片的库上量到 5,290 → 4,090 字符（−23%）。
+
+### 11.4 真实模型评测（`mcp_agent_eval.py`，合成库，10 个任务）
+
+新增两个任务专门检验本轮风险最大的两处：「张三最近发的一条消息前后还聊了什么」（当时文字消息不带 msg_key）、
+「提到『报销』的消息出现在哪些会话里」（`chats`）。评测跑的是「文字消息不带键」的版本；撤回它之后没有重跑
+（剩下的改动都是体积与往返上的减法，Agent 用法不变）。
+
+| Sonnet × 2 | 旧 | 新 |
+|---|---:|---:|
+| 期望工具命中 | 19/20（那 1 次是 server 没连上，补跑命中） | **20/20** |
+| 答案关键词 | 6/6 | 6/6 |
+| 平均工具调用 | 2.1 | **1.8** |
+| 输入 token 合计 | 932,961 | **867,440**（−7%） |
+| 「分别看看张三和同事1」 | 3 次调用、约 53.9k | **2 次、31.3k**（精确匹配省掉了 `need_confirm` 后的补查） |
+| 「全量重新导出、报条数」 | 3 次、约 57.7k | **2 次、41.4k**（`export_full_history(wait)`） |
+| 「某条文字消息的前后文」 | 1 次、约 29.2k | 1 次、约 28.1k（`get_recent_messages` 本身就带上下文，没被缺键拖累） |
+| 「报销出现在哪些会话」 | 3 次、69–98k | 3 次、约 110k |
+
+- 「报销」那题两边路径一样（`search_history` → `list_contacts` → `get_account_status` 确认会话总数），`chats` 没有
+  省下调用：合成库里 20 个会话全都命中，模型要的是「名单是否完整」，这只能靠总数确认。新版多出的 token 来自模型
+  这次传了 `limit=200`（旧版两次都是 100）。
+| Opus × 1 | 旧 | 新 |
+|---|---:|---:|
+| 期望工具命中 / 答案关键词 | 10/10、3/3 | 10/10、3/3 |
+| 平均工具调用 | 1.8 | 2.0 |
+| 输入 token 合计 | 436,300 | 438,749 |
+| 「全量重新导出、报条数」 | 3 次（含 1 次 `get_task_status`）、57.0k | **2 次、40.8k** |
+| 「某条文字消息的前后文」 | 2 次（最近消息 → 上下文）、45.5k | **3 次、57.6k**（多搜一次正文拿键）——据此撤回 |
+| 「找『机票』并给上下文」 | 2 次、43.9k | 3 次、56.8k（模型多取了一次上下文，与本轮改动无关） |
+
+- Opus 的其余任务新版每题少 1–3k token（返回瘦身），合计持平是被上面两题的多一次调用抵掉的。
+- 第一次跑新版时，机器被别的项目的测试压到 load 210–260，20 次里 11 次 server 没在 Claude Code 默认时限内连上，
+  模型只看到「没有工具」——那一轮作废，放宽 `MCP_TIMEOUT` 后重跑，以上是重跑的数字。
+
+### 11.5 本轮剩余问题
+
+- **`get_recent_messages` 里 `msg_key` 仍占约三成**：评测证明 Agent 确实会拿它去取上下文，砍掉得不偿失；要再压，
+  得让 `get_message_context` 能凭更短的定位（如会话 + 时间）指认消息，这是接口新增，留到下一轮评估。
+- **撤回后没有重跑真实模型评测**：本轮评测名义费用已接近授权上限（约 $4.6，含一次因重启丢失的运行估算）。
+- **`chats` 只能映射本页命中的会话**：问「一共有哪些会话提到 X」时，模型仍会用 `list_contacts` / `get_account_status`
+  确认总数。
+- **联系人缓存满了整份清空**（64 条）：批量取名让一页命中只读一次 contact.db，但缓存被各种查询挤满时仍会周期性地
+  全部重读。

@@ -35,13 +35,13 @@ def _add_and_build(ann_env, lid: int, text: str):
 def traced(monkeypatch):
     """记下语义检索连接上执行过的每条 SQL（展开了绑定参数）。"""
     sqls: list[str] = []
-    real = vector.connect
+    real = vector._attach_vec          # 语义检索先在裸连接上判空、有向量才装扩展：两条路都经这里
 
-    def connect():
-        con = real()
+    def attach(con):
+        con = real(con)
         con.set_trace_callback(sqls.append)
         return con
-    monkeypatch.setattr(vector, "connect", connect)
+    monkeypatch.setattr(vector, "_attach_vec", attach)
     return sqls
 
 

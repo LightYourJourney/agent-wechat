@@ -8,7 +8,7 @@ import inspect
 import json
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, Any
 
 from mcp.server.mcpserver import MCPServer
@@ -73,6 +73,27 @@ def _strip_titles(schema: Any) -> Any:
     return out
 
 
+def _slim_schema(schema: Any) -> Any:
+    """对外广播的 inputSchema 再瘦一步：可选参数 pydantic 写成
+    `{"anyOf":[{"type":X},{"type":"null"}],"default":null}`（35 处），改成 `{"type":X}`；
+    默认值不是 null 的（`"default": 5`）保留。只动**广播**的那份（`list_tools`）：服务端校验用的
+    仍是原模型，显式传 null 照收、类型错照报。真联合（两支都不是 null）与 `properties` 下的参数名不动。"""
+    if isinstance(schema, list):
+        return [_slim_schema(x) for x in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {k: ({n: _slim_schema(sub) for n, sub in v.items()}
+               if k == "properties" and isinstance(v, dict) else _slim_schema(v))
+           for k, v in schema.items()}
+    branches = out.get("anyOf")
+    if isinstance(branches, list) and len(branches) == 2 and {"type": "null"} in branches:
+        rest = {k: v for k, v in out.items() if k != "anyOf"}
+        if "default" in rest and rest["default"] is None:
+            del rest["default"]
+        return {**next(b for b in branches if b != {"type": "null"}), **rest}
+    return out
+
+
 def _for_agent(obj: Any) -> Any:
     """返回值交给 Agent 前的两处形态调整（只动消息条目，其余原样）：
 
@@ -125,10 +146,46 @@ def _slim_message(d: dict) -> dict:
                 out["when"] = w
             continue
         out[k] = v
-    if d.get("is_self"):
-        out["sender"] = "我"
-    elif d.get("sender") == "我":
+    _fold_self(out, d, "sender")
+    return out
+
+
+def _fold_self(out: dict, src: dict, name_key: str) -> None:
+    """自己发的消息，发送者名（`name_key`）写成「我」，不再单给 `is_self`；对方的名字恰好也叫
+    「我」时补一个 `is_self: false`，免得认错。"""
+    if src.get("is_self"):
+        out[name_key] = "我"
+    elif src.get(name_key) == "我":
         out["is_self"] = False
+
+
+def _slim_hit(h: dict, name_key: str, drop: Collection[str]) -> dict:
+    """检索命中的瘦身（search_history / search_messages 共用，只改 MCP 形态）：空值与 `drop` 里的键
+    省略；`ts` 换成 `when`（秒级时间在 msg_key 末段）；`is_self` 并进发送者名（`_fold_self`）。"""
+    out: dict[str, Any] = {}
+    for k, v in h.items():
+        if v is None or k in drop or k == "is_self":
+            continue
+        if k == "ts":
+            if isinstance(v, int) and v > 0 and (w := _when(v)):
+                out["when"] = w
+            continue
+        out[k] = v
+    _fold_self(out, h, name_key)
+    return out
+
+
+def _fold_days(msgs: list[dict]) -> list[dict]:
+    """按天压缩 `when`：输出顺序里每个日历日的第一条保留完整的「YYYY-MM-DD HH:MM」，同一天后面的
+    只写「HH:MM」。要在体积预算截断**之后**调——截断丢掉的是最早的消息，之后每天的第一条才是
+    Agent 真正看到的第一条；跨页各自独立编号。"""
+    out, day = [], None
+    for m in msgs:
+        w = m.get("when")
+        if w:
+            m = {**m, "when": w[11:]} if w[:10] == day else m
+            day = w[:10]
+        out.append(m)
     return out
 
 
@@ -162,6 +219,22 @@ def _est_tokens(text: str) -> int:
 # get_task_status 的 wait 上限与轮询间隔（秒）。同步工具跑在 SDK 的线程池里，等待不挡别的调用。
 TASK_WAIT_MAX = 60
 TASK_POLL_INTERVAL = 0.5
+
+def _wait_seconds(wait: int) -> int:
+    return min(max(wait, 0), TASK_WAIT_MAX)
+
+
+def _await_task(task_id: str | None, wait: int) -> dict | list:
+    """查任务状态；任务还在跑就最多再等 `wait` 秒（夹取到 `TASK_WAIT_MAX`），一结束立即返回。
+    get_task_status 与 export_full_history(wait) 共用。"""
+    res = usecases.task_status(task_id)
+    deadline = time.monotonic() + _wait_seconds(wait)
+    while (task_id and isinstance(res, dict) and res.get("status") == "running"
+           and (left := deadline - time.monotonic()) > 0):
+        time.sleep(min(TASK_POLL_INTERVAL, left))
+        res = usecases.task_status(task_id)
+    return res
+
 
 # 返回完整正文的工具（get_recent_messages / search_history / semantic_search）的体积预算。
 # Claude Code 单个工具结果的上限是 25k token 与 5 万字符（超了被转存为文件）：token 按 _est_tokens
@@ -229,7 +302,7 @@ class _Server(MCPServer):
     """只改**传输形态**、不改内容的两处覆写（工具定义与返回值的 token 开销，见
     docs/MCP_EFFICIENCY.md）：
 
-    - `list_tools`：描述去掉 docstring 的缩进；inputSchema 去掉自动生成的 title。
+    - `list_tools`：描述去掉 docstring 的缩进；inputSchema 去掉自动生成的 title 与可选参数的 null 联合。
     - `call_tool`：文本结果由 `indent=2` 改为紧凑 JSON，消息条目的 msg_key 换成短键并补
       `when`（`_for_agent`）；其余键与值不变。structuredContent 不动。
     """
@@ -237,7 +310,7 @@ class _Server(MCPServer):
     async def list_tools(self) -> list[MCPTool]:
         return [t.model_copy(update={
                     "description": inspect.cleandoc(t.description) if t.description else None,
-                    "input_schema": _strip_titles(t.input_schema)})
+                    "input_schema": _slim_schema(_strip_titles(t.input_schema))})
                 for t in await super().list_tools()]
 
     async def call_tool(self, name: str, arguments: dict[str, Any],
@@ -387,8 +460,8 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
                         account: str | None = None) -> dict:
     """读与某联系人/群聊的最近 limit 条消息（时间正序），用于概括近况、生成回复建议。
 
-    每条含 msg_key、when、sender（自己发的是「我」）、content（非文本为 [image] 等提示），
-    非文本消息另有 type。before_ts（unix 秒，不含）只取它之前的消息。可能还有更早的消息时返回
+    每条含 when（同一天只有第一条带日期，其余只写 HH:MM）、sender（自己发的是「我」）、content
+    （非文本为 [image] 等提示），每条带 msg_key，非文本消息另有 type。before_ts（unix 秒，不含）只取它之前的消息。可能还有更早的消息时返回
     next_before_ts，往前翻页就传它：每页以整秒为界（可能超过 limit），页与页不重不漏。
     结果过大时丢掉最早的部分并标 truncated=true。
     """
@@ -402,7 +475,8 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
     keep = _whole_second(ts, _fit_budget(msgs, newest_first=False))
     n_drop = len(msgs) - keep
     out: dict[str, Any] = {"chat_id": res.chat_id, "display": res.display,
-                           "messages": msgs[n_drop:], "truncated": n_drop > 0}
+                           "messages": _fold_days(msgs[n_drop:]),   # 截断之后再按天省日期
+                           "truncated": n_drop > 0}
     # 页尾停在整秒边界上：从本页最早那一秒之前接着读，下一页与这一页不重复、也不漏
     if n_drop > 0 or res.earlier:
         out["next_before_ts"] = ts[keep - 1]
@@ -415,16 +489,22 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
 @server.tool(annotations=_IDEMPOTENT)
 @_guard
 def export_full_history(contact: str | None = None, full: bool = False,
-                        account: str | None = None) -> dict:
+                        account: str | None = None, wait: int = 0) -> dict:
     """[长任务] 把聊天记录导出到本地检索库（幂等、断点续传）；search_* /
     get_message_context / get_message_media 读的都是这份索引，首次使用前必须跑一次。
 
     contact 省略=全部会话；full=true 忽略水位线全量重扫。立即返回 task_id，
     用 get_task_status(task_id, wait=60) 等它结束（同一目标的重复请求复用既有任务）。
+    wait（秒，≤60）：起任务后先等，结束就直接返回最终状态。
     """
     res = usecases.export_history(contact=contact, full=full, account=account)
     if isinstance(res, usecases.NeedConfirm):    # 歧义不是「找不到」：列出候选
         return _need_confirm(res)
+    if wait > 0:
+        st = _await_task(res["task_id"], wait)
+        if isinstance(st, dict) and st.get("status") != "running":
+            return {"task_id": res["task_id"], **st}      # 与 get_task_status 同一套字段
+        return {**res, "hint": "任务还在跑：用 get_task_status(task_id, wait=60) 继续等"}
     return res
 
 
@@ -432,13 +512,7 @@ def export_full_history(contact: str | None = None, full: bool = False,
 @_guard
 def get_task_status(task_id: str | None = None, wait: int = 0) -> dict | list:
     """查询长任务进度。task_id 省略则列出近期任务。wait：最多等这么多秒（≤60），任务一结束即返回。"""
-    res = usecases.task_status(task_id)
-    deadline = time.monotonic() + min(max(wait, 0), TASK_WAIT_MAX)
-    while (task_id and isinstance(res, dict) and res.get("status") == "running"
-           and (left := deadline - time.monotonic()) > 0):
-        time.sleep(min(TASK_POLL_INTERVAL, left))
-        res = usecases.task_status(task_id)
-    return res
+    return _await_task(task_id, wait)
 
 
 @server.tool(annotations=_READ_ONLY)
@@ -449,25 +523,30 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     """全文检索本地索引（精确子串，1–2 字也能搜），返回命中的**完整正文**。
 
     适合精确关键词/人名且需要原文时；只要证据片段、或想关键词+语义融合，用更省上下文的
-    search_messages。contact 可选限定会话。hits 每条含 msg_key、chat_id、ts、sender_name、
-    is_self、content、snip 等（为空的字段省略）；只在引用原文 / 合并转发子消息里命中时带
-    matched_in。有 degraded 时 sender_name 可能回落成 wxid，别当成真名。命中从新到旧；可能还有
+    search_messages。contact 可选限定会话。hits 每条含 msg_key、when、sender_name（自己发的是
+    「我」）、content、snip 等（为空的字段省略；不限会话时另有 chat_id，顶层 chats 给各会话显示名）；
+    只在引用原文 / 合并转发子消息里命中时带 matched_in。有 degraded 时 sender_name 可能回落成 wxid，别当成真名。命中从新到旧；可能还有
     更早的命中时返回 next_before_ts，传作 before_ts 续搜（页与页不重不漏）。
     """
     res = usecases.search_history(query, contact=contact, limit=limit, account=account,
                                   before_ts=before_ts, deny=retrieval.denied_chat_ids(),
-                                  whole_second=True)
+                                  whole_second=True, with_chats=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     # shard / local_id / id 是存储细节（msg_key 已能定位消息），空值不占篇幅；matched_text 是给
-    # 片段遮盖用的辅助文本全文（snip 已给出命中处），原样再给一遍只是多花上下文
-    hits = [{k: v for k, v in h.items()
-             if v is not None and k not in ("shard", "local_id", "id", "matched_text")}
-            for h in res["hits"]]
-    ts = [h.get("ts") for h in hits]
+    # 片段遮盖用的辅助文本全文（snip 已给出命中处），原样再给一遍只是多花上下文；msg_type /
+    # sender_id 可由正文提示与发送者名推出；限定会话时 chat_id 在顶层给一次，不逐条重复
+    drop = {"shard", "local_id", "id", "matched_text", "msg_type", "sender_id"}
+    if "chat_id" in res:
+        drop.add("chat_id")
+    ts = [h.get("ts") for h in res["hits"]]                 # 翻页要用的秒，瘦身后命中里不再有它
+    hits = [_slim_hit(h, "sender_name", drop) for h in res["hits"]]
     more = res.pop("more", False)                   # 用例：还有更早的命中（边界那一秒已给全）
     keep = _whole_second(ts, _fit_budget(hits, newest_first=True))
     res["hits"], res["total"], res["truncated"] = hits[:keep], keep, keep < len(hits)
+    if "chats" in res:      # 只留还在结果里的会话（被预算截掉的命中不带出它们的名字）
+        shown = {h["chat_id"] for h in res["hits"]}
+        res["chats"] = {c: n for c, n in res["chats"].items() if c in shown}
     # 页尾停在整秒边界上：从本页最早那一秒之前接着搜，与 get_recent_messages 同一口径
     if more or keep < len(hits):
         res["next_before_ts"] = ts[keep - 1]
@@ -540,17 +619,18 @@ def search_messages(query: str, contact: str | None = None,
     哪几路、各路名次）。也搜引用原文与合并转发子消息（只在那里命中时带 matched_in）。
     truncated=true：片段被截断，或命中多于 limit（candidates 是去重后的命中数）。
     没有向量索引时 hybrid 退化成关键词、semantic 返回空结果，都在 degraded 里说明（不报错）。
-    时间窗：after_ts 含下界、before_ts 不含上界（unix 秒）。
+    顶层 chats 给命中所在会话的显示名。时间窗：after_ts 含下界、before_ts 不含上界（unix 秒）。
     """
     res = usecases.search_messages(query, contact=contact, account=account,
                                    after_ts=after_ts, before_ts=before_ts,
-                                   limit=limit, mode=mode)
+                                   limit=limit, mode=mode, with_chats=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
-    # 每条的 untrusted 与顶层重复；单路模式下 sources/ranks 恒为那一路，不携带信息
+    # 每条的 untrusted 与顶层重复；单路模式下 sources/ranks 恒为那一路，不携带信息。budget 里
+    # 的 approx_tokens 严重偏低、只会误导，整块不给（CLI 的 retrieve 仍有）
     drop = {"untrusted"} | (set() if res.get("mode") == "hybrid" else {"sources", "ranks"})
-    res["hits"] = [{k: v for k, v in h.items() if v is not None and k not in drop}
-                   for h in res["hits"]]
+    res.pop("budget", None)
+    res["hits"] = [_slim_hit(h, "sender", drop) for h in res["hits"]]
     return res
 
 
@@ -568,6 +648,7 @@ def get_message_context(contact: str, msg_key: str, before: int = 2, after: int 
                                    after=after, account=account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
+    res.pop("notice", None)       # 提醒不可信的那段话与顶层 untrusted 重复（instructions 里也有）
     msgs = [_slim_message(m) for m in res["messages"]]
     # 篇幅预算（与检索类工具同一口径）：目标那条必留，从离它最远的两头往里丢
     at = next((i for i, m in enumerate(res["messages"]) if m["msg_key"] == res["msg_key"]), 0)
@@ -641,8 +722,10 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
         deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
-    msgs = [{"msg_key": s.msg_key, "time": s.ts, "kind": s.kind, "status": s.status,
-             "path": s.path} for s in res.states]
+    # when 取代 time（秒级时间在 msg_key 末段）；值为 null 的键（没导出时的 path）不给
+    msgs = [{k: v for k, v in {"msg_key": s.msg_key, "when": _when(s.ts) if s.ts > 0 else "",
+                               "kind": s.kind, "status": s.status, "path": s.path}.items()
+             if v not in (None, "")} for s in res.states]
     # 篇幅预算与检索类工具同一口径；超了只留前面的，counts / by_kind / next_cursor 由用例按
     # 留下的那些重算（翻页逻辑只在用例层一处）
     keep = _fit_budget(msgs, newest_first=True)

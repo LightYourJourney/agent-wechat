@@ -677,24 +677,34 @@ class MessageReader:
                                      else "official" if u.startswith("gh_") else "direct")})
             return out
 
+    @staticmethod
+    def _name_fields(c: dict) -> list[str]:
+        """一个联系人可被叫出来的所有名字（小写）：展示名、备注、昵称、微信号 alias、username。"""
+        return [v.lower() for v in (c.get("display"), c.get("remark"), c.get("nick_name"),
+                                    c.get("alias"), c.get("username")) if v]
+
     def resolve_chat(self, name_or_id: str) -> list[dict]:
-        """把口述名字解析成会话 id 候选。"""
+        """把口述名字解析成会话 id 候选（子串、忽略大小写；与 `contacts(query)` 同口径）。"""
         q = name_or_id.lower()
         return [c for c in self._contacts_all_cached()
-                if q in (c["display"] or "").lower()
-                or q in (c["username"] or "").lower()]
+                if any(q in f for f in self._name_fields(c))]
 
     def resolve_one(self, name_or_id: str) -> tuple[str | None, list[dict]]:
-        """名字/ID → 唯一会话 id。返回 (chat_id, 候选列表)；唯一命中时 chat_id 非 None。"""
+        """名字/ID → 唯一会话 id。返回 (chat_id, 候选列表)；唯一命中时 chat_id 非 None。
+
+        子串命中里若**恰好一个**的某个名字（备注 / 昵称 / 微信号 / username / 展示名）与输入整串相等
+        （同样忽略大小写），直接选它——「同事1」不必为「同事10」们再确认一轮；两个及以上整串相等
+        才是真歧义，候选只列这几个。没有整串相等时按子串候选走。
+        """
         if is_chat_id(name_or_id):
             return name_or_id, []
         cands = self.resolve_chat(name_or_id)
-        # 自定义微信号形态上认不出（见 is_chat_id），子串匹配又常带出 `zhangsan2` 这类同前缀的
-        # 人。**整串等于某人的 username** 就是指名——除非另有人的展示名也整串等于它（那才真歧义）。
-        if (any(c["username"] == name_or_id for c in cands)
-                and not any(c["display"] == name_or_id and c["username"] != name_or_id
-                            for c in cands)):
-            return name_or_id, []
+        q = name_or_id.lower()
+        exact = [c for c in cands if q in self._name_fields(c)]
+        if len(exact) == 1:
+            return exact[0]["username"], (cands if len(cands) == 1 else [])
+        if exact:
+            return None, exact
         return (cands[0]["username"] if len(cands) == 1 else None), cands
 
     def display_name(self, chat_id: str) -> str:
@@ -704,6 +714,46 @@ class MessageReader:
             return next((c["display"] for c in self._contacts_all
                          if c["username"] == chat_id), chat_id)
         return self._contact_memo(("display", chat_id), lambda: self._display_uncached(chat_id))
+
+    def display_names(self, chat_ids: Iterable[str]) -> dict[str, str]:
+        """批量版 `display_name`：缓存里没有的那些**一次**读 contact.db 取齐（逐个取每个都要开一次库，
+        检索结果一页常跨十几个会话）。规则、缓存与漂移口径同 `display_name`。"""
+        ids = list(dict.fromkeys(chat_ids))
+        if self._contacts_all is not None or len(ids) <= 1:
+            return {c: self.display_name(c) for c in ids}
+        sig = _file_sig(paths.db_storage(self.acct) / "contact/contact.db")
+        with _contact_lock:
+            items = _contact_cache["items"] if _contact_cache["sig"] == sig else {}
+            out = {c: items[("display", c)] for c in ids if ("display", c) in items}
+        missing = [c for c in ids if c not in out]
+        if not missing:
+            return out
+        notes = len(self._drift) + len(self._source_notes)
+        got = self._displays_uncached(missing)
+        if len(self._drift) + len(self._source_notes) == notes:
+            with _contact_lock:
+                if (_contact_cache["sig"] != sig
+                        or len(_contact_cache["items"]) + len(got) > _CONTACT_CACHE_MAX):
+                    _contact_cache["sig"], _contact_cache["items"] = sig, {}
+                for c, name in got.items():
+                    _contact_cache["items"][("display", c)] = name
+        out.update(got)
+        return {c: out[c] for c in ids}
+
+    def _displays_uncached(self, chat_ids: list[str]) -> dict[str, str]:
+        found = {c: c for c in chat_ids}
+        with self._open("contact/contact.db") as con:
+            self._check("contacts", "contact/contact.db", con)
+            for i in range(0, len(chat_ids), 400):          # 变量上限：每个名字占两个参数
+                part = chat_ids[i:i + 400]
+                marks = ",".join("?, ?" for _ in part)
+                args = [a for c in part for a in _name_args(c)]
+                for u, remark, nick in con.execute(
+                        "SELECT username, remark, nick_name FROM contact "
+                        f"WHERE COALESCE(delete_flag,0)=0 AND username IN ({marks})", args):
+                    if (name := _s(u)) in found:
+                        found[name] = _s(remark) or _s(nick) or name
+        return found
 
     def _display_uncached(self, chat_id: str) -> str:
         with self._open("contact/contact.db") as con:

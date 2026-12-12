@@ -62,19 +62,19 @@ def test_pages_partition_the_history_exactly(wx):
         (6, T0 + 5, "f"), (7, T0 + 5, "g"), (8, T0 + 5, "h"),
         (9, T0 + 9, "i")])
     pages = _pages("get_recent_messages", {"contact": "张三", "limit": 2}, "messages")
-    keys = [m["msg_key"] for p in pages for m in p["messages"]]
-    assert len(keys) == len(set(keys)) == 9
-    assert {m["content"] for p in pages for m in p["messages"]} == set("abcdefghi")
+    seen = [m["content"] for p in pages for m in p["messages"]]   # 按正文数（每条正文唯一）
+    assert len(seen) == len(set(seen)) == 9
+    assert set(seen) == set("abcdefghi")
 
 
 # ---------- 2. 同一秒的消息多到超预算：整秒给出，不原地打转 ----------
 
 def test_recent_over_budget_within_one_second_does_not_loop(wx, monkeypatch):
-    wx([(i, T0, "长" * 400) for i in range(1, 11)])
+    wx([(i, T0, f"{i:02d}" + "长" * 400) for i in range(1, 11)])
     monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
     pages = _pages("get_recent_messages", {"contact": "张三"}, "messages")
-    keys = {m["msg_key"] for p in pages for m in p["messages"]}
-    assert len(keys) == 10
+    seen = [m["content"] for p in pages for m in p["messages"]]
+    assert len(seen) == len(set(seen)) == 10
 
 
 def test_recent_limit_full_of_one_second_does_not_loop(wx):

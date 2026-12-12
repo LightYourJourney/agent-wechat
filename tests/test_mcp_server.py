@@ -521,7 +521,8 @@ def test_get_message_media_envelope_shape(monkeypatch):
                         "messages", "degraded"}
     assert res["truncated"] is False
     assert res["by_kind"] == {"image": {"exported": 1}}
-    assert res["messages"] == [{"msg_key": "acct|deadbeef|message_0.db|1", "time": 1,
+    assert res["messages"] == [{"msg_key": "acct|deadbeef|message_0.db|1",
+                                "when": mcp_server._when(1),       # 取代 time
                                 "kind": "image", "status": "exported",
                                 "path": "/tmp/m/x.jpg"}]
 

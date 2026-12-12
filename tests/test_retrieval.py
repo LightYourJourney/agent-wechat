@@ -125,6 +125,43 @@ def test_without_a_vector_index_keyword_still_works(tmp_path, monkeypatch):
     assert sem["hits"] == [] and sem["degraded"], "语义不可用要明确降级，不抛"
 
 
+def _count_sqlite_vec(monkeypatch) -> list[int]:
+    """给 `vector._sqlite_vec`（惰性导入扩展的唯一入口）套计数器。"""
+    calls: list[int] = []
+    real = vector._sqlite_vec
+
+    def counting():
+        calls.append(1)
+        return real()
+
+    monkeypatch.setattr(vector, "_sqlite_vec", counting)
+    return calls
+
+
+@pytest.mark.parametrize("tables_exist", [False, True], ids=["no_vector_tables", "empty_vector_tables"])
+def test_hybrid_does_not_load_sqlite_vec_when_the_index_is_empty(tmp_path, monkeypatch, tables_exist):
+    """向量索引为空 / 不存在：hybrid 直接走关键词一路，不为注定空手而归的语义一路载入扩展
+    （`import sqlite_vec` 约 145 ms）；结果与载入扩展后再发现为空时一致（关键词命中 + 一条 semantic 降级）。"""
+    _env(tmp_path, monkeypatch, with_vector=False)
+    if tables_exist:
+        vector.connect().close()               # 建好向量表与扩展，但一条向量都没建
+    calls = _count_sqlite_vec(monkeypatch)
+    res = retrieval.search_messages("爬山", account=ACCT, mode="hybrid")
+    assert calls == [], "空索引不该载入 sqlite_vec"
+    assert res["hits"] and res["hits"][0]["sources"] == ["keyword"]
+    sem = [d for d in res["degraded"] if d["capability"] == "semantic"]
+    assert len(sem) == 1 and "向量索引为空" in sem[0]["effect"]
+    assert retrieval.search_messages("爬山", account=ACCT, mode="semantic")["degraded"] == sem
+
+
+def test_hybrid_loads_sqlite_vec_when_the_index_has_vectors(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    calls = _count_sqlite_vec(monkeypatch)
+    res = retrieval.search_messages("徒步", account=ACCT, mode="hybrid")
+    assert calls, "有向量时照常载入扩展"
+    assert any("semantic" in h["sources"] for h in res["hits"])
+
+
 # ---------------------------------------------------------------- 时间窗
 
 def test_time_window_filters_both_paths(tmp_path, monkeypatch):

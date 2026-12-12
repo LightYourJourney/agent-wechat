@@ -20,6 +20,11 @@ def _call(name, args):
     return json.loads(r.content[0].text)
 
 
+def _hit_ts(h):
+    """命中不再带 ts（只有 when 到分钟）：秒级时间取 msg_key 末段。"""
+    return int(h["msg_key"].rsplit(":", 1)[1])
+
+
 # ---------- 注解 ----------
 
 def test_every_tool_says_whether_it_is_read_only():
@@ -109,7 +114,7 @@ def test_search_history_over_budget_keeps_the_newest_hits_and_pages_with_before_
     for _ in range(10):
         pages += 1
         res = _call("search_history", {"query": "预算", "account": ACCT, "before_ts": before})
-        seen += [h["ts"] for h in res["hits"]]
+        seen += [_hit_ts(h) for h in res["hits"]]
         assert res["total"] == len(res["hits"])
         if not res["truncated"]:
             assert "next_before_ts" not in res and "hint" not in res
@@ -124,7 +129,7 @@ def test_search_history_before_ts_alone_filters(wx):
     wx([(i, T0 + i * 60, f"过滤{i}") for i in range(1, 6)])
     export.run_export(ACCT)
     res = _call("search_history", {"query": "过滤", "account": ACCT, "before_ts": T0 + 180})
-    assert [h["ts"] for h in res["hits"]] == [T0 + 120, T0 + 60] and res["truncated"] is False
+    assert [_hit_ts(h) for h in res["hits"]] == [T0 + 120, T0 + 60] and res["truncated"] is False
 
 
 def test_semantic_search_over_budget_says_how_many_were_left_out(monkeypatch):
@@ -174,7 +179,8 @@ def test_wait_on_an_unknown_task_errors_at_once():
 def test_get_message_media_lists_keys_not_in_the_index(wx):
     wx([(1, T0 + 60, "一"), (2, T0 + 120, "二")])
     export.run_export(ACCT)
-    first = _call("get_recent_messages", {"contact": "张三", "account": ACCT})["messages"][0]
+    first = _call("search_messages", {"query": "一", "mode": "keyword", "contact": "张三",
+                                      "account": ACCT})["hits"][0]      # 文字消息的键从检索拿
     bogus = first["msg_key"].split(":")[0] + f":999:{T0}"
     res = _call("get_message_media", {"contact": "张三", "account": ACCT,
                                       "keys": f"{first['msg_key']},{bogus},{bogus}"})

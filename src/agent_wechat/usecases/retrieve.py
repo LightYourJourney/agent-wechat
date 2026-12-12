@@ -13,10 +13,37 @@ from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm, _display_or_id,
 LIMIT_HISTORY = (1, 1000)
 
 
+def _add_chat_names(ctx, res: dict) -> bool:
+    """MCP 用：给检索结果的顶层补 `chats` = {chat_id: 显示名}，只含这批命中出现过的会话，
+    省得 Agent 回答「是哪个群」时再调一次工具。被拒会话本来就不在命中里，这里只看命中，不会带出它们。
+
+    取名是**富化**（与 `semantic_search` 同一口径）：读不了 contact.db 时名字回落成 chat_id，
+    检索的数据源是本地索引，不该因为取名失败而整个失败。返回「有没有回落」，调用方在收完降级说明
+    后用 `_note_roster_fallback` 补自证。"""
+    cids = list(dict.fromkeys(h["chat_id"] for h in res.get("hits", []) if h.get("chat_id")))
+    fell_back = False
+    try:                       # 一次读 contact.db 取齐（逐个取每个会话都要开一次库）
+        chats = ctx.reader.display_names(cids)
+    except errors.SchemaDrift:  # 漂移记在 reader 上、随 degraded 出去（同 `_display_or_id`）
+        chats = {c: c for c in cids}
+    except errors.AgentWeChatError:
+        chats, fell_back = {c: c for c in cids}, True
+    res["chats"] = chats
+    return fell_back
+
+
+def _note_roster_fallback(res: dict) -> None:
+    """名字回落成 chat_id 要**自证**（同 `semantic_search`）：no-key 时 reader 在解密前就抛了，
+    `ctx.degradations()` 里不会有 roster 那条。"""
+    if not any(d["capability"] == "roster" for d in res["degraded"]):
+        res["degraded"].append({"capability": "roster", "effect": DEGRADE_EFFECT["roster"]})
+
+
 def search_history(query: str, contact: str | None = None, limit: int = 20,
                    account: str | None = None, before_ts: int | None = None, *,
                    deny: frozenset[str] = frozenset(),
-                   whole_second: bool = False) -> dict | NeedConfirm:
+                   whole_second: bool = False,
+                   with_chats: bool = False) -> dict | NeedConfirm:
     """hits 的 `sender_name` 来自名册（`search.py:13`），而 `_refresh_roster` 吞掉漂移——
     所以降级说明必须随结果带出去（Ruling 13），否则显示名**静默**回落成 wxid。
 
@@ -25,7 +52,10 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
 
     `whole_second`（MCP 翻页用，同 `recent_messages`）：每一页都以整秒为界。多取一条只为看出
     页尾那一秒是否被 limit 切开——切开了就把这一秒的命中全部取回（可能超过 limit），并在
-    `more` 里答「还有没有更早的」；于是下一页传「本页最早一条的秒」既不重复也不漏。"""
+    `more` 里答「还有没有更早的」；于是下一页传「本页最早一条的秒」既不重复也不漏。
+
+    `with_chats`（MCP 用，CLI 不传）：不限会话时顶层补 `chats`（见 `_add_chat_names`）；限定会话时
+    补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
     ctx = pkg_context(account)
     chat_id = ctx.resolve_optional(contact)
     if isinstance(chat_id, NeedConfirm):
@@ -52,7 +82,15 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
         else:
             res["hits"] = hits[:lim]      # 边界落在整秒上（或本来就取尽了）
         res["total"], res["more"] = len(res["hits"]), more
+    fell_back = False
+    if with_chats:
+        if chat_id:
+            res["chat_id"] = chat_id
+        else:
+            fell_back = _add_chat_names(ctx, res)   # 先取名、后收降级：取名漂移的说明也要带出去
     res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]   # EA-013：合并 FTS 降级说明
+    if fell_back:
+        _note_roster_fallback(res)
     return res
 
 
@@ -85,8 +123,11 @@ def semantic_after_truncation(*, offset: int, shown: int, limit: int) -> Semanti
 def search_messages(query: str, *, contact: str | None = None,
                     account: str | None = None,
                     after_ts: int | None = None, before_ts: int | None = None,
-                    limit: int = 20, mode: str = "hybrid") -> dict | NeedConfirm:
-    """Phase 05 统一检索（关键词 / 语义 / RRF 融合）。返回**片段 + msg_key**。"""
+                    limit: int = 20, mode: str = "hybrid",
+                    with_chats: bool = False) -> dict | NeedConfirm:
+    """Phase 05 统一检索（关键词 / 语义 / RRF 融合）。返回**片段 + msg_key**。
+
+    `with_chats`（MCP 用，CLI 不传）：顶层补 `chats`（见 `_add_chat_names`）。"""
     ctx = pkg_context(account)
     chat_id = ctx.resolve_optional(contact)
     if isinstance(chat_id, NeedConfirm):
@@ -96,7 +137,10 @@ def search_messages(query: str, *, contact: str | None = None,
         query, account=ctx.account, chat_id=chat_id,
         after_ts=after_ts, before_ts=before_ts,
         limit=pkg_clamp_limit(limit, LIMIT_RETRIEVAL), mode=mode)
+    fell_back = _add_chat_names(ctx, res) if with_chats else False
     res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]
+    if fell_back:
+        _note_roster_fallback(res)
     return res
 
 

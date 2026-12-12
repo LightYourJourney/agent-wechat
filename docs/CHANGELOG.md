@@ -3,6 +3,29 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### MCP 第五轮效率优化（2026-12-12）
+
+审计、实测与真实模型评测见 docs/MCP_EFFICIENCY.md §11。只改 MCP 返回，CLI 输出不变。
+
+**接口变化（MCP 返回字段）**
+
+- `search_history`：每条去掉 `ts`、`msg_type`、`sender_id`、`is_self`，自己发的 sender 写「我」；限定会话时 `chat_id` 只在顶层给一次。
+- `search_messages`：去掉 `budget` 块与每条的 `ts`，自己发的 sender 写「我」。
+- `get_message_media`：每条去掉 `time`（保留 `when`），不再给值为 null 的键。
+- `get_message_context`：去掉 notice，顶层 `untrusted: true` 保留。
+- `get_recent_messages`：`when` 按天分组（每天第一条带日期，其余只写「时:分」）。
+- `search_history`（不限会话时）与 `search_messages` 新增顶层 `chats`（会话 id → 显示名）。
+- `export_full_history` 新增 `wait` 参数（默认 0 = 旧行为），几秒就完的导出一次调用就能拿到结果。
+- 对外广播的参数 schema 精简（可选参数不再写成 `anyOf [X, null]`），服务端仍接受 null。
+
+**行为变化**
+
+- 名字解析：输入与某个备注 / 昵称 / 微信号 / username 完全相同且只有一个时直接选中，不再与包含它的名字一起要求确认；昵称与微信号也参与匹配。CLI 与 MCP 一起变，`AGENT_WECHAT_DENY` 照常生效。
+- 没有向量的账号做 hybrid 检索时不再导入 sqlite_vec（首调约 120 ms → 9 ms）。
+- 检索结果的会话名批量读取，一页命中只读一次 contact.db。
+
+**效果（合成库）**：工具定义约 −10%（参数 schema −33%）；`get_recent_messages`（50 条）−10%、`search_history` −16%；名字精确匹配与导出 `wait` 各省一次调用。曾试过让普通文字消息不带 `msg_key`（再省约三成），Opus 评测显示取前后文要多一次调用，已撤回。
+
 ### 第二轮全项目审查修复（2026-12-10）
 
 同样六路审查，并专门检查上一轮修复（8c33a53）有没有引入新问题。每个缺陷先写复现测试、在旧代码上确认失败再改。

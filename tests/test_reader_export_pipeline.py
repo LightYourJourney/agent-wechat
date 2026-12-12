@@ -360,6 +360,62 @@ def test_resolve_one_exact_custom_wechat_id(env, monkeypatch):
     assert chat_id is None and len(cands) == 2
 
 
+def _contacts_stub(r, monkeypatch, *rows):
+    """rows: (username, remark, nick_name, alias)；display 规则同 `_contacts_uncached`。"""
+    monkeypatch.setattr(r, "_contacts_all_cached", lambda: [
+        {"username": u, "display": remark or nick or u, "remark": remark,
+         "nick_name": nick, "alias": alias, "kind": "direct"}
+        for u, remark, nick, alias in rows])
+
+
+def test_resolve_one_exact_name_beats_substring(env, monkeypatch):
+    """备注「同事1」同时是「同事10」…的子串：整串相等的那个直接选中，不再报歧义。"""
+    r = reader.MessageReader(ACCT)
+    _contacts_stub(r, monkeypatch,
+                   ("wxid_a1", "同事1", "nick1", None), ("wxid_a10", "同事10", "nick10", None),
+                   ("wxid_a11", "同事11", "nick11", None))
+    assert r.resolve_one("同事1") == ("wxid_a1", [])
+    chat_id, cands = r.resolve_one("同事")                      # 没有整串相等：仍是子串歧义
+    assert chat_id is None and len(cands) == 3
+
+
+def test_resolve_one_matches_nick_name_and_alias(env, monkeypatch):
+    """展示名是备注时，昵称与微信号 alias 也得认（此前 `list_contacts` 搜得到、解析却报找不到）。"""
+    r = reader.MessageReader(ACCT)
+    _contacts_stub(r, monkeypatch,
+                   ("wxid_a1", "同事1", "nick1", "alias_one"), ("wxid_a10", "同事10", "nick10", None))
+    assert r.resolve_one("nick1") == ("wxid_a1", [])            # 昵称整串相等，压过 nick10 的子串
+    assert r.resolve_one("alias_one")[0] == "wxid_a1"
+    chat_id, cands = r.resolve_one("nick")                      # 昵称子串：两个都命中
+    assert chat_id is None and {c["username"] for c in cands} == {"wxid_a1", "wxid_a10"}
+    assert r.resolve_one("ALIAS_")[0] == "wxid_a1"             # 子串忽略大小写
+    assert r.resolve_one("NICK1")[0] == "wxid_a1"              # 精确匹配同口径：忽略大小写
+
+
+def test_resolve_one_several_exact_matches_still_ask(env, monkeypatch):
+    """两个及以上整串相等仍要用户挑——候选只列这几个，不带子串命中的人。"""
+    r = reader.MessageReader(ACCT)
+    _contacts_stub(r, monkeypatch,
+                   ("wxid_a", "老王", "x", None), ("wxid_b", None, "老王", None),
+                   ("wxid_c", "老王头", None, None))
+    chat_id, cands = r.resolve_one("老王")
+    assert chat_id is None and [c["username"] for c in cands] == ["wxid_a", "wxid_b"]
+
+
+def test_resolve_exact_hit_on_denied_chat_still_denied(env, monkeypatch):
+    """精确命中一个被拒会话：解析照常选中，随后的读取范围检查照样拒绝，报错里不带别的候选。"""
+    from agent_wechat import usecases
+    monkeypatch.setattr(reader.MessageReader, "_contacts_all_cached", lambda self: [
+        {"username": "wxid_a1", "display": "同事1", "remark": "同事1", "nick_name": "nick1",
+         "alias": None, "kind": "direct"},
+        {"username": "wxid_a10", "display": "同事10", "remark": "同事10", "nick_name": "nick10",
+         "alias": None, "kind": "direct"}])
+    for name in ("同事1", "nick1"):
+        with pytest.raises(errors.ScopeDenied) as ei:
+            usecases.recent_messages(name, account=ACCT, deny=frozenset({"wxid_a1"}))
+        assert "wxid_a10" not in str(ei.value) and "同事10" not in str(ei.value)
+
+
 def test_recent_orders_same_second_messages_by_local_id(wechat, env):
     """EA-016：`recent` 的排序键此前只有 `m.ts`——**同一秒**的消息顺序于是取决于扫描顺序，
     而扫描是 `ORDER BY local_id DESC`（:439 的 `order_desc=True`）+ 稳定排序 ⇒ 同秒的两条

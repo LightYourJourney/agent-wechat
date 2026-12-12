@@ -106,7 +106,11 @@ def connect() -> sqlite3.Connection:
     返回裸 Connection，关闭由 build_index / semantic_search 的 try/finally 负责
     （sqlite-vec 的知识只留在本模块，不委派给 store 的连接 owner）。
     """
-    con = store.connect()
+    return _attach_vec(store.connect())
+
+
+def _attach_vec(con: sqlite3.Connection) -> sqlite3.Connection:
+    """`connect()` 的后半：给一条 store 连接装扩展、建表、迁移；失败时关掉连接再抛。"""
     try:
         con.enable_load_extension(True)
         _sqlite_vec().load(con)
@@ -2524,7 +2528,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     if not query.strip():
         raise SearchInputError("检索串不能为空（或全空白）")
     search.check_text(query)     # 孤立代理字符：与关键词检索同一闸，别让嵌入器抛裸编码错误
-    con = connect()
+    con = store.connect()
     try:
         if limit < 1:
             raise SearchInputError("limit 必须为正整数", hint="limit 应为 ≥1 的整数")
@@ -2537,14 +2541,20 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
                      "更靠后的结果取不到；要看更多请限定会话或时间窗，要穷举原话请用关键词检索")
         _check_max_distance(max_distance)
         cutoff = DEFAULT_MAX_DISTANCE if max_distance is None else max_distance
+        # 先在**没装扩展**的连接上判空：这几张表（vector_meta / vector_state / vector_watermark）都是
+        # 普通表，而 `import sqlite_vec` 约 145 ms——没向量的账号（轻装、还没构建）不必为注定空手而归
+        # 的语义一路付这笔钱。表不在 = 从没建过向量索引 = 空。
         # 顺序要紧：先判模型是否匹配，再判是否为空——不匹配的索引一律不得查询。
         # 判据必须模型无关（`_meta()` 按 MODEL_ID 过滤，异模型的行对它不可见，
         # 用它会让本分支永不可达），且必须看「是否存在任何异模型行」而非「最新一行」；
         # 该判据与错误文案由 _ensure_model_ok 独占（与 build_index 同源）。
-        _ensure_model_ok(con)
-        meta = _meta(con)
+        has_meta = store.has_table(con, "vector_meta")
+        if has_meta:
+            _ensure_model_ok(con)
+        meta = _meta(con) if has_meta else None
         if meta is None or meta["embedded"] == 0 or not _account_has_vectors(con, account):
             raise VectorIndexEmpty("向量索引为空", hint="请先构建向量语义索引")
+        con = _attach_vec(con)                  # 有向量：装扩展、核对向量库版本，照旧
         vec = list((embedder or default_embedder()).embed_query(query_text(query)))
         if len(vec) != store.VECTOR_DIM:
             raise VectorError(

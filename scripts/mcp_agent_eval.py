@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import statistics
 import subprocess
@@ -48,6 +49,10 @@ TASKS = [
      {"export_full_history"}, "30000"),
     # 两个互不依赖的只读调用：看是否在同一回合里并行发出
     ("分别看看张三和同事1最近各聊了什么，各用一句话概括。", {"get_recent_messages"}, None),
+    # 第五轮：普通文字消息不再带 msg_key——看取某条文字消息的前后文是否多花调用
+    ("张三最近发的一条消息前后还聊了什么？给出那条消息及前后各两条原文。", {"get_recent_messages"}, None),
+    # 第五轮：检索结果顶层带 chats（会话 id → 显示名）——看回答「在哪个会话」是否省掉补查
+    ("提到「报销」的消息出现在哪些会话里？列出会话名字。", {"search_messages", "search_history"}, None),
 ]
 
 
@@ -75,8 +80,11 @@ def run_one(prompt: str, cfg: pathlib.Path, model: str) -> dict:
     # 已跑完（已付费）的全部结果。
     error = None
     try:
+        # server 启动时要先造合成库再导出：机器忙时会超过 Claude Code 默认的 MCP 连接时限，模型就只看到
+        # 「没有工具」、一句话答完——那种运行测的是机器负载，不是 server。默认放宽到 180 s。
+        env = {**os.environ, "MCP_TIMEOUT": os.environ.get("MCP_TIMEOUT", "180000")}
         p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                           timeout=600, cwd=tempfile.gettempdir())
+                           timeout=600, cwd=tempfile.gettempdir(), env=env)
         stdout = p.stdout
         if p.returncode != 0:
             error = f"claude 退出码 {p.returncode}：{(p.stderr or '').strip()[:300]}"
