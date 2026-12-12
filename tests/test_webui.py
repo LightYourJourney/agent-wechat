@@ -384,3 +384,31 @@ def test_a_non_object_post_body_is_a_400_not_a_dropped_connection(srv, body):
 def test_out_of_range_integers_are_a_400_not_a_dropped_connection(srv, path):
     res, raw = _req(srv, path)
     assert res.status == 400 and "超出范围" in _json(res, raw)["error"]
+
+
+def test_timeline_cursor_keeps_same_second_rows_from_different_shards(tmp_path, monkeypatch):
+    from helpers import mk_row
+    _env(tmp_path, monkeypatch, seed=False)
+    rows = [mk_row(ACCT, CHAT, 1, str(i), shard=f"message_{i}.db", ts=T0)
+            for i in range(3)]
+    with store.open() as con:
+        store.upsert_batch(con, rows)
+    qs = {"account": [ACCT], "chat": [CHAT], "limit": ["1"]}
+    for i in (2, 1, 0):
+        page = webui._route("/api/timeline", qs)
+        assert [r["content"] for r in page["messages"]] == [str(i)]
+        if i:
+            qs.update(urllib.parse.parse_qs(urllib.parse.urlencode(page["next_cursor"])))
+    assert page["next_cursor"] is None
+
+
+def test_chats_applies_deny_before_the_hard_limit(tmp_path, monkeypatch):
+    from helpers import mk_row
+    _env(tmp_path, monkeypatch)
+    blocked = [f"blocked{i}@chatroom" for i in range(100)]
+    with store.open() as con:
+        store.upsert_batch(con, [mk_row(ACCT, chat, 1, "x", ts=T0 + 100 + i)
+                                 for i, chat in enumerate(blocked)])
+    monkeypatch.setenv("AGENT_WECHAT_DENY", ",".join(blocked))
+    page = webui._route("/api/chats", {"account": [ACCT], "limit": ["100"]})
+    assert [c["chat_id"] for c in page["chats"]] == [CHAT]

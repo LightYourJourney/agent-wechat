@@ -721,3 +721,23 @@ def test_finished_records_are_pruned_but_running_ones_never(tmp_path, monkeypatc
     assert "old" not in kept, "过期的已结束记录要清掉"
     assert len(kept - {"run"}) <= 3, kept
     assert tid in kept and "d4" in kept and "d0" not in kept, kept
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_thread_start_failure_does_not_leave_running_records(monkeypatch, background):
+    def fail_start(self):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", fail_start)
+        with pytest.raises(errors.TaskBusy, match="线程"):
+            if background:
+                tasks.start("export", lambda tid: 0)
+            else:
+                with tasks.claim("sync"):
+                    pytest.fail("心跳没有启动，不能进入写入步骤")
+    assert not tasks.running()
+    _simulate_restart()
+    assert not tasks.running()
+    tid = tasks.start("export", lambda tid: 2)
+    assert _wait_done(tid)["rows"] == 2

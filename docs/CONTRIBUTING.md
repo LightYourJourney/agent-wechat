@@ -10,10 +10,12 @@ git clone https://github.com/LightYourJourney/agent-wechat.git ~/agent-wechat
 cd ~/agent-wechat
 uv sync --all-extras             # 运行时依赖 + 可选的语义检索组件（门禁的类型检查要它）；
                                  # dev 组（pytest 等，见 pyproject 的 [dependency-groups].dev）默认一并装
-uv run pytest tests/ -q          # 运行测试
+uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
 ```
 
-要求：macOS + 微信 4.1.x + sqlcipher + lldb（见 [INSTALL.md](INSTALL.md)）。
+默认测试使用临时目录和合成数据，需要支持 SQLite 扩展的 Python、sqlcipher CLI、本机回环端口和
+进程状态查询权限。CI 采用 macOS 和 uv 管理的 Python。微信登录与真实账号数据只用于真机验证，
+详见 [INSTALL.md](INSTALL.md)。
 
 ## 2. 架构约定（改代码前必读）
 
@@ -33,12 +35,9 @@ uv run pytest tests/ -q          # 运行测试
 | 层 | 方式 |
 |---|---|
 | 路径/账号/store/search | 纯单测或合成数据（CI 可跑） |
-| 解密/导出管道 | **合成加密库**（`tests/test_decrypt_pipeline.py`：用 sqlcipher 加密已知明文，
-  验证快照→派生→解密→校验全链路，含错误密钥拒绝路径） |
-| 密钥获取 / 真实 schema / 媒体内容 | **真机人工验证**（无法 mock）：跑 `status --verify-keys`、
-  `inspect`、`recent`，按 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §6 自检 |
-| 真机层（`slow` ＋ `real` 标记的用例） | `uv run pytest tests/ -m slow` **或** `uv run pytest tests/ -m real`
-  ——两个入口都要能收全（EA-115：此前 `-m real` 漏掉 `test_vector_real.py`，两处口径分叉） |
+| 解密/导出管道 | **合成加密库**（`tests/test_decrypt_pipeline.py`：用 sqlcipher 加密已知明文，验证快照→派生→解密→校验全链路，含错误密钥拒绝路径） |
+| 密钥获取 / 真实 schema / 媒体内容 | **真机人工验证**（无法 mock）：跑 `status --verify-keys`、`inspect`、`recent`，按 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §6 自检 |
+| 真机层（`slow` ＋ `real` 标记的用例） | `uv run pytest tests/ -m slow` **或** `uv run pytest tests/ -m real` ——两个入口都要能收全（EA-115：此前 `-m real` 漏掉 `test_vector_real.py`，两处口径分叉） |
 
 新增功能时：先写能复现问题的测试，再修；涉及数据写入的功能必须补幂等性测试
 （连续跑两次结果一致）。

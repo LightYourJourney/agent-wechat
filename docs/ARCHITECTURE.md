@@ -325,13 +325,17 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
 | 水位线与数据同事务 | 先写数据后改水位线 | 任意时刻被杀都一致：最多重复扫一批（幂等吸收），绝不丢数据。唯一例外是识别到表重建时的水位线归零（`store.reset_export_watermark`）：它先单独提交，崩在中间最坏是下一轮再从头扫一遍（键含 create_time，重扫幂等） |
 | 导出与向量化解耦 | 导出时同时嵌入 | 嵌入是 CPU 密集长任务，与 I/O 管道耦合会互相拖累。已落地：`vector.py` 独立嵌入管道，手动/按需触发 |
 
-**消息信封契约**：`get_recent_messages` / `search_history` / `semantic_search` 三处返回的消息
-统一带 `msg_key` 字段（`account|chat_md5|shard|local_id|create_time`，由消息的身份/位置字段派生，
-跨导出稳定）。这是存储与 CLI 输出的形态；MCP 返回的是短键 `<chat_md5 前 8 位>:<local_id>:<create_time>`，
-且 `search_history` 的命中去掉了 `id` / `shard` / `local_id`（见 TOOLS.md「通用约定」与 §6）。
-`msg_key` 与 `search_history` hits 里既有的 `id`（`messages.id`，DB rowid）不是同一件事
-——rowid 随重建变化，`msg_key` 是指认消息的稳定句柄，供 `get_message_media` 指认
-「这条消息的媒体是什么」。三处消费点同步添加，避免字段名冲突（`id` 已被占用）。
+**消息标识与定位**
+
+索引、CLI 的 JSON 输出和导出产物使用完整键 `account|chat_md5|shard|local_id|create_time`。
+重建索引可能改变 `messages.id`，按消息定位时应使用 `msg_key`。
+MCP 文本结果使用短键 `<chat_md5 前 8 位>:<local_id>:<create_time>`，歧义时需提供完整键。
+
+- `search_history`、`semantic_search`、`search_messages` 每条命中都带键。
+- `get_recent_messages` 的文字消息与 `get_message_context` 的文字邻居省略键。用会话和
+  `at`（补齐日期的本机时间，精确到分钟）定位后，目标消息均带键。详见 [TOOLS.md §15](TOOLS.md)。
+- 工作台时间线和上下文按 `(ts, local_id, msg_key)` 排序。前两项在不同分片间可能重复，
+  完整键用于确定先后顺序。工作台的 `next_cursor` 应整体回传。
 
 ## 5. 安全设计要点
 

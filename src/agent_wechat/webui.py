@@ -49,6 +49,7 @@ _INDEX_HTML = """<!doctype html>
 </header>
 <p id="noauth" class="warn" hidden>请用终端里打印的链接打开（`agent-wechat ui` 启动时印出的
 带 #token= 的地址）。</p>
+<p id="error" role="alert"></p>
 <main>
 <section>
   <h2>账号 / 会话</h2>
@@ -72,7 +73,7 @@ _INDEX_HTML = """<!doctype html>
 <section><h2>证据 / 上下文</h2><div id="evidence"></div></section>
 <section>
   <h2>时间线</h2>
-  <div id="timeline"></div><button id="older">加载更早</button>
+  <div id="timeline"></div><button id="older" disabled>加载更早</button>
 </section>
 <section><h2>状态</h2><pre id="status"></pre></section>
 </main>
@@ -122,10 +123,31 @@ function el(tag, text, cls) {
   if (cls) n.className = cls;
   return n;
 }
-async function api(path, opts) {
-  const res = await fetch(path, {...opts, headers: {...(opts && opts.headers), 'X-AW-Token': token}});
+// 每个区域只接收最后一次请求的结果。切换账号时连已经返回、尚在解析的响应也作废。
+const requests = new Map();
+function clearPanel(id) {
+  requests.get(id)?.abort();
+  requests.delete(id);
+  $(id).replaceChildren();
+}
+async function run(id, render) {
+  requests.get(id)?.abort();
+  const controller = new AbortController();
+  requests.set(id, controller);
+  $('error').textContent = '';
+  try {
+    await render(controller.signal);
+  } catch (e) {
+    if (!controller.signal.aborted) $('error').textContent = String(e);
+  } finally {
+    if (requests.get(id) === controller) requests.delete(id);
+  }
+}
+async function api(path, signal) {
+  const res = await fetch(path, {signal, headers: {'X-AW-Token': token}});
   const body = await res.json();
-  if (res.status === 401) needLink();      // 服务重启过：令牌每次启动重新生成
+  signal.throwIfAborted();
+  if (res.status === 401) needLink();
   if (!res.ok) throw new Error(body.error || res.status);
   return body;
 }
@@ -135,14 +157,15 @@ function params(obj) {
   for (const [k, v] of Object.entries(obj)) if (v !== '' && v != null) q.set(k, v);
   return q.toString();
 }
-async function loadAccounts() {
-  const s = await api('/api/status');
+async function loadAccounts(signal) {
+  const s = await api('/api/status', signal);
   const sel = $('account');
   sel.replaceChildren(...s.accounts.map((a) => el('option', a)));
   $('status').textContent = JSON.stringify(s, null, 2);
+  if (acct() && s.index_exists) run('chats', loadChats);
 }
-async function loadChats() {
-  const res = await api('/api/chats?' + params({account: acct(), q: $('chat').value}));
+async function loadChats(signal) {
+  const res = await api('/api/chats?' + params({account: acct(), q: $('chat').value}), signal);
   $('chats').replaceChildren(...res.chats.map((c) => {
     const o = el('option'); o.value = c.chat_id; o.label = c.display + ' (' + c.messages + ')';
     return o;
@@ -154,12 +177,14 @@ function dayStart(str, addDays) {
   const [y, m, d] = str.split('-').map(Number);
   return new Date(y, m - 1, d + addDays).getTime() / 1000;
 }
-async function doSearch() {
+async function doSearch(signal) {
+  $('hits').replaceChildren();
+  clearPanel('evidence');
   const after = $('after').value ? dayStart($('after').value, 0) : null;
   const before = $('before').value ? dayStart($('before').value, 1) : null;
   const res = await api('/api/search?' + params({
     account: acct(), chat: $('chat').value, q: $('q').value,
-    mode: $('mode').value, limit: $('limit').value, after, before }));
+    mode: $('mode').value, limit: $('limit').value, after, before }), signal);
   const items = res.hits.map((h) => {
     const li = el('li');
     li.append(el('div', h.snippet));
@@ -171,8 +196,12 @@ async function doSearch() {
   $('hits').replaceChildren(...items);
   if (res.degraded.length) $('hits').append(el('li', '降级：' + JSON.stringify(res.degraded), 'meta'));
 }
-async function showEvidence(msgKey) {
-  const res = await api('/api/evidence?' + params({account: acct(), key: msgKey}));
+function showEvidence(msgKey) {
+  clearPanel('evidence');
+  return run('evidence', signal => loadEvidence(msgKey, signal));
+}
+async function loadEvidence(msgKey, signal) {
+  const res = await api('/api/evidence?' + params({account: acct(), key: msgKey}), signal);
   const box = $('evidence');
   box.replaceChildren(...res.messages.map((m) => {
     const d = el('div');
@@ -183,17 +212,22 @@ async function showEvidence(msgKey) {
   const chatId = res.chat_id || $('chat').value;
   if (chatId) {
     try {
-      const media = await api('/api/media?' + params({account: acct(), key: msgKey, chat: chatId}));
+      const media = await api('/api/media?' + params({account: acct(), key: msgKey, chat: chatId}), signal);
       box.append(el('pre', JSON.stringify(media, null, 2)));
     } catch (e) {
-      box.append(el('div', '媒体状态查询失败：' + String(e), 'meta'));
+      if (!signal.aborted) box.append(el('div', '媒体状态查询失败：' + String(e), 'meta'));
     }
   }
 }
-async function loadTimeline(reset) {
-  const q = {account: acct(), chat: $('chat').value, limit: 30};
-  if (!reset && cursor) Object.assign(q, cursor);
-  const res = await api('/api/timeline?' + params(q));
+async function loadTimeline(signal) {
+  const q = {account: acct(), chat: $('chat').value, limit: 30, ...cursor};
+  $('older').disabled = true;
+  let res;
+  try {
+    res = await api('/api/timeline?' + params(q), signal);
+  } finally {
+    if (!signal.aborted) $('older').disabled = !cursor;
+  }
   const rows = res.messages.map((m) => {
     const d = el('div');
     d.append(el('div', fmt(m.ts) + ' · ' + m.sender + deletedNote(m), 'meta'));
@@ -201,28 +235,41 @@ async function loadTimeline(reset) {
     d.addEventListener('click', () => showEvidence(m.msg_key));
     return d;
   });
-  if (reset) $('timeline').replaceChildren();
   $('timeline').append(...rows);
   cursor = res.next_cursor;
   $('older').disabled = !cursor;
 }
-$('account').addEventListener('change', () => {
-  // 换账号 = 换一份数据：时间线与游标都属于上一个账号，留着会让「加载更早」把新账号的
-  // 第一页接在旧账号的行后面。
+function resetChat() {
+  for (const id of ['timeline', 'evidence', 'hits']) clearPanel(id);
   cursor = null;
-  $('timeline').replaceChildren();
   $('older').disabled = true;
-  loadChats();
+  $('error').textContent = '';
+}
+function resetAccount() {
+  resetChat();
+  clearPanel('chats');
+  $('chat').value = '';
+  $('q').value = '';
+}
+$('account').addEventListener('change', () => {
+  resetAccount();
+  run('chats', loadChats);
 });
-// 换会话即从第一页重载：游标属于某一个会话，沿用它会把新会话的结果接在旧行后面。
-$('chat').addEventListener('change', () => loadTimeline(true));
-$('loadChats').addEventListener('click', loadChats);
-$('search').addEventListener('click', doSearch);
-$('older').addEventListener('click', () => loadTimeline(false));
+$('chat').addEventListener('input', resetChat);
+$('chat').addEventListener('change', () => {
+  resetChat();
+  if ($('chat').value) run('timeline', loadTimeline);
+});
+$('loadChats').addEventListener('click', () => run('chats', loadChats));
+$('search').addEventListener('click', () => run('hits', doSearch));
+$('older').addEventListener('click', () => run('timeline', loadTimeline));
 function start() {
   if (token) {
     $('noauth').hidden = true;
-    loadAccounts().catch((e) => { $('status').textContent = String(e); });
+    resetAccount();
+    clearPanel('account');
+    clearPanel('status');
+    run('status', loadAccounts);
   } else needLink();
 }
 takeTokenFromHash();
@@ -502,14 +549,7 @@ def _route(path: str, qs: dict) -> dict:
     denied = retrieval.denied_chat_ids()
     if path == "/api/chats":
         limit = _limit(qs, 50)
-        # 先过滤再截断：只取 limit 条再滤，被拒会话占满最近几条时下拉就空了。同一会话在索引里
-        # 可能有真名与 `md5:` 两种 chat_id，所以按每个被拒项两行多取（取数侧上限 100，不另改它）。
-        rows = usecases.chats(acct, query=_one(qs, "q"), limit=limit + 2 * len(denied))
-        if denied:
-            from . import messages as msg_mod
-            denied_md5 = {msg_mod.chat_md5(c) for c in denied}
-            rows = [r for r in rows if msg_mod.chat_md5(r["chat_id"]) not in denied_md5]
-        return {"chats": rows[:limit]}
+        return {"chats": usecases.chats(acct, query=_one(qs, "q"), limit=limit, deny=denied)}
     if path == "/api/timeline":
         chat = _one(qs, "chat")
         if not chat:
@@ -517,6 +557,7 @@ def _route(path: str, qs: dict) -> dict:
         retrieval.ensure_allowed(chat, denied)
         return usecases.timeline(chat, account=acct, before_ts=_int(qs, "ts"),
                                  before_local_id=_int(qs, "local_id"),
+                                 before_msg_key=_one(qs, "msg_key") or None,
                                  limit=_limit(qs))
     if path == "/api/search":
         # 直接用 core retrieval + 显式 chat_id：工作台检索侧只读索引，不做展示名解析

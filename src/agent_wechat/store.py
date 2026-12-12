@@ -1734,7 +1734,7 @@ def chat_md5_in_index(con: sqlite3.Connection, account: str) -> set[str]:
 
 
 def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
-                   limit: int = 50) -> list[dict]:
+                   limit: int = 50, deny: frozenset[str] = frozenset()) -> list[dict]:
     """索引里出现过的会话（有界），供工作台的会话选择器使用。**不读微信库、不要密钥。**
 
     计数只算未立碑的消息（`purge --chat` 两段式的中间态里行还在），全部立碑的会话不出现。
@@ -1745,6 +1745,8 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
               .replace("%", "\\%").replace("_", "\\_"))
     # 账号没有墓碑就不带墓碑谓词：这条聚合读全行，逐行查排除清单慢一个量级（见 tombstone_filter）
     tomb = "".join(f" AND {t}" for t in search.tombstone_filter(con, account))
+    blocked = [messages.chat_md5(c) for c in deny]
+    scope = f" AND m.chat_md5 NOT IN ({','.join('?' * len(blocked))})" if blocked else ""
     rows = con.execute(
         "SELECT m.chat_id AS chat_id,"
         " COALESCE(MAX(dn.display_name), m.chat_id) AS display,"
@@ -1752,29 +1754,31 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
         " FROM messages m LEFT JOIN display_names dn"
         "   ON dn.account = m.account AND dn.chat_id = m.chat_id"
         "  AND dn.member_key = m.chat_id"
-        " WHERE m.account = ?" + tomb +
+        " WHERE m.account = ?" + tomb + scope +
         " AND (m.chat_id LIKE ? ESCAPE '\\'"
         "   OR COALESCE(dn.display_name, '') LIKE ? ESCAPE '\\')"
-        " GROUP BY m.chat_id ORDER BY last_ts DESC LIMIT ?",
-        (account, f"%{needle}%", f"%{needle}%", limit)).fetchall()
+        " GROUP BY m.chat_id ORDER BY last_ts DESC, m.chat_id LIMIT ?",
+        (account, *blocked, f"%{needle}%", f"%{needle}%", limit)).fetchall()
     return [dict(r) for r in rows]
 
 
 def message_page(con: sqlite3.Connection, account: str, chat_id: str, *,
                  before_ts: int | None = None, before_local_id: int | None = None,
-                 limit: int = 50) -> dict:
-    """按 `(ts, local_id)` 倒序的**有界分页**；`next_cursor` 为 None 表示到底了。
+                 before_msg_key: str | None = None, limit: int = 50) -> dict:
+    """按 `(ts, local_id, msg_key)` 倒序的**有界分页**；`next_cursor` 为 None 表示到底了。
 
     不读微信库：工作台时间线只回索引里的行（purge 过的会话这里自然为空）。
     已立碑的消息不返回（删行事务未提交的窗口里行还在），口径同三路检索。
     """
     from . import search      # 惰性：理由见 `chats_in_index`
     limit = max(1, min(int(limit), 100))
-    where = ["m.account = ?", "m.chat_id = ?", *search.tombstone_filter(con, account)]
-    args: list[object] = [account, chat_id]
+    chat_sql, chat_args = search.chat_filter(con, account, chat_id)
+    where = ["m.account = ?", chat_sql, *search.tombstone_filter(con, account)]
+    args: list[object] = [account, *chat_args]
     if before_ts is not None and before_local_id is not None:
-        where.append("(m.ts < ? OR (m.ts = ? AND m.local_id < ?))")
-        args.extend([int(before_ts), int(before_ts), int(before_local_id)])
+        # 旧客户端的两段游标仍跳过整个并列组。新游标只跳过实际看过的行。
+        where.append("(m.ts, m.local_id, m.msg_key) < (?, ?, ?)")
+        args.extend([int(before_ts), int(before_local_id), before_msg_key or ""])
     args.append(limit + 1)            # 多取一条判断是否还有下一页
     rows = con.execute(
         "SELECT m.msg_key, m.chat_id, m.ts, m.local_id, m.is_self, m.content,"
@@ -1786,7 +1790,7 @@ def message_page(con: sqlite3.Connection, account: str, chat_id: str, *,
     rows = rows[:limit]
     cursor = None
     if more and rows:
-        cursor = {"ts": rows[-1]["ts"], "local_id": rows[-1]["local_id"]}
+        cursor = {k: rows[-1][k] for k in ("ts", "local_id", "msg_key")}
     return {"messages": [messages.take_source_deleted(dict(r)) for r in rows],
             "next_cursor": cursor}
 

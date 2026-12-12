@@ -33,19 +33,21 @@ uv sync --extra semantic     # 另要语义检索（向量索引）时用这一�
 uv run agent-wechat status
 ```
 
-基础依赖 6 个：`mcp`（MCP SDK）、`zstandard`（WCDB 压缩解码）、`sqlcipher3-wheels`（进程内 SQLCipher）、`sqlite-vec`（向量表）、`cryptography`（图片 dat 的 AES 解密）、`pilk`（语音 SILK→WAV）；其余全为标准库。**语义检索是可选安装项 `[semantic]`**（`fastembed` 与近似索引用的 `usearch`，连同 onnxruntime / numpy 等约 130 MB；首次建索引再下载约 95 MB 模型）：不装时关键词检索照常，`semantic` 与 `hybrid` 的语义一路明确降级，`doctor` 的 `vector.installed` 会显示 `false`。注意 `uv sync` 是**精确同步**：装过 `[semantic]` 后再跑一次不带 `--extra semantic` 的 `uv sync` 会把它卸掉（`uv run` 不会）。语音为按需能力：缺 `pilk` 只降级。
+基础安装包含 `mcp`、`zstandard`、`sqlite-vec`、`cryptography` 和 `pilk`。
+Python 3.12–3.14 还会安装 `sqlcipher3-wheels`，Python 3.15 及以上需要另装 sqlcipher CLI（见 §1）。
+
+**语义检索是可选安装项 `[semantic]`**（`fastembed` 与近似索引用的 `usearch`，连同 onnxruntime / numpy 等约 130 MB；首次建索引再下载约 95 MB 模型）：不装时关键词检索照常，`semantic` 与 `hybrid` 的语义一路明确降级，`doctor` 的 `vector.installed` 会显示 `false`。注意 `uv sync` 是**精确同步**：装过 `[semantic]` 后再跑一次不带 `--extra semantic` 的 `uv sync` 会把它卸掉（`uv run` 不会）。语音为按需能力：缺 `pilk` 只降级。
 
 > **`uv.lock` 里的下载源是清华镜像**（`pypi.tuna.tsinghua.edu.cn`）：它由作者本机的
 > uv 配置生成，锁定文件因此记录了镜像 URL。**当你在中国大陆之外、或该镜像不可达**时，
-> 用下面任一种方式跳过锁定文件：
+> 可在本地副本显式改用 PyPI。
 >
 > ```bash
-> uv sync --no-frozen      # 按 pyproject 重新解析，走你自己配置的源
-> # 或显式指定官方源
-> UV_DEFAULT_INDEX=https://pypi.org/simple uv sync --refresh
+> uv sync --default-index https://pypi.org/simple
 > ```
 >
-> 版本约束与 `uv.lock` 一致，只是来源不同。
+> 切换源可能改写 `uv.lock` 中的来源和解析结果，提交前请核对差异。需要按仓库原锁文件安装时使用
+> `uv sync --frozen`，并确保能访问锁定的镜像或已有完整缓存。
 
 ### 2.1 全局命令（可选，推荐）
 

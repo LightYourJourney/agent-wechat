@@ -5,7 +5,11 @@
 > 全量导出聊天记录到本地检索库用于分析与 LLM 蒸馏，或把朋友圈导出成
 > 可离线阅读的 HTML 时间线。
 
-**仅限本机、本人已登录的微信账号、纯本地处理。** 解密自己的聊天数据库涉及合规争议
+**仅限本人在本机已登录的微信账号。** 本地索引与导出文件含聊天明文。接入 MCP 后，
+返回的消息会进入 Agent 会话，使用云端模型时可能离开本机。网络请求与存储位置见
+[隐私与安全](docs/SECURITY.md)。
+
+解密自己的聊天数据库涉及合规争议
 ——同类开源项目 chatlog 于 2025-10 被微信官方函件后删库。本仓库公开仅供阅读与审计，
 **不构成对合规性的背书**，使用风险自负；不得用于获取他人数据。详见
 [SECURITY.md](docs/SECURITY.md) §5。
@@ -53,7 +57,7 @@
 │  reader    消息解码（zstd/类型掩码/群前缀）与流式产出          │
 │  export    流式导出管道（幂等 upsert + 水位线 + 长任务）      │
 │  store     本地检索库（SQLite + FTS5 trigram）                │
-│  search    检索路由（trigram / LIKE 兜底）                    │
+│  search    检索路由（trigram / 短词索引 / LIKE 兜底）         │
 │  vector    向量索引与语义检索（本地 fastembed + sqlite-vec）  │
 │  purge     本地数据销毁（清单→计划→执行→核查，CLI 专属）      │
 │  exclusions 被销毁会话的排除清单（唯一不可重建的产物）        │
@@ -103,7 +107,7 @@ uv run agent-wechat semantic "上次说的那个爬山的安排"
 
 | 项 | 状态 |
 |---|---|
-| macOS（Apple Silicon / Intel） | ✅ 本机实测 |
+| macOS（Apple Silicon / Intel） | Apple Silicon 已实测，Intel 请自行验证 |
 | 微信 4.1.13.63 | ✅ 本机实测（2026-09） |
 | 微信 4.1.x 其他版本 | ⚠️ 密钥路线与库结构同族，**需自行验证**（见 TROUBLESHOOTING） |
 | 微信 4.0.x / 3.x / Windows / Linux | ❌ 不支持（4.0.x 的内存缓存密钥方案在本项目未实现） |
@@ -147,7 +151,7 @@ agent-wechat/
 │   ├── usecases/          用例层（包：_core / chat / media / memory / retrieve / moments / foreground）
 │   ├── purge.py           数据销毁（CLI 专属）
 │   ├── exclusions.py      会话销毁的排除清单（唯一不可重建的产物）
-│   ├── webui.py           本地只读工作台（Phase 07，仅 loopback）
+│   ├── webui.py           本地工作台（仅 loopback，浏览与派生文本删除接口）
 │   ├── derived.py         本地 OCR/ASR 派生文本与事实记忆（Phase 06）
 │   ├── retrieval.py       统一检索与两阶段披露（Phase 05）
 │   ├── sync.py            同步编排与只读诊断（Phase 04）

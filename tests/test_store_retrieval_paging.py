@@ -241,3 +241,27 @@ def test_whole_second_page_does_not_return_earlier_seconds_after_exhausting():
 
 def test_whole_second_page_exhausted_inside_the_boundary_second():
     assert _page([10, 10, 10], 1) == (False, [10, 10, 10])
+
+
+def test_context_keeps_same_second_neighbours_in_other_shards(monkeypatch):
+    from helpers import mk_row
+    rows = [mk_row(ACCT, CHAT, 1, str(i), shard=f"message_{i}.db", ts=T0)
+            for i in range(3)]
+    _seed(rows[::-1])
+    result = retrieval.get_context(rows[1]["msg_key"], account=ACCT)
+    assert [m["content"] for m in result["messages"]] == ["0", "1", "2"]
+
+    # 分钟目标触顶时，after 也要从完整排序键续取。
+    import time
+    monkeypatch.setattr(retrieval, "AT_MAX_ANCHORS", 1)
+    at = time.strftime("%Y-%m-%d %H:%M", time.localtime(T0))
+    result = retrieval.get_context_at(CHAT, at, account=ACCT, after=1)
+    assert [m["content"] for m in result["messages"]] == ["0", "1"]
+    assert result["truncated"] is True
+
+
+@pytest.mark.parametrize("query", ["山", "爬山", "爬山聚会"])
+def test_keyword_snippet_uses_match_even_without_fts_highlight(query):
+    _seed([_row(1, "无关内容" * 80 + "周末爬山聚会")])
+    hit = retrieval.search_messages(query, account=ACCT, mode="keyword")["hits"][0]
+    assert query in hit["snippet"]

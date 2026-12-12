@@ -270,7 +270,9 @@ def _patch_open(monkeypatch, needle):
     monkeypatch.setattr(store, "open", fake)
 
 
-@pytest.mark.parametrize("needle", ["WHERE m.msg_key=?", "m.local_id < ?"])
+@pytest.mark.parametrize("needle", [
+    "WHERE m.msg_key=?", "(m.ts, m.local_id, m.msg_key) <", "(m.ts, m.local_id, m.msg_key) >",
+])
 def test_get_context_corruption_becomes_index_unavailable(monkeypatch, needle):
     rows = [_row(1), _row(2)]
     _seed(rows)

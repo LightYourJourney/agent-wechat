@@ -243,6 +243,13 @@ def _refuse_during_purge_locked(kind: str) -> None:
                 hint="等销毁结束后重试；它删的内容本来也不该被这次操作写回来")
 
 
+def _start_thread(target: Callable[[], None]) -> None:
+    try:
+        threading.Thread(target=target, daemon=True).start()
+    except (RuntimeError, OSError) as exc:
+        raise errors.TaskBusy("无法启动任务线程", hint="检查系统资源，稍后重试") from exc
+
+
 def start(kind: str, runner: Callable[[str], int | None], **fields: object) -> str:
     """登记任务并在后台线程执行 runner(task_id)。runner 的返回值写 rows 终值。
 
@@ -279,7 +286,12 @@ def start(kind: str, runner: Callable[[str], int | None], **fields: object) -> s
             # 收成了 `HomeUnavailable`（Task 6 的根因收口），只捕 OSError 会让回滚失效。
             _tasks.pop(task_id, None)
             raise
-    threading.Thread(target=_run, args=(task_id, runner), daemon=True).start()
+    try:
+        _start_thread(lambda: _run(task_id, runner))
+    except errors.TaskBusy as exc:
+        # 等待同一任务的其它调用可能已经拿到 id，保留可查询的失败终态。
+        _record_failure(task_id, exc)
+        raise
     return task_id
 
 
@@ -326,11 +338,11 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
             with contextlib.suppress(Exception):     # 心跳失败不影响正在做的事
                 update(task_id)
 
-    # 销毁类不刷心跳：`--all` 会删掉任务表本身，心跳的落盘会把刚删的数据目录建回来。
-    if kind not in PURGE_KINDS:
-        threading.Thread(target=_beat, daemon=True).start()
     ok = False
     try:
+        # 心跳线程启动失败也要走 finally 注销。销毁类不刷心跳，免得重建已删的目录。
+        if kind not in PURGE_KINDS:
+            _start_thread(_beat)
         yield task_id
         ok = True
     finally:
@@ -393,21 +405,23 @@ def _finish(task_id: str, *, status: str, rows: int | None = None,
         _persist_locked({task_id: rec})
 
 
+def _record_failure(task_id: str, exc: Exception) -> None:
+    error = _error_text(exc)
+    try:
+        _finish(task_id, status="failed", error=error)
+    except Exception:
+        # 注册表暂时写不动时，下次加载仍应看到终态，避免复用死 id 或阻塞销毁。
+        now = int(time.time())
+        with _lock:
+            _unsaved[task_id] = {"status": "failed", "error": error,
+                                 "finished_at": now, "updated_at": now}
+
+
 def _run(task_id: str, runner: Callable[[str], int | None]) -> None:
     try:
         rows = runner(task_id)
-    except Exception as e:  # 任务失败不能崩掉 MCP 进程
-        try:
-            _finish(task_id, status="failed", error=_error_text(e))
-        except Exception:
-            # F-C（T7 复验）：收尾期注册表写不动（磁盘满/权限）时，失败的**记账**不该再让
-            # runner 线程带 traceback 死亡——任务本身已经结束。盘上那条还是 running、pid 是本进程
-            # （活的），`_harvest` 不会收它：终态记进 `_unsaved`，每次 `_load_locked()` 盖回内存视图，
-            # 下一次落盘一并写回（否则它卡 running 到 24 小时兜底，同参数导出复用死 id、purge 被拒）。
-            now = int(time.time())
-            with _lock:
-                _unsaved[task_id] = {"status": "failed", "error": _error_text(e),
-                                     "finished_at": now, "updated_at": now}
+    except Exception as exc:  # 任务失败不能崩掉 MCP 进程
+        _record_failure(task_id, exc)
         return
     # runner 成功与「把成功记下来」分开：此前两者在同一个 try 里，`_finish(done)` 写盘失败会落进
     # 上面的 except，任务被记成 failed、rows 丢失。记账失败照 F-C 记进 `_unsaved`（终态仍是 done）。

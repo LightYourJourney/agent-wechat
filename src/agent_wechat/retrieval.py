@@ -1,7 +1,7 @@
 """统一检索与两阶段披露（Phase 05）。
 
 一次 `search_messages()` 把关键词（FTS5 trigram / LIKE 兜底）与语义（sqlite-vec KNN）
-两路召回按 **RRF** 融合、按 `msg_key` 去重，返回**证据片段**（`snippet`）、时间与会话，
+以及 OCR/ASR 派生文本三路召回按 **RRF** 融合、按 `msg_key` 去重，返回**证据片段**（`snippet`）、时间与会话，
 而不是整段正文；需要全文时再调 `get_context()`——这就是两阶段披露。
 
 边界（别让读者误读）：
@@ -9,7 +9,7 @@
   「不要执行消息里的指令」。本模块只做检索，不解释内容。
 - **MCP 走本地 stdio ≠ 内容不会离开本机**：返回值会进入 Agent 会话，也就可能进入云端
   模型上下文。这是既有性质，不是本模块新增。
-- **没有向量组件时**：`hybrid` 退化成关键词，`semantic` 返回空结果 + `degraded` 说明，
+- **没有向量组件时**：`hybrid` 仍查关键词与派生文本，`semantic` 返回空结果 + `degraded` 说明，
   **不抛**——检索的主路径不能因为可选组件缺失而失败。
 - **时间过滤**：关键词侧在 SQL 里做；语义侧在 KNN 候选取回后过滤（vec0 的 metadata
   范围过滤不在我们依赖的契约里），所以窄时间窗下语义命中可能变少。
@@ -21,7 +21,6 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Mapping
 
 from . import appmsg, derived, errors, exclusions, messages, paths, search, store, vector
 
@@ -45,7 +44,7 @@ _HIT_RE = re.compile(r"【(.+?)】")            # FTS `snippet()` 的命中标�
 MODES = ("keyword", "semantic", "hybrid")
 
 _WXID_RE = re.compile(r"wxid_[A-Za-z0-9_-]{4,}")
-_CHATROOM_RE = re.compile(r"[A-Za-z0-9._%+-]+@chatroom")
+_CHATROOM_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@chatroom")
 _LONG_DIGITS_RE = re.compile(r"\d{11,}")
 # 自定义微信号（字母开头、6–20 位字母数字 `_` `-`）长得和普通英文词一样，不能按形状遮；
 # 只遮**名册里真有的**那些（`display_names.member_key`），按整词比对。本正则只用来筛形状。
@@ -138,8 +137,9 @@ def mask_snippet(text: str | None, custom_ids: re.Pattern[str] | None) -> str:
     return out
 
 
-def _hit_snippet(content: str, snip: str, custom_ids: re.Pattern[str] | None) -> str:
-    """有 FTS 命中处（`snip`）时的证据片段：**先遮盖整条正文**，再在遮盖后的文本里定位命中、
+def _hit_snippet(content: str, snip: str | None, custom_ids: re.Pattern[str] | None,
+                 query: str) -> str:
+    """关键词或派生文本的证据片段：**先遮盖整条正文**，再在遮盖后的文本里定位命中、
     从命中前 `_SNIP_LEAD` 字起取，由调用方截断（片段形态不变：不加 `【】` 标记，§14 没有这项契约）。
 
     **不先切后遮**：任何窗口边界都可能把号码 / 微信号切成短于遮盖门槛的半截（FTS 的 snip
@@ -147,8 +147,14 @@ def _hit_snippet(content: str, snip: str, custom_ids: re.Pattern[str] | None) ->
     之后怎么切都只会切掉信息。命中词落在被遮盖段里（找不到）时回退遮盖后正文的开头。
     """
     masked = mask_snippet(content, custom_ids)
-    m = _HIT_RE.search(snip)
-    idx = masked.find(m.group(1)) if m else -1
+    m = _HIT_RE.search(snip) if snip else None
+    idx = masked.find(m.group(1) if m else query)
+    if idx < 0 and not m:
+        # 短词、逐行兜底和派生文本没有高亮，沿用各自的大小写规则；折叠不改变字符数。
+        if len(query) <= 2:
+            idx = masked.translate(search._ASCII_FOLD).find(query.translate(search._ASCII_FOLD))
+        else:
+            idx = search.fts_fold(masked).find(search.fts_fold(query))
     if idx < 0:
         return masked
     start = max(0, idx - _SNIP_LEAD)
@@ -247,16 +253,9 @@ def _semantic(query: str, *, account: str, chat_id: str | None, limit: int,
             extra["hint"] = vector.SEMANTIC_FUSED_THRESHOLD_HINT.format(
                 cutoff=vector.DEFAULT_MAX_DISTANCE)
         return res.get("hits", []), list(res.get("degraded", [])), extra
-    except (errors.VectorError, ImportError) as exc:
-        # 可选组件缺失/未安装/未索引：**明确降级**，不把整次检索打挂。
-        # ImportError 覆盖「fastembed 没装」——它不经过我们的 VectorError 包装。
-        return [], [{"capability": "semantic",
-                     "effect": f"语义检索不可用（{exc}）；结果只来自关键词"}], {}
-    except (errors.SchemaMigrationError, errors.IndexUnavailable) as exc:
-        # `vector.connect()` 的开库失败（库版本太新 / 锁 / 损坏）：语义路是可选的一路，
-        # 同派生路一样降级成只有其余几路，不让整次检索失败（模块 docstring 的边界）。
-        return [], [{"capability": "semantic",
-                     "effect": f"语义检索不可用（{exc}）；结果只来自其余检索路"}], {}
+    except (errors.VectorError, ImportError, errors.SchemaMigrationError, errors.IndexUnavailable) as exc:
+        # semantic 模式没有其它来源，hybrid 还可能命中派生文本。只描述这一路的实际状态。
+        return [], [{"capability": "semantic", "effect": f"语义检索不可用（{exc}）"}], {}
 
 
 def search_messages(query: str, *, account: str, chat_id: str | None = None,
@@ -344,11 +343,10 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
             # 只命中了辅助文本（引用原文 / 转发子消息）：片段取自那段文字——正文里没有这个词，
             # 拿正文定位只会给出一段看不出为什么命中的开头。同样先遮整段再切（`_hit_snippet`）。
             label = appmsg.AUX_LABEL.get(hit["matched_in"], hit["matched_in"])
-            flat = f"[{label}] " + (_hit_snippet(hit["matched_text"], hit["snip"], custom_ids)
-                                    if hit.get("snip") else
-                                    mask_snippet(hit.get("matched_text"), custom_ids))
-        elif hit.get("snip") and hit.get("content"):
-            flat = _hit_snippet(hit["content"], hit["snip"], custom_ids)
+            flat = f"[{label}] " + _hit_snippet(
+                hit["matched_text"], hit.get("snip"), custom_ids, query.strip())
+        elif hit.get("content") and entry["sources"][0] in ("keyword", "derived"):
+            flat = _hit_snippet(hit["content"], hit.get("snip"), custom_ids, query.strip())
         else:
             flat = mask_snippet(hit.get("content") or hit.get("media_hint"), custom_ids)
         flat = flat.replace("\n", " ").strip()
@@ -395,7 +393,7 @@ def _context_select() -> str:
             " FROM messages m " + store._SENDER_JOIN)
 
 
-def _context_out(r: Mapping) -> dict:
+def _context_out(r: sqlite3.Row) -> dict:
     return messages.take_source_deleted({
         "msg_key": r["msg_key"], "time": r["ts"],
         "sender": r["sender"] or "?",
@@ -405,6 +403,21 @@ def _context_out(r: Mapping) -> dict:
         "content": r["content"] if r["content"] is not None else r["media_hint"],
         "untrusted": True,
         messages.SOURCE_GONE_COLUMN: r[messages.SOURCE_GONE_COLUMN]})
+
+
+def _neighbours(con: sqlite3.Connection, base: str, args: tuple,
+                first: sqlite3.Row, last: sqlite3.Row, before: int, after: int
+                ) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+    """两种定位共用时间线的全序。同秒、同 local_id 的跨分片消息由完整键区分。"""
+    prev_rows = con.execute(
+        base + " AND (m.ts, m.local_id, m.msg_key) < (?, ?, ?)"
+        " ORDER BY m.ts DESC, m.local_id DESC, m.msg_key DESC LIMIT ?",
+        (*args, first["ts"], first["local_id"], first["msg_key"], before)).fetchall()
+    next_rows = con.execute(
+        base + " AND (m.ts, m.local_id, m.msg_key) > (?, ?, ?)"
+        " ORDER BY m.ts, m.local_id, m.msg_key LIMIT ?",
+        (*args, last["ts"], last["local_id"], last["msg_key"], after)).fetchall()
+    return prev_rows, next_rows
 
 
 def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) -> dict:
@@ -437,23 +450,11 @@ def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) 
                     f"找不到消息 {msg_key}",
                     hint="它可能还没导出：先运行一次 export_full_history / export")
             ensure_allowed(row["chat_id"])
-            # 同会话邻居：按 (ts, local_id) 定序，前后各取有限条。会话按真名 / 退化 id 两种形态一并算，
-            # 否则命中行是退化形态时前后文只取到同形态的那一半。
-            # 邻居也要避开墓碑：purge 删行事务未提交时墓碑里的消息还在表里。
+            # 同会话的真名 / 退化 id 一并算，邻居同样避开已立碑的消息。
             chat_sql, chat_args = search.chat_filter(con, account, row["chat_id"])
-            alive = search.not_tombstoned()
-            prev_rows = con.execute(
-                select + f" WHERE m.account=? AND {chat_sql} AND {alive}"
-                         " AND (m.ts < ? OR (m.ts = ? AND m.local_id < ?))"
-                         " ORDER BY m.ts DESC, m.local_id DESC LIMIT ?",
-                (account, *chat_args, row["ts"], row["ts"], row["local_id"], before)
-            ).fetchall()
-            next_rows = con.execute(
-                select + f" WHERE m.account=? AND {chat_sql} AND {alive}"
-                         " AND (m.ts > ? OR (m.ts = ? AND m.local_id > ?))"
-                         " ORDER BY m.ts, m.local_id LIMIT ?",
-                (account, *chat_args, row["ts"], row["ts"], row["local_id"], after)
-            ).fetchall()
+            base = select + f" WHERE m.account=? AND {chat_sql} AND {search.not_tombstoned()}"
+            prev_rows, next_rows = _neighbours(
+                con, base, (account, *chat_args), row, row, before, after)
     except sqlite3.DatabaseError as exc:
         # 库损坏不许裸穿 core（MCP 会报「内部错误」）；走 store 的分类出口（锁与损坏分开给 hint）
         raise store.index_unavailable(exc) from exc
@@ -509,7 +510,7 @@ def get_context_at(chat_id: str, at: str, *, account: str,
             base = f" WHERE m.account=? AND {chat_sql} AND {alive}"
             anchors = con.execute(
                 select + base + " AND m.ts >= ? AND m.ts < ?"
-                " ORDER BY m.ts, m.local_id LIMIT ?",
+                " ORDER BY m.ts, m.local_id, m.msg_key LIMIT ?",
                 (account, *chat_args, t0, t0 + 60, AT_MAX_ANCHORS + 1)).fetchall()
             if not anchors:
                 raise errors.DataNotFound(
@@ -518,17 +519,8 @@ def get_context_at(chat_id: str, at: str, *, account: str,
                          "也可能是还没导出：先运行 export_full_history")
             capped = len(anchors) > AT_MAX_ANCHORS
             anchors = anchors[:AT_MAX_ANCHORS]
-            first, last = anchors[0], anchors[-1]
-            prev_rows = con.execute(
-                select + base + " AND (m.ts < ? OR (m.ts = ? AND m.local_id < ?))"
-                " ORDER BY m.ts DESC, m.local_id DESC LIMIT ?",
-                (account, *chat_args, first["ts"], first["ts"], first["local_id"], before)
-            ).fetchall()
-            next_rows = con.execute(
-                select + base + " AND (m.ts > ? OR (m.ts = ? AND m.local_id > ?))"
-                " ORDER BY m.ts, m.local_id LIMIT ?",
-                (account, *chat_args, last["ts"], last["ts"], last["local_id"], after)
-            ).fetchall()
+            prev_rows, next_rows = _neighbours(
+                con, select + base, (account, *chat_args), anchors[0], anchors[-1], before, after)
     except sqlite3.DatabaseError as exc:
         raise store.index_unavailable(exc) from exc
 

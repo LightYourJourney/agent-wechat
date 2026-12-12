@@ -157,7 +157,7 @@ def contacts(query: str = "", limit: int = 200,
 
 def timeline(chat_id: str, *, account: str | None = None,
              before_ts: int | None = None, before_local_id: int | None = None,
-             limit: int = 50) -> dict:
+             before_msg_key: str | None = None, limit: int = 50) -> dict:
     """工作台时间线：从**索引**分页读，不经微信库、不返回全量。"""
     acct = account or acc_mod.resolve_account(None)
     if not chat_id:
@@ -166,17 +166,19 @@ def timeline(chat_id: str, *, account: str | None = None,
         with store.open() as con:
             return store.message_page(con, acct, chat_id, before_ts=before_ts,
                                       before_local_id=before_local_id,
+                                      before_msg_key=before_msg_key,
                                       limit=pkg_clamp_limit(limit, (1, 100)))
     except sqlite3.DatabaseError as exc:      # 库损坏不许裸穿 core（MCP 会报「内部错误」）
         raise store.index_unavailable(exc) from exc
 
 
-def chats(account: str | None = None, query: str = "", limit: int = 50) -> list[dict]:
+def chats(account: str | None = None, query: str = "", limit: int = 50, *,
+          deny: frozenset[str] = frozenset()) -> list[dict]:
     """会话选择器：索引里出现过的会话（有界、不读微信库）。"""
     acct = account or acc_mod.resolve_account(None)
     try:
         with store.open() as con:
-            return store.chats_in_index(con, acct, query=query,
+            return store.chats_in_index(con, acct, query=query, deny=deny,
                                         limit=pkg_clamp_limit(limit, (1, 100)))
     except sqlite3.DatabaseError as exc:      # 同 timeline
         raise store.index_unavailable(exc) from exc

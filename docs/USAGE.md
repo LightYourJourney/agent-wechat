@@ -898,7 +898,7 @@ agent-wechat context "<msg_key>" --contact 张三 --before 2 --after 2
 ```
 
 - `retrieve` 只给**片段**（≤200 字符、已遮盖账号/长数字）与 `msg_key`；要全文用 `context`。
-- 没有向量索引时 `hybrid` 自动退化成关键词（结果里 `degraded` 会说明）。
+- 没有向量索引时 `hybrid` 仍查关键词和本地 OCR/ASR 派生文本，`degraded` 会说明语义检索不可用。
 - 想排除某些会话：`AGENT_WECHAT_DENY=wxid_xxx,123@chatroom`（逗号分隔；按会话的
   `chat_md5` 生效，退化 `md5:<hex>` 形态一并排除）。CLI 上**只作用于 `retrieve` / `context`**，
   另外本地工作台（`ui`）也按它过滤；MCP 侧约束所有读会话内容的工具（点名读取报错、检索里排除，
@@ -924,6 +924,7 @@ agent-wechat memory confirm <claim_id>
 
 - 只处理**已导出**的本机媒体（先跑 `media export`）；引擎和模型都要你自己准备，
   程序不下载、不联网。
+- `derived ingest` 必须指定非空的 `--chat` 或显式使用 `--all`。每批复用一次引擎可用性与版本探测结果。
 - `derived delete` 留墓碑，重扫不会复活；`purge --chat` 会连同派生与证据一起销毁。
 - `memory add` 永远是**候选**；只有 `memory confirm` 才是用户确认。
 - `memory delete <claim_id>` 是硬删除；id 不存在时报「找不到主张」、退出码 1（不会静默回成功）。
@@ -951,6 +952,8 @@ agent-wechat ui --host ::1          # 只解析 IPv6 的机器：监听 [::1]，
 
 可选账号/会话、日期范围、keyword/semantic/hybrid
 检索；日期筛选按**本地日界**、「止」含当天（此前按 UTC 零点且不含当天）；会话输入框**不解析展示名**，
-填 wxid / 群 id 或从列表选。点结果看证据、时间线与媒体状态。只有「派生文本删除」是写操作（需要页面令牌）。
+填 wxid / 群 id 或从列表选。选定会话后加载时间线，点击搜索结果或时间线条目查看上下文与媒体状态。
+切换账号会清空上个账号的会话、关键词、结果和证据。切换会话也会重置结果、证据与时间线。
+工作台唯一的写接口是派生文本删除，需要页面令牌和同源检查。
 服务默认关闭、只监听本机、无访问日志；不提供导出/purge/bootstrap 等危险操作。
 会话列表、时间线、检索、派生文本与媒体也按 `AGENT_WECHAT_DENY` 排除或拒绝被拒会话（见 §11）。

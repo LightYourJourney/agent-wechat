@@ -354,6 +354,8 @@ def ingest(account: str, chat: str | None = None, *,
         raise errors.DerivedInputError(
             f"kinds 只能是 {KINDS}", hint="用 --kinds ocr,asr 指定")
     limit = max(1, min(int(limit), MAX_BATCH))
+    if chat is not None and not chat.strip():
+        raise errors.DerivedInputError("--chat 不能为空", hint="传会话 id，跨会话处理请显式给 --all")
     if chat is None and not allow_all:
         raise errors.DerivedInputError(
             "需要显式 --chat（或 --all）",
@@ -435,11 +437,9 @@ def ingest(account: str, chat: str | None = None, *,
                         skip("too_long")
                         continue
                 eng = engines[kind]
-                try:
-                    available = eng.available()
-                except Exception:                      # noqa: BLE001 — 探测失败按不可用
-                    available = False
-                if not available:
+                # 复用本批探测结果，避免每个文件都启动一次版本查询子进程。
+                info = result["engines"][kind]
+                if not info["available"]:
                     skip("engine_unavailable")
                     continue
                 try:
@@ -455,7 +455,7 @@ def ingest(account: str, chat: str | None = None, *,
                     skip("empty_output")      # 白图/静音：不落空行
                     continue
                 written = _insert(con, row=row, kind=kind, text=text, engine=eng.name,
-                                  version=eng.version(), source=path, quality=quality,
+                                  version=info["version"], source=path, quality=quality,
                                   now=int(now if now is not None else time.time()))
                 _commit(con)
                 if written:
@@ -497,10 +497,14 @@ def list_derived(account: str, *, chat: str | None = None, kind: str | None = No
         args.append(status)
     args.append(limit)
     with store.open() as con:
+        # purge 先立碑再删行。派生表可能只有孤儿行，直接从 msg_key 还原旧键，不依赖 messages。
+        con.create_function("aw_legacy_key", 1, messages.legacy_key, deterministic=True)
+        where.append("NOT EXISTS (SELECT 1 FROM exclusions.excluded x"
+                     " WHERE x.msg_key IN (d.msg_key, aw_legacy_key(d.msg_key)))")
         rows = con.execute(
             "SELECT derivation_id, msg_key, chat_id, kind, text, engine,"
             " engine_version, quality, status, created_at, edited_at"
-            f" FROM derived_text WHERE {' AND '.join(where)}"
+            f" FROM derived_text d WHERE {' AND '.join(where)}"
             " ORDER BY created_at DESC LIMIT ?", args).fetchall()
     return {"total": len(rows), "items": [dict(r) for r in rows]}
 
@@ -516,7 +520,7 @@ def _get(con: sqlite3.Connection, derivation_id: str) -> sqlite3.Row:
         new_key = store.resolve_msg_key(con, kp.account, key)
         row = con.execute("SELECT * FROM derived_text WHERE derivation_id=?",
                           (f"{new_key}|{kind}",)).fetchone()
-    if row is None:
+    if row is None or exclusions.is_excluded(con, row["msg_key"]):
         raise errors.DataNotFound(
             f"找不到派生文本 {derivation_id}",
             hint="用 `agent-wechat derived list` 查看现有 derivation_id")
@@ -534,6 +538,7 @@ def edit_derived(derivation_id: str, text: str, *, now: int | None = None) -> di
         raise errors.DerivedInputError(
             "纠正后的文本不能为空", hint="要删除请用 `derived delete`")
     with store.open() as con:
+        store._begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
         if row["status"] == "deleted":
             raise errors.DerivedInputError(
@@ -551,6 +556,7 @@ def delete_derived(derivation_id: str, *, now: int | None = None) -> dict:
     """清空正文、留墓碑。重扫不得复活。"""
     stamp = int(now if now is not None else time.time())
     with store.open() as con:
+        store._begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
         con.execute(
             "UPDATE derived_text SET text='', status='deleted', edited_at=?"
@@ -728,6 +734,7 @@ def set_claim_status(claim_id: str, status: str, *, conflicts_with: str | None =
             f"未知状态：{status}", hint=f"可用：{', '.join(CLAIM_STATUSES)}")
     stamp = int(now if now is not None else time.time())
     with store.open() as con:
+        store._begin_immediate(con)  # 确认证据和迁移状态期间，purge 不能撤掉最后一条证据
         row = con.execute("SELECT status, account FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
         if row is None:
@@ -739,9 +746,12 @@ def set_claim_status(claim_id: str, status: str, *, conflicts_with: str | None =
                 hint="允许：candidate→confirmed/retracted/disputed；"
                      "confirmed→retracted/disputed；retracted/disputed→confirmed")
         if status in ("confirmed", "disputed"):
-            ev_count = con.execute(
-                "SELECT count(*) FROM fact_evidence WHERE claim_id=?", (claim_id,)).fetchone()[0]
-            if ev_count == 0:
+            # 两阶段销毁之间证据行尚在，只有同账号且未立碑的原始消息能支持主张。
+            evidence = con.execute(
+                "SELECT 1 FROM fact_evidence e JOIN messages m ON m.msg_key=e.msg_key"
+                f" WHERE e.claim_id=? AND m.account=? AND {search.not_tombstoned()} LIMIT 1",
+                (claim_id, row["account"])).fetchone()
+            if evidence is None:
                 raise errors.DerivedInputError(
                     "该主张已无任何有效证据（可能已被 purge 销毁），不能恢复为有效状态",
                     hint="没有证据的主张只能保持 retracted 或删除")

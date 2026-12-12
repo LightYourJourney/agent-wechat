@@ -419,3 +419,73 @@ def test_end_to_end_ocr_ingest_search_and_jump(tmp_path, monkeypatch):
     assert "derived" in hit["sources"]
     ctx = retrieval.get_context(hit["msg_key"], account=ACCT, before=0, after=0)
     assert ctx["messages"][0]["content"] == "[图片]", "跳回的是原消息，不是派生文本"
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_blank_chat_never_starts_account_wide_ingest(tmp_path, monkeypatch, blank):
+    _env(tmp_path, monkeypatch)
+    with pytest.raises(errors.DerivedInputError, match="--chat"):
+        derived.ingest(ACCT, blank, ocr=FakeOcr(), asr=FakeAsr())
+    assert derived.list_derived(ACCT)["total"] == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_pending_purge_hides_derived_text_before_limit_and_blocks_edits(tmp_path, monkeypatch, legacy):
+    _env(tmp_path, monkeypatch)
+    derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr(), now=100)
+    key, other = _keys()
+    with store.open() as con:
+        con.execute("UPDATE derived_text SET created_at=200 WHERE msg_key=?", (key,))
+        exclusions.add(con, [(messages.legacy_key(key) if legacy else key, ACCT, messages.md5_of(CHAT))])
+    items = derived.list_derived(ACCT, limit=1)["items"]
+    assert [i["msg_key"] for i in items] == [other]
+    with pytest.raises(errors.DataNotFound):
+        derived.get_derived(f"{key}|ocr")
+    with pytest.raises(errors.DataNotFound):
+        derived.edit_derived(f"{key}|ocr", "修正")
+
+
+def test_ingest_probes_engine_once_per_batch(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+
+    class CountingOcr(FakeOcr):
+        probes = versions = 0
+
+        def available(self):
+            self.probes += 1
+            return True
+
+        def version(self):
+            self.versions += 1
+            return str(self.versions)
+
+    engine = CountingOcr()
+    res = derived.ingest(ACCT, CHAT, kinds=("ocr",), ocr=engine, asr=FakeAsr())
+    assert res["counts"] == {"ocr": 1}
+    assert engine.probes == engine.versions == 1
+    assert derived.list_derived(ACCT)["items"][0]["engine_version"] == res["engines"]["ocr"]["version"]
+
+
+@pytest.mark.parametrize("operation", ["edit", "delete"])
+def test_derived_status_read_is_under_write_lock(tmp_path, monkeypatch, operation):
+    import sqlite3
+    _env(tmp_path, monkeypatch)
+    derived.ingest(ACCT, CHAT, kinds=("ocr",), ocr=FakeOcr(), asr=FakeAsr())
+    original = derived._get
+
+    def read_and_try_write(con, derivation_id):
+        row = original(con, derivation_id)
+        other = sqlite3.connect(store.DB_PATH, timeout=0)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.execute("BEGIN IMMEDIATE")
+        finally:
+            other.close()
+        return row
+
+    monkeypatch.setattr(derived, "_get", read_and_try_write)
+    did = f"{_keys()[0]}|ocr"
+    if operation == "edit":
+        assert derived.edit_derived(did, "纠正")["status"] == "edited"
+    else:
+        assert derived.delete_derived(did)["status"] == "deleted"

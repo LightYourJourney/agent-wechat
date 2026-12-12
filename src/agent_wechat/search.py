@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import re
 import sqlite3
 import string
@@ -180,6 +181,12 @@ def _check_and_where(query: str, account: str, after_ts: int | None,
     return where, args
 
 
+def _fts_desynced(con: sqlite3.Connection) -> bool:
+    """外部内容表本身会回读 messages，只有影子表能区分空索引与正常的零命中。"""
+    return (con.execute("SELECT 1 FROM messages_fts_docsize LIMIT 1").fetchone() is None
+            and con.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None)
+
+
 def search(query: str, chat_id: str | None = None, limit: int = 20,
            account: str | None = None, *,
            after_ts: int | None = None, before_ts: int | None = None,
@@ -297,9 +304,7 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
             # 逐字节相同。两个 O(1) 探针把这两种「空」分开：影子表 `messages_fts_docsize` 有行
             # ⟺ 索引里有行（直接扫 messages_fts 不行——外部内容表会去读内容表，空索引照样"有"行）。
             try:
-                desynced = (
-                    con.execute("SELECT 1 FROM messages_fts_docsize LIMIT 1").fetchone() is None
-                    and con.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None)
+                desynced = _fts_desynced(con)
             except sqlite3.DatabaseError as exc:      # 探针与主查询同一守卫
                 if not _is_structural(str(exc)):
                     raise _runtime_failure(str(exc)) from exc
@@ -517,11 +522,11 @@ CHAT_HITS_MAX_CHATS = 50
 
 
 def _body_match_rows(con: sqlite3.Connection, q: str, w: str, args: list[object],
-                     limit: int) -> list[sqlite3.Row]:
+                     limit: int) -> list[sqlite3.Row] | None:
     """正文那一路的命中（只取 `m.id, m.chat_md5, m.chat_id`），**与 `search` 同一套选路**：
     ≥3 字走 `messages_fts`（MATCH 限定 content 列）；1–2 字走短词索引；FTS 无结果而首次导出的
     批量路径还没建完索引（`fts_bulk_pending`）、索引结构不完整、短词索引用不了时，退回逐行
-    LIKE / 折叠兜底。降级说明已由同一次检索的 `search` 报过，这里不重复记。"""
+    LIKE / 折叠兜底。无法可靠计数时返回 None，区别于正常的零命中。"""
     short = len(q) <= 2
     rows: list[sqlite3.Row] = []
     like = bulk = False
@@ -545,7 +550,12 @@ def _body_match_rows(con: sqlite3.Connection, q: str, w: str, args: list[object]
         if found is not None:
             return found
     if not (short or like or bulk):
-        return []
+        try:
+            return None if _fts_desynced(con) else []
+        except sqlite3.DatabaseError as exc:
+            if _is_structural(str(exc)):
+                return None
+            raise _runtime_failure(str(exc)) from exc
     try:
         if len(q) >= 3:
             match, needle = folded_contains(con, "m.content"), fts_fold(q)
@@ -556,7 +566,7 @@ def _body_match_rows(con: sqlite3.Connection, q: str, w: str, args: list[object]
     except sqlite3.DatabaseError as exc:
         if not _is_structural(str(exc)):
             raise _runtime_failure(str(exc)) from exc
-        return []
+        return None
 
 
 def chat_hit_counts(query: str, *, account: str | None, after_ts: int | None = None,
@@ -570,7 +580,7 @@ def chat_hit_counts(query: str, *, account: str | None, after_ts: int | None = N
 
     会话按 `chat_md5` 归并（同一会话的真名与退化 `md5:<hex>` 两种 `chat_id` 合成一个），
     键用真名（两种都有时），否则用索引里有的那一种。
-    上限（模块常量 `CHAT_HITS_MAX_ROWS` / `CHAT_HITS_MAX_CHATS`）：最多扫 `max_rows` 条命中、
+    上限（模块常量 `CHAT_HITS_MAX_ROWS` / `CHAT_HITS_MAX_CHATS`）：最多统计 `max_rows` 条不同消息、
     最多列 `max_chats` 个会话；任何一道触顶都 `complete=False`，**不静默截断**。
 
     返回 `{"chat_hits": {chat_id: n}（命中数从多到少）, "complete": bool,
@@ -589,11 +599,20 @@ def chat_hit_counts(query: str, *, account: str | None, after_ts: int | None = N
             raise _runtime_failure(str(exc)) from exc
         w = " AND ".join(where)
         body = _body_match_rows(con, q, w, args, max_rows + 1)
-        aux = _aux_rows(con, q, w, args, max_rows + 1, [], count_only=True)
-    scanned_all = len(body) <= max_rows and len(aux) <= max_rows
-    seen: dict[int, tuple[str, str]] = {}             # 消息 id -> (chat_md5, chat_id)，按消息去重
-    for r in (*body[:max_rows], *aux[:max_rows]):
-        seen.setdefault(r[0], (r[1], r[2]))
+        # 两张表里同一条消息各自最多出现一次。正文已经超限时不再扫描辅助表；
+        # 否则两路各取上限加一，合并去重后才能确定是否真的超限。
+        notes: list[dict] = []
+        aux = ([] if body and len(body) > max_rows else
+               _aux_rows(con, q, w, args, max_rows + 1, notes, count_only=True))
+    scanned_all = body is not None and not notes
+    seen: dict[int, tuple[str, str]] = {}
+    for r in itertools.chain(body or (), aux):
+        if r[0] in seen:
+            continue
+        if len(seen) >= max_rows:
+            scanned_all = False
+            break
+        seen[r[0]] = (r[1], r[2])
     counts: dict[str, int] = {}
     ident: dict[str, str] = {}
     for md5, cid in seen.values():

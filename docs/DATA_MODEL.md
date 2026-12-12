@@ -416,8 +416,7 @@ msg_key = "<account>|<chat_md5>|<shard>|<local_id>|<create_time>"
 - 导出的 HTML 锚点由整个键取哈希，升级后重新导出的页面锚点会变。
 - **MCP 短键**：MCP 返回给 Agent 的 `msg_key` / `ref_msg_key` 是 `<chat_md5 前 8 位>:<local_id>:<create_time>`
   （约 22 字符，完整键约 80；`messages.short_key`），只是对外的显示形态，库里、墓碑、CLI 与导出产物都是完整键。
-  去掉的两段都补得回来：account 由调用的 account 参数给出，shard 靠 create_time 区分（同一会话的分片按时间
-  分区，同 `local_id` 又同一秒的两条消息实际上不会出现）。收到短键时 `store.resolve_msg_key` 先按
+  account 由本次调用确定，create_time 通常能区分分片。同一秒、同一 `local_id` 的跨分片消息可能共用短键。收到短键时 `store.resolve_msg_key` 先按
   `(account, ts)` 走 `idx_msg_ts` 查 `messages`，查不到再在 `msg_parts` / `msg_extras` / 排除清单里按
   `account|<前缀>` 区间找（尚未导出但已回填的 appmsg、已被销毁的消息），候选逐段核对；恰好一条就换成它，
   多条报参数错误（请改用完整键）。
@@ -717,8 +716,9 @@ OCR/ASR 结果只写 `derived_text`，**不覆盖 `messages.content`**：
 - `status`：`auto`（引擎产出）/ `edited`（用户改过）/ `deleted`（正文已清空）。
 - `derived_tombstone(msg_key, kind)`：删除后重扫**不得复活**。它住在 `index.db` 里，随
   `purge --chat` / `purge --index` 一起销毁——撤销销毁并重新导出后，删过的派生文本会被重新识别出来。
-- `derived_fts`（trigram）由三条触发器跟随 `derived_text`；只在 `hybrid` 检索里作为
-  第三路参与 RRF。
+- `purge --chat` 对原消息立碑后，派生列表、详情、编辑与检索立即排除该消息，兼容四段旧墓碑。
+  编辑与删除在写事务内检查状态，防止并发编辑重新写回已删除的文字。
+- `derived_fts`（trigram）由三条触发器跟随 `derived_text`，用于 `derived search` 和 `hybrid` 的第三路检索。
 
 ## 14. 事实记忆（Phase 06）
 
@@ -735,7 +735,7 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 其它会话主张）转 `retracted`（`note` 为空时写 `evidence_purged`，已有备注则保留）。当前限制：
 
 - 新增时证据必须是本账号索引里存在、且没被 `purge` 排除的 `msg_key`，否则报错；
-- 没有证据的主张不能 `confirm` / `dispute`（报错，只能保持 `retracted` 或删除）；
+- 没有同账号、尚在索引且未立碑的原始消息作为证据时，主张不能 `confirm` / `dispute`（报错，只能保持 `retracted` 或删除）；
 - `conflicts_with` 必须是**同账号**已有的另一条主张，不能指向自己。
 
 

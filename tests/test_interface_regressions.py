@@ -330,3 +330,46 @@ def test_create_server_still_accepts_the_two_canonical_loopbacks():
     for host in ("127.0.0.1", "::1"):
         httpd = webui.create_server(host, 0)
         httpd.server_close()
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="需要 node 执行页面脚本")
+def test_workbench_discards_late_responses_on_account_change():
+    """运行页面脚本。旧账号的请求延后完成，模拟浏览器已收到响应、切换时尚未渲染。"""
+    env = r"""
+const assert = require('node:assert/strict');
+const elements = {};
+function element() {
+  return {value:'', children:[], dataset:{},
+    addEventListener(type, fn) { this[type] = fn; },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); }};
+}
+const document = {getElementById: id => elements[id] ??= element(), createElement: element};
+const window = element(), location = {hash:''}, sessionStorage = {getItem: () => null};
+const pending = {};
+const fetch = path => new Promise(resolve => {
+  pending[path.split('?')[0]] = data => resolve({ok:true, json:async () => data});
+});
+"""
+    check = r"""
+(async () => {
+  $('account').value = 'first';
+  $('chat').value = 'group';
+  $('q').value = 'word';
+  $('chat').change();
+  $('search').click();
+  $('evidence').append('old');
+  $('account').value = 'second';
+  $('account').change();
+  pending['/api/chats']({chats:[]});
+  pending['/api/search']({hits:[{snippet:'old', sources:['keyword']}], degraded:[]});
+  pending['/api/timeline']({messages:[{content:'old'}], next_cursor:{ts:1,local_id:1}});
+  await new Promise(resolve => setImmediate(resolve));
+  for (const id of ['timeline', 'hits', 'evidence']) assert.equal($(id).children.length, 0, id);
+  assert.equal($('chat').value, '');
+  assert.equal($('older').disabled, true);
+})().catch(e => {console.error(e); process.exitCode = 1;});
+"""
+    run = subprocess.run(["node", "-e", env + webui._APP_JS + check],
+                         capture_output=True, text=True, timeout=15)
+    assert run.returncode == 0, run.stderr

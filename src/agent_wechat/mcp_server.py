@@ -626,7 +626,7 @@ def search_messages(query: str, contact: str | None = None,
     keyword / semantic。片段每条 ≤200 字、总量 ≤8000 字；hybrid 下另有 sources/ranks（命中自
     哪几路、各路名次）。也搜引用原文与合并转发子消息（只在那里命中时带 matched_in）。
     truncated=true：片段被截断，或命中多于 limit（candidates 是去重后的命中数）。
-    没有向量索引时 hybrid 退化成关键词、semantic 返回空结果，都在 degraded 里说明（不报错）。
+    没有向量索引时 hybrid 仍查关键词和派生文本、semantic 返回空结果，都在 degraded 里说明（不报错）。
     顶层 chats 给命中所在会话的显示名。时间窗：after_ts 含下界、before_ts 不含上界（unix 秒）。
     keyword/hybrid 且不限会话时另有 chat_hits（各会话的关键词命中数，按时间窗、不止本页）与 chats_complete。
     """

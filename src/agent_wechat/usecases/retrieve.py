@@ -46,7 +46,7 @@ def _add_chat_hits(res: dict, query: str, *, account: str, after_ts: int | None 
     if cnt["omitted_chats"]:
         res["chat_hits_omitted"] = cnt["omitted_chats"]
     if not cnt["complete"]:
-        note = ("各会话命中数不完整（命中太多或会话太多，只统计了一部分）："
+        note = ("各会话命中数不完整（统计超限或索引不完整）："
                 "用 contact 限定会话、缩小时间窗或换更具体的检索词再查")
         res["hint"] = f"{res['hint']}；{note}" if res.get("hint") else note
 

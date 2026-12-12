@@ -9,7 +9,7 @@
 |---|---|---|
 | 数据库密钥 passphrase（32 字节） | 内存（微信进程）→ `~/.agent-wechat/passphrase.json` | 极高 |
 | 每个库的派生密钥（PBKDF2 结果，32 字节） | **本项目进程内存**：按 (passphrase, 库 salt) 缓存，最多 64 条，进程退出即失（MCP 常驻进程里存活整个进程期）；不落盘、不进日志与错误信息 | 极高（与 passphrase 同级：拿到进程内存就等于拿到 passphrase） |
-| 联系人与群名册明文（username / 备注 / 昵称 / 群名片） | **本项目进程内存**：contact.db 的读取结果按库文件签名缓存，最多 64 条，微信一写库即作废；MCP 常驻进程里随进程存活；不落盘 | 高 |
+| 联系人与群名册明文（username / 备注 / 昵称 / 群名片） | **本项目进程内存**：contact.db 的查询结果按库与 WAL 文件签名缓存，单账号最多 256 个缓存项，按 LRU 淘汰。一个缓存项可包含多名联系人。导出或刷新名册时，显示名另存于本地索引的 `display_names` 表 | 高 |
 | 聊天数据库（加密） | 微信容器目录 | 高（常规流程只做只读快照、不落盘存储；**唯一例外**是 `decrypt --out`，见下表） |
 | 解密后的消息明文 | `~/.agent-wechat/tmp/`（临时；默认后端只放**密文**快照，只有 CLI 回退后端与语音导出的转码中间文件才有明文，见 §4）→ `index.db`（持久） | 极高 |
 | 解密后的媒体明文（图片/语音 WAV/视频）与**会话时间线产物**（HTML / Markdown 明文，含引用 / 链接 / 转账内容） | `~/.agent-wechat/media/`（持久） | 极高 |
@@ -248,7 +248,7 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 | 全盘加密 | 索引明文依赖 **FileVault**（**建议开启**，见 INSTALL.md）；未开 FileVault 的机器不建议使用本项目的导出功能。⚠️ **代码不校验也不阻断**，建议自行用 `fdesetup status` 确认 |
 | 备份排除 | 代码先用 `tmutil isexcluded` 查询，未排除时自动执行 `tmutil addexclusion ~/.agent-wechat`（每个进程查一次；已排除不再重复执行）；失败时请手动执行，防止明文档案绕过 FileVault 进入备份盘 |
 | 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表；写出时的临时文件 `<out>.<pid>.<tid>.tmp` 同为整库明文，进程被强杀留下的残留由下一次写同一个 `--out` 时清掉，只清死进程的） |
-| 传输 | MCP 走 stdio；无网络监听、无云同步路径 |
+| 传输 | MCP 走 stdio。可选工作台只监听本机回环地址，Agent 客户端可能将结果传给云端模型 |
 | 销毁 | `agent-wechat purge --all --yes` 清除**整个 `~/.agent-wechat/` 超集**——不只是「密钥 + 索引」，还包括 `media/`、`moments/`、`models/`、`tasks.json`、`tmp/` 等全部产物；不加 `--yes` 只预览，删完给出残留核查。手工 `rm -rf ~/.agent-wechat` 仍是等价后备 |
 | 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、`media/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录与翻页提示缓存里该会话的条目——核查同样覆盖任务记录），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）、空锁文件 `passphrase.json.lock`，以及写缓存时被杀留下的 `passphrase.json*.tmp`（同样含密钥）。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。默认导出根的 `chat index` 总目录页（`media/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
 | 近似索引里被删 / 被重嵌的向量 | `vector_ann/` 存的是 int8 量化后的向量（消息内容的派生物）。usearch 的删除只打标记、字节原样留在文件里，所以**被删或被重嵌的消息**（撤回、改写、引用 / 转发文字变了之后的重嵌、上文前缀变了的后继）的旧量化向量会**留在该账号的主文件 `<md5>.usearch` 里，直到下一次合并**；查询侧按墓碑丢掉它们、距离一律回 sqlite-vec 重算，结果里不会出现。合并只在向量构建（CLI `vector-build`、MCP `build_vector_index`、`sync` 的向量阶段）末尾发生，触发条件恰好两条：主文件写成之后变过的向量超过它条数的 5%（`ANN_DELTA_MAX_FRACTION`），或**当天（本地日期）第一次构建**时有待合并的增量；合并时把空出的槽位全部写成零向量再删掉（核实不了就整份重建）。所以残留最长到「下一个自然日的第一次向量构建」——`sync` 按小时跑时不超过一天多一点；一直不跑构建就一直在。**手动 `vector-build` 不会提前合并**；要立即清掉：`purge --chat`（删该账号全部 ANN 文件，下次构建整份重建）。增量文件 `<md5>.delta.usearch` 每次从头建，只含现存行的当前向量。`purge --chat` / `--index` / `--all` 连增量一并删，`purge --chat` 的核查（`vector.ann_residue`）报出任何与当前向量状态对不上的残留 |
@@ -413,7 +413,7 @@ Time Machine 的排除是绑在 **inode** 上的扩展属性，文件一旦被�
 ## Phase 07 补充：本地工作台的信任边界
 
 - 只监听 loopback：CLI `ui` 默认绑 `127.0.0.1`，通过 `--host ::1` 也支持 IPv6 loopback（走 IPv6 套接字），`--host` 只接受字面的 `127.0.0.1` 或 `::1`（`127.0.0.2` 这类其它 loopback 地址同样拒绝）；`Host`/`Origin` 钉死在本机地址，防 DNS rebinding 与跨站请求。
-- 访问边界与能力：工作台提供只读检索浏览 + 派生文本删除（唯一 POST 接口）；其中 `/api/media` 探测语音四态时与 `media locate` 同源，会临时快照并解密本机 `media_*.db`（不落明文，用后即焚）；受 `AGENT_WECHAT_DENY` 约束。
+- 访问边界与能力：工作台提供只读检索浏览 + 派生文本删除（唯一 POST 接口）；其中 `/api/media` 探测语音四态时与 `media locate` 同源，会临时快照并解密本机 `media_*.db`（默认后端只保留临时密文快照，CLI 回退会产生临时明文，见 §4）；受 `AGENT_WECHAT_DENY` 约束。
 - **访问令牌**：loopback 挡不住**本机的其他账户与进程**（它们一样连得上 `127.0.0.1`，Host 校验也挡不住）。所以每次启动生成一个随机令牌，只出现在终端打印的链接里（`/#token=…`：`#` 之后的部分浏览器不发给服务器）；页面脚本把它存进 sessionStorage（按源隔离，**含端口**）并立即从地址栏抹掉（`#token=` 后面跟着别的字符时只取合法前缀，地址栏照样抹掉；在已打开的标签页里粘贴新链接也会被读取；浏览器禁止站点存储时令牌只留在本页内存），此后每个 `/api/*` 请求以 `X-AW-Token` 头携带。**不用 cookie**：cookie 不按端口隔离，浏览器访问 `127.0.0.1` 上任何端口都会带上，本机其他账户在别的端口起个服务、诱导你打开就能收到它。首页与静态资源不含数据也不含令牌，不鉴权；`/api/*` 缺令牌或令牌错一律 401。每个新标签页要用终端里的链接打开。令牌的边界：看得到这个终端输出的人拿得到它；同一账户下的进程本就能直接读 `~/.agent-wechat/`，不在它的防护范围内。
 - CSRF：原来单独的 `X-AW-CSRF` 头并入访问令牌头——跨站页面既拿不到令牌，也带不了自定义请求头（会触发 CORS 预检，本服务不响应 OPTIONS），**`/api/*` 的 GET 同样要带**；POST 另加 Origin 校验，唯一 POST 是派生文本删除。
 - 不服务文件系统、无路径拼接；CSP `default-src 'none'`；页面无外部资源、`no-store`。

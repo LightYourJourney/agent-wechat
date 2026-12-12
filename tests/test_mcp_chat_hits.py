@@ -255,3 +255,32 @@ def test_chat_hit_counts_validates_its_input_like_search(spread):
         search.chat_hit_counts("项目", account="")
     with pytest.raises(errors.SearchInputError):
         search.chat_hit_counts("项目", account=ACCT, after_ts=1 << 70)
+
+
+def test_body_and_aux_share_one_distinct_message_budget(spread, monkeypatch):
+    row = mk_row(ACCT, ROOM_D, 1, "引用", ts=T0 + 80)
+    _index([row])
+    _aux(row["msg_key"], "项目会议")
+    monkeypatch.setattr(search, "CHAT_HITS_MAX_ROWS", 6)
+    result = _call("search_history", {"query": "项目会议"})
+    assert result["chats_complete"] is False
+    assert sum(result["chat_hits"].values()) == 6
+    assert "chat_hits_omitted" not in result
+
+
+def test_body_and_aux_overlap_at_row_cap_counts_once(spread, monkeypatch):
+    with store.open() as con:
+        key = con.execute("SELECT msg_key FROM messages WHERE content='项目会议甲1'").fetchone()[0]
+    _aux(key, "项目会议")
+    monkeypatch.setattr(search, "CHAT_HITS_MAX_ROWS", 6)
+    result = _call("search_history", {"query": "项目会议"})
+    assert result["chats_complete"] is True
+    assert result["chat_hits"] == spread
+
+
+def test_desynced_fts_does_not_promise_complete_chat_counts(spread):
+    with store.open() as con:
+        con.execute("DROP TABLE messages_fts")
+    result = _call("search_history", {"query": "项目会议"})
+    assert result["degraded"]
+    assert result["chats_complete"] is False and "不完整" in result["hint"]

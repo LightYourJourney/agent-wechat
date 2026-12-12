@@ -103,3 +103,19 @@ def test_a_tampered_cursor_is_an_input_error(images):
             usecases.message_media("张三", account=ACCT, cursor=bad)
         res = _call("get_message_media", {**images, "cursor": bad})
         assert "cursor" in res.get("error", ""), (bad, res)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_media_hides_pending_purge_before_pagination_and_key_lookup(images, legacy):
+    from agent_wechat import exclusions
+
+    row = _img(119, T0 + 29)
+    key = row["msg_key"]
+    with store.open() as con:
+        exclusions.add(con, [(messages.legacy_key(key) if legacy else key, ACCT, row["chat_md5"])])
+    first = _call("get_message_media", {**images, "limit": 1})
+    assert _keys(first) == [messages.short_key(_img(118, T0 + 28)["msg_key"])]
+    assert first["truncated"] and first["next_cursor"]
+    short = messages.short_key(key)
+    by_key = _call("get_message_media", {**images, "keys": short})
+    assert by_key["messages"] == [] and by_key["unanswered"] == [short]

@@ -152,3 +152,15 @@ def test_evidence_check_and_insert_share_one_write_lock(tmp_path, monkeypatch):
     monkeypatch.setattr(derived.uuid, "uuid4", between_check_and_insert)
     derived.add_claim(ACCT, "周末去爬山", evidence=[_key(1)])
     assert seen == ["locked"]
+
+
+@pytest.mark.parametrize("status", ["confirmed", "disputed"])
+def test_claim_needs_live_evidence_during_two_stage_purge(tmp_path, monkeypatch, status):
+    from agent_wechat import exclusions
+    _env(tmp_path, monkeypatch)
+    claim = derived.add_claim(ACCT, "候选", evidence=[_key(1)])
+    with store.open() as con:
+        exclusions.add(con, [(messages.legacy_key(_key(1)), ACCT, messages.md5_of(CHAT))])
+    with pytest.raises(errors.DerivedInputError, match="有效证据"):
+        derived.set_claim_status(claim["claim_id"], status)
+    assert derived.get_claim(claim["claim_id"])["status"] == "candidate"

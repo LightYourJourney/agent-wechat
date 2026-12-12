@@ -11,7 +11,7 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .. import appmsg, errors, media, messages, msgextra, paths, retrieval, store, tasks
+from .. import appmsg, errors, media, messages, msgextra, paths, retrieval, search, store, tasks
 from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, pkg_call,
                     pkg_clamp_limit, pkg_context, validate_months)
 
@@ -389,6 +389,8 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     with contextlib.ExitStack() as stack:
         try:
             con = _con if _con is not None else stack.enter_context(store.open())
+            # 两阶段销毁时已立碑的行可能尚未删除。两条查询都要先排除，再做分页和媒体探测。
+            live = "".join(f" AND {term}" for term in search.tombstone_filter(con, ctx.account))
             if keys is not None:
                 # 分批查（与 store.media_refs_by_keys 同一批大小）：`keys` 是调用方给的，
                 # 一条 `IN (?,…)` 塞下几千个 key 时抛的 OperationalError 会以裸 sqlite3
@@ -406,7 +408,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                     placeholders = ",".join("?" * len(chunk))
                     sql = (f"SELECT {messages.column_list(*messages.COLUMNS, prefix='m.')} "
                            f"FROM messages m WHERE m.msg_key IN ({placeholders}) "
-                           f"AND m.chat_md5 = ?{month_sql} ORDER BY m.ts DESC")
+                           f"AND m.chat_md5 = ?{month_sql}{live} ORDER BY m.ts DESC")
                     rows += [dict(zip(messages.COLUMNS, r))
                              for r in con.execute(sql, [*chunk, cm, *month_args])]
                 # 各块各自有序，拼起来不是全局有序：这里补一次排序，与单条语句的
@@ -435,7 +437,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                 sql = (f"SELECT {messages.column_list(*messages.COLUMNS, prefix='m.')} "
                        f"FROM messages m WHERE +m.account=? AND m.chat_md5=? "
                        f"AND m.msg_key >= ? AND m.msg_key < ? "
-                       f"AND m.msg_type IN ({type_ph}){month_sql}{after_sql} "
+                       f"AND m.msg_type IN ({type_ph}){month_sql}{after_sql}{live} "
                        f"ORDER BY m.ts DESC, m.msg_key DESC LIMIT ?")
                 # 多取一条只为判断「后面还有没有」：truncated / next_cursor 据此是确切的，
                 # 不会给出一个翻过去是空页的 next_cursor
