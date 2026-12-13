@@ -87,6 +87,11 @@ SOURCE_GONE_COLUMN = "source_gone_at"
 SOURCE_DELETED = "source_deleted"
 
 
+def group_sender(chat_id: str | None, sender_id: str | None) -> dict[str, str]:
+    """群名片可能重名。只在有稳定发送者 ID 的群消息里补充它。"""
+    return {"sender_id": sender_id} if chat_id and chat_id.endswith("@chatroom") and sender_id else {}
+
+
 def take_source_deleted(row: dict) -> dict:
     """把查询行里的 `source_gone_at` 换成 `source_deleted: True`；为空就去掉，不出这个键。
     内部列名与时间戳都不外露：调用方只需要知道「微信里已经删了」这一件事。"""

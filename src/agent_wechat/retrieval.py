@@ -49,6 +49,8 @@ _LONG_DIGITS_RE = re.compile(r"\d{11,}")
 # 自定义微信号（字母开头、6–20 位字母数字 `_` `-`）长得和普通英文词一样，不能按形状遮；
 # 只遮**名册里真有的**那些（`display_names.member_key`），按整词比对。本正则只用来筛形状。
 _ID_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{5,19}")
+# 预检须覆盖 custom_id_pattern 的 Unicode 忽略大小写匹配，如 K 与 K。
+_POSSIBLE_ID = re.compile(_ID_TOKEN_RE.pattern, re.IGNORECASE)
 # 微信内置的系统 username：形状与自定义微信号无异，但不是个人标识，且 `weixin` 这类词在正文
 # 里很常见——遮掉只会误伤。
 _SYSTEM_USERNAMES = frozenset({
@@ -178,6 +180,7 @@ def _sender(hit: dict) -> str:
 def _normalize(hit: dict, source: str) -> dict:
     return {"msg_key": hit["msg_key"], "chat_id": hit.get("chat_id"),
             "ts": int(hit.get("ts") or 0), "sender": _sender(hit),
+            "sender_id": hit.get("sender_id"), "msg_type": hit.get("msg_type"),
             "is_self": bool(hit.get("is_self")),
             "content": hit.get("content"), "media_hint": hit.get("media_hint"),
             # FTS 路算好的命中处片段（`【】` 标出命中）；LIKE / 语义 / 派生路没有
@@ -333,12 +336,19 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
     hits: list[dict] = []
     used = 0
     clipped = False
-    custom_ids = custom_id_pattern(account) if ordered else None
+    custom_ids = None
+    checked_ids = False
     for entry in ordered:
         remaining = TOTAL_CHARS - used
         if remaining <= 0:
             break
         hit = entry["hit"]
+        # 只在原始文本可能含自定义微信号时读名册。检查完整文本，不能先截片段。
+        raw = (hit.get("matched_text") if hit.get("matched_in")
+               else hit.get("content") or hit.get("media_hint"))
+        if not checked_ids and raw and _POSSIBLE_ID.search(raw):
+            custom_ids = custom_id_pattern(account)
+            checked_ids = True
         if hit.get("matched_in"):
             # 只命中了辅助文本（引用原文 / 转发子消息）：片段取自那段文字——正文里没有这个词，
             # 拿正文定位只会给出一段看不出为什么命中的开头。同样先遮整段再切（`_hit_snippet`）。
@@ -356,9 +366,12 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         out = {
             "msg_key": hit["msg_key"], "chat_id": hit["chat_id"], "ts": hit["ts"],
             "sender": hit["sender"], "is_self": hit["is_self"], "snippet": snip,
+            **messages.group_sender(hit["chat_id"], hit.get("sender_id")),
             "sources": entry["sources"], "ranks": entry["ranks"],
             "distance": hit.get("distance"), "untrusted": True,
         }
+        if hit.get("msg_type") in (messages.TYPE_SYSTEM, messages.TYPE_REVOKE):
+            out["msg_type"] = hit["msg_type"]
         if hit.get(messages.SOURCE_DELETED):
             # 只在为真时出键：CLI `retrieve` 原样打印 JSON，写成 null 也会占一行
             out[messages.SOURCE_DELETED] = True
@@ -388,7 +401,7 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
 def _context_select() -> str:
     """上下文查询共用的 SELECT 头。列与发送者显示名的口径由 store 的常量持有：
     `_SENDER_EXPR` / `_SENDER_JOIN` **必须成对使用**（别名 dn），否则显示名会静默回落成 wxid。"""
-    return ("SELECT m.msg_key, m.chat_id, m.ts, m.local_id, m.is_self, m.msg_type, m.content,"
+    return ("SELECT m.msg_key, m.chat_id, m.ts, m.local_id, m.is_self, m.sender_id, m.msg_type, m.content,"
             f" m.media_hint, m.{messages.SOURCE_GONE_COLUMN}, " + store._SENDER_EXPR + " AS sender"
             " FROM messages m " + store._SENDER_JOIN)
 
@@ -397,6 +410,7 @@ def _context_out(r: sqlite3.Row) -> dict:
     return messages.take_source_deleted({
         "msg_key": r["msg_key"], "time": r["ts"],
         "sender": r["sender"] or "?",
+        **messages.group_sender(r["chat_id"], r["sender_id"]),
         "is_self": bool(r["is_self"]),
         # 与 get_recent_messages 同一套类型名（reader._type_name）；MCP 入口省略 text
         "type": messages.TYPE_NAMES.get(r["msg_type"], f"type{r['msg_type']}"),

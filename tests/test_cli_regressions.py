@@ -175,6 +175,22 @@ def _stub_run(monkeypatch, mod, *, returncode=0, stdout=_OK_STREAM, raise_timeou
     monkeypatch.setattr(mod.subprocess, "run", fake)
 
 
+def test_slow_eval_delays_actual_export_batches(evalmod, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_wechat import store
+
+    bench = sys.modules["mcp_bench"]
+    waits = []
+    monkeypatch.delenv("AWMCP_CALL_LOG", raising=False)
+    monkeypatch.setenv("AWMCP_EXPORT_DELAY", "0.25")
+    monkeypatch.setattr(bench, "time", SimpleNamespace(sleep=waits.append))
+    monkeypatch.setattr(store, "upsert_batch_counted", lambda con, rows: (0, len(rows)))
+    bench._instrument_for_eval()
+    assert store.upsert_batch_counted(None, [{}]) == (0, 1)
+    assert waits == [0.25]
+
+
 def test_eval_run_one_ok(evalmod, monkeypatch, tmp_path):
     _stub_run(monkeypatch, evalmod)
     r = evalmod.run_one("p", tmp_path / "c.json", "sonnet")
@@ -209,3 +225,13 @@ def test_eval_unmatched_tasks_exits_early(evalmod, monkeypatch, tmp_path):
 def test_eval_summary_of_no_rows_does_not_crash(evalmod):
     s = evalmod._summary([], evalmod.TASKS)
     assert s["runs"] == 0
+
+
+def test_eval_separates_discovery_selection_and_unrequested_writes(evalmod):
+    row = {"tools": ["ToolSearch", "search_history", "get_message_context"]}
+    evalmod._score(row, {"get_message_context"})
+    assert row["first_hit"] and row["hit"] and not row["unexpected_writes"]
+    row = {"tools": ["get_account_status", "get_message_media", "export_full_history"]}
+    evalmod._score(row, {"get_message_media"})
+    assert not row["first_hit"] and row["hit"]
+    assert row["unexpected_writes"] == ["export_full_history"]

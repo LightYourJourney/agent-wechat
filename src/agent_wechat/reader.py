@@ -697,19 +697,21 @@ class MessageReader:
                                      else "official" if u.startswith("gh_") else "direct")})
             return out
 
-    @staticmethod
-    def _name_fields(c: dict) -> list[str]:
-        """一个联系人可被叫出来的所有名字（小写）：展示名、备注、昵称、微信号 alias、username。"""
-        return [v.lower() for v in (c.get("display"), c.get("remark"), c.get("nick_name"),
-                                    c.get("alias"), c.get("username")) if v]
+    _NAME_FIELDS = ("display", "remark", "nick_name", "alias", "username")
 
     def resolve_chat(self, name_or_id: str) -> list[dict]:
         """把口述名字解析成会话 id 候选（子串、忽略大小写；与 `contacts(query)` 同口径）。"""
         q = name_or_id.lower()
-        return [c for c in self._contacts_all_cached()
-                if any(q in f for f in self._name_fields(c))]
+        # 热路径每次遍历整份通讯录。逐字段短路，避免为每个联系人建小写列表和生成器。
+        matches = []
+        for c in self._contacts_all_cached():
+            for field in self._NAME_FIELDS:
+                if (value := c.get(field)) and q in value.lower():
+                    matches.append(c)
+                    break
+        return matches
 
-    def resolve_one(self, name_or_id: str) -> tuple[str | None, list[dict]]:
+    def resolve_one(self, name_or_id: str, *, prefer_exact: bool = True) -> tuple[str | None, list[dict]]:
         """名字/ID → 唯一会话 id。返回 (chat_id, 候选列表)；唯一命中时 chat_id 非 None。
 
         子串命中里若**恰好一个**的某个名字（备注 / 昵称 / 微信号 / username / 展示名）与输入整串相等
@@ -719,13 +721,14 @@ class MessageReader:
         if is_chat_id(name_or_id):
             return name_or_id, []
         cands = self.resolve_chat(name_or_id)
+        # 销毁操作只认显式 ID 或唯一候选，不能用昵称压过另一人的备注。
+        if not prefer_exact or len(cands) <= 1:
+            return (cands[0]["username"] if len(cands) == 1 else None), cands
         q = name_or_id.lower()
-        exact = [c for c in cands if q in self._name_fields(c)]
+        exact = [c for c in cands if any(c.get(k) and c[k].lower() == q for k in self._NAME_FIELDS)]
         if len(exact) == 1:
-            return exact[0]["username"], (cands if len(cands) == 1 else [])
-        if exact:
-            return None, exact
-        return (cands[0]["username"] if len(cands) == 1 else None), cands
+            return exact[0]["username"], []
+        return None, exact or cands
 
     def display_name(self, chat_id: str) -> str:
         """实例里已有全量联系人就直接查；没有就只读这一个人——真机全表 1.2 万行，为一个名字
@@ -739,8 +742,14 @@ class MessageReader:
         """批量版 `display_name`：缓存里没有的那些**一次**读 contact.db 取齐（逐个取每个都要开一次库，
         检索结果一页常跨十几个会话）。规则、缓存与漂移口径同 `display_name`。"""
         ids = list(dict.fromkeys(chat_ids))
-        if self._contacts_all is not None or len(ids) <= 1:
+        if len(ids) <= 1:
             return {c: self.display_name(c) for c in ids}
+        if self._contacts_all is not None:
+            # 与 display_name 同样取首行，一次扫描替代每个 ID 各扫一遍。
+            names = {}
+            for row in self._contacts_all:
+                names.setdefault(row["username"], row["display"])
+            return {c: names.get(c, c) for c in ids}
         sig = _file_sig(paths.db_storage(self.acct) / "contact/contact.db")
         out: dict[str, str] = {}
         with _contact_lock:

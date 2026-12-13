@@ -43,7 +43,7 @@ def stub(monkeypatch, tmp_path):
             seen["readers"] = seen.get("readers", []) + [acct]
             self._drift = []         # 真实 MessageReader 的状态：collect_degradations 会读
 
-        def resolve_one(self, contact):
+        def resolve_one(self, contact, *, prefer_exact=True):
             seen.setdefault("contacts", []).append(contact)
             return seen["resolution"]
 
@@ -57,6 +57,9 @@ def stub(monkeypatch, tmp_path):
 
         def display_name(self, chat_id):
             return f"名:{chat_id}"
+
+        def display_names(self, ids):
+            return {c: self.display_name(c) for c in ids}
 
         def roster(self):
             return []            # 检索前的懒刷新会调它；空名册 → 不写库

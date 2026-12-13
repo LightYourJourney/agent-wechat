@@ -587,7 +587,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     limit = max(1, min(int(limit), 100))
     # 投影与 JOIN 两路（FTS / LIKE）共用：此前各写一份，改一处就得记得改另一处。
     cols = ("SELECT d.derivation_id, d.msg_key, d.chat_id, d.kind, d.text, d.engine, m.ts,"
-            f" {store._SENDER_EXPR} AS sender, m.is_self, m.{messages.SOURCE_GONE_COLUMN}")
+            f" {store._SENDER_EXPR} AS sender, m.is_self, m.sender_id, m.{messages.SOURCE_GONE_COLUMN}")
     joins = f" JOIN messages m ON m.msg_key = d.msg_key {store._SENDER_JOIN}"
     filt = " AND d.status != 'deleted'"
     args: list[object] = [account]
@@ -658,6 +658,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     return {"total": len(rows), "hits": [messages.take_source_deleted(
         {"derivation_id": r["derivation_id"], "msg_key": r["msg_key"],
          "chat_id": r["chat_id"], "ts": r["ts"], "sender": r["sender"] or "?",
+         **messages.group_sender(r["chat_id"], r["sender_id"]),
          "kind": r["kind"], "text": r["text"], "engine": r["engine"],
          "content": r["text"], "is_self": bool(r["is_self"]), "media_hint": None,
          messages.SOURCE_GONE_COLUMN: r[messages.SOURCE_GONE_COLUMN]})

@@ -187,9 +187,9 @@ class ChatContext:
             self._reader = reader.MessageReader(self.account)
         return self._reader
 
-    def resolve(self, contact: str) -> str | NeedConfirm:
+    def resolve(self, contact: str, *, prefer_exact: bool = True) -> str | NeedConfirm:
         """contact → 唯一 chat_id；歧义返回候选，未命中抛 ContactNotFound。"""
-        chat_id, cands = self.reader.resolve_one(contact)
+        chat_id, cands = self.reader.resolve_one(contact, prefer_exact=prefer_exact)
         if chat_id:
             return chat_id
         if not cands:

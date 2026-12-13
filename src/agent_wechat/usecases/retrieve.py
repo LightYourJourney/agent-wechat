@@ -5,7 +5,7 @@ import sqlite3
 from dataclasses import dataclass
 
 from .. import errors, messages, retrieval, search, store, tasks, vector
-from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm, _display_or_id,
+from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm,
                     _refresh_roster, pkg_clamp_limit, pkg_context, to_accounts)
 
 # 返回完整正文的工具要有上界：只夹下界时 `limit=10**8` 会在体积预算之前把全部命中的正文读进内存。
@@ -23,15 +23,20 @@ def _add_chat_names(ctx, res: dict) -> bool:
     后用 `_note_roster_fallback` 补自证。"""
     cids = list(dict.fromkeys([h["chat_id"] for h in res.get("hits", []) if h.get("chat_id")]
                               + list(res.get("chat_hits", {}))))
-    fell_back = False
-    try:                       # 一次读 contact.db 取齐（逐个取每个会话都要开一次库）
-        chats = ctx.reader.display_names(cids)
-    except errors.SchemaDrift:  # 漂移记在 reader 上、随 degraded 出去（同 `_display_or_id`）
-        chats = {c: c for c in cids}
-    except errors.AgentWeChatError:
-        chats, fell_back = {c: c for c in cids}, True
-    res["chats"] = chats
+    res["chats"], fell_back = _lookup_names(ctx, cids)
     return fell_back
+
+
+def _lookup_names(ctx, cids: list[str]) -> tuple[dict[str, str], bool]:
+    """批量取名，保留首命中顺序。返回值第二项指示是否需要补报名册降级。"""
+    if not cids:
+        return {}, False
+    try:
+        return ctx.reader.display_names(cids), False
+    except errors.SchemaDrift:  # reader 已记下漂移，随 ctx.degradations() 输出
+        return {c: c for c in cids}, False
+    except (errors.AgentWeChatError, sqlite3.Error):
+        return {c: c for c in cids}, True
 
 
 def _add_chat_hits(res: dict, query: str, *, account: str, after_ts: int | None = None,
@@ -224,25 +229,15 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
                                  limit=pkg_clamp_limit(limit, LIMIT_SEMANTIC),
                                  account=ctx.account, offset=offset, exclude_chats=deny,
                                  max_distance=max_distance)
-    fell_back = False
-    for h in res.get("hits", []):
-        try:
-            h["display"] = _display_or_id(ctx, h["chat_id"])   # 缓存命中，只解密一次
-        except errors.AgentWeChatError:
-            # EA-024：富化是**锦上添花**——语义检索的数据源是本地索引 + 本地模型，不需要
-            # 微信密钥；富化要读 contact.db，才需要。`purge --keys` 之后、或换机只拷了
-            # 索引的机器上，`_display_or_id` 只接 SchemaDrift 会让整个工具 100% 失败
-            # （错误文案还把用户引向唯一需要 sudo 的 bootstrap），而兄弟工具
-            # `search_history` 同一时刻照常出结果。读不到就不富化：`display` 回落裸
-            # chat_id——回落要**自证**（F1，T8 复审）：no-key 时 reader 在解密前就抛了，
-            # `ctx.degradations()` 里不会有 roster 那条（条目原注释此处被复验证伪）。
-            h["display"] = h["chat_id"]
-            fell_back = True
+    hits = res.get("hits", [])
+    # 同一页可能命中几十个不同会话，复用关键词检索的批量取名和离线回退。
+    names, fell_back = _lookup_names(ctx, list(dict.fromkeys(h["chat_id"] for h in hits)))
+    for h in hits:
+        h["display"] = names[h["chat_id"]]
     # 向量层自己的降级（ANN 没用上的原因）在前，名册的在后
     res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]
-    if fell_back and not any(d["capability"] == "roster" for d in res["degraded"]):
-        res["degraded"].append(
-            {"capability": "roster", "effect": DEGRADE_EFFECT["roster"]})
+    if fell_back:
+        _note_roster_fallback(res)
     return res
 
 

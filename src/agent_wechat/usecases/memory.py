@@ -55,7 +55,7 @@ def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] |
     索引库不在 ≡ 没有活消息（那一支本来就没有行可给），所以跳过它、只查排除清单即可；
     那一支走 `exclusions.standalone()`（`:memory:` + ATTACH），同样不落文件。
     """
-    chat_id = pkg_context(account).resolve_optional(contact)
+    chat_id = pkg_context(account).resolve(contact, prefer_exact=False) if contact else None
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     if chat_id is None:

@@ -854,10 +854,11 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
 ## 9. 输出约定与错误提示
 
 - 所有失败都会给出中文原因与下一步指引（如密钥缺失时会提示 bootstrap 命令）
-- 名字消歧在以下 11 个接受联系人/会话参数的子命令（`recent` / `search` / `export` / `semantic` / `retrieve` / `context` / `media export` / `media locate` / `moments export` / `chat export` / `purge --chat`）上行为一致：
+- 名字有歧义时，以下 11 个接受联系人/会话参数的子命令（`recent` / `search` / `export` / `semantic` / `retrieve` / `context` / `media export` / `media locate` / `moments export` / `chat export` / `purge --chat`）的输出一致：
   候选列表（JSON，含 `kind`；与 MCP 的 `need_confirm` 同形）打到 **stdout**，
   一行「无法唯一解析…」打到 **stderr**，退出码 **1**——歧义不会被当成「找不到」，
-  也不会替你猜。用候选里的 `username` 重试即可
+  也不会替你猜。请核对候选后用明确的会话 ID 重试。
+  读取时优先采用唯一的整串匹配。`purge --chat` 对名字使用更严格的规则，只要有多个子串候选就要求确认，即使传了 `--yes`。
 - `contact` 传展示名且未命中任何联系人时，报错并提示用 `contacts`（MCP 侧为
   `list_contacts`）查询，不会静默扩大到全部会话
 - 非文本消息以 `[image]` / `[appmsg: 标题]` / `[voice]` 等提示代替正文，

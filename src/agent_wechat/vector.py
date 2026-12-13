@@ -1503,6 +1503,7 @@ def _hits(con: sqlite3.Connection, rows: list[tuple[int, float]], *,
         hits.append(messages.take_source_deleted({
             "chat_id": m["chat_id"], "ts": m["ts"],
             "sender": m["sender_name"] or m["sender_id"] or "?",
+            **messages.group_sender(m["chat_id"], m["sender_id"]),
             "is_self": bool(m["is_self"]), "content": m["content"],
             "media_hint": m["media_hint"], "msg_key": m["msg_key"],
             "distance": distance,
@@ -2548,6 +2549,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         # 判据必须模型无关（`_meta()` 按 MODEL_ID 过滤，异模型的行对它不可见，
         # 用它会让本分支永不可达），且必须看「是否存在任何异模型行」而非「最新一行」；
         # 该判据与错误文案由 _ensure_model_ok 独占（与 build_index 同源）。
+        migrations.refuse_if_newer(con, scope=migrations.SCOPE_VECTOR, latest=VECTOR_SCOPE_VERSION)
         has_meta = store.has_table(con, "vector_meta")
         if has_meta:
             _ensure_model_ok(con)

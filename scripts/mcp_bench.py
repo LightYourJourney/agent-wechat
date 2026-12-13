@@ -42,8 +42,10 @@ async def definitions() -> dict:
     from agent_wechat import mcp_server
     tools = await mcp_server.server.list_tools()
     rows = []
+    wire_bytes = 0
     for t in tools:
         d = t.model_dump(mode="json", by_alias=True, exclude_none=True)
+        wire_bytes += len(json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode())
         schema = json.dumps(d.get("inputSchema", {}), ensure_ascii=False)
         out = json.dumps(d.get("outputSchema", {}), ensure_ascii=False) if "outputSchema" in d else ""
         desc = d.get("description", "")
@@ -51,7 +53,7 @@ async def definitions() -> dict:
                      "output_schema_chars": len(out),
                      "est_tokens": est_tokens(t.name + desc + schema)})
     instr = mcp_server.server.instructions or ""
-    return {"tools": rows,
+    return {"tools": rows, "definition_bytes": wire_bytes,
             "total_desc_chars": sum(r["desc_chars"] for r in rows),
             "total_schema_chars": sum(r["schema_chars"] for r in rows),
             "total_est_tokens": sum(r["est_tokens"] for r in rows),
@@ -169,7 +171,7 @@ def _result_sizes(r) -> dict:
     from agent_wechat.mcp_server import _est_tokens   # 按字符类别标定过的估算（服务端预算用的那个）
     return {"blocks": len(r.content), "text_chars": len(text), "text_est_tokens": est_tokens(text),
             "text_tokens": _est_tokens(text),
-            "structured_chars": len(structured), **extra}
+            "text_bytes": len(text.encode()), "structured_chars": len(structured), **extra}
 
 
 async def calls(tmp: pathlib.Path, chats: int, per_chat: int, runs: int = 5,
@@ -190,6 +192,8 @@ async def calls(tmp: pathlib.Path, chats: int, per_chat: int, runs: int = 5,
         ("get_recent_messages", {"contact": "张三"}),
         ("search_history", {"query": "会议"}),
         ("search_messages", {"query": "会议", "mode": "keyword"}),
+        ("search_messages#overview", {"query": "会议", "mode": "keyword", "limit": 1}),
+        ("get_recent_messages#15", {"contact": "张三", "limit": 15}),
         ("get_message_context", {"contact": "张三", "msg_key": key}),
         ("get_message_context#at", {"contact": "张三", "at": first["hits"][0]["when"]}),
         ("get_message_media", {"contact": "张三"}),
@@ -212,6 +216,56 @@ async def calls(tmp: pathlib.Path, chats: int, per_chat: int, runs: int = 5,
                               **_result_sizes(r)}
     out["long_task"] = await _long_task(srv)
     out["first_call"] = await _first_call(srv)
+    return out
+
+
+async def semantic_calls(tmp: pathlib.Path, cache: pathlib.Path, chats: int, per_chat: int,
+                         runs: int = 5, **scale: int) -> dict:
+    """真实离线模型 + 合成索引。计时排除模型加载和建库，分别测联系人冷、热缓存。"""
+    import hashlib
+    from unittest.mock import patch
+
+    from agent_wechat import export, mcp_server, reader, vector
+    if not cache.is_dir():
+        raise ValueError("请给出已准备好的离线模型缓存目录")
+    acct, _ = build_env(tmp, chats, per_chat, **scale)
+    export.run_export(acct)
+    # warm_up 只读现有模型，缺缓存立即失败。后续构建与查询复用同一模型实例。
+    with patch.object(vector, "MODEL_CACHE_DIR", cache.resolve()):
+        vector.default_embedder().warm_up()
+    vector.build_index(accounts=[acct])
+    call = mcp_server.server.call_tool
+    args = {"query": "出差机票", "limit": 50, "max_distance": 2}
+    warm = await call("semantic_search", args)
+    reference = warm.content[0].text
+    hits = json.loads(reference)["hits"]
+    if not hits:
+        raise RuntimeError("语义基准没有命中")
+    out = {"hits": len(hits), "chats": len({h["chat_id"] for h in hits}),
+           "sha256": hashlib.sha256(reference.encode()).hexdigest(), **_result_sizes(warm)}
+    original = reader.MessageReader._open
+    opens = 0
+
+    def counted(self, rel):
+        nonlocal opens
+        if rel == "contact/contact.db":
+            opens += 1
+        return original(self, rel)
+
+    with patch.object(reader.MessageReader, "_open", counted):
+        for key in ("cold_names", "warm_names"):
+            samples, counts = [], []
+            for _ in range(runs):
+                if key == "cold_names":
+                    reader._contact_cache.update(sig=None, items={})
+                opens = 0
+                start = time.perf_counter()
+                result = await call("semantic_search", args)
+                samples.append(time.perf_counter() - start)
+                counts.append(opens)
+                if result.content[0].text != reference:
+                    raise RuntimeError("重复查询结果变化，请检查降级和排序")
+            out[key] = {"median_ms": _median_ms(samples), "contact_opens": counts}
     return out
 
 
@@ -251,7 +305,8 @@ async def _long_task(srv) -> dict:
         if not has_wait:
             await asyncio.sleep(AGENT_TURN_S)
     return {"mode": "wait=60" if has_wait else f"poll@{AGENT_TURN_S:g}s", "status": st.get("status"),
-            "duration_s": round(time.perf_counter() - t0, 2), "status_calls": calls}
+            "duration_s": round(time.perf_counter() - t0, 2), "status_calls": calls,
+            "rows": st.get("rows"), "processed": st.get("processed")}
 
 
 def _instrument_for_eval() -> None:
@@ -292,12 +347,12 @@ def _instrument_for_eval() -> None:
             if inspect.isfunction(fn) and not name.startswith("_") and name != "task_status":
                 setattr(usecases, name, wrap(name, fn))
     if export_delay := float(os.environ.get("AWMCP_EXPORT_DELAY", 0)):
-        upsert = store.upsert_batch
+        upsert = store.upsert_batch_counted
 
         def slow_upsert(con, rows):
             time.sleep(export_delay)
             return upsert(con, rows)
-        store.upsert_batch = slow_upsert
+        store.upsert_batch_counted = slow_upsert
 
 
 async def main() -> None:
@@ -311,7 +366,11 @@ async def main() -> None:
     ap.add_argument("--contacts", type=int, default=0, help="额外造的联系人数")
     ap.add_argument("--shards", type=int, default=1, help="消息分片数（真机 6 个）")
     ap.add_argument("--calls-only", action="store_true", help="只测工具调用（跳过定义与冷启动）")
+    ap.add_argument("--semantic-cache", type=pathlib.Path,
+                    help="独立测语义检索，用已下载的本地模型，推荐 --chats 50 --per-chat 8")
     args = ap.parse_args()
+    if args.serve and args.semantic_cache:
+        ap.error("--semantic-cache 仅用于本地基准")
     scale = {"groups": args.groups, "contacts": args.contacts, "shards": args.shards}
     with tempfile.TemporaryDirectory(prefix="awmcp-bench-") as d:
         tmp = pathlib.Path(d)
@@ -326,7 +385,11 @@ async def main() -> None:
         if not args.calls_only:
             (tmp / "starthome").mkdir(mode=0o700)
             res = {"definitions": await definitions(), "startup": await startup(tmp / "starthome")}
-        res["calls"] = await calls(tmp, args.chats, args.per_chat, **scale)
+        if args.semantic_cache:
+            res["semantic"] = await semantic_calls(tmp, args.semantic_cache, args.chats,
+                                                   args.per_chat, **scale)
+        else:
+            res["calls"] = await calls(tmp, args.chats, args.per_chat, **scale)
     text = json.dumps(res, ensure_ascii=False, indent=1)
     if args.json:
         args.json.write_text(text, encoding="utf-8")

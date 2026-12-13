@@ -102,7 +102,7 @@ def test_contact_miss_surfaces_as_documented_envelope(monkeypatch):
         def __init__(self, acct):
             self._drift = []         # 真实 MessageReader 的状态：collect_degradations 会读
 
-        def resolve_one(self, contact):
+        def resolve_one(self, contact, *, prefer_exact=True):
             return None, []
 
     monkeypatch.setattr(account, "resolve_account", lambda a: "acct")
@@ -168,7 +168,7 @@ def test_export_full_history_need_confirm_survives_call_tool(monkeypatch):
         def __init__(self, acct):
             self._drift = []         # 真实 MessageReader 的状态：collect_degradations 会读
 
-        def resolve_one(self, contact):
+        def resolve_one(self, contact, *, prefer_exact=True):
             return None, [{"username": "wxid_a", "display": "张三", "kind": "direct"},
                           {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]
 
@@ -226,7 +226,7 @@ def test_export_task_is_visible_through_get_task_status(monkeypatch, tmp_path):
     # 桩不接就成 `TypeError`→任务 failed，而本测试问的是**登记/持久化/查询**这条链。
     monkeypatch.setattr(export, "run_export",
                         lambda acct, chat_id=None, full=False, on_skipped=None,
-                        progress=None, on_reader=None: 3)
+                        progress=None, on_reader=None, on_processed=None: 3)
 
     res = _call(mcp_server.export_full_history)
     for _ in range(200):                      # 后台线程，等待完成
@@ -247,7 +247,7 @@ def test_export_progress_is_wired_to_rows(monkeypatch, tmp_path):
     monkeypatch.setattr(account, "resolve_account", lambda a: "acct")
 
     def fake_export(acct, chat_id=None, full=False, on_skipped=None, progress=None,
-                    on_reader=None):
+                    on_reader=None, on_processed=None):
         progress(7)                       # 跑动中的进度快照
         return None                       # 无终值 → 进度值本身即答案
 
@@ -272,7 +272,7 @@ def test_export_task_carries_reader_degradations(monkeypatch, tmp_path):
         missing_columns=("x",), drift=True, effect="群发送者名降级"),))
 
     def fake_export(acct, chat_id=None, full=False, on_skipped=None, progress=None,
-                    on_reader=None):
+                    on_reader=None, on_processed=None):
         on_reader(object())
         return 1
 

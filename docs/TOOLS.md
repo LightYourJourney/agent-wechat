@@ -243,7 +243,7 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 ## 4. export_full_history
 
 **用途**：[长任务] 把聊天记录全量导出到本地检索库（流式落库、幂等去重、断点续传）。
-`search_history` 的数据源。**立即返回 task_id**，不阻塞。
+`search_history` 的数据源。默认立即返回 `task_id`，传入正数 `wait` 可在本次调用中等待结果。
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
@@ -316,6 +316,8 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
   消息行数（量词只能是「行」，同 CLI 的 `_note_skipped`）。导出用到的微信表结构有漂移
   （如 `username_pool` 缺列，群发送者名因此降级）时另带 `degraded`
   （`[{capability, effect}]`，与 CLI `export` 打到 stderr 的那几条同源）；没有漂移时不出这个字段。
+  成功的全量导出（`full=true`、`status="done"`）另带 `processed`，计本次实际处理的消息行，含重读的已有消息，排除被拦下的消息、媒体引用、解析部件和历史回看。
+  例如原样重导 100 条已入库消息时，`rows=0`、`processed=100`。该值仅覆盖本次导出范围，查全库总数用 `get_account_status`。旧任务和增量任务可无此字段。
   另一类来源是**单条正文解压失败**（zstd 坏帧）：那条消息以 `[解压失败]` 占位入库、记一条
   `capability: "message_content"` 的降级，导出不中止、水位线照常推进。
 - `kind: "vector"`（`build_vector_index`）：`rows` = 本轮**已嵌入行数**，`skipped` =
@@ -365,7 +367,8 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 ```
 
 MCP 返回的命中比 CLI / 核心少几样（只改 MCP 形态）：没有 `ts`（`when` 到分钟，秒级时间在 `msg_key` 末段）、
-`msg_type`、`sender_id`、`is_self`——**自己发的 `sender_name` 是「我」**（口径同 §3；对方的展示名恰好也叫「我」时
+一般省略 `msg_type`、`sender_id` 和 `is_self`。系统和撤回消息保留 `msg_type`，群聊中有稳定标识时保留 `sender_id`，避免同名群成员混淆。
+最近消息、上下文和检索片段也保留可用的群发送者标识。**自己发的 `sender_name` 是「我」**（口径同 §3；对方的展示名恰好也叫「我」时
 那条带 `"is_self": false`）。**`chats`**（不限会话时）= `{chat_id: 显示名}`，含本次命中里出现过的会话
 与 `chat_hits` 列出的全部会话（翻页时没有 `chat_hits`，只含本页命中，被预算截掉的命中不算），取不到名字时值就是
 `chat_id`；被 `AGENT_WECHAT_DENY` 拒的会话本来就不会命中，所以也不会出现在里面。**限定了 `contact` 时**每条命中
@@ -384,7 +387,7 @@ MCP 返回的命中比 CLI / 核心少几样（只改 MCP 形态）：没有 `ts
 - `mode`: `fts`（trigram 命中，含高亮 `snip`）| `short`（1-2 字走短词索引，schema v14，不含 `snip`；命中集合与
   `like` 逐条相同）| `like`（逐行扫描兜底，不含 `snip`：短词索引补建完成之前的 1-2 字查询、首次导出进行中、
   索引结构不完整时；补建中 `degraded` 里有一条 `search_short`：「短词索引补建中（已补 N/M）」）
-- 命中按时间**从新到旧**。返回带 `truncated`：结果超出体积预算（与 §3 同一个预算）时丢掉较旧的命中，
+- 命中按时间**从新到旧**。返回带 `truncated`：结果超出体积预算（与 §3 同一个预算，包含会话统计，每个会话名只计一次）时丢掉较旧的命中，
   `truncated` 为 `true`，并给出 `next_before_ts` 与一句 `hint`——拿它当 `before_ts` 再调一次续搜。
   条数到了 `limit` 且确实还有更早的命中时也给 `next_before_ts`（多取一条精确判断，刚好取尽时不给），口径同 §3：**每页都以整秒为界**，
   页尾那一秒的命中整块给出（可超预算、超 `limit`），页与页既不重复也不漏。`total` 是本次返回的条数
@@ -498,6 +501,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 ## 8. semantic_search
 
 **用途**：按**语义**（意思相近）检索聊天记录，适合关键词记不全时使用。
+
+同页会话去重后批量读取联系人名。联系人库查询失败时保留命中和排序，`display` 回退到会话 ID，并在 `degraded` 说明名册降级。
 
 与 `search_history` 的分工：精确关键词、人名、专名用 `search_history`（FTS5 更快更准）；
 模糊意图（如「上次说的那个爬山的安排」）用 `semantic_search`。需先运行 `build_vector_index`。
@@ -1171,6 +1176,11 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 ---
 
 ## 14. search_messages 🆕（Phase 05）
+
+只问「哪些会话提到某个关键词」时，传 `mode="keyword", limit=1`，按 `chat_hits` 和 `chats` 读名单，检查 `chats_complete`。
+需要原文时按 `msg_key` 取上下文。用户允许任选一条且要求前后文时，可先取 5 条，优先选择时间稍早的命中，减少会话末尾缺少下文导致的重复查询。指定了时间或消息时应以指定目标为准。
+若只问近况，直接调 `get_recent_messages`，需要时再向前翻页。
+片段与会话映射一起按 §3 的响应预算裁剪。超限时保留排名靠前的命中并置 `truncated=true`，`total` 为实际返回条数，统计口径不变。
 
 **用途**：统一检索——关键词 / 语义 / **RRF 融合**，返回**证据片段**与 `msg_key`。
 

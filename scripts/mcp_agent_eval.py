@@ -10,6 +10,9 @@ server 用 `scripts/mcp_bench.py --serve`（临时目录里的加密合成库，
 `--slow`：server 每个工具调用前多睡 0.3 s、导出时每批多睡 1 s（全量导出约 20 s，接近真机），并记下每个调用
 的起止时刻，算出同时在执行的调用数 `max_concurrency`——客户端是否真的并行执行，只看模型回合分不出来。
 
+`--tool-search`：只额外放行 Claude Code 内置的 ToolSearch，实测客户端按需加载。
+`--probe`：做一对不调用工具的首轮请求（空配置 / 接入 MCP），用差值估计固定输入。
+首个业务工具与最终命中分开统计。机票上下文任务先检索、再取上下文才是预期路径。
 每条任务记录：调用的工具序列、发起工具调用的模型回合数（同一回合里的多个调用 = 并行）、轮数、
 输入 token（含缓存读写）、输出 token、耗时、是否用到期望的工具、答案里是否含期望的关键词。
 会调用真实模型、产生费用。
@@ -69,9 +72,10 @@ def _max_concurrency(log: pathlib.Path) -> int:
     return best
 
 
-def run_one(prompt: str, cfg: pathlib.Path, model: str) -> dict:
+def run_one(prompt: str, cfg: pathlib.Path, model: str, *, tool_search: bool = False) -> dict:
     cmd = ["claude", "-p", prompt, "--model", model, "--strict-mcp-config",
-           "--mcp-config", str(cfg), "--tools", "", "--allowedTools", "mcp__agent-wechat",
+           "--mcp-config", str(cfg), "--tools", "ToolSearch" if tool_search else "",
+           "--allowedTools", "mcp__agent-wechat",
            "--disable-slash-commands", "--no-session-persistence",
            # 本机 hooks（如压缩大输出的插件）会改写工具结果、干扰对比：评测时全关
            "--settings", json.dumps({"disableAllHooks": True}),
@@ -93,11 +97,15 @@ def run_one(prompt: str, cfg: pathlib.Path, model: str) -> dict:
         stdout = out.decode(errors="replace") if isinstance(out, bytes) else (out or "")
         error = f"超时（{exc.timeout} s）"
     tools, calls, result, rounds = [], [], {}, set()
+    connected = None
     for line in stdout.splitlines():
         try:
             o = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if o.get("type") == "system" and o.get("subtype") == "init":
+            connected = any(s.get("name") == "agent-wechat" and s.get("status") == "connected"
+                            for s in o.get("mcp_servers", []))
         if o.get("type") == "assistant":
             for c in o["message"].get("content", []):
                 if c.get("type") == "tool_use":
@@ -107,7 +115,7 @@ def run_one(prompt: str, cfg: pathlib.Path, model: str) -> dict:
         elif o.get("type") == "result":
             result = o
     u = result.get("usage", {})
-    return {"tools": tools, "calls": calls, "tool_rounds": len(rounds),
+    return {"tools": tools, "calls": calls, "connected": connected, "tool_rounds": len(rounds),
             "turns": result.get("num_turns"),
             "input_tokens": u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
             + u.get("cache_read_input_tokens", 0),
@@ -127,6 +135,8 @@ def main() -> None:
     ap.add_argument("--tasks", action="append", default=[],
                     help="只跑提示里含这个子串的任务（可重复）")
     ap.add_argument("--slow", action="store_true", help="减速并记录调用起止（见模块说明）")
+    ap.add_argument("--tool-search", action="store_true", help="允许 Claude Code 使用 ToolSearch")
+    ap.add_argument("--probe", action="store_true", help="比较无 MCP / 有 MCP 的空任务首轮输入")
     args = ap.parse_args()
     with tempfile.TemporaryDirectory(prefix="awmcp-eval-") as d:
         _run(pathlib.Path(d) / "mcp.json", args)
@@ -144,6 +154,20 @@ def _run(cfg: pathlib.Path, args: argparse.Namespace) -> None:
     if env:
         server["env"] = env
     cfg.write_text(json.dumps({"mcpServers": {"agent-wechat": server}}))
+    if getattr(args, "probe", False):
+        empty = cfg.with_name("empty.json")
+        empty.write_text('{"mcpServers":{}}')
+        probe = [run_one("只回答 OK，不调用工具。", path, args.model, tool_search=args.tool_search)
+                 for path in (empty, cfg)]
+        if (not all(r["ok"] and not r["tools"] and r["input_tokens"] for r in probe)
+                or probe[0]["connected"] is not False or not probe[1]["connected"]):
+            raise SystemExit("探针未成功连接或发生了工具调用，不能计算固定开销")
+        report = {"input_tokens": [r["input_tokens"] for r in probe],
+                  "delta": probe[1]["input_tokens"] - probe[0]["input_tokens"]}
+        print(json.dumps(report))
+        if args.json:
+            args.json.write_text(json.dumps(report))
+        return
     tasks = [t for t in TASKS if not args.tasks or any(x in t[0] for x in args.tasks)]
     if not tasks:
         raise SystemExit(f"--tasks {args.tasks} 一个任务都没匹配上")
@@ -151,9 +175,10 @@ def _run(cfg: pathlib.Path, args: argparse.Namespace) -> None:
     for prompt, want, keyword in tasks:
         for _ in range(args.reps):
             log.unlink(missing_ok=True)
-            r = run_one(prompt, cfg, args.model)
+            r = run_one(prompt, cfg, args.model, tool_search=args.tool_search)
+            _score(r, want)
             r["max_concurrency"] = _max_concurrency(log) if args.slow else None
-            r.update(task=prompt, hit=bool(want & set(r["tools"])),
+            r.update(task=prompt,
                      keyword_ok=(keyword in r["answer"]) if keyword else None)
             rows.append(r)
             print(json.dumps({k: r[k] for k in ("task", "tools", "tool_rounds", "max_concurrency",
@@ -167,6 +192,16 @@ def _run(cfg: pathlib.Path, args: argparse.Namespace) -> None:
                                         ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+def _score(row: dict, want: set[str]) -> None:
+    """工具选对不代表答案正确。把发现、首选、最终使用、超出查询的写操作分开。"""
+    calls = [t for t in row["tools"] if t != "ToolSearch"]
+    first = {"search_messages", "search_history"} if want == {"get_message_context"} else want
+    row["first_hit"] = bool(calls and calls[0] in first)
+    row["hit"] = bool(want.intersection(calls))
+    row["unexpected_writes"] = [t for t in calls if t not in want
+                                and (t.startswith("export_") or t == "build_vector_index")]
+
+
 def _summary(rows: list[dict], tasks: list) -> dict:
     if not rows:                 # --reps 0 等：没有可统计的行，均值/中位数无从谈起
         return {"runs": 0}
@@ -174,6 +209,10 @@ def _summary(rows: list[dict], tasks: list) -> dict:
         "runs": len(rows),
         "failed": sum(not r["ok"] for r in rows),
         "tool_calls_mean": round(statistics.mean(len(r["tools"]) for r in rows), 2),
+        "first_hit_rate": round(sum(r["first_hit"] for r in rows) / len(rows), 3),
+        "tool_search_calls": sum(r["tools"].count("ToolSearch") for r in rows),
+        "unexpected_writes": sum(len(r["unexpected_writes"]) for r in rows),
+        "tool_rounds_total": sum(r["tool_rounds"] for r in rows),
         "hit_rate": round(sum(r["hit"] for r in rows) / len(rows), 3),
         "keyword_ok": [r["keyword_ok"] for r in rows if r["keyword_ok"] is not None],
         "input_tokens_median": statistics.median(r["input_tokens"] for r in rows),

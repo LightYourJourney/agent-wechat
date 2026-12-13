@@ -13,7 +13,8 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                on_skipped: Callable[[int], None] | None = None,
                _reader_factory: Callable[[str], reader.MessageReader] | None = None,
                audit_rows: int | None = None,
-               on_partial: Callable[[int, int], None] | None = None) -> int:
+               on_partial: Callable[[int, int], None] | None = None, *,
+               on_processed: Callable[[int], None] | None = None) -> int:
     """全量/增量导出。恒定内存：reader 流式产批 → store 批量幂等 upsert。
 
     **返回值 = 本次真正新插入的行数**（spec §5.4 的计数契约；已在索引里的行重读一遍不算——
@@ -33,6 +34,9 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
     被排除的消息行与属于它们的媒体引用行都计入，所以它 ≥ 被排除的消息行数。
     量词只能是「行」：`media rebuild-refs` / `appmsg rebuild` 那两个同款回调一条 `messages`
     都不写，说「条」会被读成消息条数（`cli._note_skipped` 记着同一笔账）。
+
+    `on_processed`：成功时报告前向批次实际处理的消息行数，包括已存在的消息，不计被排除
+    的消息、媒体引用、解析部件或历史回看。与仅计新增的返回值分开，供全量导出报告使用。
 
     `on_partial`：本次**失败**时回调一次 `(已入库行数, 已跳过行数)`，随后异常照常抛出；成功时
     不回调（两个数在返回值与 `on_skipped` 里）。失败时拿不到返回值、`on_skipped` 也不回调，
@@ -59,7 +63,7 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
     回指要账号级的 `server_id → msg_key` 表，只有 `appmsg rebuild` 那趟全量扫描建得出来。
     """
     r = (_reader_factory or reader.MessageReader)(acct)
-    total = 0
+    total = processed = 0
     skipped = 0
     try:
         with store.open() as con:
@@ -125,6 +129,7 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                     skipped += _write_parts(con, parts)
                     dropped, inserted = store.upsert_batch_counted(con, rows)
                     skipped += dropped
+                    processed += len(rows) - dropped
                     # 只计真正新插入的：表重建判据触发的整会话重扫会把旧行原样再读一遍
                     total += inserted
                     if progress and total > last_reported and (
@@ -153,6 +158,8 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
         on_skipped(skipped)
     if on_reader is not None:
         on_reader(r)
+    if on_processed is not None:
+        on_processed(processed)
     return total
 
 

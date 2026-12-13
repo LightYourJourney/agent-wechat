@@ -37,7 +37,7 @@ def captured(monkeypatch):
             self.acct = acct
             self._drift = []         # 真实 MessageReader 的状态：collect_degradations 会读
 
-        def resolve_one(self, contact):
+        def resolve_one(self, contact, *, prefer_exact=True):
             return ("wxid_target", [])
 
         def recent(self, chat_id, limit=50, before_ts=None):
@@ -1441,7 +1441,8 @@ def _stub_resolution(monkeypatch, chat_id: str) -> None:
         def __init__(self, account=None):
             self.account = account
 
-        def resolve_optional(self, contact):
+        def resolve(self, contact, *, prefer_exact):
+            assert not prefer_exact
             return chat_id
 
     monkeypatch.setattr(usecases, "ChatContext", _StubCtx)

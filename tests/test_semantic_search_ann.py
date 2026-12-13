@@ -194,7 +194,7 @@ def captured(monkeypatch, tmp_path):
         def __init__(self, acct):
             self._drift = []
 
-        def resolve_one(self, contact):
+        def resolve_one(self, contact, *, prefer_exact=True):
             return ("x", [])
 
         def roster(self):

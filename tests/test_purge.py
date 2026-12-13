@@ -1520,7 +1520,7 @@ def test_targets_find_an_account_whose_rows_are_all_degraded(tmp_path, monkeypat
         store.upsert_batch(con, [_row(deg, VICTIM_MD5, n) for n in range(1, 6)]
                            + [_row(VICTIM, VICTIM_MD5, 9, account="b")])
     monkeypatch.setattr(memory, "pkg_context", lambda account=None: type(
-        "C", (), {"resolve_optional": staticmethod(lambda c: VICTIM)})())
+        "C", (), {"resolve": staticmethod(lambda c, *, prefer_exact: VICTIM)})())
 
     targets = usecases.purge_chat_targets("victim")
     assert sorted(t["account"] for t in targets) == ["a", "b"], \

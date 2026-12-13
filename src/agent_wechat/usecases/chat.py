@@ -290,7 +290,9 @@ def export_history(contact: str | None = None, full: bool = False,
                                  # 终值由 tasks._run 用返回值覆盖（既有语义保留）。
                                  progress=lambda n: tasks.update(tid, rows=n),
                                  on_skipped=lambda n: tasks.update(tid, skipped=n),
-                                 on_reader=note_reader)
+                                 on_reader=note_reader,
+                                 on_processed=(lambda n: tasks.update(tid, processed=n))
+                                 if plan.full else None)
 
     # chat_id/full 一并记进任务元数据（tasks.json 已发布字段），与旧 export.start_task 一致；
     # 两者同时是**准入键**（F1，T7 复审）：缺了 full，「增量在跑时要求全量」会被静默吸收、
