@@ -448,7 +448,7 @@ Agent 端到端：见 §7.2。
 | `search_messages` 去掉 `budget` 块与每条的 `ts`，自己发的 sender 写「我」 | 同上 | 同上 |
 | `get_message_media` 每条去掉 `time`（保留 `when`），不给值为 null 的键 | `mcp_server.get_message_media` | 同上 |
 | `get_message_context` 去掉 notice（顶层 `untrusted: true` 保留） | `mcp_server.get_message_context` | 同上 |
-| `get_recent_messages`：`when` 按天分组（每天第一条带日期，其余只写「时:分」，在预算截断之后渲染） | `mcp_server._fold_days` | 同上 |
+| `get_recent_messages`：`when` 按天分组（第五轮每天第一条带日期、其余只写「时:分」；2026-12-14 起改为 `messages` 分成 `[{date, messages}]` 日组、组内 `when` 只写「时:分」，在预算截断之后渲染） | `mcp_server._group_days` | 同上（2026-12-14 的分组形态是 MCP 接口变更） |
 | `search_history`（不限会话时）与 `search_messages` 顶层加 `chats: {chat_id: 显示名}` | `usecases/retrieve._add_chat_names` | 新增字段；被拒会话不会命中，也就不会出现在里面 |
 | 批量取名：一次读 contact.db 取齐一页命中的会话名 | `reader.MessageReader.display_names` | 内部；逐个取名在联系人缓存被别的调用挤满时，每次 `search_history` 要多 60 ms |
 | `export_full_history(wait)`：最多等 `wait` 秒，结束就带上最终状态 | `mcp_server._await_task` | 新增参数，默认 0 = 旧行为 |
@@ -580,6 +580,7 @@ progress 通知、批量取上下文（并行的只读调用本来就能同回�
 - `chat_hits` 只计关键词命中：hybrid 下语义那一路命中的会话会出现在 `hits` / `chats` 里，但不在 `chat_hits` 里。
 - `at` 依赖 `when` 的日期：最近消息按天折叠后只有每天第一条带日期，模型要自己补全；跨午夜时可能补错（补错会得到
   「那一分钟没有消息」的错误和 hint，不会静默给错的上下文）。
+  （2026-12-14 起 `get_recent_messages` 改为按天分组并给每组 `date`，`at = date + " " + when`，不再需要补全。）
 
 ## 13. 第七轮独立复核（2026-12-13）
 

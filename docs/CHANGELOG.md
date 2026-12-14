@@ -7,6 +7,11 @@
 
 - `purge --chat`：用户名不带 `wxid_` 前缀、又是别的用户名子串时，输入完全相同的用户名也一直要求确认、删不掉，现已直接选中。
 - `search_messages`：命中不再带原始 `sender_id`（多半是 wxid，绕过片段遮盖）；分辨同名群成员请用 `get_message_context`。
+  `search_history` 仍保留群消息的 `sender_id`：它返回的本来就是未遮盖的完整原文，`sender_id` 不构成新披露，还能分辨同名群成员。
+- **MCP 接口变更**：`get_recent_messages` 的 `messages` 改为按天分组的列表 `[{"date": "YYYY-MM-DD", "messages": [{"when": "HH:MM", …}]}]`，组内每条的 `when` 只写 `HH:MM`；`get_message_context` 的 `at` 用「组的 `date` + 空格 + 条目的 `when`」拼出。此前每天第一条带完整日期、其余只写 `HH:MM`，模型要自己猜后面几条的日期。`get_message_context` 的 `messages` 仍平铺、每条带完整日期。
+- `search_history` / `search_messages`：`chats_complete=false` 时恒带 `chat_hits_omitted`；扫描触顶、总数未知时为 `null`（此前该键不出现，与「没有被截掉的会话」无法区分）。
+- `purge --chat`：用户名整串匹配忽略大小写（输入 `zhangsan` 可选中 `ZhangSan`），解析结果是库里的规范 username。
+- 内部整理：`store.SENDER_EXPR` / `SENDER_JOIN` / `begin_immediate`、`search.ASCII_FOLD` 改为公开名；追加 `hint` 统一走 `messages.append_hint`（`search_history` 的截断提示现在排在已有提示之后）；新增 `messages.is_group_chat` / `keeps_msg_type`。
 
 ### MCP 跨会话检索与全量导出（2026-12-13）
 

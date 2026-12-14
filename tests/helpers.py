@@ -75,3 +75,10 @@ def plain_open_db(db_path, passphrase):
         yield con
     finally:
         con.close()
+
+
+def flat_days(groups):
+    """`get_recent_messages` 的按天分组 `messages`（`[{date, messages}]`）→ 平铺列表，
+    每条的 `when` 还原成完整的「YYYY-MM-DD HH:MM」。断言分组形态本身的用例不要用它。"""
+    return [{**m, "when": f"{g['date']} {m['when']}"} if "when" in m else m
+            for g in groups for m in g["messages"]]

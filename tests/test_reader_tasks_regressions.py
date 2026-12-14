@@ -32,7 +32,7 @@ def test_paging_does_not_lose_messages_when_local_id_and_time_disagree(wx):
     seen, before = [], None
     for _ in range(6):
         res = _call("get_recent_messages", {"contact": "张三", "limit": 3, "before_ts": before})
-        seen += [m["content"] for m in res["messages"]]
+        seen += [m["content"] for g in res["messages"] for m in g["messages"]]
         if "next_before_ts" not in res:
             break
         before = res["next_before_ts"]

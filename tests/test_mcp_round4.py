@@ -5,6 +5,7 @@ import json
 import time
 
 from agent_wechat import export, mcp_server, store, usecases
+from helpers import flat_days
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import T0
 
@@ -241,8 +242,9 @@ def _opens(monkeypatch):
 def test_paging_back_skips_newer_shards_it_already_found_empty(wx, monkeypatch):
     _two_shards(wx, [(i, T0 + 10_000 + i) for i in range(1, 4)])
     seen = _opens(monkeypatch)
-    page = lambda ts: [m["content"] for m in _call(   # noqa: E731
-        "get_recent_messages", {"contact": "张三", "account": ACCT, "before_ts": ts})["messages"]]
+    page = lambda ts: [m["content"] for g in _call(   # noqa: E731
+        "get_recent_messages", {"contact": "张三", "account": ACCT, "before_ts": ts})["messages"]
+        for m in g["messages"]]
     assert page(T0 + 250) == ["旧1", "旧2", "旧3", "旧4"]
     assert "message/message_1.db" in seen                       # 第一次得看过才知道
     seen.clear()
@@ -255,9 +257,9 @@ def test_a_changed_shard_is_looked_at_again(wx, monkeypatch):
     """库文件一变（这里：较新的分片里补进了一条更早的消息）记录就作废，不会漏掉它。"""
     _two_shards(wx, [(1, T0 + 10_000)])
     before = {"contact": "张三", "account": ACCT, "before_ts": T0 + 250}
-    assert len(_call("get_recent_messages", before)["messages"]) == 4
+    assert len(flat_days(_call("get_recent_messages", before)["messages"])) == 4
     _two_shards(wx, [(1, T0 + 10_000), (2, T0 + 230)])
-    got = [m["content"] for m in _call("get_recent_messages", before)["messages"]]
+    got = [m["content"] for m in flat_days(_call("get_recent_messages", before)["messages"])]
     assert "新2" in got and len(got) == 5
 
 
@@ -269,9 +271,9 @@ def test_a_shard_without_the_chat_is_skipped_after_the_first_look(wx, monkeypatc
                 ["wxid_otherchat", SELF])
     seen = _opens(monkeypatch)
     args = {"contact": "张三", "account": ACCT}
-    assert [m["content"] for m in _call("get_recent_messages", args)["messages"]] == ["只在旧片"]
+    assert [m["content"] for m in flat_days(_call("get_recent_messages", args)["messages"])] == ["只在旧片"]
     seen.clear()
-    assert [m["content"] for m in _call("get_recent_messages", args)["messages"]] == ["只在旧片"]
+    assert [m["content"] for m in flat_days(_call("get_recent_messages", args)["messages"])] == ["只在旧片"]
     assert "message/message_1.db" not in seen
     other = _call("get_recent_messages", {"contact": "wxid_otherchat", "account": ACCT})
-    assert [m["content"] for m in other["messages"]] == ["x"]  # 记录按会话分开：别的会话照常读
+    assert [m["content"] for m in flat_days(other["messages"])] == ["x"]  # 记录按会话分开：别的会话照常读

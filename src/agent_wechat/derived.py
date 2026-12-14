@@ -538,7 +538,7 @@ def edit_derived(derivation_id: str, text: str, *, now: int | None = None) -> di
         raise errors.DerivedInputError(
             "纠正后的文本不能为空", hint="要删除请用 `derived delete`")
     with store.open() as con:
-        store._begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
+        store.begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
         if row["status"] == "deleted":
             raise errors.DerivedInputError(
@@ -556,7 +556,7 @@ def delete_derived(derivation_id: str, *, now: int | None = None) -> dict:
     """清空正文、留墓碑。重扫不得复活。"""
     stamp = int(now if now is not None else time.time())
     with store.open() as con:
-        store._begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
+        store.begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
         con.execute(
             "UPDATE derived_text SET text='', status='deleted', edited_at=?"
@@ -587,8 +587,8 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     limit = max(1, min(int(limit), 100))
     # 投影与 JOIN 两路（FTS / LIKE）共用：此前各写一份，改一处就得记得改另一处。
     cols = ("SELECT d.derivation_id, d.msg_key, d.chat_id, d.kind, d.text, d.engine, m.ts,"
-            f" {store._SENDER_EXPR} AS sender, m.is_self, m.sender_id, m.{messages.SOURCE_GONE_COLUMN}")
-    joins = f" JOIN messages m ON m.msg_key = d.msg_key {store._SENDER_JOIN}"
+            f" {store.SENDER_EXPR} AS sender, m.is_self, m.sender_id, m.{messages.SOURCE_GONE_COLUMN}")
+    joins = f" JOIN messages m ON m.msg_key = d.msg_key {store.SENDER_JOIN}"
     filt = " AND d.status != 'deleted'"
     args: list[object] = [account]
     if after_ts is not None:
@@ -682,7 +682,7 @@ def add_claim(account: str, claim: str, *, evidence: list[str],
         evidence = store.resolve_msg_keys(con, account, evidence)
         # 证据判据与写入同一把写锁（同 `store.upsert_batch` 的立场）：判完、写之前 `purge --chat`
         # 若删完了证据所在的会话，主张与证据会落在已销毁的会话上，核查早已报过 ✅。
-        store._begin_immediate(con)
+        store.begin_immediate(con)
         if excluded := exclusions.excluded_keys(con, evidence):
             raise errors.DataNotFound(
                 f"证据 {next(iter(excluded))} 已被 purge 排除，不能作为事实记忆证据",
@@ -735,7 +735,7 @@ def set_claim_status(claim_id: str, status: str, *, conflicts_with: str | None =
             f"未知状态：{status}", hint=f"可用：{', '.join(CLAIM_STATUSES)}")
     stamp = int(now if now is not None else time.time())
     with store.open() as con:
-        store._begin_immediate(con)  # 确认证据和迁移状态期间，purge 不能撤掉最后一条证据
+        store.begin_immediate(con)  # 确认证据和迁移状态期间，purge 不能撤掉最后一条证据
         row = con.execute("SELECT status, account FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
         if row is None:

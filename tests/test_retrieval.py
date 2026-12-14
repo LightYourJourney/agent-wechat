@@ -436,7 +436,7 @@ def test_a_clipped_last_snippet_counts_as_truncated(tmp_path, monkeypatch):
 
 
 def test_context_uses_the_same_display_names_as_phase_one(tmp_path, monkeypatch):
-    """阶段二的 sender 必须走 `_SENDER_EXPR`，否则私聊里回落成裸 wxid。"""
+    """阶段二的 sender 必须走 `SENDER_EXPR`，否则私聊里回落成裸 wxid。"""
     _env(tmp_path, monkeypatch)
     with store.open() as con:
         con.execute("INSERT INTO display_names(account, chat_id, member_key,"

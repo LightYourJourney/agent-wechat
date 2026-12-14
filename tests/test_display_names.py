@@ -89,7 +89,7 @@ def test_like_fallback_uses_display_name(db):
 
 
 def test_recent_from_store_uses_display_name(db):
-    """`_SENDER_JOIN` 的显示名接线（EA-072：原函数零生产调用且无 account 隔离，已删除；
+    """`SENDER_JOIN` 的显示名接线（EA-072：原函数零生产调用且无 account 隔离，已删除；
     断言改打等价入口 `messages_in_range`——它带 account 且走同一个 join）。"""
     with store.open() as con:
         _seed(con, mk_row("acct", "888@chatroom", 1, "开会啦",
@@ -130,7 +130,7 @@ def test_join_drives_from_messages_not_the_roster(db):
     不是靠推理的（spec §2.7）。"""
     with store.open() as con:
         plan = [str(r[-1]) for r in con.execute(
-            f"EXPLAIN QUERY PLAN SELECT m.id, {store._SENDER_EXPR} "
-            f"FROM messages m {store._SENDER_JOIN} WHERE m.account = ?", ("acct",))]
+            f"EXPLAIN QUERY PLAN SELECT m.id, {store.SENDER_EXPR} "
+            f"FROM messages m {store.SENDER_JOIN} WHERE m.account = ?", ("acct",))]
     assert plan, "EXPLAIN QUERY PLAN 必须有输出"
     assert "dn" not in plan[0].split(), f"名册成了驱动表：{plan}"

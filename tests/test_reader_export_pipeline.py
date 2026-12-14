@@ -379,6 +379,17 @@ def test_resolve_one_destructive_accepts_exact_custom_username(env, monkeypatch)
     assert chat_id is None and len(cands) == 2
 
 
+def test_resolve_one_destructive_exact_username_ignores_case(env, monkeypatch):
+    """整串匹配忽略大小写，所以显式 username 的判定也得忽略大小写，并返回库里的规范写法：
+    用户输入 `zhangsan` 时能选中 `ZhangSan`，而不是 NeedConfirm 或把输入原样当 chat_id。"""
+    r = reader.MessageReader(ACCT)
+    monkeypatch.setattr(r, "_contacts_all_cached", lambda: [
+        {"username": "ZhangSan", "display": "张三", "kind": "direct"},
+        {"username": "ZhangSan2", "display": "张三二", "kind": "direct"}])
+    assert r.resolve_one("zhangsan", prefer_exact=False) == ("ZhangSan", [])
+    assert r.resolve_one("ZHANGSAN", prefer_exact=False) == ("ZhangSan", [])
+
+
 def _contacts_stub(r, monkeypatch, *rows):
     """rows: (username, remark, nick_name, alias)；display 规则同 `_contacts_uncached`。"""
     monkeypatch.setattr(r, "_contacts_all_cached", lambda: [

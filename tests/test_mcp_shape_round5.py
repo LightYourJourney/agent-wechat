@@ -1,5 +1,5 @@
 """第五轮 MCP 返回形状瘦身：检索命中去掉可推导字段、媒体与上下文去冗余、get_recent_messages
-按天省日期、检索结果补会话名、export_full_history 的 wait、对外广播的
+按天分组、检索结果补会话名、export_full_history 的 wait、对外广播的
 inputSchema 精简。只改 MCP 形态，CLI 输出不变。全部用合成数据（docs/MCP_EFFICIENCY.md §11）。"""
 import asyncio
 import json
@@ -8,7 +8,7 @@ import time
 import pytest
 
 from agent_wechat import export, mcp_server, messages, paths, retrieval, store, usecases
-from helpers import mk_row
+from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, SELF, T0, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import build_shard
 
@@ -132,7 +132,7 @@ def _shard(rows):
                 {FRIEND: [(*r, 0) for r in rows]}, [FRIEND, SELF])
 
 
-def test_when_shows_the_date_only_on_the_first_message_of_each_day(wx):
+def test_messages_are_grouped_by_day_with_hh_mm_inside_each_group(wx):
     _shard([(1, 1, 1, _local("2023-11-14", "09:05"), "甲"),
             (2, 1, 2, _local("2023-11-14", "21:30"), "乙"),
             (3, 1, 1, _local("2023-11-15", "08:00"), "丙"),
@@ -140,31 +140,70 @@ def test_when_shows_the_date_only_on_the_first_message_of_each_day(wx):
             (5, 1, 1, _local("2023-11-17", "23:59"), "戊")])
     export.run_export(ACCT)
     res = _call("get_recent_messages", {"contact": "张三"})
-    assert [m["when"] for m in res["messages"]] == [
-        "2023-11-14 09:05", "21:30", "2023-11-15 08:00", "08:01", "2023-11-17 23:59"]
+    assert [g["date"] for g in res["messages"]] == ["2023-11-14", "2023-11-15", "2023-11-17"]
+    assert [[m["when"] for m in g["messages"]] for g in res["messages"]] == [
+        ["09:05", "21:30"], ["08:00", "08:01"], ["23:59"]]
+    assert [[m["content"] for m in g["messages"]] for g in res["messages"]] == [
+        ["甲", "乙"], ["丙", "丁"], ["戊"]]
+    assert all(set(g) == {"date", "messages"} for g in res["messages"])
+    # at = 组的 date + 空格 + 条目的 when，能直接回到那一分钟
+    g = res["messages"][1]
+    ctx = _call("get_message_context", {"contact": "张三", "at": f"{g['date']} {g['messages'][0]['when']}"})
+    assert [m["content"] for m in ctx["messages"] if m.get("target")] == ["丙"]
+
+
+def test_a_single_day_is_one_group(wx):
+    _shard([(1, 1, 1, _local("2023-11-14", "09:05"), "甲"),
+            (2, 1, 2, _local("2023-11-14", "09:06"), "乙")])
+    export.run_export(ACCT)
+    res = _call("get_recent_messages", {"contact": "张三"})
+    assert len(res["messages"]) == 1 and res["messages"][0]["date"] == "2023-11-14"
+    assert [m["when"] for m in res["messages"][0]["messages"]] == ["09:05", "09:06"]
+
+
+def test_group_days_keeps_a_message_without_when_in_the_previous_group():
+    """时间戳越界、算不出 when 的条目并进前一组；排在最前面时单独成一个没有 date 的组。"""
+    got = mcp_server._group_days([{"content": "无时间"},
+                                  {"when": "2023-11-14 09:05", "content": "甲"},
+                                  {"content": "也无时间"}])
+    assert got == [{"messages": [{"content": "无时间"}]},
+                   {"date": "2023-11-14", "messages": [{"when": "09:05", "content": "甲"},
+                                                        {"content": "也无时间"}]}]
+    assert mcp_server._group_days([]) == []
 
 
 def test_day_grouping_follows_the_truncated_page_not_the_full_history(wx, monkeypatch):
-    """截断后每天第一条仍有日期：被丢掉的早期消息不能把「带日期」的那条一起带走。"""
+    """分组在截断之后：被丢掉的早期消息不带走它们的日期，留下的组仍然完整标了 date，
+    且组内全是 HH:MM；翻页拿到的下一页独立分组。"""
     _shard([(i, 1, 1, _local("2023-11-14", "10:00") + i * 60, "长" * 400) for i in range(1, 4)]
            + [(i, 1, 1, _local("2023-11-15", "10:00") + i * 60, "长" * 400) for i in range(4, 8)])
     export.run_export(ACCT)
     monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
     res = _call("get_recent_messages", {"contact": "张三", "limit": 7})
     assert res["truncated"] is True
-    whens = [m["when"] for m in res["messages"]]
-    assert len(whens[0]) == 16 and all(len(w) == 5 for w in whens[1:])
-    # 下一页独立编号：它的第一条也带日期
-    more = _call("get_recent_messages", {"contact": "张三", "limit": 7,
-                                         "before_ts": res["next_before_ts"]})
-    assert len(more["messages"][0]["when"]) == 16
+    groups = res["messages"]
+    assert groups and all(g["messages"] for g in groups), "不留空组"
+    assert [g["date"] for g in groups] == sorted({g["date"] for g in groups})
+    assert all(len(m["when"]) == 5 for g in groups for m in g["messages"])
+    # 留下的是最新的那些；顺着 next_before_ts 往前翻，每页各自独立分组，合起来恰好 7 条不重不漏
+    seen, page = [], res
+    for _ in range(7):
+        assert all(len(m["when"]) == 5 for g in page["messages"] for m in g["messages"])
+        seen = flat_days(page["messages"]) + seen
+        if "next_before_ts" not in page:
+            break
+        page = _call("get_recent_messages", {"contact": "张三", "limit": 7,
+                                             "before_ts": page["next_before_ts"]})
+    assert len(seen) == 7 and len({m["when"] for m in seen}) == 7
+    assert [m["when"] for m in seen] == sorted(m["when"] for m in seen)
+    assert len(flat_days(groups)) < 7                       # 第一页确实被截断了
 
 
 def test_only_non_text_messages_carry_a_msg_key(wx):
     _shard([(1, 1, 1, T0 + 60, "文字"), (2, 3, 1, T0 + 120, None),
             (3, 49, 1, T0 + 180, "<msg><appmsg><type>57</type><title>引用</title></appmsg></msg>")])
     export.run_export(ACCT)
-    msgs = _call("get_recent_messages", {"contact": "张三"})["messages"]
+    msgs = flat_days(_call("get_recent_messages", {"contact": "张三"})["messages"])
     # 文字消息不带键（要上下文走 get_message_context 的 at）；非文字消息留键与 type，供媒体 / 解析用
     assert [("msg_key" in m) for m in msgs] == [False, True, True]
     assert "type" not in msgs[0] and msgs[1]["type"] == "image"
@@ -175,7 +214,7 @@ def test_a_text_message_context_is_reachable_through_search(wx):
     """文字消息的上下文两条路都通：搜它的正文拿键，或拿最近消息里的 when 走 at。"""
     _shard([(i, 1, 1, T0 + i * 60, f"第{i}条") for i in range(1, 6)])
     export.run_export(ACCT)
-    recent = _call("get_recent_messages", {"contact": "张三"})["messages"]
+    recent = flat_days(_call("get_recent_messages", {"contact": "张三"})["messages"])
     assert all("msg_key" not in m for m in recent)
     hit = _call("search_messages", {"query": "第3条", "contact": "张三", "mode": "keyword"})["hits"][0]
     ctx = _call("get_message_context", {"contact": "张三", "msg_key": hit["msg_key"]})

@@ -1439,10 +1439,10 @@ def freshness(con: sqlite3.Connection, account: str | None = None) -> dict:
 _SELECT_MSGS = ("SELECT " + (
     messages.column_list("id", "msg_key", "chat_id", "shard", "local_id", "ts",
                          "msg_type", "sender_id", prefix="m.")
-    + f", {store._SENDER_EXPR} AS sender_name, "
+    + f", {store.SENDER_EXPR} AS sender_name, "
     + messages.column_list("is_self", "content", "media_hint", prefix="m.")
     + f", m.{messages.SOURCE_GONE_COLUMN}")
-    + f" FROM messages m {store._SENDER_JOIN} WHERE m.id IN ({{ph}})")
+    + f" FROM messages m {store.SENDER_JOIN} WHERE m.id IN ({{ph}})")
 
 
 def _check_max_distance(value: object) -> None:

@@ -693,7 +693,7 @@ class MessageReader:
                     continue                 # 没有 username 的行既不能解析也不能展示
                 out.append({"username": u, "display": remark or nick or u,
                             "remark": remark, "nick_name": nick, "alias": alias,
-                            "kind": ("group" if u.endswith("@chatroom")
+                            "kind": ("group" if messages.is_group_chat(u)
                                      else "official" if u.startswith("gh_") else "direct")})
             return out
 
@@ -721,19 +721,18 @@ class MessageReader:
         if is_chat_id(name_or_id):
             return name_or_id, []
         cands = self.resolve_chat(name_or_id)
-        # 销毁操作只认显式 ID 或唯一候选，不能用昵称压过另一人的备注。
-        if not prefer_exact and len(cands) > 1:
-            # 自定义 username（不以 wxid_ 开头）过不了 is_chat_id：整串等于 username 才算显式 ID，
-            # 否则候选里给出的 username 重试也永远解析不出来。别人的名字也整串相等时仍算歧义。
-            q = name_or_id.lower()
-            exact = [c for c in cands if any(c.get(k) and c[k].lower() == q for k in self._NAME_FIELDS)]
-            if len(exact) == 1 and exact[0]["username"] == name_or_id:
-                return name_or_id, []
-            return None, cands
         if len(cands) <= 1:
             return (cands[0]["username"] if len(cands) == 1 else None), cands
         q = name_or_id.lower()
         exact = [c for c in cands if any(c.get(k) and c[k].lower() == q for k in self._NAME_FIELDS)]
+        # 销毁操作只认显式 ID 或唯一候选，不能用昵称压过另一人的备注。
+        if not prefer_exact:
+            # 自定义 username（不以 wxid_ 开头）过不了 is_chat_id：整串等于 username 才算显式 ID，
+            # 否则候选里给出的 username 重试也永远解析不出来。别人的名字也整串相等时仍算歧义。
+            # 与上面的整串匹配同样忽略大小写；返回的是库里的规范 username，不是用户输入的写法。
+            if len(exact) == 1 and exact[0]["username"].lower() == q:
+                return exact[0]["username"], []
+            return None, cands
         if len(exact) == 1:
             return exact[0]["username"], []
         return None, exact or cands
@@ -938,7 +937,7 @@ class MessageReader:
             self._record_source_degrade("message_content", f"message/{shard}" if shard else "")
         t = ltype & 0xffffffff
         sender_u, sender_name = (n2i.get(sender) if sender is not None else None), None
-        if chat_id.endswith("@chatroom") and content:
+        if messages.is_group_chat(chat_id) and content:
             head, sep, rest = content.partition(":\n")
             if sep and head and "\n" not in head:   # 群消息 "<X>:\n正文" 前缀
                 if t == messages.TYPE_TEXT:

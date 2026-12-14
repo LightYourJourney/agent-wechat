@@ -10,14 +10,14 @@ import zlib
 import pytest
 
 from agent_wechat import errors, exclusions, export, mcp_server, messages, retrieval, store
-from helpers import mk_row
+from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, T0, con, md5, wx  # noqa: F401  （夹具）
 
 KEY = messages.row_key(ACCT, md5(FRIEND), "message_0.db", 59, T0 + 59)
 
 
 def _ts(m):
-    """消息条目没有 time、when 按天省日期：这些用例把秒级时间写在正文开头（10 位）。"""
+    """消息条目没有 time、when 只剩 HH:MM：这些用例把秒级时间写在正文开头（10 位）。"""
     return int(m["content"][:10])
 
 
@@ -91,8 +91,9 @@ def test_mcp_returns_short_keys_and_when_and_takes_them_back(wx):
     res = _call("get_recent_messages", {"contact": "张三", "limit": 3})
     # 条数到 limit：可能还有更早的，给 next_before_ts——本页最早那一秒是完整的，从它之前续读
     assert res["truncated"] is False and res["next_before_ts"] == T0 + 180
-    first = res["messages"][0]
-    assert first["when"] == time.strftime("%Y-%m-%d %H:%M", time.localtime(T0 + 180))
+    group = res["messages"][0]
+    first = group["messages"][0]
+    assert group["date"] + " " + first["when"] == time.strftime("%Y-%m-%d %H:%M", time.localtime(T0 + 180))
     assert list(first) == ["when", "sender", "content"]   # time/is_self/type=text 与文字消息的 msg_key 省略
     # 文字消息的键从检索拿（get_recent_messages 不给）
     key = _call("search_messages", {"query": "第3条", "mode": "keyword"})["hits"][0]["msg_key"]
@@ -121,20 +122,20 @@ def test_mcp_returns_short_keys_and_when_and_takes_them_back(wx):
 def test_recent_messages_pages_with_before_ts(wx):
     wx([(i, T0 + i * 60, f"第{i}条") for i in range(1, 8)])
     res = _call("get_recent_messages", {"contact": "张三", "limit": 3, "before_ts": T0 + 5 * 60})
-    assert [m["content"] for m in res["messages"]] == ["第2条", "第3条", "第4条"]
+    assert [m["content"] for m in flat_days(res["messages"])] == ["第2条", "第3条", "第4条"]
 
 
 def test_recent_messages_over_budget_keeps_the_newest_and_says_where_to_continue(wx, monkeypatch):
     wx([(i, T0 + i * 60, _body(T0 + i * 60)) for i in range(1, 11)])
     monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
     res = _call("get_recent_messages", {"contact": "张三", "limit": 10})
-    got = [_ts(m) for m in res["messages"]]
+    got = [_ts(m) for m in flat_days(res["messages"])]
     assert res["truncated"] is True and 0 < len(got) < 10
     assert got == [T0 + i * 60 for i in range(11 - len(got), 11)]      # 留下的是最新的
     assert res["next_before_ts"] == got[0]
     more = _call("get_recent_messages", {"contact": "张三", "limit": 10,
                                          "before_ts": res["next_before_ts"]})
-    assert _ts(more["messages"][-1]) == got[0] - 60                 # 接得上，不重不漏
+    assert _ts(flat_days(more["messages"])[-1]) == got[0] - 60                 # 接得上，不重不漏
 
 
 def test_next_before_ts_stops_on_a_whole_second_boundary(wx, monkeypatch):
@@ -144,11 +145,11 @@ def test_next_before_ts_stops_on_a_whole_second_boundary(wx, monkeypatch):
         (4, T0 + 120, _body(T0 + 120))])
     monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1100)
     res = _call("get_recent_messages", {"contact": "张三", "limit": 4})
-    assert [_ts(m) for m in res["messages"]] == [T0 + 60, T0 + 60, T0 + 120]
+    assert [_ts(m) for m in flat_days(res["messages"])] == [T0 + 60, T0 + 60, T0 + 120]
     assert res["next_before_ts"] == T0 + 60
     more = _call("get_recent_messages", {"contact": "张三", "limit": 4,
                                          "before_ts": res["next_before_ts"]})
-    assert [_ts(m) for m in more["messages"]] == [T0]
+    assert [_ts(m) for m in flat_days(more["messages"])] == [T0]
     assert "next_before_ts" not in more
 
 
@@ -158,8 +159,8 @@ def test_pages_never_repeat_when_the_boundary_is_a_whole_second(wx):
     first = _call("get_recent_messages", {"contact": "张三", "limit": 2})
     second = _call("get_recent_messages", {"contact": "张三", "limit": 2,
                                            "before_ts": first["next_before_ts"]})
-    a = {m["content"] for m in first["messages"]}
-    b = {m["content"] for m in second["messages"]}
+    a = {m["content"] for m in flat_days(first["messages"])}
+    b = {m["content"] for m in flat_days(second["messages"])}
     assert a and b and not (a & b)
 
 
@@ -167,7 +168,7 @@ def test_a_single_message_larger_than_the_budget_is_still_returned(wx, monkeypat
     wx([(1, T0, "长" * 400)])
     monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 10)
     res = _call("get_recent_messages", {"contact": "张三"})
-    assert len(res["messages"]) == 1 and res["truncated"] is False
+    assert len(flat_days(res["messages"])) == 1 and res["truncated"] is False
 
 
 # ---------- 冷启动 ----------

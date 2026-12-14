@@ -25,16 +25,16 @@ def _index(rows):
 def test_purge_does_not_guess_a_nickname_over_another_remark(wx, monkeypatch):
     contacts = [
         dict(username=FRIEND, display="Alice Work", remark="Alice Work", kind="direct"),
-        dict(username="wxid_b", display="Bob", nick_name="Alice", kind="direct"),
+        dict(username="wxid_testbob01", display="Bob", nick_name="Alice", kind="direct"),
     ]
     monkeypatch.setattr(
         reader.MessageReader, "_contacts_all_cached", lambda self: contacts
     )
-    assert usecases.ChatContext(ACCT).resolve("Alice") == "wxid_b"
+    assert usecases.ChatContext(ACCT).resolve("Alice") == "wxid_testbob01"
     target = usecases.purge_chat_targets("Alice", ACCT)
     assert isinstance(target, usecases.NeedConfirm)
-    assert {c.username for c in target.candidates} == {FRIEND, "wxid_b"}
-    assert usecases.purge_chat_targets("wxid_b", ACCT)[0]["chat_id"] == "wxid_b"
+    assert {c.username for c in target.candidates} == {FRIEND, "wxid_testbob01"}
+    assert usecases.purge_chat_targets("wxid_testbob01", ACCT)[0]["chat_id"] == "wxid_testbob01"
 
 
 def test_future_vector_version_precedes_empty_check(wx, monkeypatch):
@@ -67,7 +67,7 @@ def test_history_charges_each_chat_name_once_and_pages_without_loss(wx, monkeypa
     ids = [f"{900000 + i}@chatroom" for i in range(280)]
     _index(
         [
-            mk_row(ACCT, c, 1, "会议", ts=T0 + i, sender_id="wxid_a")
+            mk_row(ACCT, c, 1, "会议", ts=T0 + i, sender_id="wxid_testsender01")
             for i, c in enumerate(ids)
         ]
     )
@@ -102,7 +102,7 @@ def test_group_names_and_non_text_hits_keep_identity(wx):
                 i + 1,
                 "会议",
                 ts=T0 + i,
-                sender_id=f"wxid_{i}",
+                sender_id=f"wxid_testmember0{i}",
                 sender_name="同名",
                 msg_type=k,
             )
@@ -110,10 +110,10 @@ def test_group_names_and_non_text_hits_keep_identity(wx):
         ]
     )
     res = _call("search_history", query="会议", contact=room)
-    assert [h["sender_id"] for h in res["hits"]] == ["wxid_2", "wxid_1", "wxid_0"]
+    assert [h["sender_id"] for h in res["hits"]] == ["wxid_testmember02", "wxid_testmember01", "wxid_testmember00"]
     assert [h.get("msg_type") for h in res["hits"]] == [None, kinds[1], kinds[0]]
     ctx = _call("get_message_context", contact=room, msg_key=res["hits"][0]["msg_key"])
-    assert [m["sender_id"] for m in ctx["messages"]] == ["wxid_0", "wxid_1", "wxid_2"]
+    assert [m["sender_id"] for m in ctx["messages"]] == ["wxid_testmember00", "wxid_testmember01", "wxid_testmember02"]
 
 
 def test_oversized_display_batch_is_bounded(wx, monkeypatch):
@@ -137,7 +137,7 @@ def test_keyword_overview_keeps_counts_and_group_identity(wx):
                 i + 1,
                 "会议",
                 ts=T0 + i,
-                sender_id="wxid_a",
+                sender_id="wxid_testsender01",
                 sender_name="同名",
                 msg_type=messages.TYPE_SYSTEM,
             )
@@ -240,7 +240,7 @@ def test_semantic_lookup_batches_names_preserving_order_and_ann_notes(
     wx, monkeypatch, broken
 ):
     _index([mk_row(ACCT, FRIEND, 1, "会议", ts=T0)])
-    ids = [FRIEND, "wxid_b", FRIEND]
+    ids = [FRIEND, "wxid_testbob01", FRIEND]
     notes = [{"capability": "semantic_ann", "effect": "回退"}]
     monkeypatch.setattr(
         vector,
@@ -261,7 +261,7 @@ def test_semantic_lookup_batches_names_preserving_order_and_ann_notes(
 
     monkeypatch.setattr(reader.MessageReader, "_displays_uncached", batch)
     res = _call("semantic_search", query="会议")
-    assert calls == [[FRIEND, "wxid_b"]]
+    assert calls == [[FRIEND, "wxid_testbob01"]]
     assert [h["chat_id"] for h in res["hits"]] == ids
     assert [h["display"] for h in res["hits"]] == (
         ids if broken else [c + "-name" for c in ids]

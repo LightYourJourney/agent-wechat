@@ -12,7 +12,7 @@ import pytest
 
 from agent_wechat import (errors, exclusions, export, mcp_server, messages, paths, retrieval,
                           store, usecases)
-from helpers import mk_row
+from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, SELF, T0, md5, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import build_shard
 
@@ -230,22 +230,23 @@ def test_recent_text_has_no_msg_key_but_non_text_keeps_key_and_type(wx):
                 {FRIEND: [(1, 1, 1, BASE + 1, "文字", 0), (2, 3, 1, BASE + 2, None, 0),
                           (3, 1, 2, BASE + 3, "我说", 0)]}, [FRIEND, SELF])
     export.run_export(ACCT)
-    msgs = _call("get_recent_messages", {"contact": "张三"})["messages"]
+    msgs = flat_days(_call("get_recent_messages", {"contact": "张三"})["messages"])
     assert list(msgs[0]) == ["when", "sender", "content"]
     assert set(msgs[1]) == {"msg_key", "type", "when", "sender", "content"} and msgs[1]["type"] == "image"
     assert "msg_key" not in msgs[2] and msgs[2]["sender"] == "我"
 
 
 def test_the_when_from_recent_messages_feeds_at(wx):
-    """闭环：最近消息里文字消息的 when（首条带完整日期）直接作为 at。"""
+    """闭环：最近消息按天分组，组的 date + 空格 + 条目的 when 就是 at。"""
     wx([(1, BASE + 10, "目标")])
     export.run_export(ACCT)
-    recent = _call("get_recent_messages", {"contact": "张三"})["messages"]
-    assert len(recent[0]["when"]) == 16 and "msg_key" not in recent[0]
-    ctx = _ctx(at=recent[0]["when"])
+    group = _call("get_recent_messages", {"contact": "张三"})["messages"][0]
+    msg = group["messages"][0]
+    assert len(group["date"]) == 10 and len(msg["when"]) == 5 and "msg_key" not in msg
+    ctx = _ctx(at=f"{group['date']} {msg['when']}")
     assert [m["content"] for m in ctx["messages"] if m.get("target")] == ["目标"]
 
 
 def test_the_instructions_point_text_messages_at_at():
     text = mcp_server._INSTRUCTIONS
-    assert "at=" in text and "文字消息没有键" in text
+    assert "at=" in text and "文字消息没有键" in text and "组的 date" in text

@@ -154,7 +154,7 @@ def _hit_snippet(content: str, snip: str | None, custom_ids: re.Pattern[str] | N
     if idx < 0 and not m:
         # 短词、逐行兜底和派生文本没有高亮，沿用各自的大小写规则；折叠不改变字符数。
         if len(query) <= 2:
-            idx = masked.translate(search._ASCII_FOLD).find(query.translate(search._ASCII_FOLD))
+            idx = masked.translate(search.ASCII_FOLD).find(query.translate(search.ASCII_FOLD))
         else:
             idx = search.fts_fold(masked).find(search.fts_fold(query))
     if idx < 0:
@@ -370,7 +370,7 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
             "sources": entry["sources"], "ranks": entry["ranks"],
             "distance": hit.get("distance"), "untrusted": True,
         }
-        if hit.get("msg_type") in (messages.TYPE_SYSTEM, messages.TYPE_REVOKE):
+        if messages.keeps_msg_type(hit.get("msg_type")):
             out["msg_type"] = hit["msg_type"]
         if hit.get(messages.SOURCE_DELETED):
             # 只在为真时出键：CLI `retrieve` 原样打印 JSON，写成 null 也会占一行
@@ -400,10 +400,10 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
 
 def _context_select() -> str:
     """上下文查询共用的 SELECT 头。列与发送者显示名的口径由 store 的常量持有：
-    `_SENDER_EXPR` / `_SENDER_JOIN` **必须成对使用**（别名 dn），否则显示名会静默回落成 wxid。"""
+    `store.SENDER_EXPR` / `store.SENDER_JOIN` **必须成对使用**（别名 dn），否则显示名会静默回落成 wxid。"""
     return ("SELECT m.msg_key, m.chat_id, m.ts, m.local_id, m.is_self, m.sender_id, m.msg_type, m.content,"
-            f" m.media_hint, m.{messages.SOURCE_GONE_COLUMN}, " + store._SENDER_EXPR + " AS sender"
-            " FROM messages m " + store._SENDER_JOIN)
+            f" m.media_hint, m.{messages.SOURCE_GONE_COLUMN}, " + store.SENDER_EXPR + " AS sender"
+            " FROM messages m " + store.SENDER_JOIN)
 
 
 def _context_out(r: sqlite3.Row) -> dict:
@@ -434,6 +434,11 @@ def _neighbours(con: sqlite3.Connection, base: str, args: tuple,
     return prev_rows, next_rows
 
 
+def _clamp_context(before: int, after: int) -> tuple[int, int]:
+    """前后文条数各夹到 0–10（`get_context` / `get_context_at` 共用）。"""
+    return max(0, min(int(before), 10)), max(0, min(int(after), 10))
+
+
 def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) -> dict:
     """第二阶段：按 `msg_key` 取**完整原文**与同会话有限上下文。
 
@@ -447,8 +452,7 @@ def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) 
         raise errors.DataNotFound(
             f"找不到消息 {msg_key}",
             hint="msg_key 需来自本账号的检索结果（search_*，或 get_recent_messages 里非文字消息的键）")
-    before = max(0, min(int(before), 10))
-    after = max(0, min(int(after), 10))
+    before, after = _clamp_context(before, after)
     select = _context_select()
     try:
         with store.open() as con:
@@ -500,7 +504,7 @@ def parse_at(at: str) -> int:
         raise errors.SearchInputError(
             f"at 格式不对：{at!r}",
             hint="at 填消息 when 的原文，格式 YYYY-MM-DD HH:MM（本机时间）；"
-                 "get_recent_messages 同一天只有第一条带日期，要补全日期") from None
+                 "get_recent_messages 按天分组：at = 组的 date + 空格 + 条目的 when") from None
 
 
 def get_context_at(chat_id: str, at: str, *, account: str,
@@ -514,8 +518,7 @@ def get_context_at(chat_id: str, at: str, *, account: str,
     """
     t0 = parse_at(at)
     ensure_allowed(chat_id)
-    before = max(0, min(int(before), 10))
-    after = max(0, min(int(after), 10))
+    before, after = _clamp_context(before, after)
     select = _context_select()
     try:
         with store.open() as con:
@@ -529,7 +532,7 @@ def get_context_at(chat_id: str, at: str, *, account: str,
             if not anchors:
                 raise errors.DataNotFound(
                     f"该会话在 {at.strip()} 这一分钟没有消息",
-                    hint="核对 at：when 是本机时间、精确到分钟，且同一天只有第一条带日期；"
+                    hint="核对 at：when 是本机时间、精确到分钟，at = 组的 date + 空格 + 条目的 when；"
                          "也可能是还没导出：先运行 export_full_history")
             capped = len(anchors) > AT_MAX_ANCHORS
             anchors = anchors[:AT_MAX_ANCHORS]

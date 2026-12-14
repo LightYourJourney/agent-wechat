@@ -47,7 +47,7 @@ from .moments import MomentsExportResult, moments_export
 from .retrieve import (LIMIT_RETRIEVAL, SEMANTIC_WINDOW, SemanticPage, build_vector_index,
                        index_ready, message_context, search_history, search_messages,
                        semantic_after_truncation, semantic_search, start_vector_build,
-                       task_status)
+                       task_status, trim_chat_names)
 
 # 测试会直接调这几个私有判据（它们是真身的唯一一份，测试要钉住同一份实现）。
 # 对外仍算私有，只是让 `usecases._xxx` 这条路继续可用。

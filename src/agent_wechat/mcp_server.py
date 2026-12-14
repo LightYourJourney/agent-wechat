@@ -36,7 +36,7 @@ _INSTRUCTIONS = "\n".join((
     "近况用 get_recent_messages，完整原文用 search_history。查命中会话用 search_messages(mode=keyword,limit=1) 看 chat_hits 和 chats_complete。"
     "检索、上下文和媒体依赖索引，空库需 export_full_history。仅查询时不要自行导出或重建。",
     "检索命中或非文字消息的 msg_key（<会话前缀>:<local_id>:<create_time> 或 | 分隔长键）原样交给上下文、媒体、解析工具。"
-    "最近消息里的文字消息没有键，用 get_message_context(contact,at=补全日期的 when)。"
+    "最近消息按天分组，里面的文字消息没有键，用 get_message_context(contact,at=组的 date + 空格 + 条目的 when)。"
     f"ts 为 unix 秒，when 为本机时间（{_TZ}），秒数见短键末段。",
     "out_dir 限 AGENT_WECHAT_HOME（默认 ~/.agent-wechat）或 AGENT_WECHAT_MCP_OUT_ROOTS 放行目录。详见 docs/TOOLS.md。",
 ))
@@ -165,23 +165,28 @@ def _slim_hit(h: dict, name_key: str, drop: Collection[str]) -> dict:
         out[k] = v
     if "sender_id" in drop:
         out.update(messages.group_sender(h.get("chat_id"), h.get("sender_id")))
-    if "msg_type" in drop and h.get("msg_type") in (messages.TYPE_SYSTEM, messages.TYPE_REVOKE):
+    if "msg_type" in drop and messages.keeps_msg_type(h.get("msg_type")):
         out["msg_type"] = h["msg_type"]
     _fold_self(out, h, name_key)
     return out
 
 
-def _fold_days(msgs: list[dict]) -> list[dict]:
-    """按天压缩 `when`：输出顺序里每个日历日的第一条保留完整的「YYYY-MM-DD HH:MM」，同一天后面的
-    只写「HH:MM」。要在体积预算截断**之后**调——截断丢掉的是最早的消息，之后每天的第一条才是
-    Agent 真正看到的第一条；跨页各自独立编号。"""
-    out, day = [], None
+def _group_days(msgs: list[dict]) -> list[dict]:
+    """按天分组：`[{"date": "YYYY-MM-DD", "messages": [{"when": "HH:MM", …}, …]}, …]`，保持时间正序。
+    组内每条的 `when` 只剩「HH:MM」，Agent 用 `date + " " + when` 拼出 `get_message_context` 的 `at`
+    ——不再靠「每天第一条带日期」去猜后面几条是哪天。要在体积预算截断**之后**调（截断丢的是最早
+    的消息，组边界以 Agent 真正看到的为准）；跨页各自独立分组。没有 `when` 的条目（时间戳越界）
+    并进前一组；排在最前面时放进一个没有 `date` 的组。"""
+    out: list[dict] = []
     for m in msgs:
         w = m.get("when")
         if w:
-            m = {**m, "when": w[11:]} if w[:10] == day else m
-            day = w[:10]
-        out.append(m)
+            m = {**m, "when": w[11:]}
+            if not out or out[-1].get("date") != w[:10]:
+                out.append({"date": w[:10], "messages": []})
+        elif not out:
+            out.append({"messages": []})
+        out[-1]["messages"].append(m)
     return out
 
 
@@ -265,13 +270,6 @@ def _fit_budget(items: list[dict], *, newest_first: bool,
         if (tokens > OUTPUT_TOKEN_BUDGET or chars > OUTPUT_CHAR_BUDGET) and n > 0:
             return n
     return len(items)
-
-
-def _trim_chat_names(res: dict) -> None:
-    """只保留预算内的命中和完整统计所引用的会话名。"""
-    if "chats" in res:
-        shown = {h.get("chat_id") for h in res["hits"]} | set(res.get("chat_hits", ()))
-        res["chats"] = {c: n for c, n in res["chats"].items() if c in shown}
 
 
 def _whole_second(ts_newest_first: Sequence[int | None], keep: int) -> int:
@@ -469,8 +467,8 @@ def list_contacts(query: str = "", limit: int = 20, offset: int = 0,
 def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = None,
                         account: str | None = None) -> dict:
     """读个人或群聊近况、拟回复，按时间正序。只问最后一句先取 5 条，简短概括先取 15 条，不足再往前翻。
-    含 when（每日首条带日期，其余 HH:MM）、sender（我=自己）、content。非文字另有 type、msg_key 和 [image] 等提示。
-    文字用 get_message_context(at=补全日期的 when)。before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新并标 truncated。"""
+    messages 按天分组 [{date, messages}]，组内 when 为 HH:MM，另有 sender（我=自己）、content。非文字另有 type、msg_key 和 [image] 等提示。
+    文字用 get_message_context(at=组的 date + 空格 + 条目的 when)。before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新并标 truncated。"""
     res = usecases.recent_messages(contact, limit=limit, account=account, before_ts=before_ts,
                                    deny=retrieval.denied_chat_ids(), whole_second=True)
     if isinstance(res, usecases.NeedConfirm):
@@ -481,7 +479,7 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
     keep = _whole_second(ts, _fit_budget(msgs, newest_first=False))
     n_drop = len(msgs) - keep
     out: dict[str, Any] = {"chat_id": res.chat_id, "display": res.display,
-                           "messages": _fold_days(msgs[n_drop:]),   # 截断之后再按天省日期
+                           "messages": _group_days(msgs[n_drop:]),   # 截断之后再按天分组
                            "truncated": n_drop > 0}
     # 页尾停在整秒边界上：从本页最早那一秒之前接着读，下一页与这一页不重复、也不漏
     if n_drop > 0 or res.earlier:
@@ -540,14 +538,14 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     hits = [_slim_hit(h, "sender_name", drop) for h in res["hits"]]
     more = res.pop("more", False)                   # 用例：还有更早的命中（边界那一秒已给全）
     cut = "结果过大，只给了较新的命中：传 before_ts=next_before_ts 续搜更早的"
-    hint = f"{cut}；{res['hint']}" if res.get("hint") else cut
+    hint = messages.append_hint({"hint": res.get("hint")}, cut)    # 预算估算按最终的完整提示算
     # 先为续页位置和截断提示留位，再按秒补齐边界。单条或同一秒本身超限时仍完整返回。
     envelope = {**res, "untrusted": True, "truncated": True, "hint": hint,
                 "next_before_ts": ts[-1] if ts else None}
     keep = _whole_second(ts, _fit_budget(hits, newest_first=True, envelope=envelope))
     res["hits"], res["total"], res["truncated"] = hits[:keep], keep, keep < len(hits)
     if keep < len(hits):
-        _trim_chat_names(res)
+        usecases.trim_chat_names(res)
     # 页尾停在整秒边界上：从本页最早那一秒之前接着搜，与 get_recent_messages 同一口径
     if more or keep < len(hits):
         res["next_before_ts"] = ts[keep - 1]
@@ -621,7 +619,7 @@ def search_messages(query: str, contact: str | None = None,
     res["hits"] = hits[:keep]
     if keep < len(hits):
         res["total"], res["truncated"] = keep, True
-        _trim_chat_names(res)
+        usecases.trim_chat_names(res)
     return res
 
 
@@ -653,7 +651,7 @@ def get_message_context(contact: str, msg_key: str | None = None, before: int = 
         res["truncated"] = True
         note = (f"结果过大，丢掉了离目标最远的 {len(msgs) - len(kept)} 条："
                 "缩小 before/after 重试")
-        res["hint"] = f"{res['hint']}；{note}" if res.get("hint") else note
+        messages.append_hint(res, note)
     return res
 
 

@@ -7,7 +7,7 @@ import json
 import pytest
 
 from agent_wechat import export, mcp_server, messages, store, usecases, vector
-from helpers import mk_row
+from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, T0, md5, wx  # noqa: F401  （夹具）
 
 
@@ -22,6 +22,8 @@ def _pages(name, args, key, max_pages=8):
     for _ in range(max_pages):
         res = _call(name, {**args, "before_ts": before})
         assert "error" not in res, res
+        if key == "messages":                # get_recent_messages 的日组：平铺后按条数断言
+            res = {**res, "messages": flat_days(res["messages"])}
         out.append(res)
         if "next_before_ts" not in res:
             return out

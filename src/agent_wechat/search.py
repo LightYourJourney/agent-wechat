@@ -23,12 +23,16 @@ from .errors import SearchInputError
 _HIT_COLUMNS = (
     messages.column_list("id", "msg_key", "chat_id", "shard", "local_id", "ts",
                          "msg_type", "sender_id", prefix="m.")
-    + f", {store._SENDER_EXPR} AS sender_name, "
+    + f", {store.SENDER_EXPR} AS sender_name, "
     + messages.column_list("is_self", "content", "media_hint", prefix="m.")
     + f", m.{messages.SOURCE_GONE_COLUMN}")      # 出口前换成 `source_deleted`（只在为真时）
 
+# 命中计数（`count_only`）的最小列：只够按会话数条数，不连名册、不取正文。与 `_HIT_COLUMNS`
+# 是两种形态；两路函数用 `count_only` 参数在两者之间切，形态由这两个常量定义。
+_COUNT_COLUMNS = "m.id, m.chat_md5, m.chat_id"
+
 _RECENT_COLUMNS = (messages.column_list(*messages.ROW_COLUMNS, prefix="m.")
-                   .replace("m.sender_name", store._SENDER_EXPR + " AS sender_name")
+                   .replace("m.sender_name", store.SENDER_EXPR + " AS sender_name")
                    + f", m.{messages.SOURCE_GONE_COLUMN}")
 
 
@@ -236,7 +240,7 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
             sql = (f"SELECT {_HIT_COLUMNS}, "
                    f"snippet(messages_fts, 0, '【', '】', '…', 12) AS snip "
                    f"FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid "
-                   f"{store._SENDER_JOIN} "
+                   f"{store.SENDER_JOIN} "
                    f"WHERE messages_fts MATCH ? AND {w} "
                    f"ORDER BY m.ts DESC LIMIT ?")
             rows = con.execute(sql, ["{content} : " + fts_phrase(query.strip()),
@@ -284,7 +288,7 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
                 else:
                     match, needle = "m.content LIKE ? ESCAPE '\\'", _like_pattern(q)
                 rows = con.execute(f"SELECT {_HIT_COLUMNS}, "
-                                   f"NULL AS snip FROM messages m {store._SENDER_JOIN} "
+                                   f"NULL AS snip FROM messages m {store.SENDER_JOIN} "
                                    f"WHERE {match} AND {w} "
                                    f"ORDER BY m.ts DESC LIMIT ?", [needle, *args, limit]).fetchall()
             except sqlite3.DatabaseError as exc:      # 损坏也要分类，理由同 FTS 支路
@@ -349,7 +353,8 @@ _SHORT_FEW = 2000
 _SHORT_DENSE = 20000
 
 
-_ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+# 只折叠 ASCII 大小写（不碰 CJK / 全角）；公开名：retrieval 的片段定位也用它。
+ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 _FOLD_FN = "aw_fts_fold"        # 查询连接上临时注册的函数名；**不进触发器与 schema**（见 folded_contains）
 
@@ -405,7 +410,7 @@ def _like_snippet(text: str, q: str) -> str | None:
     """LIKE 命中的片段：`…前文【命中】后文…`，形状同 FTS 的 `snippet(…, '【', '】', '…', …)`。
     大小写口径同 LIKE（只折叠 ASCII；逐字映射，下标不错位）。找不到时 None（LIKE 在 NUL 处截断
     比较，理论上会有这种差异）。"""
-    i = text.translate(_ASCII_FOLD).find(q.translate(_ASCII_FOLD))
+    i = text.translate(ASCII_FOLD).find(q.translate(ASCII_FOLD))
     if i < 0:
         return None
     j = i + len(q)
@@ -426,11 +431,11 @@ def _short_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
     WHERE 片段与 LIKE 路**是同一个**（`w` / `args`）：账号、会话、时间窗、DENY、墓碑一处判。
     排序 `ts DESC, id DESC`：LIKE 路走 `(account, ts)` 索引倒序扫，同一秒里恰是 id 从大到小。
     没有高亮片段（无内容表不存正文，`snippet()` 用不了），与 LIKE 路一样给 NULL。
-    `count_only`（`chat_hit_counts` 用）：只取 `m.id, m.chat_md5, m.chat_id`，不连名册、不排序。
+    `count_only`（`chat_hit_counts` 用）：只取 `_COUNT_COLUMNS`，不连名册、不排序。
     """
     f = store.SHORT_FTS
-    cols = "m.id, m.chat_md5, m.chat_id" if count_only else f"{_HIT_COLUMNS}, NULL AS snip"
-    sj = "" if count_only else f" {store._SENDER_JOIN}"
+    cols = _COUNT_COLUMNS if count_only else f"{_HIT_COLUMNS}, NULL AS snip"
+    sj = "" if count_only else f" {store.SENDER_JOIN}"
     order = "" if count_only else " ORDER BY m.ts DESC, m.id DESC"
     try:
         if not store.short_index_ready(con):
@@ -480,17 +485,17 @@ def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit
     合并转发那一小部分消息（量级是正文的百分之几），整表扫一遍是毫秒级，不值得再建一份短词索引
     （还要多一套触发器与补建）。
     结构不完整（极老的库、表被手工删）时降级、不报错；其余库侧失败与正文那一路同样翻成项目异常。
-    `count_only`（`chat_hit_counts` 用）：只取 `m.id, m.chat_md5, m.chat_id`，不连名册、不排序。
+    `count_only`（`chat_hit_counts` 用）：只取 `_COUNT_COLUMNS`，不连名册、不排序。
     """
     # CROSS JOIN 钉住连接顺序：先过辅助文本、再按 msg_key 回表。写成普通 JOIN 时 1–2 字（LIKE）
     # 那一支会被规划成「按时间索引扫整张 messages、逐行回查辅助表」（为了省掉排序），等于整表
     # 扫描——20 万行合成库实测每次 150–200 ms，比正文那一路还慢。
-    base = ("SELECT m.id, m.chat_md5, m.chat_id FROM {src} "
+    base = (f"SELECT {_COUNT_COLUMNS} FROM {{src}} "
             f"CROSS JOIN messages m ON m.msg_key = a.msg_key WHERE {{match}} AND {w} LIMIT ?"
             if count_only else
             f"SELECT {_HIT_COLUMNS}, {{snip}} AS snip, a.kind AS matched_in, "
             f"a.text AS matched_text FROM {{src}} "
-            f"CROSS JOIN messages m ON m.msg_key = a.msg_key {store._SENDER_JOIN} "
+            f"CROSS JOIN messages m ON m.msg_key = a.msg_key {store.SENDER_JOIN} "
             f"WHERE {{match}} AND {w} ORDER BY m.ts DESC LIMIT ?")
     if len(q) >= 3:
         sql = base.format(
@@ -523,7 +528,7 @@ CHAT_HITS_MAX_CHATS = 50
 
 def _body_match_rows(con: sqlite3.Connection, q: str, w: str, args: list[object],
                      limit: int) -> list[sqlite3.Row] | None:
-    """正文那一路的命中（只取 `m.id, m.chat_md5, m.chat_id`），**与 `search` 同一套选路**：
+    """正文那一路的命中（只取 `_COUNT_COLUMNS`），**与 `search` 同一套选路**：
     ≥3 字走 `messages_fts`（MATCH 限定 content 列）；1–2 字走短词索引；FTS 无结果而首次导出的
     批量路径还没建完索引（`fts_bulk_pending`）、索引结构不完整、短词索引用不了时，退回逐行
     LIKE / 折叠兜底。无法可靠计数时返回 None，区别于正常的零命中。"""
@@ -533,7 +538,7 @@ def _body_match_rows(con: sqlite3.Connection, q: str, w: str, args: list[object]
     try:
         if not short:
             rows = con.execute(
-                "SELECT m.id, m.chat_md5, m.chat_id FROM messages_fts "
+                f"SELECT {_COUNT_COLUMNS} FROM messages_fts "
                 "JOIN messages m ON m.id = messages_fts.rowid "
                 f"WHERE messages_fts MATCH ? AND {w} LIMIT ?",
                 ["{content} : " + fts_phrase(q), *args, limit]).fetchall()
@@ -561,7 +566,7 @@ def _body_match_rows(con: sqlite3.Connection, q: str, w: str, args: list[object]
             match, needle = folded_contains(con, "m.content"), fts_fold(q)
         else:
             match, needle = "m.content LIKE ? ESCAPE '\\'", _like_pattern(q)
-        return con.execute("SELECT m.id, m.chat_md5, m.chat_id FROM messages m "
+        return con.execute(f"SELECT {_COUNT_COLUMNS} FROM messages m "
                            f"WHERE {match} AND {w} LIMIT ?", [needle, *args, limit]).fetchall()
     except sqlite3.DatabaseError as exc:
         if not _is_structural(str(exc)):
@@ -658,7 +663,7 @@ def messages_in_range(chat_id: str, *, account: str,
         where.insert(1, chat_sql)
         args[1:1] = chat_args
         rows = con.execute(
-            f"SELECT {_RECENT_COLUMNS} FROM messages m {store._SENDER_JOIN} "
+            f"SELECT {_RECENT_COLUMNS} FROM messages m {store.SENDER_JOIN} "
             f"WHERE {' AND '.join(where)} "
             "ORDER BY m.ts DESC, m.local_id DESC LIMIT ?",
             (*args, limit + 1 if limit >= 0 else -1)).fetchall()   # 多取一条，只为判截断

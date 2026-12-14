@@ -66,3 +66,9 @@ wxid_xxx_ab12  wxid · 13 字符 · --allow c8392dc6 登记
 # 结构理由：八进制 `127.0.0.1` 的写法（`0` + 此串）——WHATWG IPv4 判定的说明与它的测试
 17700000001  phone · 11 字符 · --allow a93d4abd 登记
 18270699102  phone · 11 字符 · --allow 49a2031c 登记
+wxid_testmember0  wxid · 16 字符 · --allow 1069ed38 登记
+wxid_testmember02  wxid · 17 字符 · --allow 3aa8bae4 登记
+wxid_testbob01  wxid · 14 字符 · --allow 7d110d8d 登记
+wxid_testmember00  wxid · 17 字符 · --allow 836b02d9 登记
+wxid_testmember01  wxid · 17 字符 · --allow b42050dd 登记
+wxid_testsender01  wxid · 17 字符 · --allow d4de5d82 登记

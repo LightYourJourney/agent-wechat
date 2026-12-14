@@ -44,16 +44,24 @@ def _add_chat_hits(res: dict, query: str, *, account: str, after_ts: int | None 
     """MCP 用：不限会话的关键词检索，顶层补各会话的命中条数 `chat_hits`（覆盖**全部**命中、
     不止本页）与 `chats_complete`——一次调用答「哪些会话提到了 X」。口径与上限见
     `search.chat_hit_counts`；不完整（扫描触顶或会话太多）时给 `hint` 说清楚怎么继续，
-    会话被截掉的个数（知道时）放 `chat_hits_omitted`。`hint` 追加在已有的之后，不覆盖。"""
+    会话被截掉的个数放 `chat_hits_omitted`：不完整（`chats_complete` 为 false）时恒有这个键，
+    扫描触顶、总数未知时值为 null。`hint` 追加在已有的之后，不覆盖。"""
     cnt = search.chat_hit_counts(query, account=account, after_ts=after_ts,
                                  before_ts=before_ts, exclude_chats=deny)
     res["chat_hits"], res["chats_complete"] = cnt["chat_hits"], cnt["complete"]
-    if cnt["omitted_chats"]:
+    if cnt["omitted_chats"] or not cnt["complete"]:
         res["chat_hits_omitted"] = cnt["omitted_chats"]
     if not cnt["complete"]:
-        note = ("各会话命中数不完整（统计超限或索引不完整）："
-                "用 contact 限定会话、缩小时间窗或换更具体的检索词再查")
-        res["hint"] = f"{res['hint']}；{note}" if res.get("hint") else note
+        messages.append_hint(res, "各会话命中数不完整（统计超限或索引不完整）："
+                                  "用 contact 限定会话、缩小时间窗或换更具体的检索词再查")
+
+
+def trim_chat_names(res: dict) -> None:
+    """只保留预算内的命中和完整统计（`chat_hits`）所引用的会话名。`chats` / `hits` / `chat_hits`
+    三者的对应关系是本模块（`_add_chat_names` / `_add_chat_hits`）定的，截断后的收口也放在这里。"""
+    if "chats" in res:
+        shown = {h.get("chat_id") for h in res["hits"]} | set(res.get("chat_hits", ()))
+        res["chats"] = {c: n for c, n in res["chats"].items() if c in shown}
 
 
 def _note_roster_fallback(res: dict) -> None:

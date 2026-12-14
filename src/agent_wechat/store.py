@@ -1029,7 +1029,7 @@ def schema_drift_notes(con: sqlite3.Connection) -> list[str]:
     return notes
 
 
-def _begin_immediate(con: sqlite3.Connection) -> None:
+def begin_immediate(con: sqlite3.Connection) -> None:
     """拿写锁。**BEGIN 本身也会失败**（`database is locked`）——此前的四处都裸穿，
     回看把这条路径的触发面放大了（每轮都会写旧行）。与提交段同一个出口。
     """
@@ -1152,7 +1152,7 @@ def _commit_then_begin(con: sqlite3.Connection) -> None:
             con.commit()
         except (sqlite3.Error, OSError) as exc:
             raise index_unavailable(exc) from exc
-    _begin_immediate(con)
+    begin_immediate(con)
 
 
 def fts_bulk_interrupted(con: sqlite3.Connection) -> int:
@@ -1327,7 +1327,7 @@ def upsert_batch_counted(con: sqlite3.Connection,
     `max(id)` 的行数——`id` 是 INTEGER PRIMARY KEY，新行恒取 `max+1`，DO UPDATE 不改 `id`。
     """
     if not con.in_transaction:
-        _begin_immediate(con)
+        begin_immediate(con)
     now = int(time.time())
     inserted = 0
     try:  # 排除库的读也在内：读失败不许裸 sqlite3.Error 穿出 core
@@ -1782,8 +1782,8 @@ def message_page(con: sqlite3.Connection, account: str, chat_id: str, *,
     args.append(limit + 1)            # 多取一条判断是否还有下一页
     rows = con.execute(
         "SELECT m.msg_key, m.chat_id, m.ts, m.local_id, m.is_self, m.content,"
-        " m.media_hint, m.msg_type, m.source_gone_at, " + _SENDER_EXPR + " AS sender"
-        " FROM messages m " + _SENDER_JOIN +
+        " m.media_hint, m.msg_type, m.source_gone_at, " + SENDER_EXPR + " AS sender"
+        " FROM messages m " + SENDER_JOIN +
         " WHERE " + " AND ".join(where) +
         " ORDER BY m.ts DESC, m.local_id DESC, m.msg_key DESC LIMIT ?", args).fetchall()
     more = len(rows) > limit
@@ -1821,7 +1821,7 @@ def upsert_media_refs(con: sqlite3.Connection,
     if not rows:
         return 0
     if not con.in_transaction:
-        _begin_immediate(con)
+        begin_immediate(con)
     try:  # 排除库的读也在内（与 upsert_batch 同款）
         skip = _filter_excluded(con, [r[0] for r in rows])
         keep = [r for r in rows if r[0] not in skip]
@@ -1947,7 +1947,7 @@ def upsert_extras(con: sqlite3.Connection,
     if not rows:
         return 0
     if not con.in_transaction:
-        _begin_immediate(con)
+        begin_immediate(con)
     try:  # 排除库的读也在内（与 upsert_batch 同款）
         skip = _filter_excluded(con, [r[0] for r in rows])
         keep = [r for r in rows if r[0] not in skip]
@@ -2006,7 +2006,7 @@ def upsert_msg_parts(con: sqlite3.Connection,
     if not rows:
         return 0
     if not con.in_transaction:
-        _begin_immediate(con)
+        begin_immediate(con)
     try:  # 排除库的读也在内（与 upsert_batch 同款）
         skip = _filter_excluded(con, [r[0] for r in rows])
         keep = [r for r in rows if r[0] not in skip]
@@ -2108,7 +2108,7 @@ def aux_backfill_apply(con: sqlite3.Connection,
       ——按旧载荷推出的文本会把新的覆盖回去。
     """
     try:
-        _begin_immediate(con)
+        begin_immediate(con)
         keys = list(want)
         alive: set[str] = set()
         for i in range(0, len(keys), KEYS_BATCH):
@@ -2172,7 +2172,7 @@ def short_backfill_step(con: sqlite3.Connection, batch: int) -> int:
     （表被删后由 ensure 建回、手工改库），就清空并把窗口重开成 `(0, max(id)]`，从头补。
     """
     try:
-        _begin_immediate(con)
+        begin_immediate(con)
         win = _short_window(con)
         if win is not None and win[0] >= win[1]:
             n_idx = con.execute(f"SELECT count(*) FROM {SHORT_FTS}_docsize").fetchone()[0]
@@ -2612,12 +2612,13 @@ def counts(con: sqlite3.Connection) -> dict:
 
 # ---------- 显示名名册 ----------
 
-# join 片段与表达式**必须成对使用**：_SENDER_EXPR 引用别名 dn，单独用是一个静默的
+# join 片段与表达式**必须成对使用**：SENDER_EXPR 引用别名 dn，单独用是一个静默的
 # no such column: dn.display_name。别名用 dn 而不是 d，是为了让
 # test_join_drives_from_messages_not_the_roster 的 EXPLAIN 断言不会误判。
-_SENDER_JOIN = ("LEFT JOIN display_names dn ON dn.account = m.account "
-                "AND dn.chat_id = m.chat_id AND dn.member_key = m.sender_id")
-_SENDER_EXPR = "COALESCE(dn.display_name, m.sender_name, m.sender_id)"
+# 两个都是公开名：search / retrieval / vector / derived 的 SQL 都要拼它们。
+SENDER_JOIN = ("LEFT JOIN display_names dn ON dn.account = m.account "
+               "AND dn.chat_id = m.chat_id AND dn.member_key = m.sender_id")
+SENDER_EXPR = "COALESCE(dn.display_name, m.sender_name, m.sender_id)"
 
 
 def roster_is_stale(con: sqlite3.Connection, account: str, ttl: int) -> bool:
@@ -2634,7 +2635,7 @@ def roster_is_stale(con: sqlite3.Connection, account: str, ttl: int) -> bool:
 def roster_skip_chat_md5(con: sqlite3.Connection, account: str) -> set[str]:
     """名册重建时要跳过的会话：**被排除过 且 索引里已无存活消息**。
 
-    第二个条件是必须的——`_SENDER_EXPR` 是 COALESCE(dn.display_name, m.sender_name,
+    第二个条件是必须的——`SENDER_EXPR` 是 COALESCE(dn.display_name, m.sender_name,
     m.sender_id)，而 `sender_name` 只在群聊有值（DDL 注释：「群聊时从 content 前缀解析」），
     **私聊的 `sender_name` 是 NULL**。只按第一个条件拦，被删的私聊将来收到的新消息会显示成
     裸 wxid，直到 --undo——那等于把「只清当时已有的」偷偷扩成「把这个会话弄瘸」。

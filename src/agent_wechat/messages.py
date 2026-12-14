@@ -87,9 +87,22 @@ SOURCE_GONE_COLUMN = "source_gone_at"
 SOURCE_DELETED = "source_deleted"
 
 
+def is_group_chat(chat_id: str | None) -> bool:
+    """会话 id 是不是群（`…@chatroom`）。判「一个会话 id」用它；`retrieval._CHATROOM_RE`
+    是在**文本里**找群 id 来遮盖的子串正则，用途不同，不并到这里。"""
+    return chat_id is not None and chat_id.endswith("@chatroom")
+
+
 def group_sender(chat_id: str | None, sender_id: str | None) -> dict[str, str]:
     """群名片可能重名。只在有稳定发送者 ID 的群消息里补充它。"""
-    return {"sender_id": sender_id} if chat_id and chat_id.endswith("@chatroom") and sender_id else {}
+    return {"sender_id": sender_id} if is_group_chat(chat_id) and sender_id else {}
+
+
+def append_hint(res: dict, note: str) -> str:
+    """把 `note` 接在 `res` 已有的 `hint` 之后（「；」分隔），没有就直接写入；返回写入后的 hint。
+    所有「在别处已写好提示的结果上再补一句」都走这里，顺序恒为先到先排。"""
+    res["hint"] = f"{res['hint']}；{note}" if res.get("hint") else note
+    return res["hint"]
 
 
 def take_source_deleted(row: dict) -> dict:
@@ -130,6 +143,11 @@ TYPE_NAMES: dict[int, str] = {
     TYPE_STICKER: "sticker", TYPE_LOCATION: "location", TYPE_STATUS: "status",
     TYPE_SYSTEM: "system", TYPE_REVOKE: "revoke",
 }
+
+
+def keeps_msg_type(msg_type: int | None) -> bool:
+    """系统与撤回消息没有媒体提示可推，`msg_type` 是它们唯一的类型标记，检索命中里要保留。"""
+    return msg_type in (TYPE_SYSTEM, TYPE_REVOKE)
 
 
 # ---------- 哨兵一：md5:<hex> 退化会话 id ----------

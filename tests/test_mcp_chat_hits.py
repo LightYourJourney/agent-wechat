@@ -175,12 +175,13 @@ def test_too_many_chats_is_reported_not_silently_cut(spread, monkeypatch):
         assert set(res["chats"]) >= {FRIEND, ROOM_B}, name
 
 
-def test_too_many_matches_is_reported_and_omitted_count_is_left_out(spread, monkeypatch):
+def test_too_many_matches_is_reported_and_omitted_count_is_null(spread, monkeypatch):
     monkeypatch.setattr(search, "CHAT_HITS_MAX_ROWS", 4)            # 一共 6 条命中，只扫 4 条
     res = _call("search_history", {"query": "项目会议"})
     assert res["chats_complete"] is False and "不完整" in res["hint"]
     assert sum(res["chat_hits"].values()) == 4
-    assert "chat_hits_omitted" not in res                          # 没扫完，会话总数未知
+    # 没扫完，会话总数未知：键恒在（chats_complete 为 false 时），值为 null
+    assert "chat_hits_omitted" in res and res["chat_hits_omitted"] is None
 
 
 def test_exactly_at_the_row_cap_is_still_complete(spread, monkeypatch):
@@ -188,6 +189,7 @@ def test_exactly_at_the_row_cap_is_still_complete(spread, monkeypatch):
     monkeypatch.setattr(search, "CHAT_HITS_MAX_CHATS", 3)
     res = _call("search_history", {"query": "项目会议"})
     assert res["chat_hits"] == spread and res["chats_complete"] is True and "hint" not in res
+    assert "chat_hits_omitted" not in res
 
 
 def test_the_partial_hint_survives_a_budget_truncation_hint(wx, monkeypatch):
@@ -199,6 +201,8 @@ def test_the_partial_hint_survives_a_budget_truncation_hint(wx, monkeypatch):
     res = _call("search_history", {"query": "会议"})
     assert res["truncated"] is True and "next_before_ts" in res
     assert "before_ts=next_before_ts" in res["hint"] and "不完整" in res["hint"]
+    # 追加恒在已有提示之后：先是 chat_hits 的「不完整」，再是截断的续搜说明
+    assert res["hint"].index("不完整") < res["hint"].index("before_ts=next_before_ts")
 
 
 def test_the_budget_cut_still_names_every_chat_in_chat_hits(wx, monkeypatch):
@@ -265,7 +269,7 @@ def test_body_and_aux_share_one_distinct_message_budget(spread, monkeypatch):
     result = _call("search_history", {"query": "项目会议"})
     assert result["chats_complete"] is False
     assert sum(result["chat_hits"].values()) == 6
-    assert "chat_hits_omitted" not in result
+    assert result["chat_hits_omitted"] is None                 # 扫描触顶：总数未知
 
 
 def test_body_and_aux_overlap_at_row_cap_counts_once(spread, monkeypatch):

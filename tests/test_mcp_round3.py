@@ -12,6 +12,7 @@ import pytest
 
 from agent_wechat import (account, decrypt, export, mcp_server, paths, reader, roster, store,
                           usecases, vector)
+from helpers import flat_days
 from test_msg_key_v10 import wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import (ACCT, FRIEND, GROUP, SELF, T0, build_shard,  # noqa: F401
                                          drift_tree, env, wechat)
@@ -241,7 +242,7 @@ def test_message_items_drop_derivable_fields(wx):
                               (3, 3, 1, T0 + 180, None, 0)]},
                 [FRIEND, SELF])
     export.run_export(ACCT)
-    msgs = _call("get_recent_messages", {"contact": "张三"})["messages"]
+    msgs = flat_days(_call("get_recent_messages", {"contact": "张三"})["messages"])
     assert [m["sender"] for m in msgs] == ["张三", "我", "张三"]
     assert all("time" not in m and "is_self" not in m for m in msgs)
     assert "type" not in msgs[0] and msgs[2]["type"] != "text"

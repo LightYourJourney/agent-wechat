@@ -154,3 +154,29 @@ def test_sticker_display_short_id_is_stable_and_distinct():
     c = "1" * 32
     assert messages.sticker_display(a, None) == messages.sticker_display(b, None)
     assert messages.sticker_display(a, None) != messages.sticker_display(c, None)
+
+
+def test_append_hint_always_appends_after_the_existing_hint():
+    res: dict = {}
+    assert messages.append_hint(res, "甲") == "甲" and res["hint"] == "甲"
+    messages.append_hint(res, "乙")
+    assert res["hint"] == "甲；乙"
+    empty = {"hint": ""}                       # 空串当作没有，不出现开头的「；」
+    assert messages.append_hint(empty, "丙") == "丙"
+
+
+def test_is_group_chat_and_group_sender():
+    assert messages.is_group_chat("12345678@chatroom")
+    assert not messages.is_group_chat("wxid_abc123def456")
+    assert not messages.is_group_chat(None) and not messages.is_group_chat("")
+    assert messages.group_sender("12345678@chatroom", "wxid_abc123def456") == {
+        "sender_id": "wxid_abc123def456"}
+    assert messages.group_sender("wxid_abc123def456", "wxid_abc123def456") == {}
+    assert messages.group_sender("12345678@chatroom", None) == {}
+
+
+def test_keeps_msg_type_is_only_system_and_revoke():
+    assert messages.keeps_msg_type(messages.TYPE_SYSTEM)
+    assert messages.keeps_msg_type(messages.TYPE_REVOKE)
+    assert not messages.keeps_msg_type(messages.TYPE_TEXT)
+    assert not messages.keeps_msg_type(None)
