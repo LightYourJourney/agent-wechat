@@ -5,7 +5,7 @@
 
 ### MCP 第八轮优化（2026-12-14）
 
-- **MCP 接口变更（仅加法）**：`need_confirm` 候选被截到前 10 个时不再静默：信封另带 `total`（命中总数）、`truncated: true` 与 `hint`（用更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余）；≤ 10 个时形状不变。CLI 的 stdout 候选列表不变，stderr 说明行截断时补「共 N 个，只列了前 10 个」。`usecases.NeedConfirm` 新增带默认值的 `total` 字段。
+- **MCP 接口变更（仅加法）**：`need_confirm` 候选被截到前 10 个时不再静默：信封另带 `total`（命中总数）、`truncated: true` 与 `hint`（用更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余）；≤ 10 个时形状不变。CLI 的 stdout 候选列表不变，stderr 说明行截断时补「共 N 个，只列了前 10 个」。`usecases.NeedConfirm` 新增带默认值的 `total` 字段（`ChatContext.resolve` 恒记命中总数，仅 `truncated` 属性按是否多于候选数判定）。
 - **MCP 接口变更**：`search_messages` 在 hybrid 下，若全部命中只来自同一路（没有向量索引的默认态，只有 keyword），不再给每条重复的 `sources` / `ranks`；出现 ≥ 2 路时仍全部保留。合成基准上默认 hybrid 20 条 2,559 → 2,192 估算 token（−14%）；歧义「同事」调用多 76 token（说清共 19 个、只列了 10 个）。工具定义体积不变。
 - `scripts/mcp_bench.py` 新增 `search_messages#hybrid` 与 `get_recent_messages#ambiguous` 用例。审计结论：服务端延迟已在 0.1–13 ms，固定开销约 3.2k token，本轮只修这两处动态浪费 / 缺陷。详见 [MCP_EFFICIENCY.md §16](MCP_EFFICIENCY.md#16-第八轮候选截断不再静默hybrid-单路命中省掉-sourcesranks2026-12-14)。
 

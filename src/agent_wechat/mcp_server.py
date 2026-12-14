@@ -647,7 +647,12 @@ def search_messages(query: str, contact: str | None = None,
     res.pop("budget", None)
     hits = [_slim_hit(h, "sender", drop) for h in res["hits"]]
     keep = _fit_budget(hits, newest_first=True, envelope=res)
-    res["hits"] = hits[:keep]
+    kept = hits[:keep]
+    if "sources" not in drop and len({r for h in kept for r in h.get("sources") or ()}) <= 1:
+        for h in kept:                     # 截断后只剩一路，同样不携带信息
+            h.pop("sources", None)
+            h.pop("ranks", None)
+    res["hits"] = kept
     if keep < len(hits):
         res["total"], res["truncated"] = keep, True
         usecases.trim_chat_names(res)

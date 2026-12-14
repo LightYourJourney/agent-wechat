@@ -95,6 +95,14 @@ def test_hybrid_multiple_routes_keep_sources_and_ranks_on_every_hit(monkeypatch)
     assert out["hits"][1]["ranks"] == {"keyword": 2, "semantic": 1}
 
 
+def test_hybrid_truncated_to_single_route_drops_sources_and_ranks(monkeypatch):
+    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 0)   # 只留第一条
+    hits = [_hit(0, ["keyword"], {"keyword": 1}), _hit(1, ["semantic"], {"semantic": 1})]
+    out = _search(monkeypatch, hits)
+    assert out["truncated"] is True and len(out["hits"]) == 1
+    assert not {"sources", "ranks"} & set(out["hits"][0])
+
+
 def test_hybrid_one_hit_with_two_routes_keeps_everything(monkeypatch):
     out = _search(monkeypatch, [_hit(0, ["keyword", "derived"], {"keyword": 1, "derived": 1})])
     assert out["hits"][0]["sources"] == ["keyword", "derived"]
