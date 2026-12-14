@@ -901,7 +901,7 @@ Sonnet，10 个任务各 1 次，新旧两版同时跑：
 
 | # | 改动 | 位置 |
 |---|---|---|
-| 1 | `NeedConfirm` 新增 `total: int = 0`（0 = 未截断，旧的直接构造不用改）；`ChatContext.resolve` 在命中数超过 `MAX_CANDIDATES` 时记下总数 | `usecases/_core.py` `NeedConfirm` / `ChatContext.resolve` |
+| 1 | `NeedConfirm` 新增 `total`（命中总数，`ChatContext.resolve` 恒记；旧的直接构造不带，默认 0）与 `truncated` 属性（`total` 多于候选数），CLI 与 MCP 都只读 `truncated` | `usecases/_core.py` `NeedConfirm` / `ChatContext.resolve` |
 | 2 | MCP `_need_confirm`：未截断时形状不变（只有 `need_confirm`）；截断时另带 `total`、`truncated: true` 与 `hint`（更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余，`next_offset` 续取）。`hint` 不写 `offset=10`：候选在「整串精确匹配有多个」时会收窄成那几个，此时 `list_contacts` 的顺序与候选不同，写死偏移会误导 | `mcp_server.py` `_need_confirm` |
 | 3 | CLI 的 `_need_confirm`：stdout 候选 JSON 不变，stderr 说明行截断时追加「（共 N 个，只列了前 10 个）」 | `cli.py` `_need_confirm` |
 | 4 | `search_messages`：hybrid 下全部命中的 `sources` 并集只有一路时，整体去掉每条的 `sources` / `ranks`（在 `_fit_budget` 之前决定，省下的字节也计入预算）；出现 ≥2 路就全部保留。工具描述同步改为「多路才含 sources/ranks」，并从同一描述里省了几个字，工具定义体积不变（3,242 / 11,440 字节） | `mcp_server.py` `search_messages` |

@@ -21,22 +21,21 @@ class _Reader:
         return None, self._cands
 
 
-class _Shim:
-    """只借 ChatContext.resolve 的实现：它只用到 self.reader。"""
+class _Ctx(usecases._core.ChatContext):
+    def __init__(self, n):                  # 不解析账号：只要假 reader 与真 resolve
+        self.account = "acct"
+        self._reader = _Reader(n)
 
-    def __init__(self, n):
-        self.reader = _Reader(n)
 
-
-def test_resolve_records_total_only_when_truncated():
-    over = usecases._core.ChatContext.resolve(_Shim(25), "同事")
-    assert len(over.candidates) == usecases.MAX_CANDIDATES and over.total == 25
-    exact = usecases._core.ChatContext.resolve(_Shim(usecases.MAX_CANDIDATES), "同事")
-    assert len(exact.candidates) == usecases.MAX_CANDIDATES and exact.total == 0   # 恰好 10 个：没截
+def test_resolve_records_total_and_truncated():
+    over = _Ctx(25).resolve("同事")
+    assert len(over.candidates) == usecases.MAX_CANDIDATES and over.total == 25 and over.truncated
+    exact = _Ctx(usecases.MAX_CANDIDATES).resolve("同事")
+    assert len(exact.candidates) == usecases.MAX_CANDIDATES and not exact.truncated   # 恰好 10 个：没截
 
 
 def test_need_confirm_over_ten_says_truncated_and_how_to_continue():
-    nc = usecases._core.ChatContext.resolve(_Shim(25), "同事")
+    nc = _Ctx(25).resolve("同事")
     out = mcp_server._need_confirm(nc)
     assert len(out["need_confirm"]) == 10
     assert out["total"] == 25 and out["truncated"] is True
@@ -45,7 +44,7 @@ def test_need_confirm_over_ten_says_truncated_and_how_to_continue():
 
 
 def test_need_confirm_at_most_ten_keeps_its_shape():
-    nc = usecases._core.ChatContext.resolve(_Shim(usecases.MAX_CANDIDATES), "同事")
+    nc = _Ctx(usecases.MAX_CANDIDATES).resolve("同事")
     out = mcp_server._need_confirm(nc)
     assert list(out) == ["need_confirm"] and len(out["need_confirm"]) == 10
     # 老的直接构造（不带 total）同样不多出键
@@ -54,15 +53,9 @@ def test_need_confirm_at_most_ten_keeps_its_shape():
 
 
 def test_get_recent_messages_ambiguous_over_ten_end_to_end(monkeypatch):
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: _Shim2(25))
+    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: _Ctx(25))
     out = _call("get_recent_messages", {"contact": "同事"})
     assert out["truncated"] is True and out["total"] == 25 and len(out["need_confirm"]) == 10
-
-
-class _Shim2(usecases._core.ChatContext):
-    def __init__(self, n):                  # 不解析账号：只要 reader 与真 resolve
-        self.account = "acct"
-        self._reader = _Reader(n)
 
 
 # ---------- 2. hybrid 单路命中不带 sources/ranks ----------

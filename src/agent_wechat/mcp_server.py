@@ -453,7 +453,7 @@ def _slim_contact(c: dict) -> dict:
 def _need_confirm(nc: usecases.NeedConfirm) -> dict:
     """消歧是正常结果而非错误：翻成与 TOOLS.md 一致的 need_confirm 信封。"""
     out: dict[str, Any] = {"need_confirm": [_slim_contact(c.to_dict()) for c in nc.candidates]}
-    if nc.total > len(nc.candidates):     # 候选被截过：不静默，说清总数与怎么看其余
+    if nc.truncated:                      # 候选被截过：不静默，说清总数与怎么看其余
         out["total"], out["truncated"] = nc.total, True
         out["hint"] = (f"共 {nc.total} 个候选，只列了前 {len(nc.candidates)} 个：用更完整的名字或 "
                        "username 重试，或 list_contacts(query=该名字) 翻看其余（next_offset 续取）")
@@ -643,8 +643,7 @@ def search_messages(query: str, contact: str | None = None,
     # 全部命中也只来自同一路时（无向量索引的默认态）同理，出现 ≥2 路才保留。budget 里
     # 的 approx_tokens 严重偏低、只会误导，整块不给（CLI 的 retrieve 仍有）
     routes = {r for h in res["hits"] for r in h.get("sources") or ()}
-    single = res.get("mode") != "hybrid" or len(routes) <= 1
-    drop = {"untrusted"} | ({"sources", "ranks"} if single else set())
+    drop = {"untrusted"} | ({"sources", "ranks"} if len(routes) <= 1 else set())
     res.pop("budget", None)
     hits = [_slim_hit(h, "sender", drop) for h in res["hits"]]
     keep = _fit_budget(hits, newest_first=True, envelope=res)
