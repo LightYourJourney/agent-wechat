@@ -366,7 +366,7 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         out = {
             "msg_key": hit["msg_key"], "chat_id": hit["chat_id"], "ts": hit["ts"],
             "sender": hit["sender"], "is_self": hit["is_self"], "snippet": snip,
-            **messages.group_sender(hit["chat_id"], hit.get("sender_id")),
+            # 片段阶段不给 sender_id：它多半是 wxid，会绕过片段的遮盖；要分辨同名群成员用 get_message_context
             "sources": entry["sources"], "ranks": entry["ranks"],
             "distance": hit.get("distance"), "untrusted": True,
         }

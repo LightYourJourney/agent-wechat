@@ -3,6 +3,11 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 修复（2026-12-14）
+
+- `purge --chat`：用户名不带 `wxid_` 前缀、又是别的用户名子串时，输入完全相同的用户名也一直要求确认、删不掉，现已直接选中。
+- `search_messages`：命中不再带原始 `sender_id`（多半是 wxid，绕过片段遮盖）；分辨同名群成员请用 `get_message_context`。
+
 ### MCP 跨会话检索与全量导出（2026-12-13）
 
 - 语义检索对当页会话批量取名。联系人 SQL 出错时返回会话 ID 和降级说明。

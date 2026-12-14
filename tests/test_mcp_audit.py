@@ -147,7 +147,7 @@ def test_keyword_overview_keeps_counts_and_group_identity(wx):
     res = _call("search_messages", query="会议", mode="keyword", limit=1)
     assert res["chat_hits"] == {room: 3} and res["chats_complete"]
     assert len(res["hits"]) == 1
-    assert res["hits"][0]["sender_id"] == "wxid_a"
+    assert "sender_id" not in res["hits"][0]      # 片段阶段不外露原始发送者 id（会绕过遮盖）
     assert res["hits"][0]["msg_type"] == messages.TYPE_SYSTEM
 
 

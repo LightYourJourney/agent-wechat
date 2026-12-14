@@ -360,6 +360,25 @@ def test_resolve_one_exact_custom_wechat_id(env, monkeypatch):
     assert chat_id is None and len(cands) == 2
 
 
+def test_resolve_one_destructive_accepts_exact_custom_username(env, monkeypatch):
+    """purge 用 prefer_exact=False：名字整串相等不压过子串候选，但候选里给出的自定义
+    username 原样重试必须能解析，否则 NeedConfirm 永远循环。"""
+    r = reader.MessageReader(ACCT)
+
+    def contacts(*rows):
+        monkeypatch.setattr(r, "_contacts_all_cached", lambda: [
+            {"username": u, "display": d, "kind": "direct"} for u, d in rows])
+
+    contacts(("zhangsan", "张三"), ("zhangsan2", "张三二"))
+    assert r.resolve_one("zhangsan", prefer_exact=False) == ("zhangsan", [])
+    chat_id, cands = r.resolve_one("张三", prefer_exact=False)   # 展示名整串相等：仍要确认
+    assert chat_id is None and len(cands) == 2
+
+    contacts(("zhangsan", "张三"), ("wxid_other", "zhangsan"))
+    chat_id, cands = r.resolve_one("zhangsan", prefer_exact=False)
+    assert chat_id is None and len(cands) == 2
+
+
 def _contacts_stub(r, monkeypatch, *rows):
     """rows: (username, remark, nick_name, alias)；display 规则同 `_contacts_uncached`。"""
     monkeypatch.setattr(r, "_contacts_all_cached", lambda: [

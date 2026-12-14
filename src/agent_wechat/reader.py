@@ -722,7 +722,15 @@ class MessageReader:
             return name_or_id, []
         cands = self.resolve_chat(name_or_id)
         # 销毁操作只认显式 ID 或唯一候选，不能用昵称压过另一人的备注。
-        if not prefer_exact or len(cands) <= 1:
+        if not prefer_exact and len(cands) > 1:
+            # 自定义 username（不以 wxid_ 开头）过不了 is_chat_id：整串等于 username 才算显式 ID，
+            # 否则候选里给出的 username 重试也永远解析不出来。别人的名字也整串相等时仍算歧义。
+            q = name_or_id.lower()
+            exact = [c for c in cands if any(c.get(k) and c[k].lower() == q for k in self._NAME_FIELDS)]
+            if len(exact) == 1 and exact[0]["username"] == name_or_id:
+                return name_or_id, []
+            return None, cands
+        if len(cands) <= 1:
             return (cands[0]["username"] if len(cands) == 1 else None), cands
         q = name_or_id.lower()
         exact = [c for c in cands if any(c.get(k) and c[k].lower() == q for k in self._NAME_FIELDS)]
