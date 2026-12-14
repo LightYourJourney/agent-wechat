@@ -347,6 +347,7 @@ def test_resolve_one_exact_custom_wechat_id(env, monkeypatch):
     r = reader.MessageReader(ACCT)
 
     def contacts(*rows):
+        reader._contact_cache["items"].clear()      # 同一 reader 换一份通讯录：丢掉按签名缓存的名字索引
         monkeypatch.setattr(r, "_contacts_all_cached", lambda: [
             {"username": u, "display": d, "kind": "direct"} for u, d in rows])
 
@@ -366,6 +367,7 @@ def test_resolve_one_destructive_accepts_exact_custom_username(env, monkeypatch)
     r = reader.MessageReader(ACCT)
 
     def contacts(*rows):
+        reader._contact_cache["items"].clear()      # 同一 reader 换一份通讯录：丢掉按签名缓存的名字索引
         monkeypatch.setattr(r, "_contacts_all_cached", lambda: [
             {"username": u, "display": d, "kind": "direct"} for u, d in rows])
 

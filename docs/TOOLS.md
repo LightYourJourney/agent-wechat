@@ -28,8 +28,8 @@
   `get_message_media` 也省略空的 `path` / `kind`（§11）。仍保留 `null` 的有 `get_message_parts`
   的 `quote` / `link` / `file` / `transfer` / `ref_msg_key`（§13）、`export_moments` 的 `window`（§10）、
   `get_task_status` 的 `error`、导出类记录的 `chat_id`（§5；`vector` 类记录没有 `chat_id` / `full` 键）、`get_account_status` 的 `current_account`（§1）。
-- `list_contacts` 的 `contacts` 与各工具 `need_confirm` 的候选同样省略空值，并省掉可推导的字段（`remark` / `nick_name`
-  与 `display` 相同、`kind` 为 `direct`），见 §2、§3。
+- `list_contacts` 的 `contacts` 与各工具 `need_confirm` 的候选同样省略空值，并省掉可推导的字段（`nick_name`
+  与 `display` 相同、`kind` 为 `direct`；`remark` 非空就保留），见 §2、§3。
 - `truncated: true`（server `instructions` 里写了一次，各工具描述不再重复）表示结果没取全：体积预算或条数上限
   截短了它。照该工具的续取字段（`next_before_ts` / `next_offset` / `next_cursor`，或 `omitted_keys`、重跑续传）
   与 `hint` 继续，不要当作已取全。所有工具只发文本块，没有 `structuredContent`，也不广播 `outputSchema`。
@@ -144,7 +144,7 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
 ```json
 {
   "contacts": [
-    { "username": "wxid_abc123def456", "display": "小李（产品）",
+    { "username": "wxid_abc123def456", "display": "小李（产品）", "remark": "小李（产品）",
       "nick_name": "Leo", "alias": "leoli_dev" },
     { "username": "12345678@chatroom", "display": "产品群", "kind": "group" }
   ],
@@ -153,8 +153,8 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
 }
 ```
 
-每项只列有值的键：`remark` / `nick_name` 与 `display` 相同时省略（`display` 本来就取自备注、昵称、username 的
-第一个非空值，上例第一项的备注就是 `display`，故不再重复）；`kind` 为 `direct` 时省略。`username` 与 `display` 恒在。CLI 的 `contacts` 命令输出不变（仍带全部键与 `kind`）。
+每项只列有值的键：`remark` 非空就给（有没有备注能区分同名联系人）；`nick_name` 与 `display` 相同时省略（`display` 取自备注、
+昵称、username 的第一个非空值，没有备注时 `display` 就是昵称，故不再重复）；`kind` 为 `direct` 时省略。`username` 与 `display` 恒在。CLI 的 `contacts` 命令输出不变（仍带全部键与 `kind`）。
 
 `next_offset`：后面还有（超出 `limit` 或被截断）时出现，传 `offset=next_offset` 续取，页与页不重不漏。
 篇幅预算与检索类工具同一口径（单个工具结果放不下时只留前面的）：截断时 `truncated=true`，
@@ -315,7 +315,7 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 
 传了 `task_id` 返回上面这一个对象（一个文本块）；省略 `task_id` 返回近期任务列表，**每个任务一个文本块**，
 没有任务时是一个内容为 `[]` 的文本块（不是零块）。本工具只发文本块，不带 `structuredContent`，
-也不广播 `outputSchema`（二者此前把同一份内容再发一遍，且固定占约 200 token）。`wait` 在本进程起的任务
+也不广播 `outputSchema`（二者此前把同一份内容再发一遍，且固定占约 216 字符）。`wait` 在本进程起的任务
 一结束就唤醒，不必等满轮询间隔；别的进程起的任务每 0.5 s 重读一次。
 
 `pid` 是登记该任务的进程号，也是 `running` 记录的收割判据：进程退出/被杀后记录仍留在

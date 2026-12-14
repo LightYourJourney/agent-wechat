@@ -355,8 +355,28 @@ def _instrument_for_eval() -> None:
         store.upsert_batch_counted = slow_upsert
 
 
+def resolve_bench(contacts: int = 12800, runs: int = 15) -> dict:
+    """名字解析的微基准：新 reader 对 `contacts` 个合成联系人解析「同事1」，`runs` 次取中位数（毫秒）。
+    联系人读取用替身（不碰库、不需要合成微信目录），所以量的是名字匹配本身；每次都新建 reader，
+    跨 reader 的名字索引缓存（`_name_index`）第一次建、之后命中——即工具调用在常驻进程里的常态。"""
+    from agent_wechat import reader
+    rows = [{"username": f"bench_friend{i:05d}", "display": f"同事{i}", "remark": f"同事{i}",
+             "nick_name": f"nick{i}", "alias": None, "kind": "direct"} for i in range(contacts)]
+    samples, matched = [], 0
+    for _ in range(runs):
+        r = reader.MessageReader("bench_self")
+        r.contacts = lambda query=None, limit=None: [dict(c) for c in rows]
+        t0 = time.perf_counter()
+        matched = len(r.resolve_chat("同事1"))
+        samples.append(time.perf_counter() - t0)
+    return {"contacts": contacts, "runs": runs, "matched": matched,
+            "first_ms": round(samples[0] * 1000, 2), "median_ms": round(statistics.median(samples) * 1000, 2)}
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--resolve", action="store_true",
+                    help="只跑名字解析微基准（1.28 万个合成联系人，不建合成库）")
     ap.add_argument("--serve", action="store_true",
                     help="造好合成库后以 stdio 跑 MCP server（给 Claude Code 端到端实测用）")
     ap.add_argument("--json", type=pathlib.Path)
@@ -371,6 +391,9 @@ async def main() -> None:
     args = ap.parse_args()
     if args.serve and args.semantic_cache:
         ap.error("--semantic-cache 仅用于本地基准")
+    if args.resolve:
+        print(json.dumps(resolve_bench(), ensure_ascii=False))
+        return
     scale = {"groups": args.groups, "contacts": args.contacts, "shards": args.shards}
     with tempfile.TemporaryDirectory(prefix="awmcp-bench-") as d:
         tmp = pathlib.Path(d)

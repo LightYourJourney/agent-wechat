@@ -1013,6 +1013,23 @@ def open(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
             entry[1] = False
         if owned:
             con.close()
+        elif slot is not None:
+            _scrub_shared(slot, key, con)
+
+
+def _scrub_shared(slot: dict[str, list], key: str, con: sqlite3.Connection) -> None:
+    """共用连接出块时不许带着未结束的事务走：commit 失败后调用方吞掉异常（`_refresh_roster`）时，
+    挂起的写入会漏进同一 `shared_connection` 里的下一个块。回滚；回滚本身也失败就关掉这条连接并
+    从槽里摘掉，后面的块重新打开。"""
+    try:
+        if con.in_transaction:
+            con.rollback()
+    except sqlite3.Error:
+        slot.pop(key, None)
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
 
 
 # INSERT 的列清单直接取自行契约（+ 本模块拥有的 exported_at），不再手抄一份

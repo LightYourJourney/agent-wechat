@@ -437,14 +437,14 @@ def _msg_dict(m: reader.Message) -> dict:
 
 def _slim_contact(c: dict) -> dict:
     """list_contacts 的 contacts / need_confirm 的候选瘦身（只改 MCP 形态，CLI 不变）：值为空的键
-    省略；`remark` / `nick_name` 与 `display` 相同时省略（display 本来就取自它们）；`kind` 为
-    direct（私聊，最常见）时省略，没有 kind 即私聊。`username` 与 `display` 恒在。"""
-    display = c.get("display")
-    out: dict[str, Any] = {}
+    省略；`remark` 非空就保留（有没有备注是区分同名联系人的信息）；`nick_name` 与 `display` 相同
+    时省略（没有备注时 display 就取自昵称）；`kind` 为 direct（私聊，最常见）时省略，没有 kind 即
+    私聊。`username` 与 `display` 恒在（不参与过滤，display 为空串也照给）。"""
+    out: dict[str, Any] = {"username": c.get("username"), "display": c.get("display")}
     for k, v in c.items():
-        if v is None or v == "":
+        if k in out or v is None or v == "":
             continue
-        if (k in ("remark", "nick_name") and v == display) or (k == "kind" and v == "direct"):
+        if (k == "nick_name" and v == out["display"]) or (k == "kind" and v == "direct"):
             continue
         out[k] = v
     return out
@@ -527,7 +527,7 @@ def export_full_history(contact: str | None = None, full: bool = False,
     return res
 
 
-# structured_output=False：返回 `dict | list` 时 SDK 会再生成约 200 token 的 outputSchema，并把结果
+# structured_output=False：返回 `dict | list` 时 SDK 会再生成约 216 字符（约 55–85 token）的 outputSchema，并把结果
 # 以 structuredContent 与文本各发一份。文本块已够用（紧凑 JSON），所以只发文本。
 @server.tool(annotations=_READ_ONLY, structured_output=False)
 @_guard

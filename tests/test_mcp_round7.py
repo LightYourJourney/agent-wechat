@@ -2,12 +2,13 @@
 检索共用一条库连接、任务完成即唤醒等待者。全部用合成数据（docs/MCP_EFFICIENCY.md §15）。"""
 import asyncio
 import json
+import sqlite3
 import threading
 import time
 
 import pytest
 
-from agent_wechat import export, mcp_server, reader, store, tasks, usecases
+from agent_wechat import errors, export, mcp_server, reader, store, tasks, usecases
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import T0
 
@@ -25,11 +26,19 @@ def _call(name, args):
 def test_slim_contact_drops_nulls_duplicates_and_direct_kind():
     row = {"username": "u_1", "display": "老李", "remark": "老李", "nick_name": "Leo",
            "alias": None, "kind": "direct"}
-    assert mcp_server._slim_contact(row) == {"username": "u_1", "display": "老李", "nick_name": "Leo"}
+    assert mcp_server._slim_contact(row) == {"username": "u_1", "display": "老李", "remark": "老李",
+                                             "nick_name": "Leo"}      # 备注非空就保留，哪怕与 display 相同
     # 昵称就是展示名（没有备注）：昵称省略；备注为空串也省略
     row = {"username": "u_2", "display": "Leo", "remark": "", "nick_name": "Leo",
            "alias": "leo_a", "kind": "direct"}
     assert mcp_server._slim_contact(row) == {"username": "u_2", "display": "Leo", "alias": "leo_a"}
+    # 备注与昵称都等于展示名：备注留、昵称省（昵称是可推导的那个）
+    row = {"username": "u_3", "display": "同名", "remark": "同名", "nick_name": "同名",
+           "alias": None, "kind": "direct"}
+    assert mcp_server._slim_contact(row) == {"username": "u_3", "display": "同名", "remark": "同名"}
+    # username / display 恒在：display 为空串也不被过滤
+    assert mcp_server._slim_contact({"username": "u_4", "display": "", "remark": ""}) == {
+        "username": "u_4", "display": ""}
     # 群与公众号保留 kind；备注与展示名不同时照给
     row = {"username": "1@chatroom", "display": "项目群", "remark": "项目", "nick_name": None,
            "alias": None, "kind": "group"}
@@ -50,8 +59,10 @@ def test_list_contacts_output_is_slim_but_cli_usecase_is_unchanged(monkeypatch):
     monkeypatch.setattr(usecases, "ChatContext",
                         lambda acct=None: type("C", (), {"reader": _Reader()})())
     res = _call("list_contacts", {})
-    assert res["contacts"] == [{"username": "user_a", "display": "同事1", "nick_name": "nick1"},
-                               {"username": "7@chatroom", "display": "群7", "kind": "group"}]
+    assert res["contacts"] == [{"username": "user_a", "display": "同事1", "remark": "同事1",
+                                "nick_name": "nick1"},
+                               {"username": "7@chatroom", "display": "群7", "remark": "群7",
+                                "kind": "group"}]
     full = usecases.contacts()                       # CLI 走的用例：键与 kind 一个不少
     assert set(full[0]) == {"username", "display", "remark", "nick_name", "alias", "kind"}
 
@@ -129,8 +140,8 @@ def _reader_with(monkeypatch, rows):
 def test_resolve_chat_matches_the_naive_scan_with_same_order(monkeypatch, name):
     r = _reader_with(monkeypatch, ROWS)
     assert r.resolve_chat(name) == _naive(ROWS, name)
-    # 本实例确实走了预计算索引（空查询词除外：走逐字段的老路径）
-    assert (r._name_blobs is not None) == bool(name)
+    # 确实走了预计算索引（空查询词除外：走逐字段的老路径）
+    assert (("name_index",) in reader._contact_cache["items"]) == bool(name)
 
 
 def test_resolve_chat_nul_in_query_never_crosses_fields(monkeypatch):
@@ -169,16 +180,40 @@ def test_name_blobs_are_not_shared_when_the_read_was_degraded(monkeypatch):
     r = _reader_with(monkeypatch, ROWS)
     r._drift.append(object())                          # 本实例记过漂移
     r.resolve_chat("老李")
-    assert ("name_blobs",) not in reader._contact_cache["items"]
+    assert ("name_index",) not in reader._contact_cache["items"]
 
 
-def test_replaced_contacts_list_is_not_matched_against_stale_blobs(monkeypatch):
+def test_name_index_never_pairs_rows_read_under_an_older_signature(monkeypatch):
+    """回归：contact.db 在 reader 加载通讯录之后变了，行数不变但顺序/名字变了（改昵称会让行重排）。
+    名字索引与它所属的行必须同一条目、同一次读取，不能拿旧签名下读到的行去配新签名下的索引。"""
+    def row(u, name):
+        return {"username": u, "display": name, "remark": name, "nick_name": None,
+                "alias": None, "kind": "direct"}
+
+    version = {"rows": [row("u_a", "甲"), row("u_b", "乙"), row("u_c", "丙")]}
+    sig = {"v": ("s1",)}
+    monkeypatch.setattr(reader, "_file_sig", lambda db: sig["v"])
+
+    def make():
+        r = reader.MessageReader(ACCT)
+        monkeypatch.setattr(r, "contacts", lambda query=None, limit=None: [dict(c) for c in version["rows"]])
+        return r
+
+    early = make()
+    early._contacts_all_cached()                      # 在 s1 下加载了通讯录
+    version["rows"] = [row("u_c", "丙"), row("u_a", "丁"), row("u_b", "甲")]   # 行数不变，重排并改名
+    sig["v"] = ("s2",)
+    early.resolve_chat("丁")                          # 旧 reader 在新签名下触发建索引
+    fresh = make()
+    assert [c["username"] for c in fresh.resolve_chat("丁")] == ["u_a"]
+    assert [c["username"] for c in fresh.resolve_chat("甲")] == ["u_b"]
+    assert fresh.resolve_chat("乙") == []
+
+
+def test_resolve_chat_returns_copies_so_callers_cannot_poison_the_index(monkeypatch):
     r = _reader_with(monkeypatch, ROWS)
-    r.resolve_chat("老李")
-    r._contacts_all = [{"username": "only_one", "display": "唯一", "remark": None,
-                        "nick_name": None, "alias": None, "kind": "direct"}]
-    assert [c["username"] for c in r.resolve_chat("唯一")] == ["only_one"]
-    assert r.resolve_chat("老李") == []
+    r.resolve_chat("老李")[0]["display"] = "被改了"
+    assert reader.MessageReader(ACCT).resolve_chat("老李")[0]["display"] == "老李"
 
 
 # ---------- 4. 一次检索一条库连接 ----------
@@ -225,6 +260,66 @@ def test_shared_connection_keeps_per_block_commit_and_rollback(tmp_path):
         c1.execute("SELECT 1")                          # 会话结束统一关闭
     with store.open(db) as c4:
         assert c4 is not c1
+
+
+class _FlakyCon:
+    """包一条真连接：commit（可选还有 rollback）按需失败，其余转发。"""
+
+    def __init__(self, con, *, fail_rollback=False):
+        self._con, self._fail_rollback, self.fail_commit = con, fail_rollback, True
+
+    def commit(self):
+        if self.fail_commit:
+            raise sqlite3.OperationalError("disk I/O error")
+        self._con.commit()
+
+    def rollback(self):
+        if self._fail_rollback:
+            raise sqlite3.OperationalError("rollback failed")
+        self._con.rollback()
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def _flaky_connect(monkeypatch, **kw):
+    made = []
+    orig = store.connect
+    monkeypatch.setattr(store, "connect", lambda *a, **k: made.append(_FlakyCon(orig(*a, **k), **kw)) or made[-1])
+    return made
+
+
+def test_shared_connection_rolls_back_a_pending_write_when_commit_fails(tmp_path, monkeypatch):
+    db = tmp_path / "shared.db"
+    real_connect = store.connect
+    made = _flaky_connect(monkeypatch)
+    with store.shared_connection():
+        with pytest.raises(errors.AgentWeChatError):      # 调用方（_refresh_roster）会吞掉它
+            with store.open(db) as c1:
+                c1.execute("INSERT INTO roster_meta(account, refreshed_at) VALUES ('leak', 1)")
+        made[0].fail_commit = False
+        with store.open(db) as c2:                        # 下一块：同一条连接，且看不到上一块的写入
+            assert c2 is made[0]
+            assert not c2.in_transaction
+            assert list(c2.execute("SELECT account FROM roster_meta")) == []
+    monkeypatch.setattr(store, "connect", real_connect)
+    with store.open(db) as c3:                            # 会话结束后也没把它带进库里
+        assert list(c3.execute("SELECT account FROM roster_meta")) == []
+
+
+def test_shared_connection_drops_the_connection_when_rollback_also_fails(tmp_path, monkeypatch):
+    db = tmp_path / "shared.db"
+    made = _flaky_connect(monkeypatch, fail_rollback=True)
+    with store.shared_connection():
+        with pytest.raises(errors.AgentWeChatError):
+            with store.open(db) as c1:
+                c1.execute("INSERT INTO roster_meta(account, refreshed_at) VALUES ('leak', 1)")
+        with pytest.raises(sqlite3.ProgrammingError):     # 坏连接已关闭
+            made[0].execute("SELECT 1")
+        with store.open(db) as c2:                        # 槽里已摘掉：后面的块重新打开
+            assert c2 is not made[0]
+            made[-1].fail_commit = False
+            assert list(c2.execute("SELECT account FROM roster_meta")) == []
 
 
 def test_shared_connection_is_per_thread_and_per_database(tmp_path):

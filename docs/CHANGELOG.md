@@ -5,12 +5,13 @@
 
 ### MCP 第七轮优化（2026-12-14）
 
-- **MCP 接口变更**：`list_contacts` 的 `contacts` 与各工具 `need_confirm` 的候选只列有值的键，`remark` / `nick_name` 与 `display` 相同时省略，`kind` 为 `direct` 时省略（没有 `kind` = 私聊）；`username`、`display` 恒在。CLI 输出不变。默认 20 条的 `list_contacts` 约 958 → 583 估算 token。
-- **MCP 接口变更**：`get_task_status` 只发文本块，不再广播 `outputSchema`（约 200 token）、不再附 `structuredContent`；没有任务时返回一个内容为 `[]` 的文本块（此前零块）。参数校验错误信封同样不带 `structuredContent`。
-- 名字解析（`reader.resolve_chat`）的小写索引按 contact.db 签名缓存，真机规模的联系人表上每次约 3.0 → 0.9 ms；结果与顺序不变。
-- `search_history` / `search_messages` 一次调用内共用一条索引库连接（`store.shared_connection`），事务语义不变；`get_message_context`、检索与媒体类调用在基准上各快约 2–3 ms。
+- **MCP 接口变更**：`list_contacts` 的 `contacts` 与各工具 `need_confirm` 的候选只列有值的键，`nick_name` 与 `display` 相同时省略，`kind` 为 `direct` 时省略（没有 `kind` = 私聊）；`remark` 非空就保留（有没有备注是区分同名联系人的信息）；`username`、`display` 恒在。CLI 输出不变。默认 20 条的 `list_contacts` 约 958 → 738 估算 token（合成名册里每项都有备注，保留 `remark` 后比此前的 583 多一些）。
+- **MCP 接口变更**：`get_task_status` 只发文本块，不再广播 `outputSchema`（约 216 字符，折合约 55–85 token，取决于估算口径）、不再附 `structuredContent`；没有任务时返回一个内容为 `[]` 的文本块（此前零块）。参数校验错误信封同样不带 `structuredContent`。
+- 名字解析（`reader.resolve_chat`）的小写索引按 contact.db 签名缓存，真机规模的联系人表上每次约 3.2 → 0.55 ms（`scripts/mcp_bench.py --resolve`）；结果与顺序不变。联系人行与名字索引存在同一条缓存条目里，不会拿别的签名下读到的行去配索引。
+- `search_history` / `search_messages` 一次调用内共用一条索引库连接（`store.shared_connection`），事务语义不变。`semantic_search` 没有套这层：它在用例里只开一次库（名册刷新），向量检索用自己带扩展的连接，共用不会少开。`get_message_context`、媒体与解析类调用在基准上各快约 2–3 ms，来自名字索引缓存（它们都要解析联系人名），与共用连接无关。
 - `get_task_status(wait)` / `export_full_history(wait)` 在本进程的任务结束时立即返回（此前最多多等一个 0.5 s 轮询间隔）；全量重导基准 1.02 s → 0.59 s。
-- 工具描述去掉与 server instructions 重复的 `truncated` 含义等说明，instructions 新增一条 `truncated` 总则。详见 [MCP_EFFICIENCY.md §15](MCP_EFFICIENCY.md#15-第七轮优化联系人瘦身名字解析连接与等待开销2026-12-14)。
+- 工具描述去掉与 server instructions 重复的 `truncated` 含义等说明，instructions 新增一条 `truncated` 总则，并删去原先的选工具总则「近况用 get_recent_messages，完整原文用 search_history。查命中会话用 search_messages(mode=keyword,limit=1) 看 chat_hits 和 chats_complete」——这些指引现在只在各工具自己的描述里（`get_recent_messages` 的「读近况」、`search_history` 的「完整原文」、`search_messages` 的「keyword、limit=1 列会话」及 `chat_hits` / `chats_complete`）。详见 [MCP_EFFICIENCY.md §15](MCP_EFFICIENCY.md#15-第七轮优化联系人瘦身名字解析连接与等待开销2026-12-14)。
+- 复核后的修正：① 名字索引与它索引的联系人行放进同一条缓存条目，一起建、一起存（此前索引挂在读取时的签名下、行可能来自更早的签名，行数相同但重排改名时会错配）；`resolve_chat` 返回的是副本。② `store.shared_connection` 内的块出口若连接仍在事务中（提交失败而调用方吞掉异常，如 `_refresh_roster`）会回滚，回滚也失败则关掉并摘掉这条连接，未提交的写入不再漏进下一个块。③ `list_contacts` 保留非空 `remark`（见上）。④ 文档里 `outputSchema` 的体积、共用连接与名字索引各自的收益、`get_task_status` 空列表一行的标注都已更正。
 
 ### 修复（2026-12-14）
 
