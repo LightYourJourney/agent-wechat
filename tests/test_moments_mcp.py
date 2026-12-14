@@ -99,5 +99,4 @@ def test_need_confirm_passthrough(env, monkeypatch):
     monkeypatch.setattr(usecases, "moments_export", lambda *a, **k: nc)
     d = mcp_server.export_moments(contact="老王", account=ACCT)
     assert list(d) == ["need_confirm"]
-    assert d["need_confirm"] == [{"username": "wxid_a", "display": "老王",
-                                  "kind": "direct"}]
+    assert d["need_confirm"] == [{"username": "wxid_a", "display": "老王"}]   # 省略 kind=direct

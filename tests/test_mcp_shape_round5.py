@@ -331,7 +331,9 @@ def test_optional_params_are_advertised_without_null_union_and_default_null():
 def test_null_is_still_accepted_and_wrong_types_are_still_rejected():
     """广播的 schema 变了，服务端校验用的仍是原模型：显式传 null 照收，类型错照报。"""
     ok = asyncio.run(mcp_server.server.call_tool("get_task_status", {"task_id": None, "wait": 0}))
-    assert not ok.is_error and ok.structured_content == {"result": []}     # 没有任务：空列表，不是校验错误
+    # 没有任务：一个 "[]" 文本块（不是零块），也不带 structuredContent；不是校验错误
+    assert not ok.is_error and ok.structured_content is None
+    assert [c.text for c in ok.content] == ["[]"]
     bad = json.loads(asyncio.run(mcp_server.server.call_tool(
         "get_task_status", {"task_id": 5})).content[0].text)
     assert "参数不合法" in bad["error"] and "task_id" in bad["error"]

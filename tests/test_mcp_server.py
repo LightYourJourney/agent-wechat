@@ -177,7 +177,7 @@ def test_export_full_history_need_confirm_survives_call_tool(monkeypatch):
     r = asyncio.run(mcp_server.server.call_tool("export_full_history", {"contact": "张三"}))
     assert r.is_error is False
     assert json.loads(r.content[0].text) == {"need_confirm": [
-        {"username": "wxid_a", "display": "张三", "kind": "direct"},
+        {"username": "wxid_a", "display": "张三"},
         {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]}
 
 
@@ -461,7 +461,7 @@ def test_export_chat_media_need_confirm_passthrough(monkeypatch):
          usecases.Candidate("888@chatroom", "张三（群）", "group")]))
     res = _call(mcp_server.export_chat_media, contact="张三")
     assert res == {"need_confirm": [
-        {"username": "wxid_a", "display": "张三01", "kind": "direct"},
+        {"username": "wxid_a", "display": "张三01"},
         {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]}
 
 
@@ -681,7 +681,7 @@ def test_export_chat_need_confirm_passthrough(monkeypatch):
          usecases.Candidate("888@chatroom", "张三（群）", "group")]))
     res = _call(mcp_server.export_chat, contact="张三")
     assert res == {"need_confirm": [
-        {"username": "wxid_a", "display": "张三01", "kind": "direct"},
+        {"username": "wxid_a", "display": "张三01"},
         {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]}
 
 
@@ -960,7 +960,7 @@ def test_get_message_parts_need_confirm_passthrough(monkeypatch):
                           ("888@chatroom", "张三（群）", "group")])
     res = _call(mcp_server.get_message_parts, contact="张三", keys="x")
     assert res == {"need_confirm": [
-        {"username": "wxid_a", "display": "张三01", "kind": "direct"},
+        {"username": "wxid_a", "display": "张三01"},
         {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]}
 
 

@@ -1,8 +1,11 @@
 """检索与长任务用例：关键词/统一检索、上下文、向量构建与任务查询。"""
 from __future__ import annotations
 
+import functools
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from .. import errors, messages, retrieval, search, store, tasks, vector
 from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm,
@@ -11,6 +14,17 @@ from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm,
 # 返回完整正文的工具要有上界：只夹下界时 `limit=10**8` 会在体积预算之前把全部命中的正文读进内存。
 # 整秒补全那次内部查询（`1 << 31`）是有意不设限的，见 search_history。
 LIMIT_HISTORY = (1, 1000)
+
+
+def _one_connection(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """一次检索会开 3–5 次索引库（名册刷新、正文检索、派生文本、会话命中统计），每次 `store.connect`
+    都重跑 DDL 自愈与迁移检查（约 1.2 ms）。包一层 `store.shared_connection()`：期间 `store.open()`
+    共用一条连接，事务语义不变（见 `store.shared_connection`）。向量检索自己带扩展开连接，不在其内。"""
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        with store.shared_connection():
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def _add_chat_names(ctx, res: dict) -> bool:
@@ -71,6 +85,7 @@ def _note_roster_fallback(res: dict) -> None:
         res["degraded"].append({"capability": "roster", "effect": DEGRADE_EFFECT["roster"]})
 
 
+@_one_connection
 def search_history(query: str, contact: str | None = None, limit: int = 20,
                    account: str | None = None, before_ts: int | None = None, *,
                    deny: frozenset[str] = frozenset(),
@@ -155,6 +170,7 @@ def semantic_after_truncation(*, offset: int, shown: int, limit: int) -> Semanti
     return SemanticPage(None, "已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举")
 
 
+@_one_connection
 def search_messages(query: str, *, contact: str | None = None,
                     account: str | None = None,
                     after_ts: int | None = None, before_ts: int | None = None,

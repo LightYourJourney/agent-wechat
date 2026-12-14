@@ -792,3 +792,81 @@ ROOT="$PWD"
 ### 14.6 验证结果
 
 新增全量重导计数、排除范围、语义批量查名和 SQL 失败回退测试，覆盖 `wait` 直接完成与按任务 ID 读取两条路径。前版运行上述三个测试实例均失败，当前版通过。另测慢导出模拟的批写入口。相关测试 270 项通过，`bash scripts/check.sh` 全部门禁通过，3,111 项通过、9 项按默认配置排除（`slow` 和 `real`）。离线语义基准另跑，未用真实微信消息做模型评测。
+
+
+## 15. 第七轮优化：联系人瘦身、名字解析、连接与等待开销（2026-12-14）
+
+基线为提交 `c90a30b`。基准用 `scripts/mcp_bench.py --contacts 12800 --groups 230 --shards 6`（20 × 1500 条合成消息，全程合成数据，没碰真实微信库）。旧版源码用 `git archive HEAD src scripts tests` 解到临时目录，运行时核对 `agent_wechat.__file__` 指向它。按 旧、新、新、旧 顺序各跑两轮，运行期间 `uptime` 负载约 3.8–4.0（1/5/15 分钟为 3.9 / 6.3 / 6.5）。
+
+### 15.1 审计发现
+
+1. `list_contacts` 与 `need_confirm` 候选每项带 `null` 键（`nick_name`、`alias`），`remark` 常与 `display` 完全相同，`kind` 大多是 `direct`。instructions 早已承诺「空字段省略」。
+2. `get_task_status` 返回 `dict | list`，SDK 因此生成约 200 token 的 `outputSchema`，并把结果以 `structuredContent` 与文本各发一份。没有任务时返回空列表，SDK 一个文本块都不发。校验错误信封 `_envelope` 同样双发。
+3. `MessageReader.resolve_chat` 每次工具调用对约 1.3 万个联系人 × 5 个字段逐个 `.lower()`。
+4. `search_history` / `search_messages` 每次调用开 3–5 次索引库，每次 `store.connect` 都重跑 DDL 自愈、迁移检查和 ATTACH（约 1.2 ms，其中还有约 0.5 ms 是写闸校验）。
+5. `_await_task` 固定 0.5 s 轮询，任务结束到被发现平均多等约 0.25 s。
+6. 工具描述里重复了 instructions 已有的内容（`truncated` 的含义、`at` 的拼法、选工具的总则）。
+
+### 15.2 改了什么
+
+| # | 改动 | 位置 | 状态 |
+|---|---|---|---|
+| 1 | `_slim_contact`：去空值；`remark` / `nick_name` 等于 `display` 时省略；`kind` 为 `direct` 时省略（省略 = 私聊）。只用于 MCP 的 `list_contacts` 与 `need_confirm`，CLI 不变 | `mcp_server.py` `_slim_contact` / `_need_confirm` / `list_contacts` | 完成 |
+| 2 | `get_task_status` 用 `structured_output=False`，返回形状不变；空列表返回文本 `[]`；`_envelope` 不再带 `structuredContent` | `mcp_server.py` `get_task_status` / `_envelope` | 完成 |
+| 3 | 每行名字字段的小写串（NUL 连接）按 contact.db 签名缓存（`_contact_memo`，同 LRU 上限 256），子串匹配一行一次 `in`。结果与顺序同旧实现；空查询词、含 NUL 的查询词和测试替身走旧路径 | `reader.py` `_blobs_of` / `_name_index` / `resolve_chat` | 完成 |
+| 4 | `store.shared_connection()`：一次用例调用内 `store.open()` 对同一库共用一条连接，每个块仍各自 commit / rollback；嵌套打开另开独立连接；线程局部、按库路径区分。`search_history` / `search_messages` 用装饰器包住 | `store.py` `shared_connection` / `open`，`usecases/retrieve.py` `_one_connection` | 完成 |
+| 5 | `tasks` 用 `Condition` + 完成计数；本进程任务终态落定后唤醒，`_await_task` 先取计数再读状态再等，不丢通知；别的进程的任务仍按 0.5 s 轮询 | `tasks.py` `finished_count` / `wait_finished` / `_run`，`mcp_server.py` `_await_task` | 完成 |
+| 6 | 描述里去掉 `标 truncated`（5 处）、`at` 的拼法（`get_recent_messages`）、`search_history` 对 `chat_hits` 的重述；instructions 新增一条 `truncated` 总则，删去与各工具描述重复的选工具总则 | `mcp_server.py` `_INSTRUCTIONS` 与各 docstring | 完成，收益低于目标 |
+
+### 15.3 前后对比
+
+延迟取中位数（毫秒），同一批次四轮，括号内是旧版两轮 / 新版两轮。
+
+| 场景 | 旧 | 新 |
+|---|---:|---:|
+| 最近消息 50 条 | 7.3 / 7.5 | 5.0 / 4.6 |
+| 最近消息 15 条 | 6.0 / 7.1 | 4.5 / 4.5 |
+| 最近消息 500 条 | 17.1 / 17.6 | 13.4 / 15.3 |
+| 全文检索 20 条 | 9.7 / 10.2 | 6.9 / 7.7 |
+| 全文检索 300 条 | 14.1 / 14.3 | 11.2 / 13.2 |
+| 片段检索（hybrid） | 10.0 / 10.4 | 7.7 / 8.1 |
+| 片段检索 1 条带统计 | 8.6 / 8.7 | 6.7 / 6.4 |
+| 按键取上下文 | 5.1 / 5.3 | 2.9 / 3.1 |
+| 按 `at` 取上下文 | 5.2 / 5.3 | 3.3 / 3.3 |
+| 媒体查询 | 6.0 / 6.1 | 3.3 / 4.0 |
+| 取 appmsg 解析 | 5.3 / 5.2 | 2.6 / 3.2 |
+| 全量重导任务（`wait=60`，30,000 条） | 1.02 s / 1.01 s | 0.59 s / 0.58 s |
+| 冷启动初始化 | 317 / 315 | 327 / 323（无变化） |
+
+名字解析单独测（1.28 万个合成联系人，新 reader 查「同事1」，15 次中位数）：3.02 ms → 0.93 ms。逐字段 `.lower()` 在 profile 里占比高是 cProfile 逐次调用开销放大的结果，不加 profile 时整次最近消息调用的节省约 2.4 ms。
+
+响应体积与固定开销（旧 → 新，估算 token）：
+
+| 项 | 旧 | 新 |
+|---|---:|---:|
+| `list_contacts` 默认 20 条（`同事` 查询） | 958 | 583（−39%，字符 2,152 → 1,306） |
+| `get_task_status` 空列表 | 0 块 | 1 块（`[]`） |
+| `get_task_status` 有任务 | 文本 + structuredContent（14 字符重复） | 只有文本 |
+| 工具定义 15 份（旧口径估算 / 紧凑 JSON 字节） | 3,280 / 11,770 | 3,242 / 11,440 |
+| instructions（旧口径估算） | 478 | 486 |
+
+`get_task_status` 的 `outputSchema` 约 216 字符，按任务给出的实测约 198 token 计，与描述精简合计固定开销约减 230 token，低于 400 的目标。能删的只有与 instructions 逐句重复的部分；各工具独有的参数、返回字段名和「何时用它而不是兄弟工具」的句子都保留了，没有为凑目标再删。
+
+### 15.4 不变量
+
+- 账号隔离、`AGENT_WECHAT_DENY`、墓碑、`untrusted: true`、工具名 / 参数 / 默认值都未动；`truncated` 仍显式标出。
+- `store.shared_connection` 不改变读写语义：每个 `open()` 块仍然成功 commit、异常 rollback。只读用例只是不再重复开库；ATTACH 排除清单随连接保留。向量检索用自己带扩展的连接，不在共用范围内。
+- 名字解析的结果、顺序与 `resolve_one` 的整串精确优先、删除类命令的 `prefer_exact=False` 判定都和旧实现一致（`tests/test_mcp_round7.py` 对 16 个查询词与朴素扫描逐项对照）。
+
+### 15.5 未做与剩余问题
+
+- 未做（本轮范围外）：列式或行文本输出、把 `chat_hits` 并入 `chats`、隐藏低频工具、进度通知。
+- 没有丢弃的项目，但项目 6 的收益远低于目标，原因见上。
+- `store.connect` 里 `ensure_home_dirs` 的写闸校验（约 0.5 ms / 次）仍在每次开库时执行，那是安全闸，本轮没有缓存它。
+- 向量检索的连接（`vector.connect`）仍单独开一次；hybrid 因此是 2 次开库而不是 1 次。
+- 多进程共享同一数据目录时，别的进程起的任务仍靠 0.5 s 轮询发现完成。
+- 描述精简没有做真实模型的选工具评测（本轮不调用真实模型 API），选工具效果以保留各工具的兄弟工具句子为边界。
+
+### 15.6 验证
+
+新增 `tests/test_mcp_round7.py`（35 项）：瘦身字段与 CLI 不变；`get_task_status` 无 `outputSchema` / `structuredContent`、空列表一个块，且所有工具无 `outputSchema`、错误信封都是单块；名字解析与朴素扫描逐项一致、签名变更与降级读取不复用索引；检索只开一次库、事务块的 commit / rollback / 嵌套 / 线程隔离；唤醒、不丢通知、轮询兜底。同步更新了 `need_confirm` 相关的旧断言（`tests/test_usecases.py`、`test_moments_mcp.py`、`test_mcp_server.py`）。`bash scripts/check.sh` 全部门禁通过，3,153 项通过、9 项按默认配置排除。

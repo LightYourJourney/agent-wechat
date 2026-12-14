@@ -31,6 +31,9 @@ CANDS = [{"username": "wxid_a", "display": "张三", "kind": "direct",
           "remark": "张三（群）", "nick_name": None, "alias": None}]
 EXPECTED = [{"username": "wxid_a", "display": "张三", "kind": "direct"},
             {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]
+# MCP 的候选省略 kind=direct（省略 = 私聊）；CLI 与用例层仍给全三字段
+MCP_EXPECTED = [{"username": "wxid_a", "display": "张三"},
+                {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]
 
 
 @pytest.fixture()
@@ -263,7 +266,7 @@ def test_cli_four_commands_render_ambiguity_identically(name, run, stub, capsys,
 
     assert run(None) == 1
     out, err = capsys.readouterr()
-    assert json.loads(out) == EXPECTED      # stdout 就是 MCP need_confirm 的候选数组
+    assert json.loads(out) == EXPECTED      # stdout 是用例层的完整候选（MCP 另省略 kind=direct）
     assert "无法唯一解析「张三」" in err
     assert len(err.strip().splitlines()) == 1
 
@@ -276,7 +279,7 @@ def test_cli_four_commands_render_ambiguity_identically(name, run, stub, capsys,
 def test_mcp_tools_return_need_confirm_envelope(name, kwargs, stub):
     _ambiguous(stub)
     res = getattr(mcp_server, name)(**kwargs)
-    assert res == {"need_confirm": EXPECTED}
+    assert res == {"need_confirm": MCP_EXPECTED}
 
 
 def test_mcp_and_cli_report_miss_identically(stub):
@@ -317,7 +320,7 @@ def test_export_ambiguity_returns_need_confirm_not_not_found(stub, monkeypatch):
     monkeypatch.setattr(usecases.tasks, "start", _boom)
     res = mcp_server.export_full_history(contact="张三")
     assert "error" not in res, res
-    assert res == {"need_confirm": EXPECTED}
+    assert res == {"need_confirm": MCP_EXPECTED}
 
 
 def test_cli_export_ambiguity_lists_candidates(stub, monkeypatch, capsys):

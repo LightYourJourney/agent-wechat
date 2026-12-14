@@ -942,6 +942,34 @@ def open_readonly(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Conne
         con.close()
 
 
+# 一次用例调用内共用的连接（见 `shared_connection`）。线程局部：SDK 把同步工具派到线程池里跑，
+# 各调用互不可见；sqlite3 连接本来也只许创建它的线程使用。
+_session = threading.local()
+
+
+@contextlib.contextmanager
+def shared_connection() -> Iterator[None]:
+    """一次用例调用内，`open()` 对同一个库共用一条连接，退出时统一关闭。
+
+    `connect()` 每次都跑 DDL 自愈、迁移检查与 ATTACH（约 1.2 ms），而一次检索要开 3–5 次
+    （名册刷新、正文检索、派生文本、会话命中统计）。这里不改任何事务语义：每个 `open()` 块仍然
+    各自「成功 commit、异常 rollback」，只是不再为它重开一条连接。某个块还没退出时又嵌套打开
+    （同一条连接上交错事务会把外层半成品一并提交），嵌套的那个照旧另开独立连接。
+    不做成全局缓存：连接带着 ATTACH 与 PRAGMA，跨调用保留会让「库被换掉」之类的情形难以推理。
+    """
+    if getattr(_session, "slot", None) is not None:      # 嵌套的 shared_connection：沿用外层
+        yield
+        return
+    slot: dict[str, list] = {}                           # 库路径 -> [连接, 正被某个 open() 块占用]
+    _session.slot = slot
+    try:
+        yield
+    finally:
+        _session.slot = None
+        for con, _busy in slot.values():
+            con.close()
+
+
 @contextlib.contextmanager
 def open(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
     """连接生命周期的 owner：退出时**真正 close**，成功 commit、异常 rollback。
@@ -951,8 +979,23 @@ def open(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
 
     提交是硬要求：export/usecases 的 upsert 正是靠退出提交落盘（export.run_export
     只在 full 分支显式 commit），本 context manager 与旧写法的事务语义完全一致。
+
+    在 `shared_connection()` 之内，连接由那个上下文关闭（commit / rollback 照旧在每个块的出口）。
     """
-    con = connect(db_path)
+    slot = getattr(_session, "slot", None)
+    entry: list | None = None
+    owned = True
+    if slot is None:
+        con = connect(db_path)
+    else:
+        key = str(db_path or DB_PATH)
+        entry = slot.get(key)
+        if entry is None:
+            entry = slot[key] = [connect(db_path), False]
+        if entry[1]:                      # 外层块还没退出：不共用，另开一条（旧行为）
+            con, entry = connect(db_path), None
+        else:
+            con, owned, entry[1] = entry[0], False, True
     try:
         yield con
     except BaseException:
@@ -966,7 +1009,10 @@ def open(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
             # 且按 core 的契约只能是项目异常（R2-A-006：此前裸 OSError 穿到 CLI）。
             raise index_unavailable(exc) from exc
     finally:
-        con.close()
+        if entry is not None:
+            entry[1] = False
+        if owned:
+            con.close()
 
 
 # INSERT 的列清单直接取自行契约（+ 本模块拥有的 exported_at），不再手抄一份

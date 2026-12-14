@@ -78,7 +78,8 @@ def test_no_wait_and_no_task_id_do_not_poll(monkeypatch):
     _call("get_task_status", {"task_id": "t1"})
     assert len(calls) == 1                                      # 默认 wait=0：老行为
     monkeypatch.setattr(usecases, "task_status", lambda task_id=None: [])
-    assert asyncio.run(mcp_server.server.call_tool("get_task_status", {"wait": 5})).content == []
+    res = asyncio.run(mcp_server.server.call_tool("get_task_status", {"wait": 5}))
+    assert [c.text for c in res.content] == ["[]"]              # 空列表也要有一个文本块
 
 
 def test_a_waiting_call_does_not_block_other_tools(monkeypatch):

@@ -3,6 +3,15 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### MCP 第七轮优化（2026-12-14）
+
+- **MCP 接口变更**：`list_contacts` 的 `contacts` 与各工具 `need_confirm` 的候选只列有值的键，`remark` / `nick_name` 与 `display` 相同时省略，`kind` 为 `direct` 时省略（没有 `kind` = 私聊）；`username`、`display` 恒在。CLI 输出不变。默认 20 条的 `list_contacts` 约 958 → 583 估算 token。
+- **MCP 接口变更**：`get_task_status` 只发文本块，不再广播 `outputSchema`（约 200 token）、不再附 `structuredContent`；没有任务时返回一个内容为 `[]` 的文本块（此前零块）。参数校验错误信封同样不带 `structuredContent`。
+- 名字解析（`reader.resolve_chat`）的小写索引按 contact.db 签名缓存，真机规模的联系人表上每次约 3.0 → 0.9 ms；结果与顺序不变。
+- `search_history` / `search_messages` 一次调用内共用一条索引库连接（`store.shared_connection`），事务语义不变；`get_message_context`、检索与媒体类调用在基准上各快约 2–3 ms。
+- `get_task_status(wait)` / `export_full_history(wait)` 在本进程的任务结束时立即返回（此前最多多等一个 0.5 s 轮询间隔）；全量重导基准 1.02 s → 0.59 s。
+- 工具描述去掉与 server instructions 重复的 `truncated` 含义等说明，instructions 新增一条 `truncated` 总则。详见 [MCP_EFFICIENCY.md §15](MCP_EFFICIENCY.md#15-第七轮优化联系人瘦身名字解析连接与等待开销2026-12-14)。
+
 ### 修复（2026-12-14）
 
 - `purge --chat`：用户名不带 `wxid_` 前缀、又是别的用户名子串时，输入完全相同的用户名也一直要求确认、删不掉，现已直接选中。

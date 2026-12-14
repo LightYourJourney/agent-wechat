@@ -36,7 +36,7 @@ def test_mcp_validation_errors_use_the_project_envelope():
     payload = json.loads(res.content[0].text)
     assert payload == {"error": "参数不合法：contact：应为字符串；limit：应为整数",
                        "hint": "按工具 inputSchema 修正参数后重试"}
-    assert res.structured_content == {"result": payload}
+    assert res.structured_content is None          # 文本块已含全部信息，不再双发
 
 
 def test_mcp_missing_required_argument_is_named():

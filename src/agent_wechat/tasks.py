@@ -59,6 +59,32 @@ _lock = threading.Lock()
 # 读接口（`status` / `running`）会补写一次（`flush_unsaved`）
 _unsaved: dict[str, dict] = {}
 
+# 本进程里有任务走到终态就唤醒等它的人（`wait_finished`）：MCP 的 `wait` 不必一直 0.5 s 轮询，
+# 318 ms 的任务也不用多等近 200 ms。只管本进程的后台线程；别的进程起的任务照旧靠轮询超时发现。
+# 计数而不是单纯的 Event：等待者在「读状态」之前先取计数，读完状态到开始等待之间的完成不会丢。
+_finished_cv = threading.Condition()
+_finished_count = 0
+
+
+def finished_count() -> int:
+    """本进程已走到终态的任务次数（单调递增）；配合 `wait_finished` 使用。"""
+    with _finished_cv:
+        return _finished_count
+
+
+def wait_finished(seen: int, timeout: float) -> None:
+    """最多等 `timeout` 秒，直到 `finished_count()` 不再等于 `seen`（先取计数、再读任务状态、
+    最后才等，期间有任务完成就立即返回）。到时返回不代表有任务完成：调用方要重读状态。"""
+    with _finished_cv:
+        _finished_cv.wait_for(lambda: _finished_count != seen, timeout)
+
+
+def _announce_finished() -> None:
+    global _finished_count
+    with _finished_cv:
+        _finished_count += 1
+        _finished_cv.notify_all()
+
 
 def lock_file() -> pathlib.Path:
     """跨进程互斥的锁文件（F-A）。**调用时求值**（本仓约定：路径的唯一来源是拥有它的
@@ -291,6 +317,7 @@ def start(kind: str, runner: Callable[[str], int | None], **fields: object) -> s
     except errors.TaskBusy as exc:
         # 等待同一任务的其它调用可能已经拿到 id，保留可查询的失败终态。
         _record_failure(task_id, exc)
+        _announce_finished()
         raise
     return task_id
 
@@ -418,6 +445,13 @@ def _record_failure(task_id: str, exc: Exception) -> None:
 
 
 def _run(task_id: str, runner: Callable[[str], int | None]) -> None:
+    try:
+        _run_and_record(task_id, runner)
+    finally:
+        _announce_finished()      # 终态已落盘（或记进 _unsaved，`status` 读得到），唤醒等它的人
+
+
+def _run_and_record(task_id: str, runner: Callable[[str], int | None]) -> None:
     try:
         rows = runner(task_id)
     except Exception as exc:  # 任务失败不能崩掉 MCP 进程

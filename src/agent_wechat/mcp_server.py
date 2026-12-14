@@ -33,7 +33,7 @@ _INSTRUCTIONS = "\n".join((
     "遇 need_confirm 让用户选候选，按 username 重试，勿猜。account 默认当前账号（build_vector_index 例外，默认全部）。",
     "error 按 hint 处理。degraded 列出受限能力及影响。空字段省略，source_deleted 表示微信已删、索引仍有。"
     "AGENT_WECHAT_DENY 会话不返回内容，点名拒读。",
-    "近况用 get_recent_messages，完整原文用 search_history。查命中会话用 search_messages(mode=keyword,limit=1) 看 chat_hits 和 chats_complete。"
+    "返回 truncated=true 表示没取全（体积预算或条数上限）：按 next_before_ts / next_offset / next_cursor 续取，或照 hint 缩小范围，不要当作已取全。",
     "检索、上下文和媒体依赖索引，空库需 export_full_history。仅查询时不要自行导出或重建。",
     "检索命中或非文字消息的 msg_key（<会话前缀>:<local_id>:<create_time> 或 | 分隔长键）原样交给上下文、媒体、解析工具。"
     "最近消息按天分组，里面的文字消息没有键，用 get_message_context(contact,at=组的 date + 空格 + 条目的 when)。"
@@ -227,14 +227,18 @@ def _wait_seconds(wait: int) -> int:
 
 def _await_task(task_id: str | None, wait: int) -> dict | list:
     """查任务状态；任务还在跑就最多再等 `wait` 秒（夹取到 `TASK_WAIT_MAX`），一结束立即返回。
-    get_task_status 与 export_full_history(wait) 共用。"""
-    res = usecases.task_status(task_id)
+    get_task_status 与 export_full_history(wait) 共用。
+
+    本进程的后台任务一结束就由 `tasks` 唤醒（不必等满轮询间隔）；别的进程起的任务、没来得及
+    通知的情形，每 `TASK_POLL_INTERVAL` 秒醒来重读一次。"""
     deadline = time.monotonic() + _wait_seconds(wait)
-    while (task_id and isinstance(res, dict) and res.get("status") == "running"
-           and (left := deadline - time.monotonic()) > 0):
-        time.sleep(min(TASK_POLL_INTERVAL, left))
+    while True:
+        seen = tasks.finished_count()          # 先取计数、再读状态：读完到开始等之间的完成不丢
         res = usecases.task_status(task_id)
-    return res
+        if not (task_id and isinstance(res, dict) and res.get("status") == "running"
+                and (left := deadline - time.monotonic()) > 0):
+            return res
+        tasks.wait_finished(seen, min(TASK_POLL_INTERVAL, left))
 
 
 # 返回完整正文的工具（get_recent_messages / search_history / semantic_search）的体积预算。
@@ -310,8 +314,7 @@ def _validation_text(exc: ValidationError) -> str:
 def _envelope(payload: dict) -> CallToolResult:
     """在工具函数之外就答出的 {error, hint}（参数校验、不可编码的入参）：与工具自身的错误同形。"""
     return CallToolResult(
-        content=[TextContent(type="text", text=_compact_text(json.dumps(payload)))],
-        structured_content={"result": payload})
+        content=[TextContent(type="text", text=_compact_text(json.dumps(payload)))])
 
 
 class _Server(MCPServer):
@@ -320,7 +323,8 @@ class _Server(MCPServer):
 
     - `list_tools`：描述去掉 docstring 的缩进；inputSchema 去掉自动生成的 title 与可选参数的 null 联合。
     - `call_tool`：文本结果由 `indent=2` 改为紧凑 JSON，消息条目的 msg_key 换成短键并补
-      `when`（`_for_agent`）；其余键与值不变。structuredContent 不动。
+      `when`（`_for_agent`）；其余键与值不变。所有工具都只发文本块、不带 structuredContent（`get_task_status` 用
+      `structured_output=False`；校验错误的 `_envelope` 同理）。
     """
 
     async def list_tools(self) -> list[MCPTool]:
@@ -431,9 +435,24 @@ def _msg_dict(m: reader.Message) -> dict:
             "content": m.content or m.media_hint or ""}
 
 
+def _slim_contact(c: dict) -> dict:
+    """list_contacts 的 contacts / need_confirm 的候选瘦身（只改 MCP 形态，CLI 不变）：值为空的键
+    省略；`remark` / `nick_name` 与 `display` 相同时省略（display 本来就取自它们）；`kind` 为
+    direct（私聊，最常见）时省略，没有 kind 即私聊。`username` 与 `display` 恒在。"""
+    display = c.get("display")
+    out: dict[str, Any] = {}
+    for k, v in c.items():
+        if v is None or v == "":
+            continue
+        if (k in ("remark", "nick_name") and v == display) or (k == "kind" and v == "direct"):
+            continue
+        out[k] = v
+    return out
+
+
 def _need_confirm(nc: usecases.NeedConfirm) -> dict:
     """消歧是正常结果而非错误：翻成与 TOOLS.md 一致的 need_confirm 信封。"""
-    return {"need_confirm": [c.to_dict() for c in nc.candidates]}
+    return {"need_confirm": [_slim_contact(c.to_dict()) for c in nc.candidates]}
 
 
 @server.tool(annotations=_READ_ONLY)
@@ -448,9 +467,10 @@ def get_account_status(account: str | None = None) -> dict:
 def list_contacts(query: str = "", limit: int = 20, offset: int = 0,
                   account: str | None = None) -> dict:
     """按备注、昵称或微信号模糊找人，重名请用户选。可直接按名读消息，无需预查。
-    contacts 含 username、展示名和 kind（direct 私聊、group 群、official 公众号）。用 offset=next_offset 续取，超预算标 truncated。"""
+    contacts 含 username、展示名 display，kind 省略为私聊（group 群、official 公众号）。用 offset=next_offset 续取。"""
     lim, off = usecases.clamp_limit(limit), usecases.clamp_limit(offset, (0, None))
-    rows = usecases.contacts(query=query, limit=lim + 1, offset=off, account=account)
+    rows = [_slim_contact(c) for c in
+            usecases.contacts(query=query, limit=lim + 1, offset=off, account=account)]
     more = len(rows) > lim                      # 多取一条：只为答「后面还有没有」
     rows = rows[:lim]
     keep = _fit_budget(rows, newest_first=True)  # limit 不设上界：篇幅靠预算兜住
@@ -468,7 +488,7 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
                         account: str | None = None) -> dict:
     """读个人或群聊近况、拟回复，按时间正序。只问最后一句先取 5 条，简短概括先取 15 条，不足再往前翻。
     messages 按天分组 [{date, messages}]，组内 when 为 HH:MM，另有 sender（我=自己）、content。非文字另有 type、msg_key 和 [image] 等提示。
-    文字用 get_message_context(at=组的 date + 空格 + 条目的 when)。before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新并标 truncated。"""
+    文字消息取前后文用 get_message_context 的 at。before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新。"""
     res = usecases.recent_messages(contact, limit=limit, account=account, before_ts=before_ts,
                                    deny=retrieval.denied_chat_ids(), whole_second=True)
     if isinstance(res, usecases.NeedConfirm):
@@ -507,11 +527,15 @@ def export_full_history(contact: str | None = None, full: bool = False,
     return res
 
 
-@server.tool(annotations=_READ_ONLY)
+# structured_output=False：返回 `dict | list` 时 SDK 会再生成约 200 token 的 outputSchema，并把结果
+# 以 structuredContent 与文本各发一份。文本块已够用（紧凑 JSON），所以只发文本。
+@server.tool(annotations=_READ_ONLY, structured_output=False)
 @_guard
-def get_task_status(task_id: str | None = None, wait: int = 0) -> dict | list:
+def get_task_status(task_id: str | None = None, wait: int = 0) -> dict | list | str:
     """查任务进度，省略 task_id 列近期任务。指定任务可等至完成（wait≤60 秒）。"""
-    return _await_task(task_id, wait)
+    res = _await_task(task_id, wait)
+    # 没有任务时列表为空：SDK 对空列表一个文本块也不发，客户端分不清「没有任务」与「没有响应」
+    return res if res else "[]"
 
 
 @server.tool(annotations=_READ_ONLY)
@@ -521,7 +545,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
                    before_ts: int | None = None, account: str | None = None) -> dict:
     """按精确子串搜完整原文（支持单字），从新到旧。只需片段、会话统计或语义用 search_messages。
     hits 含 msg_key、when、sender_name（我=自己）、content、snip 等。群消息可带 sender_id，系统与撤回带 msg_type。降级时名字可能是 wxid。
-    不限 contact 时按 chat_id 查 chats，首页 chat_hits 为全部命中数，完整性见 chats_complete。仅引用或转发子消息命中带 matched_in。
+    不限 contact 的首页另有 chats、chat_hits、chats_complete（含义同 search_messages）。仅引用或转发子消息命中带 matched_in。
     传 before_ts=next_before_ts 整秒续搜，不重不漏。"""
     res = usecases.search_history(query, contact=contact, limit=limit, account=account,
                                   before_ts=before_ts, deny=retrieval.denied_chat_ids(),
@@ -630,7 +654,7 @@ def get_message_context(contact: str, msg_key: str | None = None, before: int = 
                         after: int = 2, account: str | None = None,
                         at: str | None = None) -> dict:
     """按 msg_key 或 at（二选一）取原文及前后文（before/after 各≤10）。校验 contact，已销毁消息拒读。
-    at 填完整 when（YYYY-MM-DD HH:MM），从整分钟首尾向外取。messages 同最近消息，目标带 target=true 和 msg_key。超预算舍远邻、保目标并标 truncated。"""
+    at 填完整 when（YYYY-MM-DD HH:MM），从整分钟首尾向外取。messages 同最近消息，目标带 target=true 和 msg_key。超预算舍远邻、保目标。"""
     res = usecases.message_context(msg_key, contact=contact, before=before,
                                    after=after, account=account, at=at)
     if isinstance(res, usecases.NeedConfirm):
@@ -772,7 +796,7 @@ def export_moments(contact: str | None = None, months: str | None = None,
 def export_chat(contact: str, months: str | None = None, limit: int = 500,
                 format: str = "html,md", out_dir: str | None = None,
                 account: str | None = None) -> dict:
-    """导出单会话可读时间线，仅返回路径和计数。format 默认 html,md，空或未知报错。months 须升序连续 YYYY-MM。limit 取最近 N 条，触顶标 truncated。out_dir 必须和 export_chat_media 同根以相对引用媒体。
+    """导出单会话可读时间线，仅返回路径和计数。format 默认 html,md，空或未知报错。months 须升序连续 YYYY-MM。limit 取最近 N 条。out_dir 必须和 export_chat_media 同根以相对引用媒体。
     counts 按 kind 计，unparsed/rejected 计无法解析或拒绝的 appmsg。degraded 提示 appmsg rebuild 时只有标题。位置、名片需 agent-wechat extras rebuild，缺失无提示。"""
     paths.refuse_mcp_out(out_dir)
     res = usecases.chat_export(
@@ -803,7 +827,7 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
 @_guard
 @_needs_index
 def get_message_parts(contact: str, keys: str, account: str | None = None) -> dict:
-    """取指定会话的引用、链接、文件、转账等 appmsg 及 extras 位置、名片。keys 逗号分隔≤50 个 msg_key，未答见 unanswered，超预算标 truncated，按 omitted_keys 分批再查。
+    """取指定会话的引用、链接、文件、转账等 appmsg 及 extras 位置、名片。keys 逗号分隔≤50 个 msg_key，未答见 unanswered，超预算按 omitted_keys 分批再查。
     parts 含 kind/kind_name、title、fields（路径值对，已剔凭据）、quote/link/file/transfer、可空 ref_msg_key。合并转发 children≤200 条×500 字，超限见 children_omitted/children_clipped。
     unparsed/rejected/dropped_blobs 计解析失败、拒绝危险载荷和凭据块。金额与双方用户名照实返回。缺内容按 degraded 和 hint 跑 agent-wechat appmsg rebuild，extras 需另跑 agent-wechat extras rebuild，缺失无提示。"""
     key_list = [k.strip() for k in keys.split(",") if k.strip()]

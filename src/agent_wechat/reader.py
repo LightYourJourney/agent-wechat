@@ -472,6 +472,7 @@ class MessageReader:
         self._passphrase: bytes | None = None
         self.self_wxid = paths.bare_wxid(acct)
         self._contacts_all: list[dict] | None = None   # 实例级缓存，见 _contacts_all_cached
+        self._name_blobs: tuple[list[dict], list[str]] | None = None   # (rows, 逐行名字串)，见 _name_index
         self._probed: set[tuple[str, str, str]] = set()   # (rel, capability, only or table)
         self._drifted: dict[tuple[str, str, str], errors.SchemaDrift] = {}
         self._drift: list[errors.SchemaDrift] = []        # 本次实例见过的漂移（T5 读）
@@ -699,12 +700,42 @@ class MessageReader:
 
     _NAME_FIELDS = ("display", "remark", "nick_name", "alias", "username")
 
+    @classmethod
+    def _blobs_of(cls, rows: list[dict]) -> list[str]:
+        """每行的名字字段（小写）用 NUL 连成一串：子串匹配一行只要一次 `in`，不必逐字段 `.lower()`。
+        NUL 不会出现在名字里，所以不含 NUL 的查询词不可能跨字段误中。"""
+        return ["\x00".join(v.lower() for f in cls._NAME_FIELDS if (v := c.get(f)))
+                for c in rows]
+
+    def _name_index(self, rows: list[dict]) -> list[str] | None:
+        """与 `rows` 逐行对应的小写名字串；`rows` 不是本实例的全量联系人（测试替身）时返回 None。
+
+        `resolve_chat` 每次工具调用都扫整份通讯录，真机 1.2 万行，逐行 `.lower()` 占了
+        `get_recent_messages` 近八成时间。名字串跟联系人一起按 contact.db 签名缓存（`_contact_memo`，
+        签名一变就作废）；这次读取记过漂移或降级时不进跨调用缓存，免得挂在别的签名上的降级行被复用。
+        """
+        if rows is not self._contacts_all:
+            return None
+        if self._name_blobs is None or self._name_blobs[0] is not rows:
+            if self._drift or self._source_notes:
+                blobs = self._blobs_of(rows)
+            else:
+                blobs = self._contact_memo(("name_blobs",), lambda: self._blobs_of(rows))
+                if len(blobs) != len(rows):          # 防御：缓存与本实例的联系人行数对不上
+                    blobs = self._blobs_of(rows)
+            self._name_blobs = (rows, blobs)
+        return self._name_blobs[1]
+
     def resolve_chat(self, name_or_id: str) -> list[dict]:
         """把口述名字解析成会话 id 候选（子串、忽略大小写；与 `contacts(query)` 同口径）。"""
         q = name_or_id.lower()
-        # 热路径每次遍历整份通讯录。逐字段短路，避免为每个联系人建小写列表和生成器。
+        rows = self._contacts_all_cached()
+        blobs = self._name_index(rows) if q and "\x00" not in q else None
+        if blobs is not None:
+            return [c for c, blob in zip(rows, blobs) if q in blob]
+        # 没有预计算的名字串（空查询词、测试替身）：逐字段短路，避免为每个联系人建小写列表和生成器。
         matches = []
-        for c in self._contacts_all_cached():
+        for c in rows:
             for field in self._NAME_FIELDS:
                 if (value := c.get(field)) and q in value.lower():
                     matches.append(c)

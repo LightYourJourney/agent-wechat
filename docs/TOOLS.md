@@ -28,6 +28,11 @@
   `get_message_media` 也省略空的 `path` / `kind`（§11）。仍保留 `null` 的有 `get_message_parts`
   的 `quote` / `link` / `file` / `transfer` / `ref_msg_key`（§13）、`export_moments` 的 `window`（§10）、
   `get_task_status` 的 `error`、导出类记录的 `chat_id`（§5；`vector` 类记录没有 `chat_id` / `full` 键）、`get_account_status` 的 `current_account`（§1）。
+- `list_contacts` 的 `contacts` 与各工具 `need_confirm` 的候选同样省略空值，并省掉可推导的字段（`remark` / `nick_name`
+  与 `display` 相同、`kind` 为 `direct`），见 §2、§3。
+- `truncated: true`（server `instructions` 里写了一次，各工具描述不再重复）表示结果没取全：体积预算或条数上限
+  截短了它。照该工具的续取字段（`next_before_ts` / `next_offset` / `next_cursor`，或 `omitted_keys`、重跑续传）
+  与 `hint` 继续，不要当作已取全。所有工具只发文本块，没有 `structuredContent`，也不广播 `outputSchema`。
 - **读取范围 `AGENT_WECHAT_DENY`**（逗号分隔的 chat_id）：约束**所有读会话内容的工具**——
   `get_recent_messages`、`search_history`、`semantic_search`、`search_messages`、`get_message_context`、
   `get_message_media`、`get_message_parts`、`export_chat`、`export_chat_media`、`export_moments`。点名读取被拒
@@ -134,19 +139,22 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
 | `offset` | int | 否 | 0 | 跳过前面多少条（续取用；负数按 0） |
 | `account` | string | 否 | null | 同通用约定 |
 
-**返回**（对象；`contacts` 每项的 `kind`: `direct` 私聊 / `group` 群聊 / `official` 公众号）：
+**返回**（对象；`contacts` 每项的 `kind`：`group` 群聊 / `official` 公众号，**省略 = `direct` 私聊**）：
 
 ```json
 {
   "contacts": [
     { "username": "wxid_abc123def456", "display": "小李（产品）",
-      "remark": "小李（产品）", "nick_name": "Leo", "alias": "leoli_dev",
-      "kind": "direct" }
+      "nick_name": "Leo", "alias": "leoli_dev" },
+    { "username": "12345678@chatroom", "display": "产品群", "kind": "group" }
   ],
   "truncated": false,
   "next_offset": 20
 }
 ```
+
+每项只列有值的键：`remark` / `nick_name` 与 `display` 相同时省略（`display` 本来就取自备注、昵称、username 的
+第一个非空值，上例第一项的备注就是 `display`，故不再重复）；`kind` 为 `direct` 时省略。`username` 与 `display` 恒在。CLI 的 `contacts` 命令输出不变（仍带全部键与 `kind`）。
 
 `next_offset`：后面还有（超出 `limit` 或被截断）时出现，传 `offset=next_offset` 续取，页与页不重不漏。
 篇幅预算与检索类工具同一口径（单个工具结果放不下时只留前面的）：截断时 `truncated=true`，
@@ -239,10 +247,12 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 
 ```json
 { "need_confirm": [
-    { "username": "wxid_abc123def456", "display": "小李（产品）", "kind": "direct" },
+    { "username": "wxid_abc123def456", "display": "小李（产品）" },
     { "username": "12345678@chatroom", "display": "产品群", "kind": "group" }
 ] }
 ```
+
+候选只含 `username`、`display` 与非私聊的 `kind`：`kind` 省略 = `direct` 私聊（与 list_contacts 同一口径）。
 
 **错误返回**：`{"error": "找不到联系人「XXX」，请用 list_contacts 查询"}`。
 
@@ -255,7 +265,7 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
-| `contact` | string | 否 | null | 只导出该会话（username 或展示名）；省略导出全部。展示名命中多个联系人时返回 `need_confirm`（形状见 §3，含 `kind`），未命中返回 `{"error": "找不到联系人「XXX」，请用 list_contacts 查询"}`——不会静默扩大到全部会话 |
+| `contact` | string | 否 | null | 只导出该会话（username 或展示名）；省略导出全部。展示名命中多个联系人时返回 `need_confirm`（形状见 §3，非私聊才带 `kind`），未命中返回 `{"error": "找不到联系人「XXX」，请用 list_contacts 查询"}`——不会静默扩大到全部会话 |
 | `full` | bool | 否 | false | true 时忽略水位线全量重扫（幂等） |
 | `account` | string | 否 | null | 同通用约定 |
 | `wait` | int | 否 | 0 | 秒（上限与 `get_task_status` 的 `wait` 同为 60）。起任务后最多等这么久：任务结束就把**最终状态**（与 §5 同一套字段，另带 `task_id`）一并返回；没结束就照旧返回 `task_id`，另带 `hint` 提示用 `get_task_status(task_id, wait=60)` 继续等。0 = 立即返回（默认） |
@@ -302,6 +312,11 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
   "pid": 68996, "started_at": 1789044000, "updated_at": 1789044109,
   "finished_at": 1789044110, "error": null }
 ```
+
+传了 `task_id` 返回上面这一个对象（一个文本块）；省略 `task_id` 返回近期任务列表，**每个任务一个文本块**，
+没有任务时是一个内容为 `[]` 的文本块（不是零块）。本工具只发文本块，不带 `structuredContent`，
+也不广播 `outputSchema`（二者此前把同一份内容再发一遍，且固定占约 200 token）。`wait` 在本进程起的任务
+一结束就唤醒，不必等满轮询间隔；别的进程起的任务每 0.5 s 重读一次。
 
 `pid` 是登记该任务的进程号，也是 `running` 记录的收割判据：进程退出/被杀后记录仍留在
 文件里，直到**下一次任意进程读到它**时改判 `failed`（`error` = 「进程中断，任务未完成」）
