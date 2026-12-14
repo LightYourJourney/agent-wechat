@@ -607,7 +607,7 @@ class MessagePartsResult:
         """下一步（`appmsg rebuild` 只有 CLI 命令，故两个入口都点名 CLI）。没回填但已有答案
         （只答了位置 / 名片）时不给：答案本身说明了能取到什么。"""
         if not self.backfilled:
-            return None if self.parts else "请先运行 CLI：agent-wechat appmsg rebuild"
+            return None if (self.parts or self.extras) else "请先运行 CLI：agent-wechat appmsg rebuild"
         if self.not_backfilled:
             return ("请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史；"
                     "之后仍没有的是载荷为空或解不开的 appmsg")
@@ -782,27 +782,34 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
     if not found:
         return ChatIndexResult(out_dir=str(out_root), file=None, chats=0)
     ctx = pkg_context(account)
-    try:
-        with store.open() as con:
-            rows = con.execute(
-                "SELECT chat_md5, chat_id, count(*) AS n FROM messages WHERE account=?"
-                " GROUP BY chat_md5", (ctx.account,)).fetchall()
-    except (sqlite3.Error, OSError) as exc:
-        # 与 chat_export 同一口径：索引读不了就什么都答不了，且裸异常不得逃出 core 层。
-        # 退回「没有已导出的会话」是**谎报**——产物明明在，用户会以为导出白做了。
-        raise errors.IndexUnavailable(
-            f"本地检索库不可用：{errors.redact(str(exc))}",
-            hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出即可重建"
-        ) from exc
-    indexed = {r["chat_md5"]: r for r in rows}
+    rows: list[tuple] = []
+    # 索引库不存在时**不打开**（`store.open()` 会把空 index.db / exclusions.db 建出来）：按
+    # 「索引里查不到」回落成 md5 形态；只读连接同时避免把写侧迁移带进这个查询。
+    if store.DB_PATH.exists():
+        try:
+            with store.open_readonly() as con:
+                rows = con.execute(
+                    "SELECT chat_md5,"
+                    f" COALESCE(MAX(CASE WHEN chat_id NOT LIKE '{messages.MD5_PREFIX}%'"
+                    " THEN chat_id END), MAX(chat_id)) AS chat_id,"
+                    " count(*) AS n FROM messages WHERE account=? GROUP BY chat_md5",
+                    (ctx.account,)).fetchall()
+        except (sqlite3.Error, OSError) as exc:
+            # 与 chat_export 同一口径：索引读不了就什么都答不了，且裸异常不得逃出 core 层。
+            # 退回「没有已导出的会话」是**谎报**——产物明明在，用户会以为导出白做了。
+            raise errors.IndexUnavailable(
+                f"本地检索库不可用：{errors.redact(str(exc))}",
+                hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出即可重建"
+            ) from exc
+    indexed = {r[0]: r for r in rows}
     entries = []
     for chat_md5, names in sorted(found.items()):   # {out}/{chat_md5}/chat/index.*
         row = indexed.get(chat_md5)
         entries.append(index_html.ChatIndexEntry(
             chat_md5=chat_md5,
-            chat_id=row["chat_id"] if row else "",
-            label=row["chat_id"] if row else messages.degraded_chat_id(chat_md5),
-            messages=row["n"] if row else None,  # 查不到时**未知**：`None`，不是 0 条
+            chat_id=row[1] if row else "",
+            label=row[1] if row else messages.degraded_chat_id(chat_md5),
+            messages=row[2] if row else None,  # 查不到时**未知**：`None`，不是 0 条
             has_md="index.md" in names,
             has_html="index.html" in names))
     target = media.ensure_tree(out_root) / "index.html"

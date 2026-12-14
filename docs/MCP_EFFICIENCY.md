@@ -1,6 +1,6 @@
 # MCP 使用效率：测量方法、优化与对比
 
-> 最近两轮结果见 [§13 独立复核](#13-第七轮独立复核2026-12-13) 和 [§14 跨客户端复测](#14-跨客户端复测2026-12-13)。覆盖 Claude Code、Codex CLI 和 Python MCP SDK。
+> 最近两轮优化见 [§15 第七轮优化](#15-第七轮优化联系人瘦身名字解析连接与等待开销2026-12-14) 和 [§16 第八轮](#16-第八轮候选截断不再静默hybrid-单路命中省掉-sourcesranks2026-12-14)；此前独立复核与跨客户端复测见 §13、§14。覆盖 Claude Code、Codex CLI 和 Python MCP SDK。
 > 评测使用合成聊天记录，MCP 数据目录独立。真实客户端请求会消耗模型额度。
 
 ## 1. 怎么测
@@ -959,7 +959,7 @@ PYTHONPATH=/tmp/aw-r8/base_src/src .venv/bin/python scripts/mcp_bench.py --conta
 
 ### 16.6 验证
 
-新增 `tests/test_mcp_round8.py`（10 项）：`total` 恒记（含恰好 10 个与超过 10 个），仅 `truncated` 按是否多于候选数判定；MCP 信封截断时带 `total` / `truncated` / `hint`、≤ 10 个与旧构造不多出键；`get_recent_messages` 端到端；hybrid 单路（`keyword` 或 `derived`）去掉 `sources` / `ranks`、≥ 2 路（含一条同时带两路）保留、多路截断后只剩一路也去掉；描述措辞。`bash scripts/check.sh` 全部门禁通过，3,165 项通过、9 项按默认配置排除。
+新增 `tests/test_mcp_round8.py`（11 项）：`total` 恒记（含恰好 10 个与超过 10 个），仅 `truncated` 按是否多于候选数判定；MCP 信封截断时带 `total` / `truncated` / `hint`、≤ 10 个与旧构造不多出键；`get_recent_messages` 端到端；hybrid 单路（`keyword` 或 `derived`）去掉 `sources` / `ranks`、≥ 2 路（含一条同时带两路）保留、多路截断后只剩一路也去掉；描述措辞。`bash scripts/check.sh` 全部门禁通过，3,179 项通过、9 项按默认配置排除。
 
 ### 16.7 下一轮方向
 

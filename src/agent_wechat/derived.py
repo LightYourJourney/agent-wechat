@@ -630,9 +630,10 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                     + " WHERE derived_fts MATCH ? AND d.account = ?" + filt
                     + " ORDER BY rank LIMIT ?",
                     (search.fts_phrase(q_stripped), *args, limit)).fetchall()
-            except sqlite3.OperationalError as exc:
+            except sqlite3.DatabaseError as exc:
                 # 只有「结构不完整」才是 FTS 不可用、可退 LIKE；`database is locked` 这类库侧
-                # 运行时错误此前也被一并吞成「FTS 不可用」，真故障看起来像没搜到
+                # 运行时错误此前也被一并吞成「FTS 不可用」，真故障看起来像没搜到。接
+                # `DatabaseError`：损坏库（malformed / not a database）不是 OperationalError。
                 if not search._is_structural(str(exc)):
                     raise search._runtime_failure(str(exc)) from exc
                 rows = []

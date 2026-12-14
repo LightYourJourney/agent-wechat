@@ -207,6 +207,26 @@ def test_paging_with_before_ts_takes_the_newest_by_time_not_by_local_id(wx):  # 
     assert [m.content for m in r.recent(FRIEND, limit=2, before_ts=T0 + 100)] == ["迁1", "迁2"]
 
 
+def test_before_ts_paging_treats_null_create_time_as_zero(wx):  # noqa: F811
+    """源表 create_time 可空（与 `_decode_row` 把 NULL 记成 ts=0 同口径）：此前 WHERE/ORDER BY
+    直接用 create_time，NULL 在 `create_time < ?` 下永远不中，翻页永远看不到这些消息。"""
+    wx([(1, None, "空时间"), (2, T0 + 10, "新的")])
+    r = reader.MessageReader(ACCT)
+    assert [m.content for m in r.recent(FRIEND, limit=5)] == ["空时间", "新的"]
+    assert [m.content for m in r.recent(FRIEND, limit=1, before_ts=T0 + 10)] == ["空时间"]
+
+
+def test_raw_contents_bad_frame_is_message_content_degrade(wx):  # noqa: F811
+    from agent_wechat import messages
+    build_shard(paths.XWECHAT_FILES, ACCT, "message_0.db", {FRIEND: [
+        (1, 1, 1, T0 + 1, b"\x28\xb5\x2f\xfdgarbage", 4)]}, [FRIEND, SELF])
+    r = reader.MessageReader(ACCT)
+    key = (messages.chat_md5(FRIEND), 1)
+    assert r.raw_contents("message_0.db", [key]) == {key: None}
+    kinds = [d.capability for d in usecases.collect_degradations(r)]
+    assert kinds == ["message_content"]
+
+
 # ---------- 8. lldb 提前退出：立即报错，不等满 timeout ----------
 
 def test_capture_stops_as_soon_as_lldb_exits_early(monkeypatch, tmp_path):

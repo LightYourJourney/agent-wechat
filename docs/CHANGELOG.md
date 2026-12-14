@@ -3,10 +3,22 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 全量审查修复（2026-12-15）
+
+- `recent` 的 `before_ts` 翻页与排序把源表 NULL `create_time` 按 0 处理（与 `_decode_row` 同口径），不再漏掉这些消息。
+- `sync` 的终态写入留在任务登记与全局同步锁之内，避免与 `purge --all` / `--index` 竞态时把已删的索引库建回来或覆盖 `sync_state`。
+- `media export` 只导图片时也以只读连接读 `media_refs` 计 `image.missing`（此前恒 0）；索引库不存在或读不了时记 0 并在 `degraded` 说明。
+- `chat index` 在索引库不存在时不打开只读库、不重建 `index.db` / `exclusions.db`，回落 `md5:` 标签；同一会话同时有真名与退化 id 时标签优先真名。
+- `get_message_parts` 未回填但已有位置/名片答案时不再提示 `appmsg rebuild`。
+- `purge --chat` 一并删除该会话的导出水位线（`watermark`）与回看游标（`audit_cursor`）行并纳入核查计数；下次同步重扫该会话，旧行由墓碑挡住。全局的 `aux_backfill` 游标不动。
+- PNG 完整性判定要求完整的 12 字节 IEND chunk；朋友圈下载忽略无法解析的 `Content-Length` 头；会话导出有媒体块时不再重复印 `[image]` 等占位文本；检索片段定位优先按查询词而非正文自带 `【…】`。
+- 坏 zstd 帧在 `raw_contents` / 回填扫描里记为 `message_content` 降级（此前记为 `messages`）；派生文本 FTS 查询接住损坏库的 `DatabaseError`；位置/名片与 appmsg 回填用 `store.begin_immediate` 统一翻译锁错误。
+- 两轴审查收尾：`search_messages` 抽出 `_routes` 去重判断；`tests/test_mcp_round8.py` 补恰好 10 个时 `total == 10` 断言与 CLI 截断提示用例；`docs/TOOLS.md` 补 `need_confirm` 截断的续取口径与 `next_offset`。
+
 ### MCP 第八轮优化（2026-12-14）
 
 - **MCP 接口变更（仅加法）**：`need_confirm` 候选被截到前 10 个时不再静默：信封另带 `total`（命中总数）、`truncated: true` 与 `hint`（用更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余）；≤ 10 个时形状不变。CLI 的 stdout 候选列表不变，stderr 说明行截断时补「共 N 个，只列了前 10 个」。`usecases.NeedConfirm` 新增带默认值的 `total` 字段（`ChatContext.resolve` 恒记命中总数，仅 `truncated` 属性按是否多于候选数判定）。
-- **MCP 接口变更**：`search_messages` 在 hybrid 下，若全部命中只来自同一路（没有向量索引的默认态，只有 keyword），不再给每条重复的 `sources` / `ranks`；出现 ≥ 2 路时仍全部保留。合成基准上默认 hybrid 20 条 2,559 → 2,192 估算 token（−14%）；歧义「同事」调用多 76 token（说清共 19 个、只列了 10 个）。工具定义体积不变。
+- **MCP 接口变更**：`search_messages` 在 hybrid 下，若全部命中只来自同一路（没有向量索引的默认态，只有 keyword），不再给每条重复的 `sources` / `ranks`；出现 ≥ 2 路时仍全部保留。全部命中多路但被响应预算截断后只剩一路时，也对返回切片省略（`truncated: true`）。合成基准上默认 hybrid 20 条 2,559 → 2,192 估算 token（−14%）；歧义「同事」调用多 76 token（说清共 19 个、只列了 10 个）。工具定义体积不变。
 - `scripts/mcp_bench.py` 新增 `search_messages#hybrid` 与 `get_recent_messages#ambiguous` 用例。审计结论：服务端延迟已在 0.1–13 ms，固定开销约 3.2k token，本轮只修这两处动态浪费 / 缺陷。详见 [MCP_EFFICIENCY.md §16](MCP_EFFICIENCY.md#16-第八轮候选截断不再静默hybrid-单路命中省掉-sourcesranks2026-12-14)。
 
 ### MCP 第七轮优化（2026-12-14）

@@ -1536,6 +1536,11 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
             "aux_fts_orphans": n(_AUX_FTS_ORPHANS, ()),
             # 同上（v14）：短词索引里有、消息表里没有的行 = 删除没跟上，被删正文的单字 / 双字还在
             "short_fts_orphans": n(_SHORT_FTS_ORPHANS, ()),
+            # 进度元数据也按会话 md5 存：purge --chat 删它们，核查要看还有没有。
+            "watermark": n("SELECT count(*) FROM watermark WHERE account=? AND chat_md5=?",
+                           (account, md5)),
+            "audit_cursor": n("SELECT count(*) FROM audit_cursor WHERE account=? AND chat_md5=?",
+                              (account, md5)),
         }
     ex_pred_msg = ("EXISTS (SELECT 1 FROM exclusions.excluded x WHERE x.msg_key IN "
                    f"(t.msg_key, {messages.LEGACY_KEY_SQL.format(p='t.')}))")
@@ -1582,6 +1587,11 @@ def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
             " LEFT JOIN derived_text d ON d.rowid = c.id WHERE d.rowid IS NULL", ()),
         "aux_fts_orphans": n(_AUX_FTS_ORPHANS, ()),
         "short_fts_orphans": n(_SHORT_FTS_ORPHANS, ()),
+        # 会话有删除后新到的消息时同步会合法地重建进度元数据，不算残留（同 display_names）。
+        "watermark": (0 if has_fresh else n(
+            "SELECT count(*) FROM watermark WHERE account=? AND chat_md5=?", (account, md5))),
+        "audit_cursor": (0 if has_fresh else n(
+            "SELECT count(*) FROM audit_cursor WHERE account=? AND chat_md5=?", (account, md5))),
     }
 
 
@@ -1623,6 +1633,9 @@ def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
     for t in ("display_names", "fact_claim"):
         parts.append(f"SELECT account FROM {t} WHERE {ident.chat_id_where}")
         args += [ident.chat_id, ident.degraded_id]
+    for t in ("watermark", "audit_cursor"):
+        parts.append(f"SELECT account FROM {t} WHERE chat_md5=?")
+        args.append(ident.md5)
     for vt in _VEC_TABLES:
         if not has_table(con, vt):
             continue
@@ -1750,6 +1763,10 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
                 ident.messages_args)  # FTS 与短词索引跟随（触发器；secure-delete 见 `_ensure_fts_secure_delete`）
     con.execute(f"DELETE FROM display_names WHERE account=? AND {ident.chat_id_where}",
                 ident.chat_id_args)
+    # 进度元数据（水位线 / 回看游标）带该会话的 md5，一并删；下次同步重扫该会话（旧行由
+    # 墓碑挡住，新的照常进）。全局的 aux_backfill 游标不属于单个会话，不动。
+    con.execute("DELETE FROM watermark WHERE account=? AND chat_md5=?", (account, md5))
+    con.execute("DELETE FROM audit_cursor WHERE account=? AND chat_md5=?", (account, md5))
     # 重嵌队列与失败账本：它们是**工作清单**，不是用户数据。删掉与删除同一事务——
     # 留着会让 Phase 03 的消费者对着已销毁的 msg_key 空转（消费侧也有排除判据兜底）。
     con.execute("DELETE FROM pending_reembed WHERE substr(msg_key, 1, ?) = ?", (len(p), p))

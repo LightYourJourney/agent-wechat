@@ -286,12 +286,11 @@ def _message_lines(m: ViewMsg, prefix: str, out_dir: str) -> list[str]:
     # appmsg 的 `text` 是 `[appmsg: 标题]` 形态的提示，解析成功时与下面的结构化块逐字重复。
     # 位置/名片同理：`[location]` / `[type42]` 占位（`content` 契约不变）在结构化块出现时
     # 也是重复的一句，故一并收进同一个条件。
-    if m.text and m.appmsg is None and m.extra is None:
+    block = _media_block(m.media, prefix, out_dir) if m.media is not None else ""
+    if m.text and m.appmsg is None and m.extra is None and not block:
         out += [_esc_md(m.text), ""]
-    if m.media is not None:
-        block = _media_block(m.media, prefix, out_dir)
-        if block:
-            out += [block, ""]
+    if block:
+        out += [block, ""]
     if m.appmsg is not None:
         out += _appmsg_lines(m.appmsg, m.ref_anchor) + [""]
     if m.extra is not None:

@@ -424,8 +424,8 @@ def test_media_export_wires_single_chat_and_passes_limit_through(stub, monkeypat
     （不再夹到 2000 —— 夹取曾使 `--limit 99999` 静默变成 2000），
     结果 out_dir 直取 report.out_dir（media.py 赋的实际输出根，入口不重算）。
 
-    不导视频时**不开索引库**（`con=None`）——索引只有视频归属用得上，不给图片/语音
-    多背一条失败路径。
+    图片也要读 `media_refs` 计 `image.missing`，故有索引库时开只读连接（不是 `store.open()`）；
+    索引库不存在时 `con=None` 并按「计数不可用」降级（见下一条）。
     """
     from agent_wechat import media
     _unique(stub)
@@ -441,9 +441,11 @@ def test_media_export_wires_single_chat_and_passes_limit_through(stub, monkeypat
     monkeypatch.setattr(media, "export_media", fake_export_media)
     res = usecases.media_export("张三", kinds=["image"], months=["2026-09"],
                                 out_dir=None, limit=99999)
-    assert seen == {"account": "acct", "chat_ids": ["wxid_target"], "kinds": ["image"],
-                    "months": ["2026-09"], "out_dir": None, "max_files": 99999,
-                    "force": False, "con": None, "with_cdn": False}
+    assert {k: v for k, v in seen.items() if k != "con"} == {
+        "account": "acct", "chat_ids": ["wxid_target"], "kinds": ["image"],
+        "months": ["2026-09"], "out_dir": None, "max_files": 99999,
+        "force": False, "with_cdn": False}
+    assert isinstance(seen["con"], sqlite3.Connection)     # 有索引库：只读连接用于 image.missing
     assert res.chat_id == "wxid_target" and res.out_dir == "/default/media"
     assert res.report.image.ok == 1
 
@@ -568,8 +570,47 @@ def test_media_export_unavailable_index_skips_video_and_degrades_loudly(stub, mo
     res = usecases.media_export("张三", kinds=["image", "video"])
     assert seen["kinds"] == ["image"]          # video 被摘掉，图片照常导
     assert seen["con"] is None                 # 本来就没连接（不是「拿老路子凑」）
-    assert len(res.report.degraded) == 1
+    assert len(res.report.degraded) == 2
     assert "索引库不可用" in res.report.degraded[0] and "未导出任何视频" in res.report.degraded[0]
+    assert "image.missing" in res.report.degraded[1]
+
+
+def test_media_export_image_opens_readonly_index_for_missing_count(stub, monkeypatch):
+    """只导图片也要读 `media_refs` 计 `image.missing`：索引存在时开只读连接，不建库。"""
+    from agent_wechat import media
+    _unique(stub)
+    with store.open():
+        pass
+    seen = {}
+
+    def fake_export_media(account, chat_ids, *, kinds, months, out_dir, max_files,
+                          force=False, progress=None, con=None, with_cdn=False):
+        seen["con"] = con
+        return media.MediaReport(out_dir="/default/media")
+
+    monkeypatch.setattr(media, "export_media", fake_export_media)
+    res = usecases.media_export("张三", kinds=["image"])
+    assert isinstance(seen["con"], sqlite3.Connection)
+    assert not any("image.missing" in d for d in res.report.degraded)
+
+
+def test_media_export_image_without_index_degrades_missing_count(stub, monkeypatch):
+    """索引库不存在：不建库、图片照常导，`image.missing` 记 0 并在 degraded 说明。"""
+    from agent_wechat import media
+    _unique(stub)
+    store.DB_PATH.unlink()
+    seen = {}
+
+    def fake_export_media(account, chat_ids, *, kinds, months, out_dir, max_files,
+                          force=False, progress=None, con=None, with_cdn=False):
+        seen["con"] = con
+        return media.MediaReport(out_dir="/default/media")
+
+    monkeypatch.setattr(media, "export_media", fake_export_media)
+    res = usecases.media_export("张三", kinds=["image"])
+    assert seen["con"] is None
+    assert not store.DB_PATH.exists()
+    assert any("image.missing" in d for d in res.report.degraded)
 
 
 def test_media_export_passes_large_limit_through(stub, monkeypatch):

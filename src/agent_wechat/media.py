@@ -1240,7 +1240,8 @@ def _png_walk(buf: bytes) -> bool | None:
         if length > 0x7FFFFFFF or not kind.isalpha():
             return None
         if kind == b"IEND":
-            return True
+            # 长度 + 类型 + 固定 CRC 的 12 字节必须完整：截在 IEND 里只差几个字节也算截断
+            return i + 12 <= n and buf[i:i + 12] == _PNG_IEND_CHUNK
         i += 12 + length
         if i > n:
             return _PNG_IEND_CHUNK in buf[-64:]

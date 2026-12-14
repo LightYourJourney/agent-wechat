@@ -150,13 +150,22 @@ def _hit_snippet(content: str, snip: str | None, custom_ids: re.Pattern[str] | N
     """
     masked = mask_snippet(content, custom_ids)
     m = _HIT_RE.search(snip) if snip else None
-    idx = masked.find(m.group(1) if m else query)
-    if idx < 0 and not m:
+    # 正文自带的 【…】 会被 `_HIT_RE` 先匹配到；先按查询词定位，再退回 FTS 的高亮词。
+    idx = masked.find(query)
+    if idx < 0 and m:
+        idx = masked.find(m.group(1))
+    if idx < 0:
         # 短词、逐行兜底和派生文本没有高亮，沿用各自的大小写规则；折叠不改变字符数。
         if len(query) <= 2:
             idx = masked.translate(search.ASCII_FOLD).find(query.translate(search.ASCII_FOLD))
         else:
             idx = search.fts_fold(masked).find(search.fts_fold(query))
+        if idx < 0 and m:
+            if len(query) <= 2:
+                idx = masked.translate(search.ASCII_FOLD).find(
+                    m.group(1).translate(search.ASCII_FOLD))
+            else:
+                idx = search.fts_fold(masked).find(search.fts_fold(m.group(1)))
     if idx < 0:
         return masked
     start = max(0, idx - _SNIP_LEAD)

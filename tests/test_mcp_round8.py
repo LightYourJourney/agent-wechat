@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from agent_wechat import mcp_server, store, usecases
+from agent_wechat import cli, mcp_server, store, usecases
 
 
 def _call(name, args):
@@ -31,7 +31,8 @@ def test_resolve_records_total_and_truncated():
     over = _Ctx(25).resolve("同事")
     assert len(over.candidates) == usecases.MAX_CANDIDATES and over.total == 25 and over.truncated
     exact = _Ctx(usecases.MAX_CANDIDATES).resolve("同事")
-    assert len(exact.candidates) == usecases.MAX_CANDIDATES and not exact.truncated   # 恰好 10 个：没截
+    assert len(exact.candidates) == usecases.MAX_CANDIDATES and exact.total == 10   # 恰好 10 个：total 照记
+    assert not exact.truncated                                                 # 没截
 
 
 def test_need_confirm_over_ten_says_truncated_and_how_to_continue():
@@ -50,6 +51,16 @@ def test_need_confirm_at_most_ten_keeps_its_shape():
     # 老的直接构造（不带 total）同样不多出键
     assert list(mcp_server._need_confirm(usecases.NeedConfirm(
         [usecases.Candidate("u_a", "张三", "direct")]))) == ["need_confirm"]
+
+
+def test_cli_need_confirm_truncation_adds_total_to_stderr(capsys):
+    assert cli._need_confirm("同事", _Ctx(25).resolve("同事")) == 1
+    out, err = capsys.readouterr()
+    assert len(json.loads(out)) == 10                 # stdout 候选 JSON 不变
+    assert "（共 25 个，只列了前 10 个）" in err
+    assert cli._need_confirm("同事", _Ctx(usecases.MAX_CANDIDATES).resolve("同事")) == 1
+    _, err = capsys.readouterr()
+    assert "共 " not in err and "只列了前" not in err
 
 
 def test_get_recent_messages_ambiguous_over_ten_end_to_end(monkeypatch):

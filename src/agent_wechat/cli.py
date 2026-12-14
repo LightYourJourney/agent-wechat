@@ -1077,6 +1077,8 @@ _CHAT_TABLES = (
     ("derived_fts_orphans", "派生 FTS 孤儿行", "全局不变量，正常恒为 0"),
     ("aux_fts_orphans", "辅助 FTS 孤儿行", "全局不变量，正常恒为 0"),
     ("short_fts_orphans", "短词索引孤儿行", "全局不变量，正常恒为 0"),
+    ("watermark", "导出水位线", "仅本会话；删后下次同步重扫该会话"),
+    ("audit_cursor", "回看游标", "仅本会话"),
 )
 
 

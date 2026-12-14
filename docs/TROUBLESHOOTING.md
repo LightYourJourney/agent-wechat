@@ -204,7 +204,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 或先确认没有进程开着库，`-wal` 已并回基库）。
 迁移以加表、重建触发器为主；`main v5` 为给 `pending_reembed` 加列做过一次**表重建**
 （建新表 → 搬数据 → 换名，同一笔事务）。通常不需要回退；最坏情况是
-`purge --index` 后重跑 `export`（2.5–3 h，含向量）。
+`purge --index` 后重跑 `export`（全量约 1.5–2 分钟）；需要语义检索再跑 `vector-build`（全量嵌入约 2.5–3 小时）。
 
 
 ## 8. 向量索引与重嵌队列

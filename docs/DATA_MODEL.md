@@ -238,8 +238,8 @@ CREATE TABLE IF NOT EXISTS media_refs (
   为什么必须不 join：**`media rebuild-refs` 只写 refs、不写 messages**，所以「一条 refs 都没有」
   与「refs 在、但那些会话的消息没进索引」是两种病（前者该重建索引，后者该**导出历史**），
   join 出来的 0 会把它们混成一种，并把用户支去跑一个修不好后者的命令。
-- 图片与语音的导出**不查此表**：图片按 attach 树目录枚举、语音按 `media_*.db` 的
-  `VoiceInfo` 三元组直接命中。
+- 图片与语音的**导出定位不查此表**：图片按 attach 树目录枚举、语音按 `media_*.db` 的
+  `VoiceInfo` 三元组直接命中；图片导出只用它统计 `image.missing`（见 TOOLS §9）。
 
 **位置 / 名片原始载荷表 `msg_extras`**（EA-041；与 `msg_parts` 同一批 DDL 建，无迁移）：
 
@@ -436,12 +436,14 @@ CREATE TABLE watermark (
 - **增量**：导出游标为 `WHERE local_id > max_local_id`（按 id 而非时间——同秒消息不会漏）
 - **表重建识别**（v10）：每轮先看源表 `local_id = max_local_id` 那行——不在，或 `create_time`
   ≠ `anchor_ts`，就当表被重建过（或最新一条被删了）：该会话水位线归零、从头重扫（键含
-  `create_time`，重扫幂等；这一轮的 `rows` 计数含重扫读到的行，同 `--full`）。`anchor_ts`
+  `create_time`，重扫幂等；重扫读到的旧行不计入 `rows`，只计新插入的行，同 `--full`）。`anchor_ts`
   为 NULL（v10 迁移时回填不到）不判。**例外（只删了最新一条）**：那行**不在**（不是对不上）、
   源表 max(local_id) ≥ 水位线、且抽查索引里一条更早的行（local_id 与 create_time）在源表里仍对得上，
   就不归零、不重扫——被删的那条标 `source_gone_at`，新消息照常增量；任一条不满足仍按重建处理。
 - **断点续传**：水位线与消息写入在**同一事务**；任意时刻被杀，重跑自动从断点继续，
   最多重复处理一批（被幂等 upsert 吸收），不丢数据
+- **销毁**：`purge --chat` 会删掉该会话的 watermark 行（按 `account` + `chat_md5`）；下次同步
+  重扫该会话历史，旧行由排除清单墓碑挡住，新的照常进索引
 - **幂等修正**：`ON CONFLICT(msg_key) DO UPDATE ... WHERE` `content` / `sender_name` /
   `msg_type` / `chat_id` 任一不同——重扫时只有这几列变化的行被更新（吸收撤回/编辑、
   发送者名与会话名的修正），无写放大。`chat_id` 有一条单向约束：退化名 `md5:<hex>`
@@ -456,7 +458,7 @@ CREATE TABLE watermark (
 | `WCDB_CT_message_content=0`（明文） | 直接 UTF-8 |
 | `local_type` 高位含标志位（如 244813135921） | `& 0xffffffff` 取真实类型 |
 | 群消息正文 `<sender_wxid>:\n<正文>` | 前缀拆出 `sender_id`/`sender_name`，正文归 content（`sender_name` 是原值，展示时由 `display_names` 名册覆盖） |
-| 非文本消息（图片/语音/appmsg XML…） | content = `[image]` / `[appmsg: 标题]` 等提示；**appmsg 的原始 XML 另存 `msg_parts.raw_xml`**（导出时写，见 §3），引用原文 / 合并转发子消息的过滤后文字另存 `msg_aux_text`（检索投影），其余类型的原始载荷不入库 |
+| 非文本消息（图片/语音/appmsg XML…） | content = `[image]` / `[appmsg: 标题]` 等提示；**appmsg 的原始 XML 另存 `msg_parts.raw_xml`**（导出时写，见 §3），引用原文 / 合并转发子消息的过滤后文字另存 `msg_aux_text`（检索投影）；位置（48）/ 名片（42）的原始 XML 存 `msg_extras.payload`（`extras rebuild` 写，见 §3）；其余类型的原始载荷不入库 |
 | 贴纸 `msg_type=47` 的 `<emoji>` XML | 解析**只保留两样**：`md5` 与名称——**原始 XML 不入库**（它满是凭据）。`content` = `[贴纸:名称]` / `[贴纸#md5前8位]`；名称先取 XML 的 `desc/emojiattr`，取不到再按 md5 查本机 `emoticon.db`（见 §7）；源 XML 无合法 md5 时不改 `content`，`media_hint` 与 `content` 都保持 `[sticker]`。解析器还会返回 `pack_id`（包归属），但**解析后即丢弃、不落库**——没有任何列存它 |
 | `real_sender_id`（整数） | 经同库 `Name2Id` 表解析为 username |
 | 表 md5 无法反查会话名 | `chat_id = "md5:<hash>"`（数据不丢，展示降级） |
@@ -639,7 +641,8 @@ CREATE TABLE IF NOT EXISTS audit_cursor (
 它与导出水位线 `watermark` **分表分键、互不推进**：水位线问「新消息扫到哪」，游标问
 「旧消息回看到哪」。每轮导出在每个会话上回看 `store.audit_rows()`（默认 100，环境变量 `AGENT_WECHAT_AUDIT_ROWS` 可调）行，游标
 走到表尾绕回 0——`ceil(行数 / 100)` 轮覆盖整段历史。游标**只在数据提交之后**才落盘
-（先游标后数据会丢历史；反过来最坏只是重看一遍，upsert 幂等）。
+（先游标后数据会丢历史；反过来最坏只是重看一遍，upsert 幂等）。`purge --chat` 按
+`account` + `chat_md5` 一并删掉该会话的 `audit_cursor` 行。
 回看读过的那段区间同时用来核对源库删除（`messages.source_gone_at`，见 §2）：区间是
 `(游标, 本段最后一行]`，本段不足回看行数时上界取本轮分片快照的表尾。
 

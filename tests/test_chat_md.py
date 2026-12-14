@@ -11,6 +11,16 @@ def _view(**kw):
     return chatview.build(base.pop("chat_id"), **base)
 
 
+def test_media_block_replaces_its_placeholder_text():
+    from agent_wechat.usecases import MediaRefState
+    out = chat_md.render(_view(rows=[{"msg_key": "k1", "ts": 1, "msg_type": 3,
+                                      "content": "[image]", "sender_name": "我",
+                                      "is_self": True}],
+                               media={"k1": MediaRefState(msg_key="k1", ts=1, kind="image",
+                                                          status="exported", path="/out/a.jpg")}))
+    assert "![图片]" in out and "[image]" not in out
+
+
 def test_truncated_is_printed_at_the_top():
     """回归：**整块顶部提示**（截断 / 解不开 / 拒绝）都不许跑到文末去。
 

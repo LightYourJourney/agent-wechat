@@ -197,10 +197,11 @@ def _msg_block(m: ViewMsg, prefix: str, out_dir: str) -> str:
              + "</div>"]
     # appmsg 的 `text` 是 `[appmsg: 标题]` 形态的提示（`content` 语义不变，见 spec §2.4），
     # 解析成功时它与下面的结构化块逐字重复，故只在没有结构化块时才印它。
-    if m.text and m.appmsg is None and m.extra is None:
+    media_html = _media_block(m.media, prefix, out_dir) if m.media is not None else ""
+    if m.text and m.appmsg is None and m.extra is None and not media_html:
         inner.append(f'<div class="text">{_esc(m.text)}</div>')
-    if m.media is not None:
-        inner.append(_media_block(m.media, prefix, out_dir))
+    if media_html:
+        inner.append(media_html)
     if m.appmsg is not None:
         inner.append(_appmsg_block(m.appmsg, m.ref_anchor))
     if m.extra is not None:

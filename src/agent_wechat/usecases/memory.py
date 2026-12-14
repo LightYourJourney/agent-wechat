@@ -164,7 +164,7 @@ def msgextra_rebuild(account: str | None = None,
         # 与 `appmsg_rebuild_parts` 不同，这里**没有 TEMP 表**先开 deferred 事务，
         # 所以 `upsert_extras` 里那句 guard 会正常触发；入口这一句是为了让整次回填
         # （含排除判据的读）落在同一把写锁下。
-        con.execute("BEGIN IMMEDIATE")
+        store.begin_immediate(con)
         buf: list[tuple[str, int, bytes]] = []
 
         def flush() -> None:
@@ -247,7 +247,7 @@ def appmsg_rebuild_parts(account: str | None = None,
         # 于是 `upsert_msg_parts` 里那句 `if not con.in_transaction: BEGIN IMMEDIATE` 在
         # **本形态下不触发**，排除判据的「读」与随后的「写」之间就有了窗口：窗口里落下的
         # 墓碑会被本批的写绕过，被删消息的 appmsg 原始载荷永久复活（spec §5.4）。
-        con.execute("BEGIN IMMEDIATE")
+        store.begin_immediate(con)
         con.execute("CREATE TEMP TABLE sid_map("
                     "server_id INTEGER PRIMARY KEY, msg_key TEXT NOT NULL)")
         sid_buf: list[tuple[int, str]] = []

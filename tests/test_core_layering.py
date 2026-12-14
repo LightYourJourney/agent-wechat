@@ -61,3 +61,5 @@ def test_message_parts_degraded_and_hint_come_from_the_result():
     assert "appmsg rebuild" in (late.hint or "")
     ok = _parts(unanswered=("k3",))
     assert ok.degraded == () and ok.hint is None
+    extras_only = _parts(backfilled=False, extras=(object(),))
+    assert extras_only.hint is None, "只答了位置 / 名片时不该叫人去 appmsg rebuild"

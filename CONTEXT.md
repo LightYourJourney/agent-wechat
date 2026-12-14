@@ -46,7 +46,7 @@
 
 ## 行契约（messages row）
 本地 `index.db` 里一行 messages 的 14 个字段（不含库分配的 `id` 与 store 记账的
-`exported_at`），含两条字符串哨兵（`md5:` 退化 id、`[appmsg: ...]` 提示）的编解码。
+`exported_at`），含三条字符串哨兵（`md5:` 退化 id、`[appmsg: ...]` 提示、`[贴纸:名称]` / `[贴纸#短ID]` 显示串）的编解码。
 出处：`messages.py`。
 
 ## 入口用例（usecases）

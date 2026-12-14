@@ -423,6 +423,7 @@ def run_sync(account: str | None = None, *, full: bool = False,
     stats: dict = {}
     skipped_rows = {"n": 0}
     record = True
+    stack = contextlib.ExitStack()
 
     try:
         st = account_mod.status()
@@ -440,128 +441,129 @@ def run_sync(account: str | None = None, *, full: bool = False,
         # 先登记、后拿同步锁：`_sync_lock()` 会在数据目录里建 sync.lock，放在前面的话 purge 期间
         # 被 `tasks.claim` 拒绝的 sync 也会在正被删的目录里留下这个文件。反过来的代价只是：撞上
         # 另一个同步时，本次在注册表里短暂占一条 running（拿锁失败即随 claim 退出删掉）。
-        with tasks.claim("sync", account=acct), _sync_lock():
-            free = _free_bytes()
-            if free and free < MIN_FREE_BYTES:
-                raise _Abort(DISK_LOW,
-                             f"磁盘可用空间不足（{free // (1024 * 1024)} MB"
-                             f" < {MIN_FREE_BYTES // (1024 * 1024)} MB）",
-                             "清理磁盘后重试；同步会在写库前停止")
-            try:
-                keys.get_passphrase(acct)
-            except errors.KeyNotFound as exc:
-                raise _Abort(KEY_MISSING, str(exc),
-                             "先完成一次性引导（见 INSTALL.md §5）") from exc
+        stack.enter_context(tasks.claim("sync", account=acct))
+        stack.enter_context(_sync_lock())
+        free = _free_bytes()
+        if free and free < MIN_FREE_BYTES:
+            raise _Abort(DISK_LOW,
+                         f"磁盘可用空间不足（{free // (1024 * 1024)} MB"
+                         f" < {MIN_FREE_BYTES // (1024 * 1024)} MB）",
+                         "清理磁盘后重试；同步会在写库前停止")
+        try:
+            keys.get_passphrase(acct)
+        except errors.KeyNotFound as exc:
+            raise _Abort(KEY_MISSING, str(exc),
+                         "先完成一次性引导（见 INSTALL.md §5）") from exc
 
-            # 降级与「挡下行数」不丢：导出只返回行数，漂移/来源不可读记在 reader 上。
-            from . import usecases                 # 函数内导入：core 不静态依赖入口层
+        # 降级与「挡下行数」不丢：导出只返回行数，漂移/来源不可读记在 reader 上。
+        from . import usecases                 # 函数内导入：core 不静态依赖入口层
 
-            try:
-                # 源侧的瞬时失败（页校验不过、快照期间主库被反复改写：微信正在写）本轮内再试一次，
-                # 不等下一轮。导出幂等、已提交的批次不重做；第一次读到的降级不重复计。
-                # 计数按各次尝试**累加**：失败的那次可能已提交了部分分片，重试时水位线已前进、
-                # 只返回剩下的行——只记最后一次会把「导进了 N 行」报成 no_new / exported=0。
-                # 失败的尝试拿不到返回值，它已提交/已跳过的行由 `on_partial` 报回来。行数一律累加：
-                # 口径是「真正新插入的行」，`full` 重试清水位线重扫时这些行已在库里、不会再数一遍。
-                # 跳过数在 `full` 下不累加：重扫会把被排除的行再挡一遍、再报一次。
-                base = len(res.degraded)
-                # 单个分片解不开时导出**跳过该库**照常返回（`reader.iter_all`，第十轮）；只有全部
-                # 分片都失败才抛。于是「源侧瞬时失败本轮内再试一次」要看两处：整体抛出的
-                # `SourceUnreadable`（下面的 except），以及成功返回、但有分片因 `SourceUnreadable`
-                # 被跳过（`reader.skipped_shards`）。后者重试用**增量**：`full` 那一趟已把整段历史
-                # 读完、被跳过的库水位线已清零，再全量重扫一遍只会白读其余分片、重复计跳过数。
-                # 被跳过的库若是「解不开」（`DecryptError` 本体）不重试——再试一次也一样。
-                run_full = full
+        try:
+            # 源侧的瞬时失败（页校验不过、快照期间主库被反复改写：微信正在写）本轮内再试一次，
+            # 不等下一轮。导出幂等、已提交的批次不重做；第一次读到的降级不重复计。
+            # 计数按各次尝试**累加**：失败的那次可能已提交了部分分片，重试时水位线已前进、
+            # 只返回剩下的行——只记最后一次会把「导进了 N 行」报成 no_new / exported=0。
+            # 失败的尝试拿不到返回值，它已提交/已跳过的行由 `on_partial` 报回来。行数一律累加：
+            # 口径是「真正新插入的行」，`full` 重试清水位线重扫时这些行已在库里、不会再数一遍。
+            # 跳过数在 `full` 下不累加：重扫会把被排除的行再挡一遍、再报一次。
+            base = len(res.degraded)
+            # 单个分片解不开时导出**跳过该库**照常返回（`reader.iter_all`，第十轮）；只有全部
+            # 分片都失败才抛。于是「源侧瞬时失败本轮内再试一次」要看两处：整体抛出的
+            # `SourceUnreadable`（下面的 except），以及成功返回、但有分片因 `SourceUnreadable`
+            # 被跳过（`reader.skipped_shards`）。后者重试用**增量**：`full` 那一趟已把整段历史
+            # 读完、被跳过的库水位线已清零，再全量重扫一遍只会白读其余分片、重复计跳过数。
+            # 被跳过的库若是「解不开」（`DecryptError` 本体）不重试——再试一次也一样。
+            run_full = full
 
-                def _partial(rows: int, skipped: int) -> None:
-                    res.exported += rows
-                    if not run_full:
-                        skipped_rows["n"] += skipped
+            def _partial(rows: int, skipped: int) -> None:
+                res.exported += rows
+                if not run_full:
+                    skipped_rows["n"] += skipped
 
-                for attempt in range(1 + SOURCE_RETRIES):
-                    readers: list[export.reader.MessageReader] = []
+            for attempt in range(1 + SOURCE_RETRIES):
+                readers: list[export.reader.MessageReader] = []
 
-                    def _on_reader(r: export.reader.MessageReader) -> None:
-                        readers.append(r)
-                        res.degraded.extend(
-                            d.envelope() for d in usecases.collect_degradations(r))
-                    try:
-                        res.exported += export.run_export(
-                            acct, full=run_full,
-                            on_reader=_on_reader,
-                            on_skipped=lambda n: skipped_rows.__setitem__(
-                                "n", skipped_rows["n"] + n),
-                            on_partial=_partial)
-                    except errors.SourceUnreadable:
-                        if attempt == SOURCE_RETRIES:
-                            res.skipped = skipped_rows["n"]
-                            raise
-                        del res.degraded[base:]
-                        time.sleep(SOURCE_RETRY_DELAY)
-                        continue
-                    # `getattr`：测试里的 reader 桩只建模各自用到的状态（同 `collect_degradations`）
-                    torn = any(isinstance(exc, errors.SourceUnreadable)
-                               for r in readers for _rel, exc in getattr(r, "skipped_shards", ()))
-                    if not torn or attempt == SOURCE_RETRIES:
-                        break
+                def _on_reader(r: export.reader.MessageReader) -> None:
+                    readers.append(r)
+                    res.degraded.extend(
+                        d.envelope() for d in usecases.collect_degradations(r))
+                try:
+                    res.exported += export.run_export(
+                        acct, full=run_full,
+                        on_reader=_on_reader,
+                        on_skipped=lambda n: skipped_rows.__setitem__(
+                            "n", skipped_rows["n"] + n),
+                        on_partial=_partial)
+                except errors.SourceUnreadable:
+                    if attempt == SOURCE_RETRIES:
+                        res.skipped = skipped_rows["n"]
+                        raise
                     del res.degraded[base:]
-                    run_full = False
                     time.sleep(SOURCE_RETRY_DELAY)
-                res.skipped = skipped_rows["n"]
-                stats.update(exported=res.exported, skipped=res.skipped)
-                # 最后一次尝试仍被跳过的库（重试补上了的不算）：本轮记 `partial`，并落进终态与日志
-                res.skipped_shards = [rel for r in readers
-                                      for rel, _exc in getattr(r, "skipped_shards", ())]
-                if res.skipped_shards:
-                    stats["skipped_shards"] = res.skipped_shards
-            except errors.KeyNotFound as exc:
-                raise _Abort(KEY_MISSING, str(exc), "重新引导") from exc
-            except errors.DecryptError as exc:
-                raise _Abort(_decrypt_status(exc), str(exc),
-                             "若是密钥失效：重新 bootstrap 后重试；若是源不可读：检查完全磁盘访问"
-                             "权限与容器路径；若是页校验失败：微信正在写（本轮已重试过一次），下一轮会再试") from exc
-            except errors.DataNotFound as exc:
-                raise _Abort(SOURCE_UNAVAILABLE, str(exc),
-                             "确认微信数据目录存在、且具备完全磁盘访问权限") from exc
-            except errors.SchemaMigrationError as exc:
-                raise _Abort(INDEX_UNAVAILABLE, str(exc), exc.hint) from exc
-            except errors.IndexUnavailable as exc:
-                raise _Abort(INDEX_UNAVAILABLE, str(exc), exc.hint) from exc
-            except errors.HomeUnavailable as exc:
-                raise _Abort(DISK_ERROR, str(exc), exc.hint) from exc
-
-            if not skip_vector:
-                res.vector = _sync_vector(acct)
-            else:
-                res.vector = {"skipped": True, "reason": "skip_vector"}
-            stats["vector"] = {k: res.vector[k] for k in
-                               ("embedded", "skipped_rows", "skipped")
-                               if k in res.vector}
-
-            # 任务书 §2 的最后一步：健康快照（与 doctor 同源，只保留计数摘要）。
-            health = diagnose(acct)
-            res.health = _health_summary(health)
-            stats["health"] = res.health
-
-            res.status = (NO_NEW if res.exported == 0 and res.skipped == 0
-                          and (res.vector or {}).get("embedded", 0) == 0
-                          else OK)
+                    continue
+                # `getattr`：测试里的 reader 桩只建模各自用到的状态（同 `collect_degradations`）
+                torn = any(isinstance(exc, errors.SourceUnreadable)
+                           for r in readers for _rel, exc in getattr(r, "skipped_shards", ()))
+                if not torn or attempt == SOURCE_RETRIES:
+                    break
+                del res.degraded[base:]
+                run_full = False
+                time.sleep(SOURCE_RETRY_DELAY)
+            res.skipped = skipped_rows["n"]
+            stats.update(exported=res.exported, skipped=res.skipped)
+            # 最后一次尝试仍被跳过的库（重试补上了的不算）：本轮记 `partial`，并落进终态与日志
+            res.skipped_shards = [rel for r in readers
+                                  for rel, _exc in getattr(r, "skipped_shards", ())]
             if res.skipped_shards:
-                # 排在向量两态之前：`vector_unavailable` 更重（退出码 1）会盖掉状态，但跳过的库
-                # 仍拼进 detail、留在 stats / 日志里；`vector_busy` 是瞬态，不盖 `partial`
-                res.status = PARTIAL
-                res.detail = (f"跳过了 {len(res.skipped_shards)} 个读不了的消息库："
-                              f"{'、'.join(res.skipped_shards)}（其余照常同步，这些库的新消息本轮没进索引）")
-                res.hint = ("页校验失败多是微信正在写，下一轮会再试；每轮都出现就看 doctor，"
-                            "若是「解不开」检查该库是否损坏，或重新 bootstrap")
-            if (res.vector or {}).get("error"):
-                res.status = VECTOR_UNAVAILABLE
-                res.detail = "；".join(x for x in (res.vector["error"], res.detail) if x)
-                res.hint = "消息已同步；向量索引失败见 doctor 的 vector/dirty 段"
-            elif res.status != PARTIAL and (res.vector or {}).get("reason") == VECTOR_BUSY:
-                res.status = VECTOR_BUSY
-                res.detail = res.vector.get("detail")
-                res.hint = "消息已同步；另一个向量构建正在进行，本轮跳过向量，下一轮会补上"
+                stats["skipped_shards"] = res.skipped_shards
+        except errors.KeyNotFound as exc:
+            raise _Abort(KEY_MISSING, str(exc), "重新引导") from exc
+        except errors.DecryptError as exc:
+            raise _Abort(_decrypt_status(exc), str(exc),
+                         "若是密钥失效：重新 bootstrap 后重试；若是源不可读：检查完全磁盘访问"
+                         "权限与容器路径；若是页校验失败：微信正在写（本轮已重试过一次），下一轮会再试") from exc
+        except errors.DataNotFound as exc:
+            raise _Abort(SOURCE_UNAVAILABLE, str(exc),
+                         "确认微信数据目录存在、且具备完全磁盘访问权限") from exc
+        except errors.SchemaMigrationError as exc:
+            raise _Abort(INDEX_UNAVAILABLE, str(exc), exc.hint) from exc
+        except errors.IndexUnavailable as exc:
+            raise _Abort(INDEX_UNAVAILABLE, str(exc), exc.hint) from exc
+        except errors.HomeUnavailable as exc:
+            raise _Abort(DISK_ERROR, str(exc), exc.hint) from exc
+
+        if not skip_vector:
+            res.vector = _sync_vector(acct)
+        else:
+            res.vector = {"skipped": True, "reason": "skip_vector"}
+        stats["vector"] = {k: res.vector[k] for k in
+                           ("embedded", "skipped_rows", "skipped")
+                           if k in res.vector}
+
+        # 任务书 §2 的最后一步：健康快照（与 doctor 同源，只保留计数摘要）。
+        health = diagnose(acct)
+        res.health = _health_summary(health)
+        stats["health"] = res.health
+
+        res.status = (NO_NEW if res.exported == 0 and res.skipped == 0
+                      and (res.vector or {}).get("embedded", 0) == 0
+                      else OK)
+        if res.skipped_shards:
+            # 排在向量两态之前：`vector_unavailable` 更重（退出码 1）会盖掉状态，但跳过的库
+            # 仍拼进 detail、留在 stats / 日志里；`vector_busy` 是瞬态，不盖 `partial`
+            res.status = PARTIAL
+            res.detail = (f"跳过了 {len(res.skipped_shards)} 个读不了的消息库："
+                          f"{'、'.join(res.skipped_shards)}（其余照常同步，这些库的新消息本轮没进索引）")
+            res.hint = ("页校验失败多是微信正在写，下一轮会再试；每轮都出现就看 doctor，"
+                        "若是「解不开」检查该库是否损坏，或重新 bootstrap")
+        if (res.vector or {}).get("error"):
+            res.status = VECTOR_UNAVAILABLE
+            res.detail = "；".join(x for x in (res.vector["error"], res.detail) if x)
+            res.hint = "消息已同步；向量索引失败见 doctor 的 vector/dirty 段"
+        elif res.status != PARTIAL and (res.vector or {}).get("reason") == VECTOR_BUSY:
+            res.status = VECTOR_BUSY
+            res.detail = res.vector.get("detail")
+            res.hint = "消息已同步；另一个向量构建正在进行，本轮跳过向量，下一轮会补上"
 
     except _Abort as exc:
         res.status, res.detail, res.hint = exc.status, exc.detail, exc.hint
@@ -582,14 +584,19 @@ def run_sync(account: str | None = None, *, full: bool = False,
         res.status, res.detail = FAILED, errors.redact(f"{type(exc).__name__}: {exc}")
     finally:
         res.finished_at = int(now if now is not None else time.time())
-        if res.account and record:
-            _record(res, stats)
-            _append_log({"ts": res.finished_at, "account": res.account,
-                         "status": res.status, "exported": res.exported,
-                         "skipped": res.skipped,
-                         "vector": stats.get("vector", {}),
-                         "duration_ms": max(0, (res.finished_at - res.started_at) * 1000)}
-                        | ({"skipped_shards": res.skipped_shards} if res.skipped_shards else {}))
+        try:
+            if res.account and record:
+                _record(res, stats)
+                _append_log({"ts": res.finished_at, "account": res.account,
+                             "status": res.status, "exported": res.exported,
+                             "skipped": res.skipped,
+                             "vector": stats.get("vector", {}),
+                             "duration_ms": max(0, (res.finished_at - res.started_at) * 1000)}
+                            | ({"skipped_shards": res.skipped_shards} if res.skipped_shards else {}))
+        finally:
+            # 终态写进索引库也在 claim 与同步锁之内：否则 purge --all / --index 可能在两步之间
+            # 删掉库、或覆盖掉这里刚写的 sync_state；放锁前落盘也顺带堵住写回已删目录的竞态。
+            stack.close()
     return res
 
 

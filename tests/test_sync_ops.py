@@ -83,6 +83,31 @@ def test_sync_exports_records_state_and_writes_a_safe_log(tmp_path, monkeypatch)
     assert str(env.wx) not in log, "日志不许出现源库路径"
 
 
+def test_sync_records_terminal_state_before_releasing_lock_and_task_record(tmp_path, monkeypatch):
+    """终态写入必须在 claim 与同步锁之内，否则 purge 可乘隙删库或覆盖 sync_state。"""
+    _env(tmp_path, monkeypatch)
+    seen = {}
+    real_record = sync._record
+
+    def probe(res, stats=None):
+        seen["running"] = [t.get("kind") for t in tasks.running()]
+        lock = paths.HOME_DIR / sync.LOCK_NAME
+        with open(lock, "a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                seen["lock"] = "free"
+                fcntl.flock(f, fcntl.LOCK_UN)
+            except OSError:
+                seen["lock"] = "held"
+        return real_record(res, stats)
+
+    monkeypatch.setattr(sync, "_record", probe)
+    res = sync.run_sync(ACCT)
+    assert res.status == "ok"
+    assert "sync" in seen["running"]
+    assert seen["lock"] == "held"
+
+
 def test_a_second_sync_with_no_new_messages_reports_no_new(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch)
     assert sync.run_sync(ACCT).status == "ok"

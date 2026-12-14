@@ -1028,10 +1028,11 @@ class MessageReader:
         # ts=50，limit=3 的首页是 6/4/5，下一页为空，1–3 永远读不到）。create_time 上没有索引，
         # 代价是每次扫该会话在这一分片里的整张表（合成加密库实测：2 万行约 +40 ms，10 万行约
         # +250 ms）；`sort_seq` 有索引但只是「约等于」时间，拿它排序同样可能漏。
+        ts_expr = "COALESCE(create_time, 0)"    # 源表可空；与 `_decode_row` 把 NULL 记成 0 同口径
         if before_ts is not None:
-            sql += " WHERE create_time < ?"
+            sql += f" WHERE {ts_expr} < ?"
             params = (int(before_ts),)
-        sql += f" ORDER BY create_time{desc}, local_id{desc}"
+        sql += f" ORDER BY {ts_expr}{desc}, local_id{desc}"
         if limit:
             sql += f" LIMIT {int(limit)}"
         out = []
@@ -1424,7 +1425,7 @@ class MessageReader:
                 try:
                     out[(chat_md5, local_id)] = _decode_content(*row)
                 except errors.DecryptError:
-                    self._record_source_degrade("messages", rel)
+                    self._record_source_degrade("message_content", rel)
                     out[(chat_md5, local_id)] = None
         return out
 
@@ -1464,7 +1465,7 @@ class MessageReader:
                             try:
                                 raw = _decode_content(mc, ct)
                             except errors.DecryptError:
-                                self._record_source_degrade("messages", rel)
+                                self._record_source_degrade("message_content", rel)
                                 continue
                             if not raw:
                                 continue
@@ -1513,7 +1514,7 @@ class MessageReader:
                                 try:
                                     raw = _decode_content(mc, ct)
                                 except errors.DecryptError:
-                                    self._record_source_degrade("messages", rel)
+                                    self._record_source_degrade("message_content", rel)
                                     raw = None
                             else:
                                 raw = None

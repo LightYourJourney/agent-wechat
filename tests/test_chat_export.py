@@ -5,7 +5,7 @@ import zlib
 
 import pytest
 
-from agent_wechat import errors, messages, paths, purge, store, tasks, usecases
+from agent_wechat import errors, exclusions, messages, paths, purge, store, tasks, usecases
 
 
 class _FakeReader:
@@ -710,6 +710,38 @@ def test_chat_purge_refuses_while_chat_index_is_running(con):
     with tasks.claim("chat_index"):
         with pytest.raises(errors.PurgeRefused, match="chat_index"):
             purge.execute_chat(purge.ChatPlan(entries=()))
+
+
+def test_chat_index_does_not_recreate_the_index_after_purge_index(con, chat_env):
+    """`purge --index` 删掉索引库后，`chat index` 只读查询、不把空库建回来，按 md5 回落。"""
+    _seed(con)
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    con.close()
+    for suffix in ("", "-wal", "-shm"):
+        pathlib.Path(f"{store.DB_PATH}{suffix}").unlink(missing_ok=True)
+    ex = exclusions.path_for(store.DB_PATH)
+    if ex.exists():
+        ex.unlink()
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+    assert not store.DB_PATH.exists(), "只读总目录页不许把已删的索引库建回来"
+    assert not ex.exists(), "也不许把排除清单建回来"
+    assert res.chats == 1
+    assert messages.degraded_chat_id("aaaa") in pathlib.Path(res.file).read_text(encoding="utf-8")
+
+
+def test_chat_index_prefers_real_chat_id_over_degraded_form(con, chat_env):
+    """同一会话同时有真名与 `md5:<hex>` 两种 chat_id 时，标签优先真名，不随分组任取。"""
+    con.execute("DELETE FROM messages")
+    con.executemany(_MSG_SQL, [
+        ("acct|aaaa|message_0.db|1", "acct", "aaaa", messages.degraded_chat_id("aaaa"),
+         "message_0.db", 1, 101, 1, 0, "退化那条", 0),
+        ("acct|aaaa|message_0.db|2", "acct", "aaaa", "wxid_testacct02",
+         "message_0.db", 2, 102, 1, 0, "真名那条", 0)])
+    con.commit()
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+    page = pathlib.Path(res.file).read_text(encoding="utf-8")
+    assert "wxid_testacct02" in page and messages.degraded_chat_id("aaaa") not in page
 
 
 def test_chat_index_on_empty_out_dir_writes_nothing(tmp_path):

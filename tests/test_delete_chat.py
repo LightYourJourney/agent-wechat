@@ -82,6 +82,10 @@ def _seed(con):
         (f"a|{VICTIM_MD5}|message_0.db|1",))
     con.execute("INSERT INTO display_names VALUES ('a',?,'u1','受害人')", (VICTIM,))
     con.execute("INSERT INTO display_names VALUES ('a',?,'u2','留下的人')", (KEEPER,))
+    # 进度元数据：水位线由 upsert_batch 写好；回看游标也带会话 md5，purge --chat 要一起删、核查要看得见。
+    for cm in (VICTIM_MD5, KEEPER_MD5):
+        con.execute("INSERT INTO audit_cursor(account, shard, chat_md5, audited_local_id,"
+                    " updated_at) VALUES ('a','message_0.db',?,1,1)", (cm,))
     con.commit()
 
 
@@ -156,12 +160,12 @@ def test_delete_chat_removes_every_place(_temp_index):
     assert got == {"messages": 2, "vectors": 0, "parts": 2, "extras": 2, "refs": 2,
                    "display_names": 1, "derived": 1, "claims": 1, "evidence": 1,
                    "derived_tombstones": 0, "derived_fts_orphans": 0, "aux": 0, "aux_fts_orphans": 0,
-        "short_fts_orphans": 0}
+                   "short_fts_orphans": 0, "watermark": 1, "audit_cursor": 1}
     assert store.chat_row_counts(con, "a", VICTIM) == {
         "messages": 0, "vectors": 0, "parts": 0, "extras": 0, "refs": 0,
         "display_names": 0, "derived": 0, "claims": 0, "evidence": 0,
         "derived_tombstones": 0, "derived_fts_orphans": 0, "aux": 0, "aux_fts_orphans": 0,
-        "short_fts_orphans": 0}
+        "short_fts_orphans": 0, "watermark": 0, "audit_cursor": 0}
     # 这两条是**宽谓词的回归**（也是上面那两条断言的补丁）：子查询版删不到孤儿，两张表各留一行
     # （`msg_parts.raw_xml` 就是 purge 要销毁的那份载荷），而上面照样全绿。
     # 判据在测试里**独立写一遍**（不借 chat_row_counts，也不用全表计数——keeper 在这两张表里
@@ -225,7 +229,11 @@ def test_delete_chat_leaves_the_other_chat_untouched(_temp_index):
         "messages": 1, "vectors": 0, "parts": 1, "extras": 1, "refs": 1,
         "display_names": 1, "derived": 1, "claims": 0, "evidence": 0,
         "derived_tombstones": 0, "derived_fts_orphans": 0, "aux": 0, "aux_fts_orphans": 0,
-        "short_fts_orphans": 0}
+        "short_fts_orphans": 0, "watermark": 1, "audit_cursor": 1}
+    assert con.execute("SELECT count(*) FROM watermark WHERE chat_md5=?", (VICTIM_MD5,)
+                       ).fetchone()[0] == 0
+    assert con.execute("SELECT count(*) FROM audit_cursor WHERE chat_md5=?", (VICTIM_MD5,)
+                       ).fetchone()[0] == 0
     assert con.execute("SELECT count(*) FROM display_names WHERE chat_id=?", (KEEPER,)
                        ).fetchone()[0] == 1
     assert con.execute("SELECT count(*) FROM messages_fts").fetchone()[0] == 1, \

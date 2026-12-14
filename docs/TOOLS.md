@@ -32,7 +32,8 @@
   与 `display` 相同、`kind` 为 `direct`；`remark` 非空就保留），见 §2、§3。
 - `truncated: true`（server `instructions` 里写了一次，各工具描述不再重复）表示结果没取全：体积预算或条数上限
   截短了它。照该工具的续取字段（`next_before_ts` / `next_offset` / `next_cursor`，或 `omitted_keys`、重跑续传）
-  与 `hint` 继续，不要当作已取全。所有工具只发文本块，没有 `structuredContent`，也不广播 `outputSchema`。
+  与 `hint` 继续，不要当作已取全。例外是 `need_confirm` 的候选截断（见 §3）：续查按 `hint` 用
+  `list_contacts(query=…)` 或 `next_offset`，`need_confirm` 信封本身没有续取字段。所有工具只发文本块，没有 `structuredContent`，也不广播 `outputSchema`。
 - **读取范围 `AGENT_WECHAT_DENY`**（逗号分隔的 chat_id）：约束**所有读会话内容的工具**——
   `get_recent_messages`、`search_history`、`semantic_search`、`search_messages`、`get_message_context`、
   `get_message_media`、`get_message_parts`、`export_chat`、`export_chat_media`、`export_moments`。点名读取被拒
@@ -254,7 +255,7 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 
 候选只含 `username`、`display` 与非私聊的 `kind`：`kind` 省略 = `direct` 私聊（与 list_contacts 同一口径）。
 候选最多列 10 个；命中更多时**不静默截断**，信封另带 `total`（命中总数）、`truncated: true` 与 `hint`
-（用更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余）。未截断时只有 `need_confirm`
+（用更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余，`next_offset` 续取）。未截断时只有 `need_confirm`
 一个键，形状同上。CLI 的 stdout 候选列表不变，stderr 说明行会补「共 N 个，只列了前 10 个」。
 
 **错误返回**：`{"error": "找不到联系人「XXX」，请用 list_contacts 查询"}`。
@@ -1026,12 +1027,13 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 **前提**：内容读的是本地检索库的 `msg_parts` 表。第十轮起 **`export` 在写消息的同一事务里写
 `msg_parts`**（与回填同一份解析 / 规范化 / 压缩），新到的 appmsg 导出即有内容；导出写它**之前**就进了
 索引的历史 appmsg 需跑一次 **CLI `agent-wechat appmsg rebuild`** 补齐。**表里一行都没有时每个 key 都
-答不出东西**，此时信封另带 `hint` 与 `degraded` 说明。
+答不出东西**，此时信封另带 `degraded` 说明（回答里已有位置/名片的 `extras` 时不再给 `hint`）。
 
 **空答案有三种成因，信封分得开**：
 
-1. **`msg_parts` 一行都没有**（账号级：没回填过、导出也还没写进任何 appmsg）→ `degraded` + `hint`
-   （「请先运行 CLI：agent-wechat appmsg rebuild」）；
+1. **`msg_parts` 一行都没有**（账号级：没回填过、导出也还没写进任何 appmsg）→ `degraded` 恒有；
+   `hint`（「请先运行 CLI：agent-wechat appmsg rebuild」）只在回答里没有位置/名片的 `extras` 时给
+   ——只答了位置/名片时，答案本身说明了能取到什么；
 2. 这条消息本来就不是 appmsg → 只列在 `unanswered`，**不带**回填相关的 `degraded` / `hint`；
 3. **缺内容的 appmsg**——按**索引里这条消息的类型**判（是 appmsg、`msg_parts` 里却没有）：成因是
    「导出写 `msg_parts` 之前入库的历史」，或那条 appmsg 的载荷本身为空 / 解不开 / 被守卫拒绝（这几种
@@ -1189,7 +1191,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - `msg_parts` 一行都没有时信封给**两条**、且**分工不复读**：`degraded` 给结构化记录
   （`capability: "msg_parts"`，`effect` 说清少了什么：「msg_parts 还是空的（没回填过、导出也还没写进任何
   appmsg）：引用 / 链接 / 文件 / 转账一律取不到内容」），`hint` 只给**可操作的那一句**「请先运行 CLI：
-  `agent-wechat appmsg rebuild`」。空答案必须自证是哪一种空（与 §11 的「本地索引为空」
+  `agent-wechat appmsg rebuild`」——但回答里已有位置/名片的 `extras` 时 `hint` 为 `None`（已有答案，
+  不叫用户白跑回填；`degraded` 仍在）。空答案必须自证是哪一种空（与 §11 的「本地索引为空」
   同一约定）。表里有行、但 `unanswered` 里有缺内容的 appmsg，同样两条：`degraded`
   一条 `msg_parts`（「unanswered 里有 N 条 appmsg 没有内容（导出写 msg_parts 之前入库的历史，或载荷为空 /
   解不开）…」），`hint` 为「请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史；之后仍没有的是载荷

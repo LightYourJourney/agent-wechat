@@ -353,10 +353,15 @@ def fetch(m: moments.SnsMedia, *, timeout: float = 20.0, attempts: int = 3,
             # 连接中途断开时 `read` 不抛、只返回半截体，魔数对就会被当成功落盘（审查合成复现）。
             # 两者都按**可重试**失败——下次也许就是整份。
             bad: Exception | None = None
+            try:
+                declared_len = (int(declared) if declared and declared.isascii()
+                                and declared.isdigit() else None)
+            except ValueError:                 # 超长数字串（int 转换上限）：按无此头处理
+                declared_len = None
             if status != 200:
                 bad = _UnexpectedStatus(status)
-            elif declared.isdigit() and not chunked and len(raw) != int(declared):
-                bad = http.client.IncompleteRead(raw, int(declared) - len(raw))
+            elif declared_len is not None and not chunked and len(raw) != declared_len:
+                bad = http.client.IncompleteRead(raw, declared_len - len(raw))
             if bad is not None:
                 last = bad
                 if i < attempts - 1:

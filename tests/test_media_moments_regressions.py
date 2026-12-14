@@ -97,6 +97,13 @@ def test_png_with_trailing_data_after_iend_is_complete():
     assert media.image_complete(_png(), "png")
 
 
+def test_png_truncated_inside_iend_chunk_is_incomplete():
+    """IEND 必须是一个完整的 12 字节 chunk（长度 + 类型 + CRC）：截在最后 1–11 字节也算截断。"""
+    full = _png()
+    for cut in range(1, 12):
+        assert not media.image_complete(full[:-cut], "png"), cut
+
+
 def test_png_truncated_with_iend_bytes_inside_idat_is_incomplete():
     """IDAT 数据里碰巧出现 `IEND` 字节：修前截在那附近就被判完整。"""
     full = _png(idat=bytes(250) + b"IEND" + bytes(46))

@@ -181,6 +181,14 @@ def test_time_window_filters_both_paths(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- 预算 / 遮盖
 
+def test_snippet_ignores_brackets_in_message_body_when_locating_hit():
+    """正文自带的 【…】 先被高亮正则匹配到：此前按它定位，命中词在长正文里就被截到开头去了。"""
+    content = "【公告】" + "甲" * 60 + "开会" + "乙" * 20
+    snip = "【公告】" + "甲" * 60 + "【开会】" + "乙" * 20
+    snippet = retrieval._hit_snippet(content, snip, None, "开会")
+    assert snippet.startswith("…") and "开会" in snippet
+
+
 def test_snippets_are_bounded_and_masked(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch)
     res = retrieval.search_messages("联系", account=ACCT, mode="keyword")

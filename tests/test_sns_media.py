@@ -169,6 +169,15 @@ def test_fetch_returns_plaintext_when_not_encrypted():
     assert sns_media.fetch(_m(key="3"), opener=op) == body
 
 
+def test_fetch_ignores_unparseable_content_length_headers():
+    """Content-Length 是第三方响应头：Unicode 数字（²）或超长数字串曾让 `int()` 在 try 外抛
+    裸 ValueError，整次朋友圈导出崩掉；按「没有这个头」处理。"""
+    body = b"\xff\xd8\xffplain"
+    for declared in ("²", "9" * 5000):
+        op = _Opener([(body, {"Content-Length": declared})])
+        assert sns_media.fetch(_m(key="3"), opener=op, attempts=1) == body
+
+
 def test_fetch_retries_then_succeeds():
     plain = b"\xff\xd8\xff" + bytes(50)
     op = _Opener([TimeoutError("x"), TimeoutError("y"), _enc(plain, "3")])

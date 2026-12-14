@@ -76,16 +76,25 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     with contextlib.ExitStack() as stack:
         con = None
         if "video" in kinds or "sticker" in kinds:
-            # 只有视频与贴纸的**归属**需要索引（图片按目录枚举、语音走 media_*.db）：
-            # 不导这两类的调用不该多背一条失败路径。
+            # 视频与贴纸的**归属**需要索引（语音走 media_*.db）。
             try:
                 con = stack.enter_context(store.open())
             except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
-                # 索引打不开 → **不导视频**。绝不能退回 `con=None` 那条账号级枚举：它会把
+                # 索引打不开 → **不导视频/贴纸**。绝不能退回 `con=None` 那条账号级枚举：它会把
                 # 账号级视频树里的全部文件算到本次请求的会话头上（错归属，比不导出更坏——
-                # 本任务修的就是这个缺陷）。其余类型照常导。
+                # 本任务修的就是这个缺陷）。图片仍按目录枚举导出，只缺 missing 计数；其余照常导。
                 index_note = errors.redact(str(exc))
                 kinds_to_export = [k for k in kinds if k not in ("video", "sticker")]
+        elif "image" in kinds:
+            # 只导图片时仍要读 `media_refs` 计 `image.missing`：只读连接，索引不存在就不打开
+            # （不在空目录里建库），按「计数不可用」降级。
+            if not store.DB_PATH.exists():
+                index_note = "本地索引还不存在"
+            else:
+                try:
+                    con = stack.enter_context(store.open_readonly())
+                except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
+                    index_note = errors.redact(str(exc))
         # 显式 out_dir 走 `_resolve_out` 绝对化（同 chat_export / message_media）：相对路径
         # 会原样回到信封的 out_dir 里，MCP 客户端拿它没用。
         # 整个写盘期间在任务注册表里占一条 running 记录：`purge --chat` 的在飞闸门据此拒绝，
@@ -101,9 +110,13 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
         # 印出「未导出任何——」这种半截话（写完当场踩过一次）。
         dropped = "、".join(zh for en, zh in (("video", "视频"), ("sticker", "贴纸"))
                             if en in kinds)
-        report.degraded.append(
-            f"索引库不可用（{index_note}）：本次未导出任何{dropped}——它们的归属按 media_refs "
-            "索引，没有索引时无从判断某条属于哪个会话")
+        if dropped:
+            report.degraded.append(
+                f"索引库不可用（{index_note}）：本次未导出任何{dropped}——它们的归属按 media_refs "
+                "索引，没有索引时无从判断某条属于哪个会话")
+        if "image" in kinds:
+            report.degraded.append(
+                f"索引库不可用（{index_note}）：本机已不在的图片未计入 image.missing")
     return MediaExportResult(chat_id=chat_id, out_dir=report.out_dir, report=report)
 
 

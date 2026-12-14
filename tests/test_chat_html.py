@@ -50,6 +50,18 @@ def test_media_exported_renders_an_element_others_render_distinct_placeholders()
     assert ab != go
 
 
+def test_media_block_replaces_its_placeholder_text():
+    """导出成功的媒体已有 <img> 块，不再另印 `[image]` 占位那一行。"""
+    from agent_wechat.usecases import MediaRefState
+    out = chat_html.render(chatview.build(
+        "c", title="t", rows=[{"msg_key": "k1", "ts": 1, "msg_type": 3,
+                               "content": "[image]", "sender_name": "我", "is_self": True}],
+        parts={}, media={"k1": MediaRefState(msg_key="k1", ts=1, kind="image",
+                                             status="exported", path="/out/a.jpg")},
+        out_dir="/tmp", truncated=False, unparsed=0, rejected=0, degraded=()))
+    assert "<img" in out and "[image]" not in out
+
+
 def test_quote_renders_as_a_jump_link_when_target_in_range():
     a = chatview.anchor_of("k1")
     quote = appmsg.AppMsg(kind=57, title="同意", fields=(), link=None, file=None,

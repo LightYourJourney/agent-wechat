@@ -151,6 +151,11 @@ def _fold_self(out: dict, src: dict, name_key: str) -> None:
         out["is_self"] = False
 
 
+def _routes(hits: Sequence[dict]) -> set[str]:
+    """命中涉及的检索路由（keyword / semantic / derived…）。"""
+    return {r for h in hits for r in h.get("sources") or ()}
+
+
 def _slim_hit(h: dict, name_key: str, drop: Collection[str]) -> dict:
     """检索命中的瘦身（search_history / search_messages 共用，只改 MCP 形态）：空值与 `drop` 里的键
     省略；`ts` 换成 `when`（秒级时间在 msg_key 末段）；`is_self` 并进发送者名（`_fold_self`）。"""
@@ -642,13 +647,12 @@ def search_messages(query: str, contact: str | None = None,
     # 每条的 untrusted 与顶层重复；单路模式下 sources/ranks 恒为那一路，不携带信息——hybrid 里
     # 全部命中也只来自同一路时（无向量索引的默认态）同理，出现 ≥2 路才保留。budget 里
     # 的 approx_tokens 严重偏低、只会误导，整块不给（CLI 的 retrieve 仍有）
-    routes = {r for h in res["hits"] for r in h.get("sources") or ()}
-    drop = {"untrusted"} | ({"sources", "ranks"} if len(routes) <= 1 else set())
+    drop = {"untrusted"} | ({"sources", "ranks"} if len(_routes(res["hits"])) <= 1 else set())
     res.pop("budget", None)
     hits = [_slim_hit(h, "sender", drop) for h in res["hits"]]
     keep = _fit_budget(hits, newest_first=True, envelope=res)
     kept = hits[:keep]
-    if "sources" not in drop and len({r for h in kept for r in h.get("sources") or ()}) <= 1:
+    if "sources" not in drop and len(_routes(kept)) <= 1:
         for h in kept:                     # 截断后只剩一路，同样不携带信息
             h.pop("sources", None)
             h.pop("ranks", None)
