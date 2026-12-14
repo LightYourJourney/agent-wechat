@@ -884,3 +884,85 @@ Sonnet，10 个任务各 1 次，新旧两版同时跑：
 | 费用 | $0.306 | $0.300 |
 
 每个任务的调用序列逐项相同，只有「报销·谁说的」一题旧版选 `search_history`、新版选 `search_messages`（两者都在期望集合内）。每个任务的输入少约 94 token，合计少 1.0%。描述精简没有让选工具变差；每次 1 个样本，耗时差异在噪声内，不作结论。
+
+## 16. 第八轮：候选截断不再静默、hybrid 单路命中省掉 sources/ranks（2026-12-14）
+
+基线为提交 `880ecfa`。基准用 `scripts/mcp_bench.py --contacts 12800 --groups 230 --shards 6`（20 × 1500 条合成消息，全程合成数据，没碰真实微信库）。旧版源码解到 `/tmp/aw-r8/base_src`，运行时核对 `agent_wechat.__file__` 指向它；本轮新增了两个用例，所以**新版脚本**用 `PYTHONPATH` 指向旧版 `src` 去跑旧版（旧版没有这两处改动，用例本身都能执行）。按 旧、新、新、旧 顺序各跑两轮，运行结束时 `uptime` 负载 5.8 / 8.1 / 14.3，延迟噪声比上一轮大。
+
+### 16.1 审计发现
+
+1. **延迟已不是问题**：各工具调用 0.1–13 ms（中位数），`list_contacts` 0.3 ms，最重的 500 条最近消息 12 ms；常驻进程首次读微信库约 130 ms（预热后 14 ms）。再压延迟没有可见收益。
+2. **固定开销已经很低**：15 份工具定义约 3,242 估算 token（紧凑 JSON 11,440 字节），instructions 486。冷启动约 320 ms，大头是 MCP SDK 的 import，`list_tools` 本身 1.8 ms，不在本项目的可优化范围。
+3. **找到两处动态浪费 / 缺陷**：
+   - `need_confirm` 候选被 `MAX_CANDIDATES = 10` **静默**截掉：联系人「同事」匹配 19 个，只回 10 个，没有任何字段说明还有更多。这违反「不静默截断」。
+   - `search_messages` 默认 `hybrid`，在没有向量索引（默认状态）时所有命中都只来自 `keyword` 一路，每条还带 `"sources":["keyword"],"ranks":{"keyword":N}`（N 恰等于名次），不携带信息。第五轮已在单路模式下去掉它们，hybrid 单路这个默认态漏掉了。
+
+### 16.2 改了什么
+
+| # | 改动 | 位置 |
+|---|---|---|
+| 1 | `NeedConfirm` 新增 `total: int = 0`（0 = 未截断，旧的直接构造不用改）；`ChatContext.resolve` 在命中数超过 `MAX_CANDIDATES` 时记下总数 | `usecases/_core.py` `NeedConfirm` / `ChatContext.resolve` |
+| 2 | MCP `_need_confirm`：未截断时形状不变（只有 `need_confirm`）；截断时另带 `total`、`truncated: true` 与 `hint`（更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余，`next_offset` 续取）。`hint` 不写 `offset=10`：候选在「整串精确匹配有多个」时会收窄成那几个，此时 `list_contacts` 的顺序与候选不同，写死偏移会误导 | `mcp_server.py` `_need_confirm` |
+| 3 | CLI 的 `_need_confirm`：stdout 候选 JSON 不变，stderr 说明行截断时追加「（共 N 个，只列了前 10 个）」 | `cli.py` `_need_confirm` |
+| 4 | `search_messages`：hybrid 下全部命中的 `sources` 并集只有一路时，整体去掉每条的 `sources` / `ranks`（在 `_fit_budget` 之前决定，省下的字节也计入预算）；出现 ≥2 路就全部保留。工具描述同步改为「多路才含 sources/ranks」，并从同一描述里省了几个字，工具定义体积不变（3,242 / 11,440 字节） | `mcp_server.py` `search_messages` |
+| 5 | `scripts/mcp_bench.py` 新增 `search_messages#hybrid`（默认 mode，合成环境无向量，即默认态）与 `get_recent_messages#ambiguous`（「同事」命中 19 个联系人） | `scripts/mcp_bench.py` |
+
+### 16.3 前后对比
+
+响应体积（`text_tokens`，服务端预算用的标定估算；旧 → 新，同一批次四轮，体积是确定的、两轮相同）：
+
+| 场景 | 旧 | 新 | 变化 |
+|---|---:|---:|---:|
+| `search_messages` 默认 hybrid，20 条（无向量） | 2,559（4,763 字符） | 2,192（3,872 字符） | **−367（−14.3%）** |
+| `get_recent_messages` 歧义「同事」（19 个命中） | 223（487 字符） | 299（612 字符） | +76（说清「共 19 个，只列了 10 个」与续取办法的代价；此前是静默丢 9 个） |
+| 其余 14 个用例 | — | — | 0（`get_account_status` 139 → 138 的 1 token 差来自返回里随运行变化的数值，不是本轮改动） |
+| 工具定义 15 份（旧口径估算） | 3,242 | 3,242 | 0 |
+| instructions | 486 | 486 | 0 |
+
+延迟中位数（毫秒；旧两轮 / 新两轮）。机器负载高，差异在噪声内，没有可归因的回归：
+
+| 场景 | 旧 | 新 |
+|---|---:|---:|
+| 片段检索 hybrid | 10.6 / 9.1 | 9.7 / 11.4 |
+| 歧义「同事」 | 0.6 / 0.6 | 0.6 / 0.6 |
+| 全文检索 20 条（keyword） | 8.6 / 8.6 | 8.2 / 8.2 |
+| 最近消息 50 条 | 3.1 / 2.4 | 3.2 / 3.2 |
+| 全文检索 300 条 | 12.6 / 12.4 | 12.1 / 13.1 |
+| 全量重导任务（`wait=60`） | 0.62 / 0.61 s | 0.58 / 0.58 s |
+
+hybrid 在新版多做的只是对命中做一次并集（几十个元素），低于测量精度；新版 hybrid 两轮的 9.7 / 11.4 ms 跨度（1.7 ms）大于它与旧版的差。冷启动初始化 318–325 ms（旧）与 369–416 ms（新）的差异出在运行时机（新版在负载最高的时段跑，且本轮没有碰启动路径），不是改动所致，没有据此下结论。
+
+复现：
+
+```bash
+# 新版（工作区）
+.venv/bin/python scripts/mcp_bench.py --contacts 12800 --groups 230 --shards 6 --json /tmp/aw-r8/after1.json
+# 旧版：解出 880ecfa 的 src，用新脚本跑
+git archive 880ecfa src | tar -x -C /tmp/aw-r8/base_src
+PYTHONPATH=/tmp/aw-r8/base_src/src .venv/bin/python scripts/mcp_bench.py --contacts 12800 --groups 230 --shards 6 --json /tmp/aw-r8/base1.json
+```
+
+### 16.4 不变量
+
+- 工具名、参数、默认值、返回结构只做加法：`need_confirm` 未截断时与此前逐字节相同，截断时多出 `total` / `truncated` / `hint` 三个键；`sources` / `ranks` 在多路命中时与此前相同。
+- 没有静默截断：候选被截时说明总数、已列数量与续取办法；hybrid 多路命中时 `sources` / `ranks` 完整保留。
+- `untrusted`、`AGENT_WECHAT_DENY`、账号隔离未动。CLI 的 stdout JSON 形状不变。
+
+### 16.5 考虑过但没做
+
+- **列式 / 按行文本输出**：理论上还能再省一截，但会改返回结构，需要真实模型评测验证选工具与解析不退化，本轮不做。
+- **去掉恒在的 `degraded: []`**：TOOLS.md 明确写了「信封总是带这个键」，去掉会破坏该文档化契约。
+- **`export_full_history` 里 `id` 与 `task_id` 重复、`export_chat` 返回的绝对文件路径**：为兼容保留（调用方已按这些键取值）。
+- **进度通知**：工具是同步的，长任务用 `wait` 参数长轮询，没有需要推进度的场景。
+- **缩短 `msg_key`**：会破坏已交给模型和脚本的键，兼容代价大于收益。
+- **隐藏低频工具**：会损害可发现性，15 份定义合计仅约 3.2k token，不值得。
+
+### 16.6 验证
+
+新增 `tests/test_mcp_round8.py`（9 项）：候选超过 10 个时 `total` 记录且恰好 10 个不记；MCP 信封截断时带 `total` / `truncated` / `hint`、≤ 10 个与旧构造不多出键；`get_recent_messages` 端到端；hybrid 单路（`keyword` 或 `derived`）去掉 `sources` / `ranks`、≥ 2 路（含一条同时带两路）保留；描述措辞。`bash scripts/check.sh` 全部门禁通过，3,165 项通过、9 项按默认配置排除。
+
+### 16.7 下一轮方向
+
+- 真实模型评测列式 / 行文本输出的收益与退化，再决定是否改返回结构。
+- 有向量索引的真机上测 hybrid 多路命中的体积（本轮的节省只在单路默认态）。
+- 候选很多时（>10）观察模型是否更愿意用 username 重试，而不是翻 `list_contacts`。

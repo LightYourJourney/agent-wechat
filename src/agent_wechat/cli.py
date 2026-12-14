@@ -30,7 +30,8 @@ def _need_confirm(contact: str, nc: usecases.NeedConfirm) -> int:
     stderr，退出码 1。stdout 保持可被脚本直接 json 解析。
     """
     print(json.dumps([c.to_dict() for c in nc.candidates], ensure_ascii=False))
-    print(f"无法唯一解析「{contact}」；候选见 stdout 列表，请用 username 重试",
+    more = f"（共 {nc.total} 个，只列了前 {len(nc.candidates)} 个）" if nc.total > len(nc.candidates) else ""
+    print(f"无法唯一解析「{contact}」；候选见 stdout 列表{more}，请用 username 重试",
           file=sys.stderr)
     return 1
 

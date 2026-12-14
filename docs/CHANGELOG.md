@@ -3,6 +3,12 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### MCP 第八轮优化（2026-12-14）
+
+- **MCP 接口变更（仅加法）**：`need_confirm` 候选被截到前 10 个时不再静默：信封另带 `total`（命中总数）、`truncated: true` 与 `hint`（用更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余）；≤ 10 个时形状不变。CLI 的 stdout 候选列表不变，stderr 说明行截断时补「共 N 个，只列了前 10 个」。`usecases.NeedConfirm` 新增带默认值的 `total` 字段。
+- **MCP 接口变更**：`search_messages` 在 hybrid 下，若全部命中只来自同一路（没有向量索引的默认态，只有 keyword），不再给每条重复的 `sources` / `ranks`；出现 ≥ 2 路时仍全部保留。合成基准上默认 hybrid 20 条 2,559 → 2,192 估算 token（−14%）；歧义「同事」调用多 76 token（说清共 19 个、只列了 10 个）。工具定义体积不变。
+- `scripts/mcp_bench.py` 新增 `search_messages#hybrid` 与 `get_recent_messages#ambiguous` 用例。审计结论：服务端延迟已在 0.1–13 ms，固定开销约 3.2k token，本轮只修这两处动态浪费 / 缺陷。详见 [MCP_EFFICIENCY.md §16](MCP_EFFICIENCY.md#16-第八轮候选截断不再静默hybrid-单路命中省掉-sourcesranks2026-12-14)。
+
 ### MCP 第七轮优化（2026-12-14）
 
 - **MCP 接口变更**：`list_contacts` 的 `contacts` 与各工具 `need_confirm` 的候选只列有值的键，`nick_name` 与 `display` 相同时省略，`kind` 为 `direct` 时省略（没有 `kind` = 私聊）；`remark` 非空就保留（有没有备注是区分同名联系人的信息）；`username`、`display` 恒在。CLI 输出不变。默认 20 条的 `list_contacts` 约 958 → 738 估算 token（合成名册里每项都有备注，保留 `remark` 后比此前的 583 多一些）。

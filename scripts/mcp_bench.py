@@ -193,6 +193,10 @@ async def calls(tmp: pathlib.Path, chats: int, per_chat: int, runs: int = 5,
         ("search_history", {"query": "会议"}),
         ("search_messages", {"query": "会议", "mode": "keyword"}),
         ("search_messages#overview", {"query": "会议", "mode": "keyword", "limit": 1}),
+        # 默认 mode=hybrid：合成环境没有向量索引，只有 keyword 一路（默认态），第八轮省掉 sources/ranks
+        ("search_messages#hybrid", {"query": "会议"}),
+        # 「同事」命中 19 个联系人（> MAX_CANDIDATES）：第八轮起不静默截断，带 total/truncated/hint
+        ("get_recent_messages#ambiguous", {"contact": "同事"}),
         ("get_recent_messages#15", {"contact": "张三", "limit": 15}),
         ("get_message_context", {"contact": "张三", "msg_key": key}),
         ("get_message_context#at", {"contact": "张三", "at": first["hits"][0]["when"]}),

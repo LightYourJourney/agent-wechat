@@ -253,6 +253,9 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 ```
 
 候选只含 `username`、`display` 与非私聊的 `kind`：`kind` 省略 = `direct` 私聊（与 list_contacts 同一口径）。
+候选最多列 10 个；命中更多时**不静默截断**，信封另带 `total`（命中总数）、`truncated: true` 与 `hint`
+（用更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余）。未截断时只有 `need_confirm`
+一个键，形状同上。CLI 的 stdout 候选列表不变，stderr 说明行会补「共 N 个，只列了前 10 个」。
 
 **错误返回**：`{"error": "找不到联系人「XXX」，请用 list_contacts 查询"}`。
 
@@ -1228,7 +1231,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 数字 = 没列出的会话数。`semantic` 没有「全部命中」的概念，不给；CLI `retrieve` 也不给。
 每条 hit 有 `msg_key / chat_id / when / sender / snippet`（没有 `ts`：秒级时间在 `msg_key` 末段；**自己发的
 `sender` 是「我」**，所以不再单给 `is_self`，对方恰好也叫「我」时那条带 `"is_self": false`，口径同 §3），`hybrid` 下另有
-`sources / ranks`（命中自哪几路、各路名次；单路模式下它们恒为那一路，MCP 不返回），语义命中另有
+`sources / ranks`（命中自哪几路、各路名次；**只在本次结果里出现 ≥2 路时才返回**——单路模式、或 hybrid 但全部命中同出一路（如没有向量索引，只有 keyword）时它们不携带信息，MCP 整体省略），语义命中另有
 `distance`；微信里已删除的命中另有 `source_deleted: true`（只在为真时出现）；关键词一路只在引用原文 /
 合并转发子消息里命中的另有 `matched_in`（`"quote"` / `"forwarded"`，口径见 §6），它的 `snippet` 取自命中的
 那段、以「[引用原文] 」/「[转发记录] 」开头（同样先遮盖整段再截取）；语义一路的文档文本含引用原文（见 §7）。**没有 `content`**——完整正文用 §15。顶层 `untrusted: true` 标明整份结果是不可信数据

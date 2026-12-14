@@ -129,7 +129,7 @@ def to_accounts(account: str | None) -> list[str] | None:
 
 # ---------- 结果类型 ----------
 
-MAX_CANDIDATES = 10          # 候选一律截前 10：避免刷屏，两个入口同一口径
+MAX_CANDIDATES = 10          # 候选一律截前 10：避免刷屏，两个入口同一口径（截了要说，见 NeedConfirm.total）
 
 
 @dataclass(frozen=True)
@@ -149,6 +149,9 @@ class NeedConfirm:
     """contact 命中多个联系人：不是错误，入口应让用户/agent 消歧，不要猜。"""
 
     candidates: list[Candidate]
+    # 命中总数：比 candidates 多说明列表被 MAX_CANDIDATES 截过（入口据此告知「还有 N 个」）。
+    # 0 = 未截断（等于 len(candidates)），老的直接构造不用改
+    total: int = 0
 
 
 @dataclass(frozen=True)
@@ -197,7 +200,8 @@ class ChatContext:
             # 后缀由各自的适配层追加——本层不产生展示文案。
             raise errors.ContactNotFound(f"找不到联系人「{contact}」")
         return NeedConfirm([Candidate(c["username"], c["display"], c["kind"])
-                            for c in cands[:MAX_CANDIDATES]])
+                            for c in cands[:MAX_CANDIDATES]],
+                           total=len(cands) if len(cands) > MAX_CANDIDATES else 0)
 
     def resolve_optional(self, contact: str | None) -> str | None | NeedConfirm:
         """可选 contact：空 → None（不限会话）；否则同 resolve（歧义给候选、未命中抛错）。

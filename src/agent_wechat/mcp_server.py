@@ -452,7 +452,12 @@ def _slim_contact(c: dict) -> dict:
 
 def _need_confirm(nc: usecases.NeedConfirm) -> dict:
     """消歧是正常结果而非错误：翻成与 TOOLS.md 一致的 need_confirm 信封。"""
-    return {"need_confirm": [_slim_contact(c.to_dict()) for c in nc.candidates]}
+    out: dict[str, Any] = {"need_confirm": [_slim_contact(c.to_dict()) for c in nc.candidates]}
+    if nc.total > len(nc.candidates):     # 候选被截过：不静默，说清总数与怎么看其余
+        out["total"], out["truncated"] = nc.total, True
+        out["hint"] = (f"共 {nc.total} 个候选，只列了前 {len(nc.candidates)} 个：用更完整的名字或 "
+                       "username 重试，或 list_contacts(query=该名字) 翻看其余（next_offset 续取）")
+    return out
 
 
 @server.tool(annotations=_READ_ONLY)
@@ -625,8 +630,8 @@ def search_messages(query: str, contact: str | None = None,
                     after_ts: int | None = None, before_ts: int | None = None,
                     limit: int = 20, mode: str = "hybrid",
                     account: str | None = None) -> dict:
-    """首选检索，返回片段和 msg_key。仅举例或列会话用 keyword、limit=1。任选一条看前后文时先取 5 条，优先用较早候选的键调 get_message_context，最新消息可能没有下文。
-    mode 可选 keyword、semantic 或默认 hybrid（关键词、语义、OCR/ASR 按键去重，含 sources/ranks）。无向量时 hybrid 仍查关键词和派生文本，semantic 返回空，见 degraded。
+    """首选检索，返回片段和 msg_key。仅举例或列会话用 keyword、limit=1。任选一条看前后文时先取 5 条，优先用较早候选的键调 get_message_context，最新的可能无下文。
+    mode 可选 keyword、semantic 或默认 hybrid（关键词、语义、OCR/ASR 按键去重，多路才含 sources/ranks）。无向量时 hybrid 查关键词和派生文本，semantic 返回空，见 degraded。
     仅引用或转发子消息命中带 matched_in。片段每条≤200 字、共≤8000 字，截短或命中多于 limit 标 truncated。candidates 为去重候选数。
     chats 给显示名。不限 contact 的 keyword/hybrid 另给时间窗内全部关键词命中数 chat_hits 和完整标记 chats_complete，与 limit 无关。after_ts 含，before_ts 不含。"""
     res = usecases.search_messages(query, contact=contact, account=account,
@@ -634,9 +639,12 @@ def search_messages(query: str, contact: str | None = None,
                                    limit=limit, mode=mode, with_chats=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
-    # 每条的 untrusted 与顶层重复；单路模式下 sources/ranks 恒为那一路，不携带信息。budget 里
+    # 每条的 untrusted 与顶层重复；单路模式下 sources/ranks 恒为那一路，不携带信息——hybrid 里
+    # 全部命中也只来自同一路时（无向量索引的默认态）同理，出现 ≥2 路才保留。budget 里
     # 的 approx_tokens 严重偏低、只会误导，整块不给（CLI 的 retrieve 仍有）
-    drop = {"untrusted"} | (set() if res.get("mode") == "hybrid" else {"sources", "ranks"})
+    routes = {r for h in res["hits"] for r in h.get("sources") or ()}
+    single = res.get("mode") != "hybrid" or len(routes) <= 1
+    drop = {"untrusted"} | ({"sources", "ranks"} if single else set())
     res.pop("budget", None)
     hits = [_slim_hit(h, "sender", drop) for h in res["hits"]]
     keep = _fit_budget(hits, newest_first=True, envelope=res)
