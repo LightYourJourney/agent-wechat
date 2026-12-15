@@ -215,8 +215,14 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
             "msg_key 与 at 必须二选一" + ("（两个都给了）" if msg_key else "（两个都没给）"),
             hint="有 msg_key（search_* 或非文字消息给的）就传 msg_key；文字消息没有键，"
                  "传 at=它的 when（带完整日期，YYYY-MM-DD HH:MM）")
+    if contact is not None and not contact.strip():
+        raise errors.SearchInputError(
+            "contact 不能为空",
+            hint="按 msg_key 查时 contact 用来校验归属；按 at 查时用来限定会话")
+    if not store.DB_PATH.exists():
+        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     ctx = pkg_context(account)
-    chat_id = ctx.resolve_optional(contact)
+    chat_id = ctx.resolve(contact) if contact is not None else None
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     if at is not None:
@@ -320,6 +326,9 @@ def build_vector_index(account: str | None = None, rebuild: bool = False) -> dic
         # 显式账号先校验（与其它工具一致：不存在就报错）——否则 `account="typo"` 会登记一条
         # 什么都不嵌的任务正常结束，调用方以为建好了。
         ensure_indexed_account(account)
+    elif not store.DB_PATH.exists():
+        # 省略账号同样不能静默登记一条建空库的任务（文档承诺「索引还不存在时报错」）。
+        raise errors.IndexMissing("本地索引还不存在", hint="先导出聊天记录，再构建向量索引")
     return {"task_id": start_vector_build(to_accounts(account), rebuild),
             "status": "running"}
 

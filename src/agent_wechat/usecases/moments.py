@@ -99,8 +99,8 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     except OSError as exc:
         raise errors.MediaOutputError(f"写产物失败：{index}") from exc
     try:
-        # 尽力而为（同 media._chmod_quiet / _save 的立场）：权限没收紧只是这一级没收紧，
-        # 不该让「全部媒体都已下载完」之后的一次 chmod 失败把整次导出作废。
+        # 文件级 0600 收尾尽力而为：目录树已由 ensure_tree 强制 0700/校验属主，这里不改
+        # 目录；单文件 chmod 失败不该把「全部媒体都已下载完」的导出作废。
         index.chmod(0o600)
     except OSError:
         pass

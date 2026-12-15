@@ -444,7 +444,14 @@ class _Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):   # `[1]` / `1`：此前 `.get` 抛裸 AttributeError、连接断开
                 raise errors.DerivedInputError("请求体必须是 JSON 对象")
             derivation_id = str(body.get("derivation_id") or "")
-            _json(self, 200, derived.delete_derived(derivation_id))
+            acct_raw = body.get("account")
+            acct = None
+            if acct_raw is not None:
+                if not isinstance(acct_raw, str) or not acct_raw.strip():
+                    raise errors.DerivedInputError("account 必须是非空字符串")
+                acct = _account({"account": [acct_raw.strip()]})
+            _json(self, 200, derived.delete_derived(
+                derivation_id, deny=retrieval.denied_chat_ids(), account=acct))
         except (ValueError, errors.AgentWeChatError) as exc:
             payload = (errors.to_payload(exc) if isinstance(exc, errors.AgentWeChatError)
                        else {"error": errors.redact(str(exc))})
@@ -539,6 +546,11 @@ def _limit(qs: dict, default: int = 30) -> int:
 
 
 def _route(path: str, qs: dict) -> dict:
+    with store.readonly_scope():
+        return _route_impl(path, qs)
+
+
+def _route_impl(path: str, qs: dict) -> dict:
     if path == "/api/status":
         return _status()
     acct = _account(qs)

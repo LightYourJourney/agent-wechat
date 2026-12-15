@@ -225,6 +225,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
             if _is_structural(msg):
                 rows = []
                 mode = "like"            # 降级要说出来：不再假报 mode=fts
+                failed = True            # 计数侧不能把这种结构缺失报成「完整」
                 _structural_degrade(notes, msg)
             else:
                 raise _runtime_failure(msg) from exc
@@ -630,6 +631,8 @@ def messages_in_range(chat_id: str, *, account: str,
     if before_ts is not None:
         where.append("m.ts < ?")
         args.append(before_ts)
+    if not store.DB_PATH.exists():
+        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     with store.open() as con:
         where.extend(tombstone_filter(con, account))
         chat_sql, chat_args = chat_filter(con, account, chat_id)

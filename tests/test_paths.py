@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_wechat import errors, paths
+from helpers import patch_atomic_failure
 
 ACC = "wxid_testacct01_ab12"
 BARE = "wxid_testacct01"
@@ -539,16 +540,10 @@ def test_atomic_write_leaves_the_existing_file_untouched_on_failure(tmp_path, mo
     dest = tmp_path / "f.bin"
     paths.atomic_write(dest, b"old")
     assert stat_mod.S_IMODE(dest.stat().st_mode) == 0o600
-    real = pathlib.Path.write_bytes
-
-    def half(self, data):
-        self.open("wb").write(data[:1])
-        raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr(pathlib.Path, "write_bytes", half)
+    patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("f.bin."),
+                         exc=OSError(28, "No space left on device"), partial=True)
     with pytest.raises(OSError):
         paths.atomic_write(dest, b"new content")
-    monkeypatch.setattr(pathlib.Path, "write_bytes", real)
     assert dest.read_bytes() == b"old"
     assert [p.name for p in tmp_path.iterdir()] == ["f.bin"], "tmp 残骸没抹掉"
 

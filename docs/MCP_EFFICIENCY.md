@@ -419,8 +419,7 @@ Agent 端到端：见 §7.2。
 - **`get_recent_messages` 首页也按消息时间取**（此前首页按消息编号取，编号与时间顺序不一致的会话会有一段翻不到）：
   `create_time` 上没有索引，每次要扫该会话在最新分片里的整张表，大会话首读变慢（合成加密库实测：2 万条约多 40 ms，
   10 万条约多 250 ms）。`sort_seq` 有索引但只是约等于时间，拿它排序同样可能漏，所以没用。
-- `get_account_status` 的 `index` 计数仍是三次全表扫描（30 万条约 24ms）。这个工具确实需要这些数，
-  而且不在热路径上。
+- `get_account_status` 的 `index` 计数已合并为一条 SQL 一次表扫描（`count(*), count(DISTINCT chat_id), max(ts)`；第三轮审查后文档同步，早期“三次全表扫描”是历史基线）。
 - server 冷启动的大头仍是 MCP SDK 自身的 import（约八成），本项目这一侧能省的已经省了。
 - **`semantic_search` 的翻页上限是 `offset + limit ≤ 4096`**（sqlite-vec 一次 KNN 的 `k` 硬上限）：越界明确报错，
   建议改用 `search_history` 穷举。

@@ -709,14 +709,24 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool | None:
     return True
 
 
-def _chmod_quiet(p: pathlib.Path) -> None:
-    """尽力收紧权限（Ruling 15）：失败只意味着这一级没收紧，不是导出失败。符号链接跳过不改目标。"""
-    if p.is_symlink():
-        return
+def _tighten_dir_fd(fd: int, path: pathlib.Path) -> None:
+    """对已打开的目录 fd 校验属主并收紧到 0700；失败直接报 `MediaOutputError`。"""
     try:
-        p.chmod(0o700)
-    except OSError:
-        pass
+        st = os.fstat(fd)
+    except OSError as exc:
+        raise errors.MediaOutputError(
+            f"输出目录不可用：{path}",
+            hint=f"{exc}；请检查该路径的权限与磁盘空间") from exc
+    if st.st_uid != os.geteuid():
+        raise errors.MediaOutputError(
+            f"输出目录不属于当前用户：{path}",
+            hint="用 --out 指向自己拥有的目录（共享目录或其他用户的目录不收）")
+    try:
+        os.fchmod(fd, 0o700)
+    except OSError as exc:
+        raise errors.MediaOutputError(
+            f"输出目录权限无法收紧到 0700：{path}",
+            hint=f"{exc}；请检查目录属主与权限，或改用自己拥有的目录") from exc
 
 
 def _safe_part(part: str) -> str:
@@ -741,50 +751,64 @@ def export_root() -> pathlib.Path:
 
 
 def ensure_tree(root: pathlib.Path, *parts: str) -> pathlib.Path:
-    """逐级建目录并**逐级 chmod 0700**，返回最终路径（Ruling 11）。
+    """逐级建目录并**逐级收紧到 0700**，返回最终路径（Ruling 11 + 第三轮 fd 级加固）。
 
     **公开名**（原 `_ensure_tree`）：同一条「逐级 0700」现在也服务于**非媒体产物**
     （`chatview.write` 的会话时间线、`moments_export` 的 HTML），复制一份就是第二份真相。
     名字里的 `MediaOutputError` 因此涵盖非媒体产物——改名会波及既有消费点，不值当（裁定 11）。
 
-    `mkdir(parents=True, mode=…)` 只给最后一级套 mode，中间级按 umask 落成 0755；而
-    `exist_ok=True` 对**已存在**的目录完全不动权限。本函数的调用点要的是「这条输出路径
-    每一级都只有我能进」，所以只能逐级 mkdir + chmod（chmod 才是对已存在目录生效的那一下）。
+    **fd 级实现**：从 `/` 起逐级 `mkdir(dir_fd=…)` + `open(O_DIRECTORY | O_NOFOLLOW, dir_fd=…)`，
+    不对已经解析过的路径逐段重走，也不跟随任何一级符号链接；root 本身及以下每一级都校验
+    属主是当前用户，`fchmod(0700)` 失败或属主不符直接抛 `MediaOutputError`（不再静默继续写）。
+    中间级与 root 在同一次打开过程中收紧；既有的无关文件不动。
 
-    **root 本身（out_root）也在收紧范围内**，即使它已存在（`--out` 指向既有目录是 spec §6
-    允许的用法）：它是本次导出的输出根，明文照片/视频全在里面，spec 要求 0700——这不是
-    误伤用户目录，是导出数据的安全边界。只 chmod 权限，不动既有的任何文件。
-
-    mkdir 失败（只读目录/磁盘满/不可写 HOME）→ MediaOutputError：输出根建不出来的意思是
-    整次导出无从落盘，不是某个文件失败；裸 OSError 会穿透 core 层的错误契约。
+    mkdir / 打开 / 属主 / 权限失败 → MediaOutputError：输出根建不出来或权限收不紧的意思是
+    整次导出不可用，裸 OSError 不得穿透 core 层的错误契约。
     """
     # 默认根（HOME/media 等）与子目录都可能是符号链接：解析后落进微信容器时必须在 mkdir/chmod
     # 之前拒绝（否则会经由链接在容器里建目录、改权限、写明文——只读红线）。
     paths.refuse_container_out(root)
-    p = root
     try:
-        p.mkdir(mode=0o700, parents=True, exist_ok=True)
-    except OSError as exc:
-        # 裸 OSError 会穿透 core 层（CLI 印 traceback、MCP 落 generic_payload 兜底）：
-        # 建不出来是**整次导出**不可用（磁盘满、只读挂载、不可写 HOME），不是某个文件失败。
+        resolved = pathlib.Path(root).expanduser().resolve(strict=False)
+    except (RuntimeError, ValueError) as exc:
         raise errors.MediaOutputError(
-            f"输出目录不可用：{p}",
+            f"输出路径解析不了（符号链接环？含 NUL？）：{root}",
+            hint="换一个正常的目录重试（CLI 的 --out / MCP 的 out_dir）") from exc
+    except OSError as exc:
+        raise errors.MediaOutputError(
+            f"输出路径不可用：{exc.strerror or type(exc).__name__}",
             hint="请检查该路径的权限与磁盘空间，或用 --out 指定一个可写目录") from exc
-    _chmod_quiet(p)
-    root_resolved = root.resolve()
-    for part in parts:
-        _safe_part(part)
-        p = p / part
-        if not p.resolve().is_relative_to(root_resolved):
-            raise errors.MediaOutputError(f"输出目录越出目标根：{p}")
-        try:
-            p.mkdir(mode=0o700, exist_ok=True)
-        except OSError as exc:
-            raise errors.MediaOutputError(
-                f"输出目录不可用：{p}",
-                hint="请检查该路径的权限与磁盘空间，或用 --out 指定一个可写目录") from exc
-        _chmod_quiet(p)
-    return p
+    safe_parts = tuple(_safe_part(part) for part in parts)
+    full = resolved.joinpath(*safe_parts)
+    components = full.parts[1:]                 # 去掉绝对路径的根 `/`
+    root_depth = len(resolved.parts) - 1        # root 本身在 components 里的深度
+    fd = -1
+    try:
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        for idx, name in enumerate(components, start=1):
+            try:
+                os.mkdir(name, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise errors.MediaOutputError(
+                    f"输出目录不可用：{full}",
+                    hint=f"{exc}；请检查该路径的权限与磁盘空间，或用 --out 指定一个可写目录"
+                ) from exc
+            try:
+                nfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as exc:
+                raise errors.MediaOutputError(
+                    f"输出目录越出目标根或含符号链接：{full}",
+                    hint="改用不经过符号链接的输出目录") from exc
+            os.close(fd)
+            fd = nfd
+            if idx >= root_depth:
+                _tighten_dir_fd(fd, full)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return pathlib.Path(root).joinpath(*safe_parts)
 
 
 def _safe_iter(d: pathlib.Path, pattern: str | None = None) -> list[pathlib.Path]:
@@ -1054,9 +1078,8 @@ def export_media(account: str, chat_ids: list[str], *, kinds: list[str],
     report = MediaReport()
     out_root = ensure_tree(pathlib.Path(out_dir) if out_dir else export_root())
     report.out_dir = str(out_root)
-    # 一次 stat 检查（Ruling 15）：chmod 是尽力而为的（见 _chmod_quiet），收紧失败在这里
-    # 如实上报——只报一次、带路径，不按文件刷屏。stat 也失败（目录被换掉/没权限）同样算
-    # 没验证到，按未收紧处理。
+    # 一次 stat 复核：ensure_tree 已强制收紧到 0700，这里兜住建树之后运行期间的权限变化；
+    # 没验证到（目录被换掉 / 没权限）同样如实上报——只报一次、带路径，不按文件刷屏。
     try:
         loose = stat.S_IMODE(out_root.stat().st_mode) != 0o700
     except OSError:

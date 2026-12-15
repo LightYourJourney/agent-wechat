@@ -73,6 +73,7 @@ def test_chat_export_claim_is_released_when_export_raises(tmp_path, monkeypatch)
         seen["refused"] = _purge_refused()
         raise errors.IndexUnavailable("合成故障")
     monkeypatch.setattr(search, "messages_in_range", boom)
+    store.DB_PATH.touch()          # 通过 chat_export 的索引存在性前置检查
     with pytest.raises(errors.IndexUnavailable):
         usecases.chat_export("小李")
     assert seen == {"refused": True}

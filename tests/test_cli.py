@@ -1136,15 +1136,16 @@ def test_media_export_rejects_bad_months_with_search_input_error(captured, capsy
 
 def test_media_export_unwritable_out_dir_is_one_line(captured, tmp_path, monkeypatch, capsys):
     """`--out` 建不出来（只读目录/磁盘满）→ MediaOutputError 经既有翻译成单行，不是 traceback。"""
+    import os
     bad = tmp_path / "ro" / "media"
-    real_mkdir = pathlib.Path.mkdir
+    real_mkdir = os.mkdir
 
-    def fake(self, *a, **kw):
-        if self == bad:
-            raise PermissionError(13, "Operation not permitted", str(self))
-        return real_mkdir(self, *a, **kw)
+    def fake(path, mode=0o777, *, dir_fd=None):
+        if path == "ro":
+            raise PermissionError(13, "Operation not permitted", str(path))
+        return real_mkdir(path, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(pathlib.Path, "mkdir", fake)
+    monkeypatch.setattr(os, "mkdir", fake)
     with pytest.raises(SystemExit) as ei:
         cli.main(["media", "export", "--chat", "张三", "--out", str(bad)])
     assert ei.value.code == 1

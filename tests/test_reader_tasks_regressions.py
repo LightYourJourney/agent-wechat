@@ -13,6 +13,7 @@ import pytest
 
 from agent_wechat import (decrypt, errors, export, keys, mcp_server, paths, purge, reader,
                           store, sync, tasks, usecases)
+from helpers import patch_atomic_failure
 from test_msg_key_v10 import ACCT, T0, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import FRIEND, md5
 
@@ -298,15 +299,10 @@ def _export_env(monkeypatch, tmp_path):
 
 
 def _fail_writes(monkeypatch, suffixes):
-    import pathlib
-    real = pathlib.Path.write_bytes
-
-    def fake(self, data, *a, **kw):
-        if any(self.name.startswith(f"index.{s}.") for s in suffixes):   # 原子写的临时文件
-            raise OSError(28, "No space left on device", str(self))
-        return real(self, data, *a, **kw)
-
-    monkeypatch.setattr(pathlib.Path, "write_bytes", fake)
+    patch_atomic_failure(
+        monkeypatch,
+        lambda p: any(p.name.startswith(f"index.{s}.") for s in suffixes),
+        exc=lambda: OSError(28, "No space left on device"))
 
 
 def test_chat_export_reports_the_formats_it_could_not_write(monkeypatch, tmp_path):

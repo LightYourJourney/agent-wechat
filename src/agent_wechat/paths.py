@@ -15,10 +15,11 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable
-from shutil import copyfile as _copyfile   # 单独绑定：conftest 会把 `paths.shutil` 整个换成桩
+from typing import BinaryIO
 
 from .errors import ContainerWriteRefused, HomeUnavailable, OutDirRefused
 
@@ -51,6 +52,92 @@ HOME_DIR = pathlib.Path(
 
 _tm_exclusion_checked = False
 _tm_seen: str | None = None    # 本进程 `ensure_home_dirs` 查到的 `[Excluded]`（见 `time_machine_state`）
+
+# 数据目录顶层可识别的本工具产物（purge 的产物清单在这里的等价名单）：已有目录里只要
+# 有其中任一项，就视为「本工具的数据目录」并允许收紧权限；无关目录一律拒绝。
+_HOME_MARKER_NAMES = frozenset({
+    "passphrase.json", "passphrase.json.lock", "passphrase.json.corrupt",
+    "index.db", "index.db-wal", "index.db-shm", "index.db-journal",
+    "exclusions.db", "exclusions.db-wal", "exclusions.db-shm",
+    "tasks.json", "tasks.json.lock", "vector_build.lock", "derived.lock", "shard_hints.json",
+    "shard_hints.json.lock", "sync.log", "sync.lock",
+    "sync.launchd.out.log", "sync.launchd.err.log",
+    "media", "moments", "tmp", "models", "vector_ann",
+})
+
+
+def _is_home_marker_name(name: str) -> bool:
+    """目录顶层项是否像本工具产物：已知名字，或已知产物被 SIGKILL 留下的 `.tmp` 残骸。"""
+    if name in _HOME_MARKER_NAMES:
+        return True
+    return name.endswith(".tmp") and any(name.startswith(m + ".") for m in _HOME_MARKER_NAMES)
+
+
+def protected_system_dirs() -> frozenset[pathlib.Path]:
+    """系统 / 共享顶层目录（含 `$TMPDIR` 根）；只按精确相等拦截，不影响其下独立子目录。
+    purge 的销毁闸门与数据目录闸门共用这一份名单。"""
+    return frozenset(
+        pathlib.Path(d).resolve(strict=False)
+        for d in ("/tmp", "/private/tmp", "/var", "/private/var", "/etc", "/private/etc",
+                  "/Library", "/System", "/Applications", "/usr", "/bin", "/sbin",
+                  tempfile.gettempdir())
+    )
+
+
+def _same_dir_identity(a: pathlib.Path, b: pathlib.Path) -> bool:
+    """同一个目录（大小写不敏感 / firmlink 的不同拼写）；任一方不存在时比 resolve 结果。"""
+    if a == b:
+        return True
+    try:
+        return a.exists() and b.exists() and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def refuse_unsafe_home_location() -> None:
+    """数据目录的位置闸门：绝对路径、非容器、非系统/共享目录、且已有目录必须是空的或
+    本工具的数据目录。`ensure_home_dirs` 与只删固定日志文件的 `sync.clean_logs` 共用。"""
+    if not HOME_DIR.is_absolute():
+        raise HomeUnavailable(
+            f"AGENT_WECHAT_HOME 必须是绝对路径：{HOME_DIR}",
+            hint="设为绝对路径，或删掉该变量用默认 ~/.agent-wechat")
+    _require_guard_resolvable()
+    if _write_gate_refuses(HOME_DIR):
+        raise ContainerWriteRefused(
+            f"拒绝把数据目录指向微信容器目录（{container_bundle()} 及其所有上级目录）："
+            f"{HOME_DIR}",
+            hint="把 AGENT_WECHAT_HOME 指到容器之外（例如 ~/.agent-wechat），"
+                 "或删掉该变量使用默认目录")
+    try:
+        resolved = HOME_DIR.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HomeUnavailable(
+            f"数据目录不可用：{HOME_DIR}",
+            hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可用") from exc
+    if resolved == pathlib.Path("/"):
+        raise HomeUnavailable(
+            f"拒绝把文件系统根当作数据目录：{resolved}",
+            hint="AGENT_WECHAT_HOME 必须指向独立的子目录（如 ~/.agent-wechat）")
+    if any(_same_dir_identity(resolved, d) for d in protected_system_dirs()):
+        raise HomeUnavailable(
+            f"拒绝把数据目录指向系统或共享目录：{resolved}",
+            hint="AGENT_WECHAT_HOME 必须指向独立的数据子目录（如 ~/.agent-wechat）")
+    if resolved.exists():
+        try:
+            if not resolved.is_dir():
+                raise HomeUnavailable(
+                    f"数据目录不可用：{HOME_DIR}（不是目录）",
+                    hint="删掉该文件或把 AGENT_WECHAT_HOME 指向一个目录")
+            entries = list(resolved.iterdir())
+        except OSError as exc:
+            raise HomeUnavailable(
+                f"数据目录不可读：{HOME_DIR}",
+                hint=f"{exc}；请检查该目录的权限") from exc
+        if entries and not any(_is_home_marker_name(e.name) for e in entries):
+            raise HomeUnavailable(
+                f"拒绝把已有目录用作数据目录（看起来不是本工具的数据目录）：{HOME_DIR}",
+                hint="AGENT_WECHAT_HOME 指向空目录，或已含 index.db / passphrase.json / "
+                     "media 等本工具产物的目录；本次不会改动该目录")
 
 
 def in_wechat_container(p: str | pathlib.Path) -> bool:
@@ -293,20 +380,7 @@ def ensure_home_dirs() -> None:
     选择，但不是一次「只读」的操作。判据在 mkdir 之前，被拒时容器里不留任何东西。
     """
     global _tm_exclusion_checked, _tm_seen
-    if not HOME_DIR.is_absolute():
-        # EA-003：相对路径（`.`、`""`、`foo/bar`）在本仓没有合法用例——它会让密钥缓存与
-        # 明文索引落到进程的当前工作目录。判据上移到路径的收口处；purge 自带的
-        # `_check_home_is_sane` 保留（它还要挡 `/`、`~` 及其祖先）。
-        raise HomeUnavailable(
-            f"AGENT_WECHAT_HOME 必须是绝对路径：{HOME_DIR}",
-            hint="设为绝对路径，或删掉该变量用默认 ~/.agent-wechat")
-    _require_guard_resolvable()
-    if _write_gate_refuses(HOME_DIR):
-        raise ContainerWriteRefused(
-            f"拒绝把数据目录指向微信容器目录（{container_bundle()} 及其所有上级目录）："
-            f"{HOME_DIR}",
-            hint="把 AGENT_WECHAT_HOME 指到容器之外（例如 ~/.agent-wechat），"
-                 "或删掉该变量使用默认目录")
+    refuse_unsafe_home_location()
     try:
         HOME_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as exc:
@@ -524,33 +598,50 @@ def sqlite_ro_uri(p: str | pathlib.Path) -> str:
     return pathlib.Path(p).absolute().as_uri() + "?mode=ro"
 
 
+def sqlite_rw_uri(p: str | pathlib.Path) -> str:
+    """读写但**不建库**的 sqlite URI：文件不存在时连接失败，而不是悄悄建出空库。"""
+    return pathlib.Path(p).absolute().as_uri() + "?mode=rw"
+
+
 def atomic_write(dest: pathlib.Path, data: str | bytes, *, mode: int = 0o600) -> None:
     """临时文件 + `os.replace`：失败时 `dest` 上既有的文件**原样不动**，也不会出现半截文件。
 
     共用于密钥缓存、任务注册表、媒体产物与 HTML/Markdown 导出页，此前各写一份、写法已经分叉
     （媒体那份直接截断终路径再写，断电后半截文件被「已导出」判据永久跳过）。
     - 换名前 `fsync` 临时文件：rename 不保证数据先落盘。
-    - 临时文件在**同目录**（`os.replace` 只在同一文件系统上原子）、名带 pid（并发进程不共用
-      同一个 tmp），以 `mode` **建出**——落到正式文件名之前权限已经收紧；chmod 再收一次
-      （同名残留可能是别的权限）。
-    - 写入与 chmod 走 `Path` 的方法：故障注入矩阵（`tests/faultkit.py`）按它们记账。
+    - 临时文件在**同目录**（`os.replace` 只在同一文件系统上原子）、名带 pid/tid，以 `mode`
+      **建出**（`O_EXCL | O_NOFOLLOW`）——落到正式文件名之前权限已经收紧。
+    - **写入走建出时的那个 fd**（`os.fdopen`），不再按路径重新打开：即使临时文件名被
+      替换/换成符号链接，写出的字节也不会写穿到链接目标；换名前再核一次路径与 fd 的
+      `(st_dev, st_ino)` 一致。
     - **任何**中断（含 KeyboardInterrupt）都抹掉临时文件；异常原样上抛（OSError 由调用方
       翻成各自的项目异常）。崩溃（SIGKILL）留下的 tmp 由 `sweep_stale_tmp` 收。
     - `os.replace` 换的是**名字**：`dest` 是符号链接时替换链接本身，不会写穿到链接目标。
     """
     if isinstance(data, str):
-        _atomic(dest, lambda tmp: tmp.write_text(data, encoding="utf-8"), mode)
+        raw = data.encode("utf-8")
     else:
-        _atomic(dest, lambda tmp: tmp.write_bytes(data), mode)
+        raw = data
+
+    def _write(f: BinaryIO) -> None:
+        f.write(raw)
+
+    _atomic(dest, _write, mode)
 
 
 def atomic_copy(src: pathlib.Path, dest: pathlib.Path, *, mode: int = 0o600) -> None:
     """同 `atomic_write`，内容来自文件 `src`（流式复制，不整读进内存——视频可达数百 MB）。
-    `shutil.copyfile` 只拷数据、不拷权限：临时文件建出时的 `mode` 留着。"""
-    _atomic(dest, lambda tmp: _copyfile(src, tmp), mode)
+    临时文件建出时的 `mode` 留着，不拷源权限。"""
+
+    def _copy(f: BinaryIO) -> None:
+        with pathlib.Path(src).open("rb") as s:
+            while chunk := s.read(1024 * 1024):
+                f.write(chunk)
+
+    _atomic(dest, _copy, mode)
 
 
-def _atomic(dest: pathlib.Path, fill: Callable[[pathlib.Path], object], mode: int) -> None:
+def _atomic(dest: pathlib.Path, fill: Callable[[BinaryIO], object], mode: int) -> None:
     # 写前扫同目标的崩溃残骸（SIGKILL 留下的明文 tmp）：所有 atomic_write / atomic_copy 调用点
     # 都经过这里，不必逐个入口记得调 `sweep_stale_tmp`。只清死 pid 的，不碰并发写者。
     sweep_stale_tmp(dest)
@@ -558,23 +649,29 @@ def _atomic(dest: pathlib.Path, fill: Callable[[pathlib.Path], object], mode: in
     # 媒体导出会撞上同一个文件）时，各写各的 tmp；只带 pid 的话一方的 `O_TRUNC` / `replace` /
     # 失败清理会踩掉另一方的，成功的写被报成失败。`sweep_stale_tmp` 只看第一段的 pid。
     tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_native_id()}.tmp")
+    fd = -1
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
-        try:
-            os.fchmod(fd, mode)
-        finally:
-            os.close(fd)
-        fill(tmp)
-        tmp.chmod(mode)
-        # 先落盘再换名：否则断电后可能是「新名字、空内容」——rename 先于数据持久化，
-        # 而空文件会被「已存在」判据当成已导出永久跳过（密钥缓存则是读出空串）。
-        fd = os.open(tmp, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, dest)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        os.fchmod(fd, mode)
+        f = os.fdopen(fd, "wb")
+        fd = -1                            # fd 的所有权已交给 `f`
+        with f:
+            fill(f)
+            f.flush()
+            # 先落盘再换名：否则断电后可能是「新名字、空内容」——rename 先于数据持久化，
+            # 而空文件会被「已存在」判据当成已导出永久跳过（密钥缓存则是读出空串）。
+            os.fsync(f.fileno())
+            st_fd = os.fstat(f.fileno())
+            st_path = os.lstat(tmp)
+            if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+                raise OSError("临时文件在写入期间被替换")
+            os.replace(tmp, dest)
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             tmp.unlink(missing_ok=True)
         except OSError:

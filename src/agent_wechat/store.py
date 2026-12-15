@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import pathlib
 import re
@@ -833,6 +834,30 @@ def _harden_db_perms(*dbs: pathlib.Path) -> None:
                 pass
 
 
+_readonly_state = threading.local()
+
+
+@contextlib.contextmanager
+def readonly_scope() -> Iterator[None]:
+    """只读入口（MCP 只读工具、工作台 GET）的作用域：`store.open()` 仍可刷新名册缓存，
+    但**不建库、不补建缺失的 exclusions.db、不跑 schema 自愈/迁移、不改权限**。
+
+    主库以 `mode=rw` 打开（文件不存在就失败，不会悄悄建出空库）；已有排除清单以 `mode=ro`
+    ATTACH，缺失时 ATTACH 到内存里的空同构表。旧 schema 库需先跑一次 export/sync 升级。
+    """
+    depth = getattr(_readonly_state, "depth", 0)
+    _readonly_state.depth = depth + 1
+    try:
+        yield
+    finally:
+        _readonly_state.depth = depth
+
+
+def in_readonly_scope() -> bool:
+    """当前线程是否处于 `readonly_scope()` 内（vector 建表/迁移也要跟着跳过）。"""
+    return getattr(_readonly_state, "depth", 0) > 0
+
+
 def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     """打开索引库连接（行工厂统一为 sqlite3.Row）。不负责关闭：用 open() 或自行 close()。
 
@@ -855,37 +880,55 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     侧的两段式顺序：先独立提交一次墓碑，再在删除事务里重派生一次。两个库都 WAL 不保证跨库原子，
     这条收口方式不因此改变。
     """
-    paths.ensure_home_dirs()
+    readonly = in_readonly_scope()
+    if not readonly:
+        paths.ensure_home_dirs()
     db = db_path or DB_PATH
     con = None
     try:
-        con = sqlite3.connect(db)
+        if readonly:
+            if not pathlib.Path(db).exists():
+                raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+            con = sqlite3.connect(paths.sqlite_rw_uri(db), uri=True)
+        else:
+            con = sqlite3.connect(db)
         con.row_factory = sqlite3.Row
         ex_path = exclusions.path_for(pathlib.Path(db))
-        ex_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        con.execute("ATTACH DATABASE ? AS exclusions", (str(ex_path),))
-        # 先判版本、再写：`ensure` 里的 CREATE 也是写。版本过新的库必须在**任何写入之前**
-        # 停下——否则旧程序会先给新库补建对象，再声称「不碰库」。
-        migrations.refuse_if_newer(con, scope=migrations.SCOPE_MAIN, latest=SCHEMA_VERSION)
-        migrations.refuse_if_newer(con, scope=migrations.SCOPE_EXCLUSIONS, latest=1,
-                                   table=migrations.EXCLUSIONS_TABLE)
-        # ensure：整套 DDL 每次连接都跑（自愈：缺表/缺索引就补建）。`CREATE … IF NOT EXISTS`
-        # 的重建能力是既有行为，不能挪进「只跑一次」的迁移里。FTS 触发器在迁移之后单独判
-        # （见 `_SCHEMA_SANS_FTS_TRIGGERS` 与 `_ensure_fts_triggers`）。
-        con.executescript(_SCHEMA_SANS_FTS_TRIGGERS)
-        con.executescript(exclusions.SCHEMA)
-        # migrate：只做 ensure 表达不了的变更。两个 scope 各自事务、各自版本；
-        # **不假设跨库原子**（index.db 与 exclusions.db 是两个文件，两个都是 WAL）。
-        migrations.apply(con, scope=migrations.SCOPE_MAIN, migrations=MIGRATIONS)
-        migrations.apply(con, scope=migrations.SCOPE_EXCLUSIONS, migrations=(),
-                         table=migrations.EXCLUSIONS_TABLE)
-        con.execute("PRAGMA synchronous=NORMAL")
-        # 写入期间的页重排会把旧单元副本留在活页的未分配区（逐行抹零碰不到）；FAST 在不增加 IO
-        # 时就地清零，之后的写入不再留这种副本。purge 删除前另设 ON（更彻底）。
-        con.execute("PRAGMA secure_delete=FAST")
-        _ensure_fts_triggers(con)
-        _ensure_fts_secure_delete(con)
-        _harden_db_perms(pathlib.Path(db), pathlib.Path(ex_path))
+        if readonly:
+            if ex_path.exists():
+                con.execute("ATTACH DATABASE ? AS exclusions", (paths.sqlite_ro_uri(ex_path),))
+            else:
+                con.execute("ATTACH DATABASE ':memory:' AS exclusions")
+                con.executescript(exclusions.SCHEMA)
+            # 版本过新的库仍在任何读取之前拒绝；落后的库不在这里升级（只读入口不迁移）。
+            migrations.refuse_if_newer(con, scope=migrations.SCOPE_MAIN, latest=SCHEMA_VERSION)
+            migrations.refuse_if_newer(con, scope=migrations.SCOPE_EXCLUSIONS, latest=1,
+                                       table=migrations.EXCLUSIONS_TABLE)
+        else:
+            ex_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            con.execute("ATTACH DATABASE ? AS exclusions", (str(ex_path),))
+            # 先判版本、再写：`ensure` 里的 CREATE 也是写。版本过新的库必须在**任何写入之前**
+            # 停下——否则旧程序会先给新库补建对象，再声称「不碰库」。
+            migrations.refuse_if_newer(con, scope=migrations.SCOPE_MAIN, latest=SCHEMA_VERSION)
+            migrations.refuse_if_newer(con, scope=migrations.SCOPE_EXCLUSIONS, latest=1,
+                                       table=migrations.EXCLUSIONS_TABLE)
+            # ensure：整套 DDL 每次连接都跑（自愈：缺表/缺索引就补建）。`CREATE … IF NOT EXISTS`
+            # 的重建能力是既有行为，不能挪进「只跑一次」的迁移里。FTS 触发器在迁移之后单独判
+            # （见 `_SCHEMA_SANS_FTS_TRIGGERS` 与 `_ensure_fts_triggers`）。
+            con.executescript(_SCHEMA_SANS_FTS_TRIGGERS)
+            con.executescript(exclusions.SCHEMA)
+            # migrate：只做 ensure 表达不了的变更。两个 scope 各自事务、各自版本；
+            # **不假设跨库原子**（index.db 与 exclusions.db 是两个文件，两个都是 WAL）。
+            migrations.apply(con, scope=migrations.SCOPE_MAIN, migrations=MIGRATIONS)
+            migrations.apply(con, scope=migrations.SCOPE_EXCLUSIONS, migrations=(),
+                             table=migrations.EXCLUSIONS_TABLE)
+            con.execute("PRAGMA synchronous=NORMAL")
+            # 写入期间的页重排会把旧单元副本留在活页的未分配区（逐行抹零碰不到）；FAST 在不增加 IO
+            # 时就地清零，之后的写入不再留这种副本。purge 删除前另设 ON（更彻底）。
+            con.execute("PRAGMA secure_delete=FAST")
+            _ensure_fts_triggers(con)
+            _ensure_fts_secure_delete(con)
+            _harden_db_perms(pathlib.Path(db), pathlib.Path(ex_path))
     except (errors.SchemaMigrationError, errors.IndexUnavailable):
         # 迁移失败/库太新：**原样抛出**（它的文案已带 scope/version 与可执行动作），
         # 不翻成 IndexUnavailable——「库坏了」与「库太新/迁移没跑完」是两种病。
@@ -899,6 +942,8 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
         # 错误都会裸穿到 CLI（A 矩阵 26 格实测：`PermissionError`/`OSError`/`DatabaseError`）。
         if con is not None:
             con.close()
+        if readonly and not pathlib.Path(db).exists():
+            raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出") from exc
         raise index_unavailable(exc) from exc
     return con
 
@@ -982,6 +1027,15 @@ def shared_connection() -> Iterator[None]:
         _session.slot = None
         for con, _busy in slot.values():
             con.close()
+
+
+def shared_scope(fn):
+    """装饰器版 `shared_connection()`：整个用例调用期间对同一库复用一条连接。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with shared_connection():
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 @contextlib.contextmanager
@@ -1340,6 +1394,23 @@ def _ensure_fts_secure_delete(con: sqlite3.Connection) -> None:
             raise index_unavailable(exc) from exc
 
 
+def require_fts_secure_delete(con: sqlite3.Connection) -> None:
+    """purge 删除事务内的严格版：确认并（在同一事务里）补上全部 FTS 表的 `secure-delete=1`。
+
+    与 `connect()` 的尽力补写不同：这里写不进去就让删除失败，不带着「删了但 trigram 没当场
+    抹掉」的配置继续删。调用方须已持有 `BEGIN IMMEDIATE`。
+    """
+    if not FTS_SECURE_DELETE_SUPPORTED:
+        return
+    try:
+        missing = [t for t in SECURE_DELETE_FTS if con.execute(
+            f"SELECT 1 FROM {t}_config WHERE k = 'secure-delete' AND v = 1").fetchone() is None]
+        for t in missing:
+            con.execute(f"INSERT INTO {t}({t}, rank) VALUES('secure-delete', 1)")
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
+
+
 def _filter_excluded(con: sqlite3.Connection, keys: Sequence[str]) -> set[str]:
     """本批里被排除的 msg_key。**必须在调用方的事务内查**，与随后的写同事务：
     读在提交前、写在提交后的话，那份陈旧结果会把被删的行原样写回去（spec §5.4）。
@@ -1676,30 +1747,39 @@ def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
 
 def drop_aux_vectors(con: sqlite3.Connection) -> list[str]:
     """`purge --parts` 的连带：辅助文本（引用原文 / 合并转发子消息，`msg_aux_text`）派生出的向量作废。
-    返回删到了分段向量的账号（调用方据此删它们的 ANN 文件，同 `purge --chat`）。
+    返回**受影响账号**（调用方据此删它们的 ANN 文件，同 `purge --chat`）。
 
     **调用方负责**：事务边界；在删 `msg_aux_text` **之前**调（受影响的消息靠它找）；连接加载了
     sqlite-vec（否则 `_vec_exec` 抛 PurgeRefused）。
     - 长转发的分段向量（`vec_chunks`）**全部**删：每一段都是转发子消息正文的嵌入，没有别的来源。
     - 有辅助文本的消息投进重嵌队列（`aux`，不级联后继）：主向量文档含引用原文 / 转发开头，下一次
       构建按删后的文本重算。已在队列里的不改原因（同 `_replace_aux`）。
-    - ANN 照 `delete_chat`：换 token、向量数扣掉删的分段、变更日志整段作废（ANN 文件要删，增量
-      remove 只打删除标记、数据还在文件里），下一次构建整份重建。
+    - ANN 照 `delete_chat`：有分段向量的账号换 token、向量数扣掉删的分段；**只有主向量**受影响的
+      账号同样作废变更日志/ANN 代（否则文件里仍留着删除前正文派生的 int8 主向量，直到下次构建）；
+      返回两者并集，调用方删对应 ANN 文件，下一次构建整份重建。
     """
+    affected: set[str] = set()
     if has_table(con, "vec_messages"):
         con.execute(
             "INSERT INTO pending_reembed(msg_key, changed_at, reason) "
             f"SELECT a.msg_key, CAST(strftime('%s','now') AS INTEGER), '{REASON_AUX}' "
             f"FROM {AUX_TABLE} a JOIN messages m ON m.msg_key = a.msg_key WHERE true "
             "ON CONFLICT(msg_key) DO UPDATE SET changed_at=excluded.changed_at")
-    if not has_table(con, "vec_chunks"):
-        return []
-    counts = list(_vec_exec(con, "SELECT account, count(*) FROM vec_chunks GROUP BY account"))
-    for acct, n in counts:
-        _vec_exec(con, "DELETE FROM vec_chunks WHERE account=?", (acct,))
-        bump_vector_state(con, acct, -n)
+        affected.update(r[0] for r in con.execute(
+            f"SELECT DISTINCT m.account FROM {AUX_TABLE} a "
+            "JOIN messages m ON m.msg_key = a.msg_key"))
+    chunk_accts: set[str] = set()
+    if has_table(con, "vec_chunks"):
+        counts = list(_vec_exec(con, "SELECT account, count(*) FROM vec_chunks GROUP BY account"))
+        for acct, n in counts:
+            _vec_exec(con, "DELETE FROM vec_chunks WHERE account=?", (acct,))
+            bump_vector_state(con, acct, -n)
+            reset_vector_changes(con, acct)
+            chunk_accts.add(acct)
+            affected.add(acct)
+    for acct in affected - chunk_accts:
         reset_vector_changes(con, acct)
-    return [acct for acct, _ in counts]
+    return sorted(affected)
 
 
 def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[str, int]:

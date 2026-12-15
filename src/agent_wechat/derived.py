@@ -199,6 +199,18 @@ def _commit(con: sqlite3.Connection) -> None:
             hint="检查索引库权限与磁盘空间") from exc
 
 
+@contextlib.contextmanager
+def _open_index() -> Iterator[sqlite3.Connection]:
+    """派生/记忆 CRUD 的索引连接：事务体内裸 sqlite/OSError 同样翻成项目异常（core 契约）。"""
+    try:
+        with store.open() as con:
+            yield con
+    except (sqlite3.Error, OSError) as exc:
+        raise errors.IndexUnavailable(
+            f"派生数据读写失败：{errors.redact(str(exc))}",
+            hint="索引库可能被占用或损坏：等导出 / 构建结束后重试；持续失败请检查索引库") from exc
+
+
 def _probe_audio_seconds(path: pathlib.Path) -> float | None:
     """音频时长（秒）。没有 ffprobe 就返回 None——**跳过时长检查，不假装知道**。"""
     try:
@@ -502,7 +514,7 @@ def list_derived(account: str, *, chat: str | None = None, kind: str | None = No
         where.append("status = ?")
         args.append(status)
     args.append(limit)
-    with store.open() as con:
+    with _open_index() as con:
         # purge 先立碑再删行。派生表可能只有孤儿行，直接从 msg_key 还原旧键，不依赖 messages。
         con.create_function("aw_legacy_key", 1, messages.legacy_key, deterministic=True)
         where.append("NOT EXISTS (SELECT 1 FROM exclusions.excluded x"
@@ -535,7 +547,7 @@ def _get(con: sqlite3.Connection, derivation_id: str) -> sqlite3.Row:
 
 def get_derived(derivation_id: str) -> dict:
     """单条派生文本（含 source/engine/quality，供 `derived show` 核对来源）。"""
-    with store.open() as con:
+    with _open_index() as con:
         return dict(_get(con, derivation_id))
 
 
@@ -543,7 +555,7 @@ def edit_derived(derivation_id: str, text: str, *, now: int | None = None) -> di
     if not text or not text.strip():
         raise errors.DerivedInputError(
             "纠正后的文本不能为空", hint="要删除请用 `derived delete`")
-    with store.open() as con:
+    with _open_index() as con:
         store.begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
         if row["status"] == "deleted":
@@ -558,12 +570,25 @@ def edit_derived(derivation_id: str, text: str, *, now: int | None = None) -> di
     return {"derivation_id": row["derivation_id"], "status": "edited"}
 
 
-def delete_derived(derivation_id: str, *, now: int | None = None) -> dict:
-    """清空正文、留墓碑。重扫不得复活。"""
+def delete_derived(derivation_id: str, *, now: int | None = None,
+                   deny: Collection[str] = (), account: str | None = None) -> dict:
+    """清空正文、留墓碑。重扫不得复活。
+
+    `deny`（工作台传入的 `AGENT_WECHAT_DENY`）命中该派生所属会话时拒绝；`account` 非空时
+    还要求行属于该账号（工作台显式账号校验）。"""
     stamp = int(now if now is not None else time.time())
-    with store.open() as con:
+    with _open_index() as con:
         store.begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
+        if account is not None and row["account"] != account:
+            raise errors.DataNotFound(
+                f"找不到派生文本 {derivation_id}",
+                hint="用 `agent-wechat derived list` 查看现有 derivation_id")
+        if deny and messages.chat_md5(row["chat_id"]) in {
+                messages.chat_md5(c) for c in deny}:
+            raise errors.ScopeDenied(
+                f"会话 {row['chat_id']} 不在读取范围内（AGENT_WECHAT_DENY）",
+                hint="从 AGENT_WECHAT_DENY 里去掉它，或改用其它会话")
         con.execute(
             "UPDATE derived_text SET text='', status='deleted', edited_at=?"
             " WHERE derivation_id=?", (stamp, row["derivation_id"]))
@@ -684,7 +709,7 @@ def add_claim(account: str, claim: str, *, evidence: list[str],
         raise errors.DerivedInputError(
             "事实记忆必须有原始证据", hint="给至少一个 msg_key（来自检索结果）")
     stamp = int(now if now is not None else time.time())
-    with store.open() as con:
+    with _open_index() as con:
         # v10 前的 4 段旧键唯一时换成新键；重复 key 去重（PK 冲突会逃出项目异常）
         evidence = store.resolve_msg_keys(con, account, evidence)
         # 证据判据与写入同一把写锁（同 `store.upsert_batch` 的立场）：判完、写之前 `purge --chat`
@@ -722,7 +747,7 @@ _CLAIM_ID_HINT = "用 `agent-wechat memory list --account <账号>` 查看现有
 
 
 def get_claim(claim_id: str) -> dict:
-    with store.open() as con:
+    with _open_index() as con:
         row = con.execute("SELECT * FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
         if row is None:
@@ -741,7 +766,7 @@ def set_claim_status(claim_id: str, status: str, *, conflicts_with: str | None =
         raise errors.DerivedInputError(
             f"未知状态：{status}", hint=f"可用：{', '.join(CLAIM_STATUSES)}")
     stamp = int(now if now is not None else time.time())
-    with store.open() as con:
+    with _open_index() as con:
         store.begin_immediate(con)  # 确认证据和迁移状态期间，purge 不能撤掉最后一条证据
         row = con.execute("SELECT status, account FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
@@ -789,7 +814,7 @@ def list_claims(account: str, *, status: str | None = None,
         where.append("status = ?")
         args.append(status)
     args.append(limit)
-    with store.open() as con:
+    with _open_index() as con:
         rows = con.execute(
             "SELECT * FROM fact_claim WHERE " + " AND ".join(where)
             + " ORDER BY updated_at DESC LIMIT ?", args).fetchall()
@@ -805,7 +830,7 @@ def list_claims(account: str, *, status: str | None = None,
 
 
 def delete_claim(claim_id: str) -> bool:
-    with store.open() as con:
+    with _open_index() as con:
         row = con.execute("SELECT 1 FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
         if row is None:

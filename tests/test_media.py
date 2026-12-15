@@ -10,6 +10,7 @@ import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from agent_wechat import errors, media, messages, paths, store
+from helpers import patch_atomic_failure
 
 
 FAKE_KEY = b"0123456789abcdef"          # 16 ASCII 字节（aesKey 的形态，非真实密钥）
@@ -1169,14 +1170,8 @@ def test_export_media_image_write_error_counts_failed(tmp_path, monkeypatch):
     img.mkdir(parents=True)
     (img / "beef.dat").write_bytes(
         build_v2_dat(jpeg_like(1024), b"\x11" * 50 + b"\xff\xd9", aes, FAKE_XOR))
-    real_write = pathlib.Path.write_bytes
-
-    def fake(self, data):
-        if self.name.startswith("beef.jpg"):      # 落盘先写同目录的 `beef.jpg.<pid>.tmp`
-            raise OSError(28, "No space left on device", str(self))
-        return real_write(self, data)
-
-    monkeypatch.setattr(pathlib.Path, "write_bytes", fake)
+    patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("beef.jpg."),
+                         exc=lambda: OSError(28, "No space left on device"))
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["image"],
                              months=["2026-09"], out_dir=root / "home" / "media")
     assert rep.image.ok == 0 and rep.image.failed == 1
@@ -1207,15 +1202,8 @@ def test_export_media_partial_write_is_unlinked(tmp_path, monkeypatch):
     img.mkdir(parents=True)
     (img / "beef.dat").write_bytes(
         build_v2_dat(jpeg_like(1024), b"\x11" * 50 + b"\xff\xd9", aes, FAKE_XOR))
-    real_write = pathlib.Path.write_bytes
-
-    def fake(self, data):
-        if self.name.startswith("beef.jpg"):      # 落盘先写同目录的 `beef.jpg.<pid>.tmp`
-            self.open("wb").write(data[: len(data) // 2])   # 半成品先落盘：磁盘满正是这个形态
-            raise OSError(28, "No space left on device", str(self))
-        return real_write(self, data)
-
-    monkeypatch.setattr(pathlib.Path, "write_bytes", fake)
+    patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("beef.jpg."),
+                         exc=lambda: OSError(28, "No space left on device"), partial=True)
     out = root / "home" / "media"
     dest = out / cm / "image" / "2026-09" / "beef.jpg"
 
@@ -1240,17 +1228,9 @@ def test_export_media_video_write_error_counts_missing(tmp_path, monkeypatch):
     (vdir / "cccc_thumb.jpg").write_bytes(b"t" * 8)
     (vdir / "bbbb.mp4").write_bytes(mp4_like(b"m" * 8))
     (vdir / "dddd_thumb.jpg").write_bytes(b"t" * 8)
-    real_chmod = pathlib.Path.chmod
-    # 按**文件名**匹配：chmod 打在导出目标（out_root 下），不是微信树里的源文件——
-    # 与读失败用例的 `self in (src, ...)` 写法不同，这里比较源路径永远不会命中。
-    blocked = {"bbbb.mp4", "dddd_thumb.jpg"}
-
-    def fake(self, mode, **kw):
-        if any(self.name.startswith(b) for b in blocked):   # 含 `<名>.<pid>.tmp`
-            raise PermissionError(13, "Operation not permitted", str(self))
-        return real_chmod(self, mode, **kw)
-
-    monkeypatch.setattr(pathlib.Path, "chmod", fake)
+    blocked = ("bbbb.mp4.", "dddd_thumb.jpg.")
+    patch_atomic_failure(monkeypatch, lambda p: p.name.startswith(blocked),
+                         exc=lambda: PermissionError(13, "Operation not permitted"))
     rep = media.export_media(account, ["c@chatroom"], kinds=["video"],
                              months=[mon], out_dir=root / "home" / "media")
     assert rep.video.ok == 1 and rep.video.thumb == 1 and rep.video.missing == 2
@@ -1263,70 +1243,51 @@ def test_export_media_voice_write_error_counts_failed(tmp_path, monkeypatch):
     mon = media.month_of(ts)
     _voice_fixture(account, [(1, ts, 7, _silk_blob())])
     _passthrough_open_db(monkeypatch)
-    real_write = pathlib.Path.write_bytes
-
-    def fake(self, data):
-        if ".wav" in self.suffixes:                   # 中间 silk 写在临时目录（.silk）：不受影响
-            raise OSError(28, "No space left on device", str(self))
-        return real_write(self, data)
-
-    monkeypatch.setattr(pathlib.Path, "write_bytes", fake)
+    patch_atomic_failure(monkeypatch, lambda p: ".wav" in p.name,
+                         exc=lambda: OSError(28, "No space left on device"))
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["voice"],
                              months=[mon], out_dir=root / "home" / "media")
     assert rep.voice.ok == 0 and rep.voice.failed == 1 and rep.voice.raw_only == 0
 
 
-# ---------- Ruling 15：chmod 尽力而为 + out_root 一次 stat 检查 ----------
+# ---------- 第三轮 fd 级加固：收紧失败即报错、非属主目录拒绝 ----------
 
-def test_chmod_failure_is_best_effort(tmp_path, monkeypatch):
-    """Ruling 15：chmod 抛 OSError（`--out` 指向不归自己的既有目录）不得逃出 core。
-
-    mkdir 对已存在目录是 no-op，能被拒的只有 chmod——权限没收紧只该降级提示，
-    不该让整次导出崩在裸 OSError 上；自己建的下级目录照样收紧。
-    """
-    root, account = make_tree(tmp_path, monkeypatch)
-    out = root / "notmine"
+def test_ensure_tree_chmod_failure_is_fatal(tmp_path, monkeypatch):
+    """`fchmod` 失败不再静默继续写：直接 MediaOutputError（旧 Ruling 15 的尽力而为已收紧）。"""
+    out = tmp_path / "notmine"
     out.mkdir()
     os.chmod(out, 0o755)
-    real_chmod = pathlib.Path.chmod
-
-    def fake(self, mode, **kw):
-        if self == out:
-            raise PermissionError(13, "Operation not permitted", str(self))
-        return real_chmod(self, mode, **kw)
-
-    monkeypatch.setattr(pathlib.Path, "chmod", fake)
-    d = media.ensure_tree(out, "cm", "voice", "2026-09")
-    assert d.is_dir() and _mode(d) == 0o700          # 自己能建的照常收紧
-    assert _mode(out) != 0o700                       # 收不紧的那级保持原样
+    monkeypatch.setattr(os, "fchmod",
+                        lambda fd, mode: (_ for _ in ()).throw(
+                            PermissionError(13, "Operation not permitted")))
+    with pytest.raises(errors.MediaOutputError) as ei:
+        media.ensure_tree(out, "cm", "voice", "2026-09")
+    assert "0700" in str(ei.value) and ei.value.hint
 
 
-def test_export_media_unverifiable_out_root_mode_degrades_once(tmp_path, monkeypatch):
-    """Ruling 15：out_root 权限没收紧 → **一条** degraded（含路径），不是每个文件一条。
+def test_ensure_tree_refuses_a_directory_not_owned_by_current_user(tmp_path, monkeypatch):
+    out = tmp_path / "foreign"
+    out.mkdir()
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+    with pytest.raises(errors.MediaOutputError, match="不属于当前用户"):
+        media.ensure_tree(out)
 
-    既有的 0755 目录 + chmod 被拒，同时打到「chmod 尽力而为」与「一次 stat 检查」两处。
-    """
+
+def test_export_media_out_root_chmod_failure_raises(tmp_path, monkeypatch):
+    """out_root 权限收不紧时整次导出拒绝（而不是带着世界可读的目录继续写）。"""
     root, account = make_tree(tmp_path, monkeypatch)
     out = root / "preexisting"
     out.mkdir()
     os.chmod(out, 0o755)
-    real_chmod = pathlib.Path.chmod
-
-    def fake(self, mode, **kw):
-        if self == out:
-            raise PermissionError(13, "Operation not permitted", str(self))
-        return real_chmod(self, mode, **kw)
-
-    monkeypatch.setattr(pathlib.Path, "chmod", fake)
+    monkeypatch.setattr(os, "fchmod",
+                        lambda fd, mode: (_ for _ in ()).throw(
+                            PermissionError(13, "Operation not permitted")))
     mon = _video_fixture(account, int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
     vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
-    for i in range(2):
-        (vdir / f"e{i:03d}.mp4").write_bytes(mp4_like(b"m" * 8))
-    rep = media.export_media(account, ["c@chatroom"], kinds=["video"],
-                             months=[mon], out_dir=out)
-    assert rep.video.ok == 3                          # 权限没收紧不影响导出本身
-    assert _mode(out) != 0o700                        # 自证：确实没收紧（否则这条断言碰运气）
-    assert len(rep.degraded) == 1 and str(out) in rep.degraded[0]
+    (vdir / "e000.mp4").write_bytes(mp4_like(b"m" * 8))
+    with pytest.raises(errors.MediaOutputError, match="0700"):
+        media.export_media(account, ["c@chatroom"], kinds=["video"],
+                           months=[mon], out_dir=out)
 
 
 # ---------- Ruling 16：_attach_dats 的惰性 glob 归口 ----------
@@ -1395,11 +1356,11 @@ def test_extract_media_ref_short_xml_md5_recorded_but_not_a_key():
 # ---------- Ruling 21：_wxgf_to_jpeg 的收尾 OSError 收口 ----------
 
 def test_wxgf_jpeg_chmod_failure_falls_back_to_container(tmp_path, monkeypatch):
-    """Ruling 21：_wxgf_to_jpeg 收尾的 chmod/unlink 抛 OSError → 返回 False，不逃出 core。
+    """Ruling 21：_wxgf_to_jpeg 的原子落盘抛 OSError → 返回 False，不逃出 core。
 
     ffmpeg 整段换成假的 subprocess.run（真机装没装 ffmpeg 不该决定这条断言的成败）：
-    它把 dest 落盘并返回 0，从而精确打到收尾的 chmod。回退必须干净——宁可存 .wxgf
-    容器，也不留一个权限没收紧的明文 jpeg（_save 的替代路径会补 0600）。
+    它把 JPEG 交回来（真正的解析成功），落盘点注入失败。回退必须干净——宁可存 .wxgf
+    容器，也不留半截明文 jpeg（替代路径的临时文件建出即 0600）。
     """
     root, account = make_tree(tmp_path, monkeypatch)
     code = "999999"
@@ -1426,14 +1387,8 @@ def test_wxgf_jpeg_chmod_failure_falls_back_to_container(tmp_path, monkeypatch):
 
     monkeypatch.setattr(media, "_find_ffmpeg", lambda: "ffmpeg")
     monkeypatch.setattr(media.subprocess, "run", fake_run)
-    real_chmod = pathlib.Path.chmod
-
-    def fake_chmod(self, mode, **kw):
-        if ".jpg" in self.suffixes:                  # 只拒绝 jpeg 落盘那一下（含 tmp），.wxgf 照常
-            raise PermissionError(13, "Operation not permitted", str(self))
-        return real_chmod(self, mode, **kw)
-
-    monkeypatch.setattr(pathlib.Path, "chmod", fake_chmod)
+    patch_atomic_failure(monkeypatch, lambda p: ".jpg" in p.name,
+                         exc=lambda: PermissionError(13, "Operation not permitted"))
     out = root / "home" / "media"
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["image"],
                              months=["2026-09"], out_dir=out)
@@ -1549,14 +1504,14 @@ def test_export_media_unwritable_out_dir_raises_media_output_error(tmp_path, mon
     """
     root, account = make_tree(tmp_path, monkeypatch)
     bad = root / "ro" / "media"
-    real_mkdir = pathlib.Path.mkdir
+    real_mkdir = os.mkdir
 
-    def fake(self, *a, **kw):
-        if self == bad:
-            raise PermissionError(13, "Operation not permitted", str(self))
-        return real_mkdir(self, *a, **kw)
+    def fake(path, mode=0o777, *, dir_fd=None):
+        if path == "ro":
+            raise PermissionError(13, "Operation not permitted", str(path))
+        return real_mkdir(path, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(pathlib.Path, "mkdir", fake)
+    monkeypatch.setattr(os, "mkdir", fake)
     with pytest.raises(errors.MediaOutputError) as ei:      # 不是 PermissionError
         media.export_media(account, ["c@chatroom"], kinds=["video"],
                            months=["2026-09"], out_dir=bad)
@@ -3586,14 +3541,9 @@ def test_a_failed_forced_rewrite_keeps_the_good_artifact(tmp_path, monkeypatch):
     out = tmp_path / "m"
     good = media.save_artifact(out, "c" * 32, "image", "2026-09", "beef", "jpg", b"good")
     assert good is not None
-    real = pathlib.Path.write_bytes
-
-    def full_disk(self, data):
-        raise OSError(28, "No space left on device", str(self))
-
-    monkeypatch.setattr(pathlib.Path, "write_bytes", full_disk)
+    patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("beef.jpg."),
+                         exc=lambda: OSError(28, "No space left on device"))
     assert media.save_artifact(out, "c" * 32, "image", "2026-09", "beef", "jpg", b"new") is None
-    monkeypatch.setattr(pathlib.Path, "write_bytes", real)
     assert good.read_bytes() == b"good"
 
 

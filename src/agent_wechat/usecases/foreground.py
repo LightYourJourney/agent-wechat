@@ -44,6 +44,8 @@ def build_vectors_now(account: str | None, rebuild: bool, *,
     显式账号先校验索引里有没有它。占一条 `cli_vector` 在飞记录，理由同 `export_now`。"""
     if account:
         ensure_indexed_account(account)
+    elif not store.DB_PATH.exists():
+        raise errors.IndexMissing("本地索引还不存在", hint="先导出聊天记录，再构建向量索引")
     with tasks.claim("cli_vector", account=account):
         return vector.build_index(accounts=to_accounts(account), rebuild=rebuild,
                                   progress=progress)

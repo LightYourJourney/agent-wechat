@@ -427,7 +427,8 @@ def _needs_index(fn: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         if not store.DB_PATH.exists():
             raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-        return fn(*args, **kwargs)
+        with store.readonly_scope():
+            return fn(*args, **kwargs)
     return wrapper
 
 
@@ -843,7 +844,7 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
 @_guard
 @_needs_index
 def get_message_parts(contact: str, keys: str, account: str | None = None) -> dict:
-    """取指定会话的引用、链接、文件、转账等 appmsg 及 extras 位置、名片。keys 逗号分隔≤50 个 msg_key，未答见 unanswered，超预算按 omitted_keys 分批再查。
+    """取指定会话的引用、链接、文件、转账等 appmsg 及 extras 位置、名片。keys 逗号分隔≤50 个 msg_key，未答见 unanswered，parts/extras 超预算分别按 omitted_keys/omitted_extra_keys 分批再查；结果顶层带 untrusted。
     parts 含 kind/kind_name、title、fields（路径值对，已剔凭据）、quote/link/file/transfer、可空 ref_msg_key。合并转发 children≤200 条×500 字，超限见 children_omitted/children_clipped。
     unparsed/rejected/dropped_blobs 计解析失败、拒绝危险载荷和凭据块。金额与双方用户名照实返回。缺内容按 degraded 和 hint 跑 agent-wechat appmsg rebuild，extras 需另跑 agent-wechat extras rebuild，缺失无提示。"""
     key_list = [k.strip() for k in keys.split(",") if k.strip()]
@@ -870,29 +871,49 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
              **({"children_clipped": p.appmsg.children_clipped}
                 if p.appmsg.children_clipped else {})}
              for p in res.parts]
-    # 篇幅预算（与检索类工具同一口径）：按 keys 的顺序留前面的，其余点名让调用方分批再查
-    keep = _fit_budget(parts, newest_first=True)
-    payload: dict[str, Any] = {
-        "parts": parts[:keep],
-        # EA-041：位置 / 名片的载荷**另起一个键**，与 parts 平行。形状不同（没有
-        # quote/link/file/transfer 那四个具名块），并进 parts 会让每个消费者都要判
-        # 「这条到底是不是 appmsg」。字段与文件那几个一样是白名单过的（凭据不进信封）。
-        "extras": [{"msg_key": e.msg_key, "kind": e.extra.kind,
-                    "kind_name": msgextra.kind_name(e.extra.kind),
-                    "fields": [[name, value] for name, value in e.extra.fields]}
-                   for e in res.extras],
+    extras = [{"msg_key": e.msg_key, "kind": e.extra.kind,
+               "kind_name": msgextra.kind_name(e.extra.kind),
+               "fields": [[name, value] for name, value in e.extra.fields]}
+              for e in res.extras]
+    base: dict[str, Any] = {
         "unparsed": res.unparsed, "rejected": res.rejected,
         "dropped_blobs": res.dropped_blobs, "unanswered": list(res.unanswered),
         # 「没回填」/「这几条 appmsg 缺内容」的降级与下一步由用例结果答（判据与文案同处）
-        "degraded": list(res.degraded)}
-    hints = [res.hint] if res.hint else []
-    if keep < len(parts):
-        payload["truncated"] = True
-        payload["omitted_keys"] = [messages.short_key(p["msg_key"]) for p in parts[keep:]]
-        hints.append("结果过大，omitted_keys 里的没有给出：缩小 keys 分批再查")
-    if hints:
-        payload["hint"] = "；".join(hints)
-    return payload
+        "degraded": list(res.degraded), "untrusted": True}
+    base_hints = [res.hint] if res.hint else []
+
+    def _render(kp: int, ke: int) -> dict[str, Any]:
+        payload = {**base, "parts": parts[:kp], "extras": extras[:ke]}
+        hints = list(base_hints)
+        omitted_parts = [messages.short_key(p["msg_key"]) for p in parts[kp:]]
+        omitted_extras = [messages.short_key(e["msg_key"]) for e in extras[ke:]]
+        if omitted_parts:
+            payload["truncated"] = True
+            payload["omitted_keys"] = omitted_parts
+        if omitted_extras:
+            payload["truncated"] = True
+            payload["omitted_extra_keys"] = omitted_extras
+        if omitted_parts or omitted_extras:
+            hints.append("结果过大，omitted_keys / omitted_extra_keys 里的没有给出："
+                         "缩小 keys 分批再查")
+        if hints:
+            payload["hint"] = "；".join(hints)
+        return payload
+
+    # 篇幅预算（按实际输出形态计入固定字段 + parts + extras）：先保 parts 前缀，再保 extras
+    # 前缀；各自超出的 key 分别列在 omitted_keys / omitted_extra_keys。至少留一条。
+    kp, ke = len(parts), len(extras)
+    while True:
+        payload = _render(kp, ke)
+        text = json.dumps(_for_agent(payload), ensure_ascii=False, separators=(",", ":"))
+        if _est_tokens(text) <= OUTPUT_TOKEN_BUDGET and len(text) <= OUTPUT_CHAR_BUDGET:
+            return payload
+        if ke > 0 and (kp > 0 or ke > 1):
+            ke -= 1
+        elif kp > 1:
+            kp -= 1
+        else:
+            return payload
 
 
 # 启动后隔几秒再预热：别和客户端的握手抢 CPU。

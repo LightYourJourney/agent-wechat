@@ -660,6 +660,10 @@ def cmd_media_locate(args: argparse.Namespace) -> int:
     for s in res.states:
         where = s.path or ""
         print(f"  [{s.status:10s}] {s.kind or '-':5s} {s.ts}  {where}")
+    if res.unanswered:
+        print(f"未答 {len(res.unanswered)} 个 key（不属于该会话、未导出、不在所选月份或已销毁）：")
+        for k in res.unanswered:
+            print(f"  [unanswered] {k}")
     c = res.counts
     print(f"汇总：exported={c['exported']} exportable={c['exportable']} "
           f"gone={c['gone']} none={c['none']}")
@@ -1170,7 +1174,18 @@ def _render_chat_residue(res: purge.ChatResidue) -> str:
 def _cmd_purge_excluded() -> int:
     """列出排除清单的规模（按会话分组）。**不打印会话名**——那要查索引，而这条命令可能在
     `purge --index` 之后跑、索引已经不在了（spec §3）。"""
-    from . import exclusions, store
+    from . import exclusions, purge, store
+    purge._check_home_is_sane(paths.HOME_DIR)
+    ex_path = exclusions.path_for(store.DB_PATH)
+    verdict = paths.container_verdict(ex_path)
+    if verdict is True:
+        raise errors.PurgeRefused(
+            f"拒绝读取落在微信容器（或其上级目录）的排除清单：{ex_path}",
+            hint="检查数据目录下的 exclusions.db 是否是指向微信容器的符号链接")
+    if verdict is None:
+        raise errors.PurgeRefused(
+            f"无法确认排除清单是否落在微信容器内，拒绝读取：{ex_path}",
+            hint="请先修正父目录权限后重试")
     try:
         with exclusions.standalone(store.DB_PATH) as con:
             rows = exclusions.by_chat(con)

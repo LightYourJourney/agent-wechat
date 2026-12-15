@@ -12,6 +12,7 @@ import json
 import pathlib
 
 from agent_wechat import errors, keys, paths
+from helpers import patch_atomic_failure
 
 ACC = "wxid_testacct01_ab12"
 BARE = "wxid_testacct01"
@@ -123,13 +124,9 @@ def test_a_failed_chmod_does_not_leave_a_loosely_permissioned_cache(tmp_path, mo
     cache = home / "passphrase.json"
     monkeypatch.setattr(keys, "CACHE_FILE", cache)
 
-    real_chmod = pathlib.Path.chmod
-
-    def _boom(self, mode, **kw):
-        if self.name.startswith("passphrase.json"):
-            raise OSError(1, "Operation not permitted")
-        return real_chmod(self, mode, **kw)
-    monkeypatch.setattr(pathlib.Path, "chmod", _boom)
+    def _boom(fd, mode):
+        raise OSError(1, "Operation not permitted")
+    monkeypatch.setattr(paths.os, "fchmod", _boom)
 
     with pytest.raises(errors.HomeUnavailable) as ei:
         keys.save_cached_hex("wxid_testacct01", "ab" * 32)
@@ -174,31 +171,28 @@ def test_a_write_killed_midway_leaves_the_existing_cache_intact(tmp_path, monkey
     monkeypatch.setattr(keys, "CACHE_FILE", cache)
     cache.write_text(json.dumps({"accounts": {"old": {"passphrase_hex": "aa" * 32}}}))
 
-    real = pathlib.Path.write_text
-
-    def _killed(self, data, *a, **k):
-        real(self, data[: len(data) // 2], *a, **k)
-        raise KeyboardInterrupt
-    monkeypatch.setattr(pathlib.Path, "write_text", _killed)
+    patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("passphrase.json."),
+                         exc=KeyboardInterrupt, partial=True)
     with pytest.raises(KeyboardInterrupt):
         keys.save_cached_hex("wxid_testacct01", "ab" * 32)
-    monkeypatch.setattr(pathlib.Path, "write_text", real)
     assert keys.load_cached_hex("old") == "aa" * 32, "既有缓存必须原样可读"
     assert not list(home.glob("*.tmp")), "装着密钥的临时文件不许留在盘上"
 
 
 def test_the_temp_cache_file_is_born_0600(tmp_path, monkeypatch):
     """临时文件从**建出那一刻**就是 0600，不靠写完再 chmod（那之间是 umask 的默认权限）。"""
+    import os
+    import stat as stat_mod
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(paths, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     modes = []
-    real = pathlib.Path.write_text
+    real_fdopen = os.fdopen
 
-    def _spy(self, *a, **k):
-        modes.append(self.stat().st_mode & 0o777)
-        return real(self, *a, **k)
-    monkeypatch.setattr(pathlib.Path, "write_text", _spy)
+    def _spy(fd, *a, **k):
+        modes.append(stat_mod.S_IMODE(os.fstat(fd).st_mode))
+        return real_fdopen(fd, *a, **k)
+    monkeypatch.setattr(os, "fdopen", _spy)
     keys.save_cached_hex("wxid_testacct01", "ab" * 32)
     assert modes == [0o600], modes

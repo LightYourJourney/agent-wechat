@@ -24,11 +24,16 @@ from test_reader_export_pipeline import ACCT, drift_tree, env, wechat  # noqa: F
 
 
 @pytest.fixture(autouse=True)
-def _index_exists():
+def _index_exists(monkeypatch):
     """依赖索引的读工具在索引库不存在时直接答「本地索引还不存在」（`mcp_server._needs_index`）；
-    本文件的用例要进到用例层，先放一个空索引库（专测「不存在」的在 test_interface_regressions.py）。"""
+    本文件的用例要进到用例层，先放一个空索引库（专测「不存在」的在 test_interface_regressions.py）。
+    只建库文件，不创建 HOME_DIR（有别的用例自己 `home.mkdir()`）。"""
     from agent_wechat import store
-    store.DB_PATH.touch()
+    if not store.DB_PATH.exists():
+        with monkeypatch.context() as m:
+            m.setattr(paths, "ensure_home_dirs", lambda: None)
+            with store.open():
+                pass
 
 
 BOGUS = "wxid_does_not_exist_0000"
@@ -329,7 +334,8 @@ def test_search_history_envelope_carries_degraded_key(env, tmp_path, monkeypatch
     # 本模块的 autouse 夹具把 account_dirs 钉成空（「不存在的账号确定不存在」），
     # 这条要解析合成账号，故覆盖回真实扫描（后打的 patch 生效在前，teardown 逆序）。
     monkeypatch.setattr(paths, "account_dirs", lambda: [ACCT])
-    store.DB_PATH.touch()      # 索引库不存在时 search_history 不进用例（`_needs_index`）
+    with store.open():         # 只读入口不建表：测试夹具自己建好空索引库
+        pass
     res = mcp_server.search_history(query="会议记录", account=ACCT)
     assert "degraded" in res, res
     assert [d["capability"] for d in res["degraded"]] == ["roster"]
@@ -787,7 +793,8 @@ def test_get_message_parts_envelope_shape(monkeypatch):
                 keys=",".join(key(i) for i in (2, 3, 4, 5, 6)))
     # 已回填：不带 hint（hint 只在未回填时给）；解不开/被拒/剔块三个计数恒存在（这里都是 0）
     assert set(res) == {"parts", "extras", "unparsed", "rejected", "dropped_blobs",
-                        "unanswered", "degraded"}
+                        "unanswered", "degraded", "untrusted"}
+    assert res["untrusted"] is True
     assert res["unanswered"] == []
     # EA-041：位置/名片**另起一个键**（形状不同，并进 parts 会让每个消费者都要判
     # 「这条到底是不是 appmsg」）。这份夹具全是 appmsg，故它是空的。

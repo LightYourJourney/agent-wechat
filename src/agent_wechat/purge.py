@@ -127,8 +127,9 @@ def known_artifacts() -> tuple[Artifact, ...]:
     # （cli.py 从这张表演绎名单），三处同源，改这一处就够。
     out += [
         Artifact("media", media.export_root(), "dir", True,
-                 "重新导出：需联网抓 CDN，图片与语音还要重解微信本体"),
-        Artifact("moments", moments.export_root(), "dir", True, "重新导出：需联网抓 CDN"),
+                 "从本机重新导出（历史媒体可能已缺失；贴纸需显式 --with-cdn 且联网）"),
+        Artifact("moments", moments.export_root(), "dir", True,
+                 "从本机重新导出（默认离线，--with-media 才联网）"),
         Artifact("tmp", decrypt.tmp_dir(), "dir", True, "无"),
         Artifact(None, vector.MODEL_CACHE_DIR, "dir", False, "重新下载"),
         Artifact(None, tasks.TASKS_FILE, "file", False, "无"),
@@ -224,6 +225,7 @@ def _purge_table(a: Artifact, failed: list[tuple[pathlib.Path, str]]) -> bool:
     with _open_index() as con:                       # 加载 sqlite-vec：parts 要碰 vec_chunks
         con.execute("PRAGMA secure_delete=ON")       # 必须在 DELETE 之前
         con.execute("BEGIN IMMEDIATE")
+        store.require_fts_secure_delete(con)
         ann_accts = store.drop_aux_vectors(con) if parts else []
         # 两张表删哪张都带走全部辅助文本（`msg_parts` 由触发器连带）
         aux = con.execute(f"SELECT count(*) FROM {store.AUX_TABLE}").fetchone()[0] if parts else 0
@@ -383,12 +385,8 @@ def _refuse_protected(resolved: pathlib.Path, homes: Sequence[pathlib.Path],
     数据目录本身（`_check_home_is_sane`）与每个具名产物的待删路径（`plan`）共用这一道判据；
     `note` 点明待删路径是哪个范围的目标（数据目录本身时为空）。"""
     # 常见系统/共享顶层目录（含 $TMPDIR 根）：只按精确相等拦截，不影响其下独立子目录（如测试夹具）。
-    sys_dirs = {
-        pathlib.Path(d).resolve(strict=False)
-        for d in ("/tmp", "/private/tmp", "/var", "/private/var", "/etc", "/private/etc",
-                  "/Library", "/System", "/Applications", "/usr", "/bin", "/sbin",
-                  tempfile.gettempdir())
-    }
+    # 名单与数据目录闸门共用 `paths.protected_system_dirs()`。
+    sys_dirs = paths.protected_system_dirs()
     # 「相等 / 祖先」除了比字符串还要比**目录身份**（同 `paths.container_verdict`）：大小写不敏感
     # 的 APFS 上 `/users/<你>`、`/TMP`，以及 firmlink 的 `/System/Volumes/Data/Users/<你>`、
     # `/System/Volumes/Data/private/tmp`，与 `resolve()` 的产物字符串不等、却是同一个目录——
@@ -1536,6 +1534,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                 # 重派生是为了盖住「① 提交之后、② 删除之前别人写进来的行」：那些行会被下面的
                 # 谓词 DELETE 删掉，必须同时被墓碑挡住。INSERT OR IGNORE，幂等。
                 con.execute("BEGIN IMMEDIATE")
+                store.require_fts_secure_delete(con)
                 written += _write_tombstone(con, e.account, e.chat_id)
                 # 删之前**逐条**确认全被挡住（同一把写锁内，判据与写墓碑同一个谓词）：
                 # 墓碑写入出了任何岔子，这里拒绝并回滚（`store.open()` 的 except 分支），
@@ -1757,28 +1756,49 @@ def undo_chat(targets: list[dict], *, apply: bool = False) -> tuple[UndoEntry, .
     `index.db` 连 schema 建回来——静默撤销那次索引 purge。走 `exclusions.standalone()`：
     `:memory:` + ATTACH，清单文件不存在时给一张**内存里的空表**，一个字节都不落盘。
     """
-    try:
-        # 同上：位置与墓碑写入端同源（`store.connect()` 的 ATTACH 用 `path_for(DB_PATH)`）。
-        with exclusions.standalone(store.DB_PATH) as con:
-            per = []
-            for t in targets:
-                md5 = messages.chat_md5(t["chat_id"])      # 就地派生，理由见 docstring
-                per.append(UndoEntry(t["account"], md5,
-                                     exclusions.count_chat(con, t["account"], md5)))
-            if apply:
-                for e in per:
-                    exclusions.remove_chat(con, e.account, e.chat_md5)
-                try:
-                    con.commit()      # remove_chat 不 commit（它的契约）：由调用方收口
-                except (sqlite3.Error, OSError) as exc:
-                    raise store.index_unavailable(exc) from exc
-    except (sqlite3.Error, OSError, errors.AgentWeChatError) as exc:
-        # 读不出来就一行拒绝，不许裸异常穿到 CLI 的漏斗之外（core 层只抛项目异常）。
-        # Task 6 更正：`exclusions.standalone()` 现在**自己**把读失败收成 `IndexUnavailable`
-        # （不再裸穿 sqlite3），所以这里必须把项目异常也接住——否则本函数自己的
-        # 「撤销未执行」这一行跑不到，CLI 契约（一条 PurgeRefused）当场破。
+    _check_home_is_sane(paths.HOME_DIR)
+    ex_path = exclusions.path_for(store.DB_PATH)
+    verdict = paths.container_verdict(ex_path)
+    if verdict is True:
         raise errors.PurgeRefused(
-            f"撤销未执行：{exc}",
-            hint=f"检查 {exclusions.path()} 是否可读、是否损坏"
-        ) from _root_cause(exc)
-    return tuple(per)
+            f"拒绝撤销落在微信容器（或其上级目录）的排除清单：{ex_path}",
+            hint="检查数据目录下的 exclusions.db 是否是指向微信容器的符号链接")
+    if verdict is None:
+        raise errors.PurgeRefused(
+            f"无法确认排除清单是否落在微信容器内，拒绝撤销：{ex_path}",
+            hint="请先修正父目录权限后重试")
+
+    def _apply() -> tuple[UndoEntry, ...]:
+        try:
+            # 同上：位置与墓碑写入端同源（`store.connect()` 的 ATTACH 用 `path_for(DB_PATH)`）。
+            with exclusions.standalone(store.DB_PATH) as con:
+                per = []
+                for t in targets:
+                    md5 = messages.chat_md5(t["chat_id"])      # 就地派生，理由见 docstring
+                    per.append(UndoEntry(t["account"], md5,
+                                         exclusions.count_chat(con, t["account"], md5)))
+                if apply:
+                    for e in per:
+                        exclusions.remove_chat(con, e.account, e.chat_md5)
+                    try:
+                        con.commit()      # remove_chat 不 commit（它的契约）：由调用方收口
+                    except (sqlite3.Error, OSError) as exc:
+                        raise store.index_unavailable(exc) from exc
+        except (sqlite3.Error, OSError, errors.AgentWeChatError) as exc:
+            # 读不出来就一行拒绝，不许裸异常穿到 CLI 的漏斗之外（core 层只抛项目异常）。
+            # Task 6 更正：`exclusions.standalone()` 现在**自己**把读失败收成 `IndexUnavailable`
+            # （不再裸穿 sqlite3），所以这里必须把项目异常也接住——否则本函数自己的
+            # 「撤销未执行」这一行跑不到，CLI 契约（一条 PurgeRefused）当场破。
+            raise errors.PurgeRefused(
+                f"撤销未执行：{exc}",
+                hint=f"检查 {exclusions.path()} 是否可读、是否损坏"
+            ) from _root_cause(exc)
+        return tuple(per)
+
+    # 预览不动盘也不占任务记录；真正写墓碑时与 `purge --chat` 同一把互斥：
+    # 先占 `purge_chat`，再拒绝其它在飞长任务（避免与导出 / 构建交错）。
+    if apply and paths.HOME_DIR.is_dir() and ex_path.exists():
+        with tasks.claim("purge_chat") as own:
+            _refuse_if_running(own)
+            return _apply()
+    return _apply()

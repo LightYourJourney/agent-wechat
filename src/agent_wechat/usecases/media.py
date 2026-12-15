@@ -80,15 +80,20 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
         with contextlib.ExitStack() as stack:
             con = None
             if "video" in kinds or "sticker" in kinds:
-                # 视频与贴纸的**归属**需要索引（语音走 media_*.db）。
-                try:
-                    con = stack.enter_context(store.open())
-                except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
-                    # 索引打不开 → **不导视频/贴纸**。绝不能退回 `con=None` 那条账号级枚举：它会把
-                    # 账号级视频树里的全部文件算到本次请求的会话头上（错归属，比不导出更坏——
-                    # 本任务修的就是这个缺陷）。图片仍按目录枚举导出，只缺 missing 计数；其余照常导。
-                    index_note = errors.redact(str(exc))
+                # 视频与贴纸的**归属**需要索引（语音走 media_*.db）。索引不存在时先摘掉它们：
+                # 不能走 `store.open()`——那会在空数据目录里凭空建出空 index.db。
+                if not store.DB_PATH.exists():
+                    index_note = "本地索引还不存在"
                     kinds_to_export = [k for k in kinds if k not in ("video", "sticker")]
+                else:
+                    try:
+                        con = stack.enter_context(store.open())
+                    except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
+                        # 索引打不开 → **不导视频/贴纸**。绝不能退回 `con=None` 那条账号级枚举：它会把
+                        # 账号级视频树里的全部文件算到本次请求的会话头上（错归属，比不导出更坏——
+                        # 本任务修的就是这个缺陷）。图片仍按目录枚举导出，只缺 missing 计数；其余照常导。
+                        index_note = errors.redact(str(exc))
+                        kinds_to_export = [k for k in kinds if k not in ("video", "sticker")]
             elif "image" in kinds:
                 # 只导图片时仍要读 `media_refs` 计 `image.missing`：只读连接，索引不存在就不打开
                 # （不在空目录里建库），按「计数不可用」降级。
@@ -404,6 +409,8 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
 
     with contextlib.ExitStack() as stack:
         try:
+            if _con is None and not store.DB_PATH.exists():
+                raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
             con = _con if _con is not None else stack.enter_context(store.open())
             # 两阶段销毁时已立碑的行可能尚未删除。两条查询都要先排除，再做分页和媒体探测。
             live = "".join(f" AND {term}" for term in search.tombstone_filter(con, ctx.account))

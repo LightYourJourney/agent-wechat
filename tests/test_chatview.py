@@ -3,6 +3,7 @@
 import pytest
 
 from agent_wechat import appmsg, chatview
+from helpers import patch_atomic_failure
 
 
 def _row(key, ts, content="hi", msg_type=1):
@@ -161,18 +162,12 @@ def test_an_interrupted_write_leaves_the_previous_artifact_whole(tmp_path, monke
     """`index.*` 此前直接 `write_text` 到终路径：写到一半被中断（或两次导出并发写同一文件）
     会在盘上留下半截/互相拼接的页。改成原子写后，中断时终路径上仍是上一次的完整产物、
     不留临时文件。改回直接写终路径本测试必红。"""
-    import pathlib as _pl
-
     view = _minimal_view(tmp_path)
     (out,) = chatview.write(view, formats=["md"])
     whole = out.read_bytes()
 
-    def half_then_interrupt(self, data, *a, **k):
-        with open(self, "wb") as f:
-            f.write((data.encode() if isinstance(data, str) else data)[:5])
-        raise KeyboardInterrupt
-    monkeypatch.setattr(_pl.Path, "write_text", half_then_interrupt)
-    monkeypatch.setattr(_pl.Path, "write_bytes", half_then_interrupt)
+    patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("index.md."),
+                         exc=KeyboardInterrupt, partial=True)
     with pytest.raises(KeyboardInterrupt):
         chatview.write(view, formats=["md"])
     monkeypatch.undo()

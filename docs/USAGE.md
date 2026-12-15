@@ -181,7 +181,7 @@ agent-wechat semantic "合同什么时候签" --contact 小李 -n 5
   不需要 `--rebuild`
 - **进度**：每约 5120 行打印一次「已嵌入 N 行…」，结束打印本轮嵌入/跳过行数
 - **本机闭环**：嵌入在本机 CPU 完成（fastembed + bge-small-zh-v1.5），聊天内容不外发
-- **可选安装项**：需先 `uv sync --extra semantic`；没装时 `vector-build` / `semantic` 报「未安装语义检索组件」，`retrieve --mode hybrid` 只剩关键词一路（`degraded` 里说明）
+- **可选安装项**：需先 `uv sync --extra semantic`；没装时 `vector-build` / `semantic` 报「未安装语义检索组件」，`retrieve --mode hybrid` 只剩关键词和已有 OCR/ASR 派生文本两路（`degraded` 里说明语义检索不可用）
 - **近似索引（ANN）**：某账号向量数 ≥ 5 万时，`vector-build` 结束前顺带为它建一份 usearch 近似索引
   （`~/.agent-wechat/vector_ann/`，int8 量化；同在 `[semantic]` 里），不加 `--contact` 的 `semantic` 先用它
   挑候选、再回 sqlite-vec 精确算距离，结果与精确检索相同、更快。向量有增删后它按过期处理（退回精确检索，
@@ -605,6 +605,7 @@ agent-wechat media locate --chat 小李
 
 # 只看指定几条：--keys 是 msg_key 的逗号分隔列表（短键或完整键都收，从哪来见下）
 agent-wechat media locate --chat 小李 --keys '9f2c1a0b:81234:1789046102,9f2c1a0b:81240:1789046300'
+# 没答的 key（别的会话的、未导出、不在所选月份或已销毁）逐行标成 [unanswered]，不静默少答
 
 # 限定月份，或调高条数上限（1-500，默认 200）
 agent-wechat media locate --chat 小李 --months 2026-08,2026-09 --limit 500

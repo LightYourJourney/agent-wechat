@@ -14,10 +14,10 @@
 | 解密后的消息明文 | `~/.agent-wechat/tmp/`（临时；默认后端只放**密文**快照，只有 CLI 回退后端与语音导出的转码中间文件才有明文，见 §4）→ `index.db`（持久） | 极高 |
 | 解密后的媒体明文（图片/语音 WAV/视频）与**会话时间线产物**（HTML / Markdown 明文，含引用 / 链接 / 转账内容） | `~/.agent-wechat/media/`（持久） | 极高 |
 | 朋友圈正文 / 评论 / 点赞 / 媒体明文（`moments export` 产物） | `~/.agent-wechat/moments/`（持久；目录 0700、文件 0600） | 极高 |
-| **例外**：`moments export --out DIR` 会把同一份朋友圈明文（含已下载的媒体）写到**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；代码尽力 chmod 0700，但不在 `~/.agent-wechat/` 之下） | 极高（用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖） |
+| **例外**：`moments export --out DIR` 会把同一份朋友圈明文（含已下载的媒体）写到**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；逐级校验属主并强制 0700，失败即拒绝，但不在 `~/.agent-wechat/` 之下） | 极高（用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖） |
 | **例外**：`decrypt <db> --out` 调试命令会**持久**写出整库明文 | 相对路径（不含 `..`）落 `~/.agent-wechat/<out>`；**绝对路径与含 `..` 的相对路径写到其解析结果处**（带容器路径判据：解析后落在微信容器内即拒绝，见 §3）；文件恒 0600 | 极高（用后必须手动删除；上述两类产物不在 `~/.agent-wechat/` 之下，不受 `purge` 与 TM 排除覆盖） |
-| **例外**：`media export --out DIR` 会把同一份媒体明文写到**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；代码尽力 chmod 0700，但不在 `~/.agent-wechat/` 之下） | 极高（用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖） |
-| **例外**：`chat export --out DIR` 会把同一份**会话正文明文**（HTML / Markdown，含引用原文与转账字段）写到**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；代码逐级 chmod 0700、文件 0600，但不在 `~/.agent-wechat/` 之下） | 极高（用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖。`chat index --out` 只写一页索引，同理，同带该判据） |
+| **例外**：`media export --out DIR` 会把同一份媒体明文写到**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；逐级校验属主并强制 0700，失败即拒绝，但不在 `~/.agent-wechat/` 之下） | 极高（用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖） |
+| **例外**：`chat export --out DIR` 会把同一份**会话正文明文**（HTML / Markdown，含引用原文与转账字段）写到**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；逐级校验属主并强制 0700、文件 0600 失败即拒绝，但不在 `~/.agent-wechat/` 之下） | 极高（用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖。`chat index --out` 只写一页索引，同理，同带该判据） |
 
 数据流向**默认始终在本机**：embedding、检索、MCP（stdio 传输）全部本地闭环，
 不存在任何网络上传路径。媒体导出同理——pilk（隔离子进程：`python -I`，它的 C 代码会往 stdout 打诊断，不能和 MCP 的 stdio 通道共用一个进程）与 ffmpeg（本地子进程）
@@ -55,7 +55,8 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
   上传凭据的内层 XML，**不入库**，换成类型占位（`[image]`、`[文件] 标题`）。判据是 `appmsg._xml_like`：
   去掉开头空白、不可见字符（BOM / 零宽字符）与群前缀后以 `<` / `&lt;` /
   `&amp;lt;` / 数字实体 `&#60;` / `&#x3c;` 开头的，或任何位置出现属性 / 元素名形态的凭据（`aeskey="…"`、
-  `cdnthumburl=…`、`token="…"`、`<aeskey>`；只是提到 `AESKey` 字样的不算）的，都不当人写的字；被引用的是文本（type 1）时原样（用户正文不做值过滤，与信封同一立场）。
+  `cdnthumburl=…`、`token="…"`、`<aeskey>`；只是提到 `AESKey` 字样的不算）的，都不当人写的字；被引用的是文本（type 1）时原样（用户正文不做值过滤，与信封同一立场）。非文本内层 appmsg 的 `<title>` 同样过
+  `appmsg._credential_shaped`（凭据形态 / XML 形态时只留类型占位），并截到 500 字。
 - 合并转发只取子消息正文与类型占位（见上），头像 / CDN / 密钥 / 路径 / 链接不进。
 - 两者的文字在同一次解析里产出（`appmsg.aux_text`），所以「信封给出的」与「索引里存的」**不可能分叉**：
   过滤改了，两处同变。存量（v13 之前的行）补建时走同一个函数，内层 XML 原文一个字节都不进这张表。
@@ -230,9 +231,11 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
   操作**当前登录账号**，可用 `--account` 显式指定本机已有账号。**技术上无法访问
   未在本机登录过的他人账号数据**（没有其密钥）
 - **权限边界**：不使用辅助功能权限；不需要关闭 SIP；MCP 走 stdio，不监听任何网络端口
-- **标了只读的 MCP 工具**（`readOnlyHint`）不改微信数据、不改索引内容；依赖本地索引的那六个在索引库不存在时直接答
-  「本地索引还不存在」，**不建库**（不会在空数据目录下凭空建出 `index.db` 与 `exclusions.db`）。它们会写的只有两处
-  小缓存：检索前刷新的名册缓存（`display_names`，在索引库内）与翻页提示缓存 `shard_hints.json`
+- **标了只读的 MCP 工具**（`readOnlyHint`）与工作台 GET 接口不改微信数据；依赖本地索引的那六个在索引库不存在时直接答
+  「本地索引还不存在」，**不建库**（不会在空数据目录下凭空建出 `index.db` 与 `exclusions.db`）。只读入口进入
+  `store.readonly_scope()`：不跑 schema 自愈/迁移、不改文件权限，`exclusions.db` 缺失时用内存空表，已有的以只读方式
+  ATTACH；旧 schema 库需先跑一次 export/sync 升级。它们会写的只有两处小缓存：检索前刷新的名册缓存
+  （`display_names`，在索引库内）与翻页提示缓存 `shard_hints.json`；解析联系人/语音时仍可能在 `tmp/` 产生短暂密文快照（见 §4）
 
 **上面那条「不存在写路径」的边界**：产品面的两个同族口子（`AGENT_WECHAT_HOME` 指进容器、
 容器的祖先不收）已于 **2026-10-18** 收进判据（用户裁定「两条都收」）。**产品面上没有
@@ -246,10 +249,10 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 
 | 控制项 | 措施 |
 |---|---|
-| 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读）；索引库与排除清单的文件族（`index.db` / `exclusions.db` 及 `-wal` / `-shm`）回收紧到 `0600`——`AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（不顺着链接改目标目录权限）也不被同机其他用户读到 |
+| 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读）；索引库与排除清单的文件族（`index.db` / `exclusions.db` 及 `-wal` / `-shm`）回收紧到 `0600`——`AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（不顺着链接改目标目录权限）也不被同机其他用户读到。数据目录闸门拒绝系统 / 共享目录（`/tmp`、`/private/tmp`、`/var`、`/Library` 等及 `$TMPDIR` 根）与已有非空且不含本工具标记（`index.db` / `passphrase.json` / `media` 等）的无关目录 |
 | 全盘加密 | 索引明文依赖 **FileVault**（**建议开启**，见 INSTALL.md）；未开 FileVault 的机器不建议使用本项目的导出功能。⚠️ **代码不校验也不阻断**，建议自行用 `fdesetup status` 确认 |
 | 备份排除 | 代码先用 `tmutil isexcluded` 查询，未排除时自动执行 `tmutil addexclusion ~/.agent-wechat`（每个进程查一次；已排除不再重复执行）；失败时请手动执行，防止明文档案绕过 FileVault 进入备份盘 |
-| 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表；写出时的临时文件 `<out>.<pid>.<tid>.tmp` 同为整库明文，进程被强杀留下的残留由下一次写同一个 `--out` 时清掉，只清死进程的）。所有 `atomic_write` / `atomic_copy`（媒体、会话页、朋友圈页、提示缓存、索引页等）写前都会清同目标的死进程残骸（`paths.sweep_stale_tmp`），强杀留下的明文 tmp 不会永久留存 |
+| 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表；写出时的临时文件 `<out>.<pid>.<tid>.tmp` 同为整库明文，进程被强杀留下的残留由下一次写同一个 `--out` 时清掉，只清死进程的）。所有 `atomic_write` / `atomic_copy`（媒体、会话页、朋友圈页、提示缓存、索引页等）写前都会清同目标的死进程残骸（`paths.sweep_stale_tmp`），强杀留下的明文 tmp 不会永久留存；临时文件以 `O_EXCL | O_NOFOLLOW` 建出后**持有同一个 fd 写入**（`os.fdopen` + `fchmod` + `fsync`），换名前核对路径与 fd 的 `(st_dev, st_ino)` 一致，不再按路径重开；`media.ensure_tree` 从 `/` 起逐级 `mkdir(dir_fd=…)`/`open(O_DIRECTORY | O_NOFOLLOW, dir_fd=…)`，root 及以下校验属主并强制 `fchmod(0700)`，失败直接报 `MediaOutputError`（不再静默继续写） |
 | 传输 | MCP 走 stdio。可选工作台只监听本机回环地址，Agent 客户端可能将结果传给云端模型 |
 | 销毁 | `agent-wechat purge --all --yes` 清除**整个 `~/.agent-wechat/` 超集**——不只是「密钥 + 索引」，还包括 `media/`、`moments/`、`models/`、`tasks.json`、`tmp/` 等全部产物；不加 `--yes` 只预览，删完给出残留核查。手工 `rm -rf ~/.agent-wechat` 仍是等价后备 |
 | 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行——删后下次同步重扫该会话，旧行由墓碑挡住、新消息照常进）、`media/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录与翻页提示缓存里该会话的条目——核查同样覆盖任务记录），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）、空锁文件 `passphrase.json.lock`，以及写缓存时被杀留下的 `passphrase.json*.tmp`（同样含密钥）。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。默认导出根的 `chat index` 总目录页（`media/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
@@ -415,7 +418,7 @@ Time Machine 的排除是绑在 **inode** 上的扩展属性，文件一旦被�
 ## Phase 07 补充：本地工作台的信任边界
 
 - 只监听 loopback：CLI `ui` 默认绑 `127.0.0.1`，通过 `--host ::1` 也支持 IPv6 loopback（走 IPv6 套接字），`--host` 只接受字面的 `127.0.0.1` 或 `::1`（`127.0.0.2` 这类其它 loopback 地址同样拒绝）；`Host`/`Origin` 钉死在本机地址，防 DNS rebinding 与跨站请求。
-- 访问边界与能力：工作台提供只读检索浏览 + 派生文本删除（唯一 POST 接口）；其中 `/api/media` 探测语音四态时与 `media locate` 同源，会临时快照并解密本机 `media_*.db`（默认后端只保留临时密文快照，CLI 回退会产生临时明文，见 §4）；受 `AGENT_WECHAT_DENY` 约束。
+- 访问边界与能力：工作台提供只读检索浏览 + 派生文本删除（唯一 POST 接口）；GET 接口在 `store.readonly_scope()` 内（不补建 `exclusions.db`、不跑 schema 自愈/迁移）；`/api/media` 探测语音四态时与 `media locate` 同源，会临时快照并解密本机 `media_*.db`（默认后端只保留临时密文快照，CLI 回退会产生临时明文，见 §4）；受 `AGENT_WECHAT_DENY` 约束，POST 删除也校验该派生所属会话是否被拒，并在请求体带 `account` 时校验账号与行归属。
 - **访问令牌**：loopback 挡不住**本机的其他账户与进程**（它们一样连得上 `127.0.0.1`，Host 校验也挡不住）。所以每次启动生成一个随机令牌，只出现在终端打印的链接里（`/#token=…`：`#` 之后的部分浏览器不发给服务器）；页面脚本把它存进 sessionStorage（按源隔离，**含端口**）并立即从地址栏抹掉（`#token=` 后面跟着别的字符时只取合法前缀，地址栏照样抹掉；在已打开的标签页里粘贴新链接也会被读取；浏览器禁止站点存储时令牌只留在本页内存），此后每个 `/api/*` 请求以 `X-AW-Token` 头携带。**不用 cookie**：cookie 不按端口隔离，浏览器访问 `127.0.0.1` 上任何端口都会带上，本机其他账户在别的端口起个服务、诱导你打开就能收到它。首页与静态资源不含数据也不含令牌，不鉴权；`/api/*` 缺令牌或令牌错一律 401。每个新标签页要用终端里的链接打开。令牌的边界：看得到这个终端输出的人拿得到它；同一账户下的进程本就能直接读 `~/.agent-wechat/`，不在它的防护范围内。
 - CSRF：原来单独的 `X-AW-CSRF` 头并入访问令牌头——跨站页面既拿不到令牌，也带不了自定义请求头（会触发 CORS 预检，本服务不响应 OPTIONS），**`/api/*` 的 GET 同样要带**；POST 另加 Origin 校验，唯一 POST 是派生文本删除。
 - 不服务文件系统、无路径拼接；CSP `default-src 'none'`；页面无外部资源、`no-store`。

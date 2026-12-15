@@ -3,6 +3,14 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 第三轮全量审查（2026-12-16）
+
+- 安全：非文本引用的内层 appmsg 标题过滤凭据/XML 形态并截到 500 字；`get_message_parts` 顶层补 `untrusted: true`；`AGENT_WECHAT_HOME` 拒绝系统/共享目录与已有无关非空目录；`_atomic` 改为持有 fd 写入并在换名前核对 inode，`media.ensure_tree` 改为 dir_fd 逐级建目录、校验属主并强制 0700；`purge --chat --undo`、`purge --excluded` 与 `logs clean` 补数据目录/容器位置闸门，`--undo --yes` 与在飞任务互斥；工作台派生删除补 `AGENT_WECHAT_DENY` 与可选 `account` 校验。
+- 只读入口：MCP 六个只读工具与工作台 GET 进入 `store.readonly_scope()`——不建库、不补建 `exclusions.db`、不跑 schema 自愈/迁移、不改权限；`vector` 建表/迁移同样跳过，旧 schema 需先 export/sync 升级。
+- 正确性：媒体/会话导出/按消息媒体与解析/检索区间在索引库缺失时不再静默建空库并谎报 0 条；`get_message_parts` 预算按实际输出计入固定字段与 `extras`，超预算分别给 `omitted_keys` / `omitted_extra_keys`；`get_message_context` 显式空 `contact` 不再跳过归属校验；省略 `account` 的向量构建（MCP/CLI）在索引不存在时报 `IndexMissing`；`chat index` 的自定义 `--out` 落在 `HOME_DIR` 内时也登记任务互斥；派生/记忆 CRUD 的裸 sqlite 错误统一翻成 `IndexUnavailable`；`purge --parts` 对只有主向量受影响的账号也作废 ANN；删除前在事务内强制确认 FTS `secure-delete`；CLI `media locate` 打印 `unanswered`。
+- 优化：`chat_export` 全程复用一条共享索引连接（`store.shared_scope`，覆盖检索、parts/extras 与各批媒体探测）；`chat_index` 只把磁盘上实际存在的会话 `chat_md5` 分批传入 SQL，不再对整个账号做无谓的 `GROUP BY`。
+- 文档校正：`purge` 重建代价文案、README 明文 HTTP 描述、`hybrid` 无向量时两路说明、`get_account_status` 计数单 SQL、FAQ 清理范围、`get_message_parts` 的 children / extras / untrusted 口径。
+
 ### 全量审查修复（2026-12-15）
 
 - `recent` 的 `before_ts` 翻页与排序把源表 NULL `create_time` 按 0 处理（与 `_decode_row` 同口径），不再漏掉这些消息。

@@ -22,11 +22,11 @@ XML = "<SnsDataItem><TimelineObject><id>P1</id><username>u</username>" \
 
 CASES = [
     # (flow, api, fault, keyword)
-    ("keys", "write_text", "ENOSPC", "无法写入|No space left"),
-    ("keys", "write_text", "EACCES", "无法写入|Permission denied"),
-    ("keys", "write_text", "SHORT_WRITE", "无法写入|No space left"),
+    ("keys", "os.fdopen", "ENOSPC", "无法写入|No space left"),
+    ("keys", "os.fdopen", "EACCES", "无法写入|Permission denied"),
+    ("keys", "os.fdopen", "SHORT_WRITE", "无法写入|No space left"),
     ("tasks", "os.replace", "REPLACE_FAIL", "权限|Permission denied"),
-    ("tasks", "write_text", "ENOSPC", "空间|No space left"),
+    ("tasks", "os.fdopen", "ENOSPC", "空间|No space left"),
     ("store", "sqlite3.connect", "SQLITE_LOCKED", "锁定|locked"),
     ("store", "sqlite3.connect", "SQLITE_CORRUPT", "损坏|malformed"),
 ]
@@ -102,7 +102,7 @@ def test_keys_write_failure_preserves_existing_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     seeded = {"accounts": {"old": {"passphrase_hex": "aa" * 32, "captured_at": 0}}}
     (home / "passphrase.json").write_text(json.dumps(seeded))   # 必须在 install 之前种
-    inj = install([Fault("write_text", "ENOSPC", nth=1)])
+    inj = install([Fault("os.fdopen", "ENOSPC", nth=1)])
     try:
         expect_project_error(
             lambda: keys.save_cached_hex("wxid_testacct01_ab12", "00" * 32),
@@ -177,8 +177,8 @@ MEDIA_CHAT = "chatA@chatroom"
 
 LATE_CASES = [
     # (flow, api, fault, keyword)
-    ("media_image", "write_bytes", "ENOSPC", "空间|No space left"),
-    ("media_image", "write_bytes", "SHORT_WRITE", "空间|No space left"),
+    ("media_image", "os.fdopen", "ENOSPC", "空间|No space left"),
+    ("media_image", "os.fdopen", "SHORT_WRITE", "空间|No space left"),
 ]
 
 
@@ -225,7 +225,7 @@ def test_decrypt_snapshot_copy_failure(fake_wechat_db, tmp_path, monkeypatch):
 
 def test_moments_index_write_failure(env, tmp_path, monkeypatch):
     from agent_wechat import usecases
-    inj = install([Fault("write_bytes", "ENOSPC", nth=1)])     # index.html 走原子写（bytes）
+    inj = install([Fault("os.fdopen", "ENOSPC", nth=1)])     # index.html 走原子写（fd）
     try:
         with pytest.raises(errors.AgentWeChatError):
             usecases.moments_export(account=M_ACCT, out_dir=str(tmp_path / "out"))
@@ -241,7 +241,7 @@ def test_chatview_write_failure(tmp_path, monkeypatch):
     view = chatview.ChatView(chat_id="wxid_x", title="X", generated_at=0,
                              out_dir=str(tmp_path / "v"), msgs=(), counts={}, unparsed=0,
                              rejected=0, degraded=(), truncated=False)
-    inj = install([Fault("write_bytes", "SHORT_WRITE", nth=1)])   # 原子写（bytes）
+    inj = install([Fault("os.fdopen", "SHORT_WRITE", nth=1)])   # 原子写（fd）
     try:
         out = chatview.write(view)
         inj.assert_fired()
@@ -256,7 +256,7 @@ def test_voice_export_write_failure(tmp_path, monkeypatch):
     """语音分支：产品契约是**逐文件降级**（failed 计数），不是抛异常。"""
     _root, acct, chat_name = make_voice_tree(tmp_path, monkeypatch)
     from agent_wechat import media
-    inj = install([Fault("write_bytes", "EACCES", nth=1)])
+    inj = install([Fault("os.fdopen", "EACCES", nth=1)])
     try:
         rep = media.export_media(acct, [chat_name], kinds=["voice"],
                                  out_dir=str(tmp_path / "out"))

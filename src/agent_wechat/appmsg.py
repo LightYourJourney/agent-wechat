@@ -544,7 +544,13 @@ def _quote_content(ref: ET.Element | None) -> str | None:
         inner = root.find("appmsg") if root is not None else None
         if inner is not None:
             kind = _to_int(inner.findtext("type"))
-            title = inner.findtext("title")
+            title = (inner.findtext("title") or "").strip()
+            # 内层标题与合并转发子项同属发送方可控文字：带查询串凭据（`?token=`）
+            # 或 XML / 凭据标记时只留类型占位（同 `_forward_item`）；超长截断。
+            if title and _credential_shaped(title):
+                title = ""
+            if title:
+                title = _clip(title, _FORWARD_TEXT_MAX)[0]
             head = f"[{kind_name(-1 if kind is None else kind)}]"
             return f"{head} {title}" if title else head
         if t == messages.TYPE_APPMSG:

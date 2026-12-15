@@ -326,6 +326,7 @@ class ChatExportResult:
     missing: tuple[str, ...] = ()
 
 
+@store.shared_scope
 def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 500,
                 formats: Sequence[str] = ("html", "md"), out_dir: str | None = None,
                 account: str | None = None,
@@ -378,10 +379,14 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
                 "；非连续月份只能取包络、会把中间的月份也静默带进来，而反序会得到倒置"
                 "（或退化成空区间）的窗口——0 行、truncated 还报 False：两者都会静默产出空产物")
         after_ts, before_ts = bounds[0][0], bounds[-1][1]
+    if not store.DB_PATH.exists():
+        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     # 读索引 → 写产物的整段在任务注册表里占一条 running 记录：`purge --chat` 的在飞闸门据此
     # 拒绝，不会在两段之间删掉会话、核查报 ✅ 之后又被这里写回正文（见 `tasks.claim`）。
     # 闸门是「先查后删」，claim 晚于闸门的那一窗由 `_discard_if_purged_meanwhile` 兜底。
     with tasks.claim("chat_export", account=ctx.account, chat_id=chat_id):
+        if not store.DB_PATH.exists():
+            raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
         # 输出根绝对化：`--out 相对路径` 时 `view.out_dir` 是相对的，而媒体状态的路径是绝对的
         # （`message_media` 自己 resolve 过），`chat_text.media_src` 用 `os.path.relpath` 算
         # 相对引用时按 **cwd** 展开相对的那一侧 —— 产物的 `<img>` 照常渲染、打不开
@@ -637,6 +642,8 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     prefix = messages.msg_key_prefix(ctx.account, messages.chat_md5(chat_id))
     # 去重保序在**这里**做（与 `message_media` 的 `list(dict.fromkeys(keys))` 同位置）：
     # 入口只管把逗号串拆成 list，归属过滤与去重是入口策略。
+    if not store.DB_PATH.exists():
+        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     try:
         with store.open() as con:
             # MCP 短键与 v10 前的 4 段旧键先换成完整键（`store.resolve_msg_key`），再按会话前缀
@@ -751,11 +758,13 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
     # 与 `chat_export` 同款绝对化：`--out` 给相对路径时，`out_dir`/`file` 才是能直接打开、
     # 也能与 `chat export` 对齐的路径。
     out_root = _resolve_out(out_dir)
-    if (out_root != media.export_root().resolve()   # `_resolve_out` 解析过符号链接，这边同口径
-            or not out_root.exists()):               # 导出根都没有：没有页可写，保持零依赖
+    home_root = paths.HOME_DIR.resolve()
+    if not out_root.is_relative_to(home_root) or not out_root.exists():
+        # 不在 purge 的删除面（HOME_DIR）里，或导出根都还没有：没有要互斥的写盘，保持零依赖。
         return _write_index(out_root, account)
     # 登记本身就是互斥：有销毁（`purge` 任一形态）在跑时 `tasks.claim` 抛 `TaskBusy`；本命令
-    # 登记之后才开始的销毁则在它自己的 `running()` 检查里看见这条记录而拒绝。
+    # 登记之后才开始的销毁则在它自己的 `running()` 检查里看见这条记录而拒绝。自定义 --out
+    # 若落在 HOME_DIR / media 之下同样属于删除面，必须一视同仁登记。
     with tasks.claim("chat_index"):
         return _write_index(out_root, account)
 
@@ -788,12 +797,19 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
     if store.DB_PATH.exists():
         try:
             with store.open_readonly() as con:
-                rows = con.execute(
-                    "SELECT chat_md5,"
-                    f" COALESCE(MAX(CASE WHEN chat_id NOT LIKE '{messages.MD5_PREFIX}%'"
-                    " THEN chat_id END), MAX(chat_id)) AS chat_id,"
-                    " count(*) AS n FROM messages WHERE account=? GROUP BY chat_md5",
-                    (ctx.account,)).fetchall()
+                # 只为磁盘上实际存在的会话查名字与条数：把 chat_md5 分批发进 IN，避免对
+                # 全账号 messages 做无谓的 GROUP BY（只导出少量会话时尤其明显）。
+                md5s = sorted(found)
+                for i in range(0, len(md5s), store.KEYS_BATCH):
+                    chunk = md5s[i:i + store.KEYS_BATCH]
+                    rows += con.execute(
+                        "SELECT chat_md5,"
+                        f" COALESCE(MAX(CASE WHEN chat_id NOT LIKE '{messages.MD5_PREFIX}%'"
+                        " THEN chat_id END), MAX(chat_id)) AS chat_id,"
+                        " count(*) AS n FROM messages WHERE account=?"
+                        f" AND chat_md5 IN ({','.join('?' * len(chunk))})"
+                        " GROUP BY chat_md5",
+                        (ctx.account, *chunk)).fetchall()
         except (sqlite3.Error, OSError) as exc:
             # 与 chat_export 同一口径：索引读不了就什么都答不了，且裸异常不得逃出 core 层。
             # 退回「没有已导出的会话」是**谎报**——产物明明在，用户会以为导出白做了。

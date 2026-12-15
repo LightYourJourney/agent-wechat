@@ -14,6 +14,67 @@ import pytest
 
 from agent_wechat import messages
 
+
+def patch_atomic_failure(monkeypatch, match, *, exc, partial: bool = False):
+    """让 `paths._atomic` 的 fd 写入失败（替代旧的 `Path.write_bytes` 打桩）。
+
+    `match(path: Path) -> bool` 按临时文件路径筛选；`exc` 是异常实例或异常工厂；
+    `partial=True` 先写一半再抛（模拟磁盘写满留下半截）。
+    """
+    import fcntl
+    import os
+    import pathlib
+
+    real_fdopen = os.fdopen
+
+    def _fd_path(fd):
+        try:
+            buf = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)
+            raw = buf.split(b"\0", 1)[0]
+            if raw:
+                return pathlib.Path(raw.decode())
+        except (AttributeError, OSError):
+            pass
+        try:
+            return pathlib.Path(os.readlink(f"/dev/fd/{fd}"))
+        except OSError:
+            return pathlib.Path("<unknown>")
+
+    class _Failing:
+        def __init__(self, real, error, write_partial):
+            self._real, self._error, self._write_partial = real, error, write_partial
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self._real.close()
+            return False
+
+        def write(self, data):
+            if self._write_partial:
+                self._real.write(data[: len(data) // 2])
+                self._real.flush()
+            raise self._error
+
+        def flush(self):
+            return self._real.flush()
+
+        def fileno(self):
+            return self._real.fileno()
+
+        def close(self):
+            return self._real.close()
+
+    def fake_fdopen(fd, *a, **kw):
+        path = _fd_path(fd)
+        if not match(path):
+            return real_fdopen(fd, *a, **kw)
+        real = real_fdopen(fd, *a, **kw)
+        return _Failing(real, exc() if callable(exc) else exc, partial)
+
+    monkeypatch.setattr(os, "fdopen", fake_fdopen)
+
 T0 = 1700000000
 
 # 要真实 usearch（可选依赖 [semantic]）的近似索引用例：基础安装（CI 的 base-install job）里没有它，

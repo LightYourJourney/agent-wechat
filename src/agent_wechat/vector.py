@@ -125,11 +125,13 @@ def _attach_vec(con: sqlite3.Connection) -> sqlite3.Connection:
         con.execute("SELECT vec_version()").fetchone()  # 探活：真正验证扩展可用
         # 先判版本、再写（与 store.connect 同一条纪律）：版本过新的库在任何 ensure 之前停。
         migrations.refuse_if_newer(con, scope=migrations.SCOPE_VECTOR, latest=VECTOR_SCOPE_VERSION)
-        # ensure：向量表每次连接都建（vec0 需要扩展在场，所以归属本模块而不是 store）。
-        con.executescript(store.VECTOR_SCHEMA)
-        # migrate：向量 schema 与主库**分开版本化**——没装扩展的机器上 main 迁移照常，
-        # 这条只在真的加载了 sqlite-vec 时才有版本行。
-        migrations.apply(con, scope=migrations.SCOPE_VECTOR, migrations=_VECTOR_MIGRATIONS)
+        # 只读入口（MCP 只读工具 / 工作台 GET）不建表、不迁移：表缺失时由调用方按空索引处理。
+        if not store.in_readonly_scope():
+            # ensure：向量表每次连接都建（vec0 需要扩展在场，所以归属本模块而不是 store）。
+            con.executescript(store.VECTOR_SCHEMA)
+            # migrate：向量 schema 与主库**分开版本化**——没装扩展的机器上 main 迁移照常，
+            # 这条只在真的加载了 sqlite-vec 时才有版本行。
+            migrations.apply(con, scope=migrations.SCOPE_VECTOR, migrations=_VECTOR_MIGRATIONS)
     except errors.SchemaMigrationError:
         con.close()
         raise

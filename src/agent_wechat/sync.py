@@ -610,7 +610,9 @@ def clean_logs(*, yes: bool) -> dict:
     """删除同步日志与 launchd 的 out/err 日志。不加 `--yes` 只回报将要删什么。
 
     launchd 的两个日志装的是 `sync --json` 的信封（含 detail/hint），一并算作同步日志。
+    与 `ensure_home_dirs` 共用数据目录位置闸门（相对路径 / 容器 / 系统或共享目录 / 非本工具目录拒绝）。
     """
+    paths.refuse_unsafe_home_location()
     paths_ = [log_path(), *(paths.HOME_DIR / n for n in LAUNCHD_LOGS)]
     try:
         existing = [p for p in paths_ if p.exists()]
