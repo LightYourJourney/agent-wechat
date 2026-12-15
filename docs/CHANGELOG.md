@@ -16,7 +16,7 @@
 - 两轴审查收尾：`search_messages` 抽出 `_routes` 去重判断；`tests/test_mcp_round8.py` 补恰好 10 个时 `total == 10` 断言与 CLI 截断提示用例；`docs/TOOLS.md` 补 `need_confirm` 截断的续取口径与 `next_offset`。
 - 安全加固（第二轮审查）：`media.ensure_tree` 在建目录 / chmod 前拒绝解析后落进微信容器的根（覆盖默认 `media` / `moments` 或显式 `out_dir` 是容器符号链接）；`purge --chat` 在计划与执行前检查 `media/` 导出根不得解析进容器；索引库 / 排除清单文件族回收紧为 `0600`（符号链接的 HOME 目标为 0755 时也不暴露）；`atomic_write` / `atomic_copy` 写前清扫同目标的死进程 tmp；工作台 `/api/diagnostics` 对 `sync_state.error` 脱敏路径。
 - 并发与错误契约（第二轮审查）：`derived.ingest` 先登记再拿文件锁、索引读写失败翻为 `IndexUnavailable`；`media_export` 先登记再碰数据目录 / 索引库；`store.open()` 异常路径回滚失败不掩盖原异常。
-- 优化：`store.counts()` 三次全表扫描并成一次；`message_media` 只取用到的列并把 account 条件下推到 SQL。
+- 优化：`store.counts()` 三次全表扫描并成一次；`message_media` 只取用到的列并把 account 条件下推到 SQL；短 `msg_key` 批量解析（`store.resolve_msg_key_map`：短键按批查 messages，仅未命中的按会话 md5 前缀扫旁表，沿用逐键语义与歧义拒绝）；`search()` 与 `_body_match_rows()` 的正文选路（FTS / 短词索引 / LIKE 兜底）抽到共用 `_body_route`。
 - 文档校正：`media/` 重建是「从本机重新导出、历史媒体可能已缺失」（不是联网重抓）；`export_chat` / `export_chat_media` 不同根时媒体块退回占位而不是死链。
 
 ### MCP 第八轮优化（2026-12-14）

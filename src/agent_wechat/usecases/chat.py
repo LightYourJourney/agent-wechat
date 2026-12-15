@@ -642,7 +642,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
             # MCP 短键与 v10 前的 4 段旧键先换成完整键（`store.resolve_msg_key`），再按会话前缀
             # 过滤、去重保序——短键不带前缀，先过滤会把它们全滤掉
             given = list(dict.fromkeys(keys))
-            full_of = {k: store.resolve_msg_key(con, ctx.account, k) for k in given}
+            full_of = store.resolve_msg_key_map(con, ctx.account, given)
             wanted = [k for k in dict.fromkeys(full_of.values()) if k.startswith(prefix)]
             # 已立碑的消息不答（`purge --chat` 的承诺，同 get_context）：滤掉后自然归进 unanswered
             tombs = exclusions.excluded_keys(con, wanted, batch=store.KEYS_BATCH)

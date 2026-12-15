@@ -416,7 +416,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                 # 冠上本次解析出的 chat_id 报出去。
                 # v10 前的 4 段旧键唯一时换成新键（`store.resolve_msg_key`）
                 given = list(dict.fromkeys(keys))
-                full_of = {k: store.resolve_msg_key(con, ctx.account, k) for k in given}
+                full_of = store.resolve_msg_key_map(con, ctx.account, given)
                 uniq = list(dict.fromkeys(full_of.values()))
                 rows = []
                 for i in range(0, len(uniq), store.KEYS_BATCH):

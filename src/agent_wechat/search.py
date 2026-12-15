@@ -191,6 +191,99 @@ def _fts_desynced(con: sqlite3.Connection) -> bool:
             and con.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None)
 
 
+def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], limit: int,
+                *, columns: str, like_columns: str, join: str, order: str, notes: list[dict],
+                count_only: bool, try_fts_for_short: bool
+                ) -> tuple[list[sqlite3.Row], str, bool]:
+    """正文一路的选路：FTS → 短词索引 → LIKE 兜底；`search` 与 `chat_hit_counts`
+    （`_body_match_rows`）共用，避免两份选路逻辑日后各自漂移。
+
+    `columns` / `join` / `order` 由调用方给（完整命中的 `_HIT_COLUMNS` + 名册 + snippet，
+    或只计数的 `_COUNT_COLUMNS`）；`count_only` 透传给 `_short_rows`。
+    返回 `(rows, mode, reliable)`；`reliable=False` 表示 FTS 失同步或 LIKE 兜底结构性失败
+    （计数侧据此区分「正常的零命中」与「数不可靠」）。`notes` 记降级说明（计数侧传空表丢弃）。
+    """
+    mode = "fts"
+    bulk = False
+    rows: list[sqlite3.Row] = []
+    failed = False
+    if len(q) >= 3 or try_fts_for_short:
+        try:
+            # MATCH 限定到 content 列：messages_fts 还有 chat_id 列，不限定时恰好是会话 id
+            # 子串的查询（某个 username 的前缀、`chatroom`）会命中该会话的全部消息——正文里
+            # 并没有这个词，且与只查 content 的 LIKE 路答案不同。
+            sql = (f"SELECT {columns} FROM messages_fts "
+                   f"JOIN messages m ON m.id = messages_fts.rowid {join} "
+                   f"WHERE messages_fts MATCH ? AND {w}{order} LIMIT ?")
+            rows = con.execute(sql, ["{content} : " + fts_phrase(q),
+                                     *args, limit]).fetchall()
+            # 首次导出的 FTS 批量路径进行中：全文索引要到导出结束才一次建好，此前 MATCH 恒空。
+            bulk = (not rows and con.execute(
+                "SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone() is not None)
+        except sqlite3.DatabaseError as exc:
+            msg = str(exc)
+            if _is_structural(msg):
+                rows = []
+                mode = "like"            # 降级要说出来：不再假报 mode=fts
+                _structural_degrade(notes, msg)
+            else:
+                raise _runtime_failure(msg) from exc
+    if bulk:
+        notes.append({"capability": "search_fts",
+                      "effect": "首次导出进行中：全文索引在导出结束时一次建好，"
+                                "此前逐行扫描检索（结果只含已入库的部分，较慢）"})
+    short = None
+    if not rows and mode == "fts" and not bulk and len(q) <= 2:
+        # v14：1–2 字走短词索引（命中集合与下面的 LIKE 逐条相同）；没补完 / 失同步 / 结构不完整
+        # 时返回 None，照旧 LIKE（说明已记进 notes）
+        short = _short_rows(con, q, w, args, limit, notes, count_only=count_only)
+        if short is not None:
+            rows, mode = short, "short"
+    if short is None and not rows and (mode == "like" or len(q) <= 2 or bulk):
+        # trigram 无法匹配 <3 字符 → LIKE 兜底（有 chat 过滤则快，无过滤为全表扫）
+        mode = "like"
+        try:
+            if len(q) >= 3:
+                # ≥3 字本该走 FTS（这里是结构不完整 / 批量灌库中的逐行兜底）：大小写折叠与
+                # trigram 一致（`fts_fold`），否则同一个词换条路命中就不同。1–2 字仍是 LIKE
+                # 的「只折叠 ASCII」，与短词索引逐条相同（用户决定，见模块头）。
+                match, needle = folded_contains(con, "m.content"), fts_fold(q)
+            else:
+                match, needle = "m.content LIKE ? ESCAPE '\\'", _like_pattern(q)
+            rows = con.execute(
+                f"SELECT {like_columns} FROM messages m {join} "
+                f"WHERE {match} AND {w}{order} LIMIT ?", [needle, *args, limit]).fetchall()
+        except sqlite3.DatabaseError as exc:
+            msg = str(exc)
+            if _is_structural(msg):
+                rows = []
+                failed = True
+                _structural_degrade(notes, msg)
+            else:
+                raise _runtime_failure(msg) from exc
+    desynced = False
+    if not rows and mode == "fts":
+        # F1（T6 复审）：`connect()` 的 `CREATE VIRTUAL TABLE IF NOT EXISTS` 会把**被删掉的**
+        # messages_fts 静默重建为**空索引**（不回填）——此后 MATCH 恒 0 行，与「真的没搜到」
+        # 逐字节相同。两个 O(1) 探针把这两种「空」分开：影子表 `messages_fts_docsize` 有行
+        # ⟺ 索引里有行（直接扫 messages_fts 不行——外部内容表会去读内容表，空索引照样"有"行）。
+        try:
+            desynced = _fts_desynced(con)
+        except sqlite3.DatabaseError as exc:
+            if not _is_structural(str(exc)):
+                raise _runtime_failure(str(exc)) from exc
+            _structural_degrade(notes, str(exc))
+            desynced = False
+        if desynced:
+            notes.append({"capability": "search_fts",
+                          # 措辞**中立**：这条 effect 随 MCP 信封出门，写死 CLI 的命令名就是
+                          # 让 agent 读到一个它敲不了的东西（EA-096 的裁定：core 中立 +
+                          # 入口补后缀——同一批已把 4 处同类文案改成「重跑一次导出即可重建」）。
+                          "effect": "FTS 索引失同步：索引里一行都没有而消息表非空"
+                                    "（搜索会漏掉全部结果）——重跑一次全量导出即可重建"})
+    return rows, mode, not (desynced or failed)
+
+
 def search(query: str, chat_id: str | None = None, limit: int = 20,
            account: str | None = None, *,
            after_ts: int | None = None, before_ts: int | None = None,
@@ -231,97 +324,13 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
         except sqlite3.DatabaseError as exc:
             raise _runtime_failure(str(exc)) from exc
         w = " AND ".join(where)
-        mode = "fts"
-        bulk = False
-        try:
-            # MATCH 限定到 content 列：messages_fts 还有 chat_id 列，不限定时恰好是会话 id
-            # 子串的查询（某个 username 的前缀、`chatroom`）会命中该会话的全部消息——正文里
-            # 并没有这个词，且与只查 content 的 LIKE 路答案不同。
-            sql = (f"SELECT {_HIT_COLUMNS}, "
-                   f"snippet(messages_fts, 0, '【', '】', '…', 12) AS snip "
-                   f"FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid "
-                   f"{store.SENDER_JOIN} "
-                   f"WHERE messages_fts MATCH ? AND {w} "
-                   f"ORDER BY m.ts DESC LIMIT ?")
-            rows = con.execute(sql, ["{content} : " + fts_phrase(query.strip()),
-                                     *args, limit]).fetchall()
-            # 首次导出的 FTS 批量路径进行中：全文索引要到导出结束才一次建好，此前 MATCH 恒空。
-            # 改走 LIKE，并说出来——此前（逐行触发器）导出中途就搜得到已入库的部分。
-            bulk = (not rows and con.execute(
-                "SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone() is not None)
-        except sqlite3.DatabaseError as exc:
-            # EA-013：只吞「**确认可降级**」的那一种，且把降级说出来（mode 不再是 fts）。
-            # 此前吞掉**全部** OperationalError：索引损坏与将来的 SQL 拼装错误都静默成
-            # 「0 命中，mode=fts」——真故障看起来和「没搜到」一模一样。
-            # 接 `DatabaseError` 而不是 `OperationalError`：库损坏（`database disk image is
-            # malformed` / `file is not a database`）报的是前者且不是后者的子类，只接后者时
-            # 损坏到不了 `_runtime_failure`，裸 sqlite3 异常穿出 core 层。
-            msg = str(exc)
-            if _is_structural(msg):
-                rows = []
-                mode = "like"            # 降级要说出来：不再假报 mode=fts
-                _structural_degrade(notes, msg)
-            else:
-                raise _runtime_failure(msg) from exc
-
-        if bulk:
-            notes.append({"capability": "search_fts",
-                          "effect": "首次导出进行中：全文索引在导出结束时一次建好，"
-                                    "此前逐行扫描检索（结果只含已入库的部分，较慢）"})
-        short = None
-        if not rows and mode == "fts" and not bulk and len(query.strip()) <= 2:
-            # v14：1–2 字走短词索引（命中集合与下面的 LIKE 逐条相同）；没补完 / 失同步 / 结构不完整
-            # 时返回 None，照旧 LIKE（说明已记进 notes）
-            short = _short_rows(con, query.strip(), w, args, limit, notes)
-            if short is not None:
-                rows, mode = short, "short"
-        if short is None and not rows and (mode == "like" or len(query.strip()) <= 2 or bulk):
-            # trigram 无法匹配 <3 字符 → LIKE 兜底（有 chat 过滤则快，无过滤为全表扫）
-            mode = "like"
-            q = query.strip()
-            try:
-                if len(q) >= 3:
-                    # ≥3 字本该走 FTS（这里是结构不完整 / 批量灌库中的逐行兜底）：大小写折叠与
-                    # trigram 一致（`fts_fold`），否则同一个词换条路命中就不同。1–2 字仍是 LIKE
-                    # 的「只折叠 ASCII」，与短词索引逐条相同（用户决定，见模块头）。
-                    match, needle = folded_contains(con, "m.content"), fts_fold(q)
-                else:
-                    match, needle = "m.content LIKE ? ESCAPE '\\'", _like_pattern(q)
-                rows = con.execute(f"SELECT {_HIT_COLUMNS}, "
-                                   f"NULL AS snip FROM messages m {store.SENDER_JOIN} "
-                                   f"WHERE {match} AND {w} "
-                                   f"ORDER BY m.ts DESC LIMIT ?", [needle, *args, limit]).fetchall()
-            except sqlite3.DatabaseError as exc:      # 损坏也要分类，理由同 FTS 支路
-                # F2（T6 复审）：这条 execute 此前在守卫**之外**——裸 sqlite3 穿出 core 层。
-                # 两条 SQL 共用同一组列清单（_HIT_COLUMNS）：FTS 结构不完整时这里必然也撞
-                # 同一堵墙，按同一套降级收口（空结果 + 说明），非结构类仍翻成项目异常。
-                msg = str(exc)
-                if _is_structural(msg):
-                    rows = []
-                    _structural_degrade(notes, msg)
-                else:
-                    raise _runtime_failure(msg) from exc
-
-        if not rows and mode == "fts":
-            # F1（T6 复审）：`connect()` 的 `CREATE VIRTUAL TABLE IF NOT EXISTS` 会把**被删掉的**
-            # messages_fts 静默重建为**空索引**（不回填）——此后 MATCH 恒 0 行，与「真的没搜到」
-            # 逐字节相同。两个 O(1) 探针把这两种「空」分开：影子表 `messages_fts_docsize` 有行
-            # ⟺ 索引里有行（直接扫 messages_fts 不行——外部内容表会去读内容表，空索引照样"有"行）。
-            try:
-                desynced = _fts_desynced(con)
-            except sqlite3.DatabaseError as exc:      # 探针与主查询同一守卫
-                if not _is_structural(str(exc)):
-                    raise _runtime_failure(str(exc)) from exc
-                _structural_degrade(notes, str(exc))
-                desynced = False
-            if desynced:
-                notes.append({"capability": "search_fts",
-                              # 措辞**中立**：这条 effect 随 MCP 信封出门，写死 CLI 的命令名就是
-                              # 让 agent 读到一个它敲不了的东西（EA-096 的裁定：core 中立 +
-                              # 入口补后缀——同一批已把 4 处同类文案改成「重跑一次导出即可重建」）。
-                              "effect": "FTS 索引失同步：索引里一行都没有而消息表非空"
-                                        "（搜索会漏掉全部结果）——重跑一次全量导出即可重建"})
-
+        # 完整命中路径带 snippet 与发送者名册；计数路径只取最小列（见 `_body_match_rows`）。
+        rows, mode, _reliable = _body_route(
+            con, query.strip(), w, args, limit,
+            columns=f"{_HIT_COLUMNS}, snippet(messages_fts, 0, '【', '】', '…', 12) AS snip",
+            like_columns=f"{_HIT_COLUMNS}, NULL AS snip",
+            join=store.SENDER_JOIN, order=" ORDER BY m.ts DESC", notes=notes,
+            count_only=False, try_fts_for_short=True)
         aux_rows = _aux_rows(con, query.strip(), w, args, limit, notes)
 
     hits = [messages.take_source_deleted(dict(r)) for r in rows]
@@ -528,50 +537,14 @@ CHAT_HITS_MAX_CHATS = 50
 
 def _body_match_rows(con: sqlite3.Connection, q: str, w: str, args: list[object],
                      limit: int) -> list[sqlite3.Row] | None:
-    """正文那一路的命中（只取 `_COUNT_COLUMNS`），**与 `search` 同一套选路**：
+    """正文那一路的命中（只取 `_COUNT_COLUMNS`），与 `search` 共用 `_body_route` 的选路：
     ≥3 字走 `messages_fts`（MATCH 限定 content 列）；1–2 字走短词索引；FTS 无结果而首次导出的
     批量路径还没建完索引（`fts_bulk_pending`）、索引结构不完整、短词索引用不了时，退回逐行
     LIKE / 折叠兜底。无法可靠计数时返回 None，区别于正常的零命中。"""
-    short = len(q) <= 2
-    rows: list[sqlite3.Row] = []
-    like = bulk = False
-    try:
-        if not short:
-            rows = con.execute(
-                f"SELECT {_COUNT_COLUMNS} FROM messages_fts "
-                "JOIN messages m ON m.id = messages_fts.rowid "
-                f"WHERE messages_fts MATCH ? AND {w} LIMIT ?",
-                ["{content} : " + fts_phrase(q), *args, limit]).fetchall()
-        bulk = (not rows and con.execute(
-            "SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone() is not None)
-    except sqlite3.DatabaseError as exc:
-        if not _is_structural(str(exc)):
-            raise _runtime_failure(str(exc)) from exc
-        rows, like = [], True
-    if rows:
-        return rows
-    if short and not like and not bulk:
-        found = _short_rows(con, q, w, args, limit, [], count_only=True)
-        if found is not None:
-            return found
-    if not (short or like or bulk):
-        try:
-            return None if _fts_desynced(con) else []
-        except sqlite3.DatabaseError as exc:
-            if _is_structural(str(exc)):
-                return None
-            raise _runtime_failure(str(exc)) from exc
-    try:
-        if len(q) >= 3:
-            match, needle = folded_contains(con, "m.content"), fts_fold(q)
-        else:
-            match, needle = "m.content LIKE ? ESCAPE '\\'", _like_pattern(q)
-        return con.execute(f"SELECT {_COUNT_COLUMNS} FROM messages m "
-                           f"WHERE {match} AND {w} LIMIT ?", [needle, *args, limit]).fetchall()
-    except sqlite3.DatabaseError as exc:
-        if not _is_structural(str(exc)):
-            raise _runtime_failure(str(exc)) from exc
-        return None
+    rows, _mode, reliable = _body_route(
+        con, q, w, args, limit, columns=_COUNT_COLUMNS, like_columns=_COUNT_COLUMNS,
+        join="", order="", notes=[], count_only=True, try_fts_for_short=False)
+    return rows if reliable else None
 
 
 def chat_hit_counts(query: str, *, account: str | None, after_ts: int | None = None,

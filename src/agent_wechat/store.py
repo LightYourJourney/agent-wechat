@@ -2440,9 +2440,86 @@ def _resolve_short_key(con: sqlite3.Connection, account: str, key: str,
     return found.pop() if found else key
 
 
+def _short_key_matches(key: str, account: str, md5_prefix: str,
+                       local_id: int, create_time: int) -> bool:
+    kp = messages.split_key(key)
+    return (kp is not None and kp.account == account and kp.local_id == local_id
+            and kp.create_time == create_time and kp.chat_md5.startswith(md5_prefix))
+
+
+def resolve_msg_key_map(con: sqlite3.Connection, account: str,
+                        keys: Iterable[str]) -> dict[str, str]:
+    """批量版 `resolve_msg_key`（逐键语义不变），返回 `{原键: 解析后的键}`。
+
+    MCP 默认返回短键，批量工具一次可传几百个：短键按批查 `messages`，只对没命中的再按
+    `chat_md5` 前缀分组扫旁表（此前每个短键各查一遍，500 键可放大到上千次往返）；
+    4 段旧键仍逐个解析（罕见）。恰好一条返回它；没有原样返回；多条报 `SearchInputError`。"""
+    unique = list(dict.fromkeys(keys))
+    out: dict[str, str] = {}
+    shorts: dict[str, tuple[str, int, int]] = {}
+    for key in unique:
+        short = messages.split_short_key(key)
+        if short is not None:
+            shorts[key] = short
+            continue
+        kp = messages.split_key(key)
+        if kp is None or kp.create_time is not None or kp.account != account:
+            out[key] = key
+        else:
+            out[key] = resolve_msg_key(con, account, key)
+    if not shorts:
+        return out
+    found: dict[str, set[str]] = {k: set() for k in shorts}
+    items = list(shorts.items())
+    for i in range(0, len(items), KEYS_BATCH // 2):
+        chunk = items[i:i + KEYS_BATCH // 2]
+        clauses: list[str] = []
+        args: list[object] = [account]
+        for _key, (_prefix, local_id, create_time) in chunk:
+            clauses.append("((ts IS NULL OR ts=?) AND local_id=?)"
+                           if create_time == 0 else "(ts=? AND local_id=?)")
+            args.extend([create_time, local_id])
+        rows = con.execute(
+            "SELECT msg_key FROM messages WHERE account=? AND ("
+            + " OR ".join(clauses) + ")", args).fetchall()
+        for (mk,) in rows:
+            for key, (prefix, local_id, create_time) in chunk:
+                if _short_key_matches(mk, account, prefix, local_id, create_time):
+                    found[key].add(mk)
+    unresolved = {k: v for k, v in shorts.items() if not found[k]}
+    if unresolved:
+        by_prefix: dict[str, list[tuple[str, int, int]]] = {}
+        for key, (prefix, local_id, create_time) in unresolved.items():
+            by_prefix.setdefault(prefix, []).append((key, local_id, create_time))
+        for prefix, group in by_prefix.items():
+            lo = f"{account}|{prefix}"
+            for table in _SHORT_KEY_FALLBACK_TABLES:
+                try:
+                    rows = con.execute(
+                        f"SELECT msg_key FROM {table} WHERE msg_key >= ? AND msg_key < ?",
+                        (lo, lo + "~")).fetchall()
+                except sqlite3.OperationalError as exc:
+                    if "no such table" in str(exc) or "unknown database" in str(exc):
+                        continue
+                    raise index_unavailable(exc) from exc
+                for (mk,) in rows:
+                    for key, local_id, create_time in group:
+                        if _short_key_matches(mk, account, prefix, local_id, create_time):
+                            found[key].add(mk)
+    for key, matches in found.items():
+        if len(matches) > 1:
+            raise errors.SearchInputError(
+                f"短 msg_key 对应多条消息：{key}",
+                hint="请改用完整 msg_key（CLI 输出里是完整形态）")
+        out[key] = next(iter(matches)) if matches else key
+    return out
+
+
 def resolve_msg_keys(con: sqlite3.Connection, account: str, keys: Iterable[str]) -> list[str]:
     """批量版 `resolve_msg_key`：逐个换成库里的键，再去重保序（调用方给的键可能重复）。"""
-    return list(dict.fromkeys(resolve_msg_key(con, account, k) for k in keys))
+    unique = list(keys)
+    resolved = resolve_msg_key_map(con, account, unique)
+    return list(dict.fromkeys(resolved[k] for k in unique))
 
 
 def clear_export_watermarks(con: sqlite3.Connection, account: str) -> None:

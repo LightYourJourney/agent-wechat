@@ -959,7 +959,7 @@ PYTHONPATH=/tmp/aw-r8/base_src/src .venv/bin/python scripts/mcp_bench.py --conta
 
 ### 16.6 验证
 
-新增 `tests/test_mcp_round8.py`（11 项）：`total` 恒记（含恰好 10 个与超过 10 个），仅 `truncated` 按是否多于候选数判定；MCP 信封截断时带 `total` / `truncated` / `hint`、≤ 10 个与旧构造不多出键；`get_recent_messages` 端到端；hybrid 单路（`keyword` 或 `derived`）去掉 `sources` / `ranks`、≥ 2 路（含一条同时带两路）保留、多路截断后只剩一路也去掉；描述措辞。`bash scripts/check.sh` 全部门禁通过，3,187 项通过、9 项按默认配置排除。
+新增 `tests/test_mcp_round8.py`（11 项）：`total` 恒记（含恰好 10 个与超过 10 个），仅 `truncated` 按是否多于候选数判定；MCP 信封截断时带 `total` / `truncated` / `hint`、≤ 10 个与旧构造不多出键；`get_recent_messages` 端到端；hybrid 单路（`keyword` 或 `derived`）去掉 `sources` / `ranks`、≥ 2 路（含一条同时带两路）保留、多路截断后只剩一路也去掉；描述措辞。`bash scripts/check.sh` 全部门禁通过，3,188 项通过、9 项按默认配置排除。
 
 ### 16.7 下一轮方向
 

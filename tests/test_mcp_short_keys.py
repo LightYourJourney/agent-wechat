@@ -180,3 +180,32 @@ def test_the_mcp_server_does_not_import_the_cli_or_sqlite_vec(tmp_path):
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          env={"AGENT_WECHAT_HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}).stdout
     assert out.strip() == "[]"
+
+
+def test_resolve_msg_key_map_batches_and_preserves_short_key_semantics(con):
+    """批量解析短键：一次查询覆盖整批，结果与逐键 `resolve_msg_key` 一致；旧键 / 缺失键 /
+    旁表孤儿照旧；多条仍 refuse。"""
+    rows = [mk_row(ACCT, FRIEND, 100 + i, f"第{i}条", ts=T0 + 100 + i) for i in range(50)]
+    store.upsert_batch(con, rows)
+    orphan = messages.row_key(ACCT, md5(FRIEND), "message_0.db", 999, T0 + 999)
+    store.upsert_msg_parts(con, [(orphan, 5, None, None, zlib.compress(b"<appmsg/>"))])
+    con.commit()
+    shorts = [messages.short_key(r["msg_key"]) for r in rows]
+    legacy = messages.legacy_key(rows[0]["msg_key"])
+    missing = f"{md5(FRIEND)[:8]}:7777:{T0 + 7777}"
+    queries: list[str] = []
+    con.set_trace_callback(queries.append)
+    got = store.resolve_msg_key_map(
+        con, ACCT, [*shorts, messages.short_key(orphan), legacy, missing, rows[0]["msg_key"]])
+    con.set_trace_callback(None)
+    assert [got[k] for k in shorts] == [r["msg_key"] for r in rows]
+    assert got[messages.short_key(orphan)] == orphan
+    assert got[legacy] == rows[0]["msg_key"]
+    assert got[missing] == missing and got[rows[0]["msg_key"]] == rows[0]["msg_key"]
+    assert len(queries) <= 8, f"批量解析不该逐键查询（实际 {len(queries)} 条）"
+
+    a = mk_row(ACCT, FRIEND, 59, "x", ts=T0 + 59)
+    b = mk_row(ACCT, FRIEND, 59, "y", ts=T0 + 59, shard="message_1.db")
+    store.upsert_batch(con, [a, b])
+    with pytest.raises(errors.SearchInputError, match="多条消息"):
+        store.resolve_msg_key_map(con, ACCT, [messages.short_key(a["msg_key"])])
