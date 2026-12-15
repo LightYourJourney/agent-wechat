@@ -652,7 +652,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `limit` | int | 否 | 500 | 本次最多**新增**的文件数（下界 1，无上界；产物已存在的不计） |
 | `force` | bool | 否 | `false` | `true` = 忽略已存在的产物全部重做（默认跳过已存在的） |
 | `with_cdn` | bool | 否 | `false` | `true` = 贴纸从腾讯 CDN 取件（**默认不联网**）。会把该贴纸的 `filekey` 以**明文 HTTP** 发往三个后缀之一（`*.tc.qq.com` / `*.qpic.cn` / `*.wechat.com`，端口只放行缺省或 80/443）——这是既知且被显式接受的代价，见 SECURITY.md；单条失败只计入 `counts.sticker.failed`（不重试），信封里不出现 URL |
-| `out_dir` | string | 否 | null | 产物落这个输出根（默认 `~/.agent-wechat/media`）。**与 `export_chat` 的 `out_dir` 必须同根**，否则产物页里的媒体引用会断链（§12）。**MCP 只放行数据目录之下**（或 `AGENT_WECHAT_MCP_OUT_ROOTS` 显式放行的目录，见 SECURITY.md「MCP 的 out_dir 放行范围」），范围外返回 error |
+| `out_dir` | string | 否 | null | 产物落这个输出根（默认 `~/.agent-wechat/media`）。**与 §12 `export_chat` 的 `out_dir` 必须同根**，否则产物页里的媒体块会退回 `exportable` / `gone` 占位（不产生坏链，见 USAGE §7 约束一）。**MCP 只放行数据目录之下**（或 `AGENT_WECHAT_MCP_OUT_ROOTS` 显式放行的目录，见 SECURITY.md「MCP 的 out_dir 放行范围」），范围外返回 error |
 | `account` | string | 否 | null | 同通用约定 |
 
 **成功返回**：
@@ -959,7 +959,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `months` | string | 否 | null | 逗号分隔的月份（`YYYY-MM`），限定**一段连续窗口**。**必须按时间升序、相邻月首尾相接**：非连续（`2026-08,2026-10`）只能取包络、会把 9 月静默带进来，反序会得到倒置（或退化成空区间）的窗口——两者都返回 `{"error": "…"}`，**不静默产出空产物**；格式不符同理 |
 | `limit` | int | 否 | 500 | 封顶窗口内**最近的** N 条（非正值按 1 处理：`LIMIT -1` 在 SQLite 里是「不限量」） |
 | `format` | string | 否 | `"html,md"` | 逗号分隔，`html` / `md`；空串或未知格式返回 `{"error": "…"}`（「少写一个文件」与「格式名写错」长得一样，故不静默跳过） |
-| `out_dir` | string | 否 | null | 输出根；省略按 `~/.agent-wechat/media`。**必须与 §9 `export_chat_media` / CLI `media export` 用同一个根**——产物里的媒体是相对引用，换个根就全是死链。**MCP 只放行数据目录之下**（或 `AGENT_WECHAT_MCP_OUT_ROOTS` 显式放行的目录，见 SECURITY.md「MCP 的 out_dir 放行范围」），范围外返回 error |
+| `out_dir` | string | 否 | null | 输出根；省略按 `~/.agent-wechat/media`。**必须与 §9 `export_chat_media` / CLI `media export` 用同一个根**——产物里的媒体是相对引用，换个根媒体块会退回 `exportable` / `gone` 占位（不产生坏链，见 USAGE §7 约束一）。**MCP 只放行数据目录之下**（或 `AGENT_WECHAT_MCP_OUT_ROOTS` 显式放行的目录，见 SECURITY.md「MCP 的 out_dir 放行范围」），范围外返回 error |
 | `account` | string | 否 | null | 同通用约定 |
 
 **成功返回**：

@@ -14,6 +14,10 @@
 - PNG 完整性判定要求完整的 12 字节 IEND chunk；朋友圈下载忽略无法解析的 `Content-Length` 头；会话导出有媒体块时不再重复印 `[image]` 等占位文本；检索片段定位优先按查询词而非正文自带 `【…】`。
 - 坏 zstd 帧在 `raw_contents` / 回填扫描里记为 `message_content` 降级（此前记为 `messages`）；派生文本 FTS 查询接住损坏库的 `DatabaseError`；位置/名片与 appmsg 回填用 `store.begin_immediate` 统一翻译锁错误。
 - 两轴审查收尾：`search_messages` 抽出 `_routes` 去重判断；`tests/test_mcp_round8.py` 补恰好 10 个时 `total == 10` 断言与 CLI 截断提示用例；`docs/TOOLS.md` 补 `need_confirm` 截断的续取口径与 `next_offset`。
+- 安全加固（第二轮审查）：`media.ensure_tree` 在建目录 / chmod 前拒绝解析后落进微信容器的根（覆盖默认 `media` / `moments` 或显式 `out_dir` 是容器符号链接）；`purge --chat` 在计划与执行前检查 `media/` 导出根不得解析进容器；索引库 / 排除清单文件族回收紧为 `0600`（符号链接的 HOME 目标为 0755 时也不暴露）；`atomic_write` / `atomic_copy` 写前清扫同目标的死进程 tmp；工作台 `/api/diagnostics` 对 `sync_state.error` 脱敏路径。
+- 并发与错误契约（第二轮审查）：`derived.ingest` 先登记再拿文件锁、索引读写失败翻为 `IndexUnavailable`；`media_export` 先登记再碰数据目录 / 索引库；`store.open()` 异常路径回滚失败不掩盖原异常。
+- 优化：`store.counts()` 三次全表扫描并成一次；`message_media` 只取用到的列并把 account 条件下推到 SQL。
+- 文档校正：`media/` 重建是「从本机重新导出、历史媒体可能已缺失」（不是联网重抓）；`export_chat` / `export_chat_media` 不同根时媒体块退回占位而不是死链。
 
 ### MCP 第八轮优化（2026-12-14）
 
@@ -1431,7 +1435,7 @@
 - 新增 `purge --excluded`：列出排除清单的规模，按会话 md5 分组（不查索引，故 `purge --index`
   之后也能跑）
 - `exclusions.db` 是**唯一不可重建**的产物（索引 ≈2.5–3 小时、密钥要重 bootstrap、`media/`
-  要联网重抓，它不能）：`purge --index` **不动它**，`purge --all` 会连它一起清——两种情况 CLI
+  要从本机重新导出且历史媒体可能已被微信清理，它不能）：`purge --index` **不动它**，`purge --all` 会连它一起清——两种情况 CLI
   各印一句，后者明说「被删内容下次导出会回来」
 - 两条顺序约束落在 `purge.execute_chat`：`PRAGMA secure_delete=ON` 在任何 DELETE 之前；墓碑
   **先落**（独立事务提交，成文理由是跨库事务在 WAL 下不保证崩溃中途的原子性）再删，且删除事务

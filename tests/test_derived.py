@@ -489,3 +489,29 @@ def test_derived_status_read_is_under_write_lock(tmp_path, monkeypatch, operatio
         assert derived.edit_derived(did, "纠正")["status"] == "edited"
     else:
         assert derived.delete_derived(did)["status"] == "deleted"
+
+
+def test_ingest_refused_during_purge_leaves_no_lock_file(tmp_path, monkeypatch):
+    """`derived.ingest` 先 claim 再拿文件锁：purge 期间被拒时不许在正被删的目录里留 derived.lock。"""
+    import json, os, time
+    from agent_wechat import tasks
+    _env(tmp_path, monkeypatch)
+    tasks.TASKS_FILE.write_text(json.dumps({"p": {
+        "id": "p", "kind": "purge", "status": "running", "pid": os.getpid(),
+        "started_at": int(time.time()), "updated_at": int(time.time())}}))
+    with pytest.raises(errors.TaskBusy, match="正在销毁"):
+        derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr())
+    assert not (paths.HOME_DIR / derived.LOCK_NAME).exists()
+
+
+def test_ingest_translates_sqlite_errors_to_project_errors(tmp_path, monkeypatch):
+    """`database is locked` 等库侧失败必须翻成项目异常，不裸穿 core。"""
+    import sqlite3
+    _env(tmp_path, monkeypatch)
+
+    def locked(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(derived, "_candidates", locked)
+    with pytest.raises(errors.IndexUnavailable, match="派生识别读写索引失败"):
+        derived.ingest(ACCT, CHAT, kinds=("ocr",), ocr=FakeOcr(), asr=FakeAsr())

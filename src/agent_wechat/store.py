@@ -820,6 +820,19 @@ def reset_vector_changes(con: sqlite3.Connection, account: str | None = None) ->
         con.execute("UPDATE vector_ann SET gen=NULL, seq=NULL" + where, args)
 
 
+def _harden_db_perms(*dbs: pathlib.Path) -> None:
+    """把索引库 / 排除清单的文件族收到 0600（尽力而为）。父目录 0700 被挡住时通常无感，
+    但 `AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（`_tighten_home_mode` 刻意不改
+    链接目标权限），SQLite 建出的基库与 WAL/SHM 默认 0644 会让同机其他用户读到明文页。"""
+    for db in dbs:
+        for f in (db, pathlib.Path(f"{db}-wal"), pathlib.Path(f"{db}-shm"),
+                  pathlib.Path(f"{db}-journal")):
+            try:
+                os.chmod(f, 0o600)
+            except OSError:
+                pass
+
+
 def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     """打开索引库连接（行工厂统一为 sqlite3.Row）。不负责关闭：用 open() 或自行 close()。
 
@@ -872,6 +885,7 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
         con.execute("PRAGMA secure_delete=FAST")
         _ensure_fts_triggers(con)
         _ensure_fts_secure_delete(con)
+        _harden_db_perms(pathlib.Path(db), pathlib.Path(ex_path))
     except (errors.SchemaMigrationError, errors.IndexUnavailable):
         # 迁移失败/库太新：**原样抛出**（它的文案已带 scope/version 与可执行动作），
         # 不翻成 IndexUnavailable——「库坏了」与「库太新/迁移没跑完」是两种病。
@@ -999,7 +1013,12 @@ def open(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
     try:
         yield con
     except BaseException:
-        con.rollback()
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            # 回滚本身失败（连接已坏/只读/SIGKILL 前残留）：保留调用方原来的异常，别让
+            # 裸 sqlite3.Error 顶掉它、穿出 core 层。
+            pass
         raise
     else:
         try:
@@ -2684,9 +2703,9 @@ def clear_audit_cursors(con: sqlite3.Connection, account: str) -> None:
 
 
 def counts(con: sqlite3.Connection) -> dict:
-    n = con.execute("SELECT count(*) FROM messages").fetchone()[0]
-    chats = con.execute("SELECT count(DISTINCT chat_id) FROM messages").fetchone()[0]
-    last = con.execute("SELECT max(ts) FROM messages").fetchone()[0]
+    """索引规模。三项一次扫描取回（同步结束与 status 都会调，大库上比三次全表扫省）。"""
+    n, chats, last = con.execute(
+        "SELECT count(*), count(DISTINCT chat_id), max(ts) FROM messages").fetchone()
     return {"messages": n, "chats": chats, "last_ts": last}
 
 

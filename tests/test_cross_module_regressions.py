@@ -8,6 +8,7 @@ D. 只读 sqlite URI 的百分号转义（`paths.sqlite_ro_uri`）。
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 
@@ -102,6 +103,21 @@ def test_claim_keeps_long_task_history_and_is_not_absorbed(tmp_path, monkeypatch
             break
         time.sleep(0.01)
     assert rec["status"] == "done" and claimed not in (tasks.snapshot() or {})
+
+
+def test_media_export_refused_during_purge_does_not_recreate_index(tmp_path, monkeypatch):
+    """purge 期间被拒的 media export 不许先把被删的 index.db 建回来。"""
+    _isolate(tmp_path, monkeypatch)
+    monkeypatch.setattr(usecases, "ChatContext", _Ctx)
+    monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
+    if store.DB_PATH.exists():
+        store.DB_PATH.unlink()
+    tasks.TASKS_FILE.write_text(json.dumps({"p": {
+        "id": "p", "kind": "purge", "status": "running", "pid": __import__("os").getpid(),
+        "started_at": int(time.time()), "updated_at": int(time.time())}}))
+    with pytest.raises(errors.TaskBusy, match="正在销毁"):
+        usecases.media_export("小李", kinds=["video"])
+    assert not store.DB_PATH.exists(), "被拒的导出不许重建索引库"
 
 
 def test_purge_chat_yes_without_index_counts_the_index_page(tmp_path, monkeypatch, capsys):

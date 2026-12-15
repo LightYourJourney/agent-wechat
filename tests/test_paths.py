@@ -659,3 +659,31 @@ def test_status_queries_again_when_ensure_home_dirs_had_to_add_the_exclusion(tmp
     paths.ensure_home_dirs()
     paths.time_machine_state()
     assert [a[1] for a in ran] == ["isexcluded", "addexclusion", "isexcluded"]
+
+
+def test_db_files_are_0600_even_under_a_symlinked_loose_home(tmp_path, monkeypatch):
+    """HOME 是符号链接且目标 0755 时（不 chmod 目标）：index.db / exclusions.db 及其 WAL/SHM
+    回收紧到 0600，同机其他用户读不到明文页。"""
+    from agent_wechat import exclusions, store
+    target = tmp_path / "shared"
+    target.mkdir(mode=0o755)
+    target.chmod(0o755)
+    link = tmp_path / "aw"
+    link.symlink_to(target)
+    monkeypatch.setattr(paths, "HOME_DIR", link)
+    monkeypatch.setattr(store, "DB_PATH", link / "index.db")
+    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
+    with store.open():
+        pass
+    for p in (store.DB_PATH, exclusions.path_for(store.DB_PATH)):
+        assert p.exists() and p.stat().st_mode & 0o777 == 0o600, p
+
+
+def test_atomic_write_sweeps_a_dead_process_tmp_before_writing(tmp_path, monkeypatch):
+    """所有 atomic_write/copy 都先清同目标的死进程残骸（SIGKILL 留下的明文 tmp 不会永久留存）。"""
+    dest = tmp_path / "out.txt"
+    stale = tmp_path / f"{dest.name}.424242.7.tmp"
+    stale.write_text("half-written plaintext")
+    monkeypatch.setattr(paths, "pid_alive", lambda _pid: False)
+    paths.atomic_write(dest, b"new", mode=0o600)
+    assert dest.read_bytes() == b"new" and not stale.exists()

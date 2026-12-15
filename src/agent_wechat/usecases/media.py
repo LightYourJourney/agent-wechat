@@ -57,12 +57,6 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     """
     if out_dir:
         paths.refuse_container_out(out_dir)
-    paths.ensure_home_dirs()
-    ctx = pkg_context(account)
-    chat_id = ctx.resolve(contact)
-    if isinstance(chat_id, NeedConfirm):
-        return chat_id
-    retrieval.ensure_allowed(chat_id, deny)
     if not kinds:
         raise errors.SearchInputError(
             "请至少指定一种媒体类型", hint=f"可用: {', '.join(MEDIA_KINDS)}")
@@ -71,40 +65,47 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
         raise errors.SearchInputError(f"未知的媒体类型: {bad}（可用: {', '.join(MEDIA_KINDS)}）")
     # months 与磁盘目录名逐字符比对：格式错的串永远比不中（理由见 validate_months）
     validate_months(months)
-    index_note = None
-    kinds_to_export = list(kinds)
-    with contextlib.ExitStack() as stack:
-        con = None
-        if "video" in kinds or "sticker" in kinds:
-            # 视频与贴纸的**归属**需要索引（语音走 media_*.db）。
-            try:
-                con = stack.enter_context(store.open())
-            except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
-                # 索引打不开 → **不导视频/贴纸**。绝不能退回 `con=None` 那条账号级枚举：它会把
-                # 账号级视频树里的全部文件算到本次请求的会话头上（错归属，比不导出更坏——
-                # 本任务修的就是这个缺陷）。图片仍按目录枚举导出，只缺 missing 计数；其余照常导。
-                index_note = errors.redact(str(exc))
-                kinds_to_export = [k for k in kinds if k not in ("video", "sticker")]
-        elif "image" in kinds:
-            # 只导图片时仍要读 `media_refs` 计 `image.missing`：只读连接，索引不存在就不打开
-            # （不在空目录里建库），按「计数不可用」降级。
-            if not store.DB_PATH.exists():
-                index_note = "本地索引还不存在"
-            else:
+    # 先登记在飞记录、再碰数据目录 / 索引库：有销毁在跑时 `tasks.claim` 立刻拒绝，
+    # 不能等 `store.open()` 把刚被 purge --index 删掉的空索引库已建出来才发现。
+    with tasks.claim("media_export", account=account) as in_flight_id:
+        paths.ensure_home_dirs()
+        ctx = pkg_context(account)
+        chat_id = ctx.resolve(contact)
+        if isinstance(chat_id, NeedConfirm):
+            return chat_id
+        retrieval.ensure_allowed(chat_id, deny)
+        tasks.update(in_flight_id, account=ctx.account, chat_id=chat_id)
+        index_note = None
+        kinds_to_export = list(kinds)
+        with contextlib.ExitStack() as stack:
+            con = None
+            if "video" in kinds or "sticker" in kinds:
+                # 视频与贴纸的**归属**需要索引（语音走 media_*.db）。
                 try:
-                    con = stack.enter_context(store.open_readonly())
+                    con = stack.enter_context(store.open())
                 except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
+                    # 索引打不开 → **不导视频/贴纸**。绝不能退回 `con=None` 那条账号级枚举：它会把
+                    # 账号级视频树里的全部文件算到本次请求的会话头上（错归属，比不导出更坏——
+                    # 本任务修的就是这个缺陷）。图片仍按目录枚举导出，只缺 missing 计数；其余照常导。
                     index_note = errors.redact(str(exc))
-        # 显式 out_dir 走 `_resolve_out` 绝对化（同 chat_export / message_media）：相对路径
-        # 会原样回到信封的 out_dir 里，MCP 客户端拿它没用。
-        # 整个写盘期间在任务注册表里占一条 running 记录：`purge --chat` 的在飞闸门据此拒绝，
-        # 不会在导出中途删掉 `media/<md5>/`、核查报 ✅ 之后又被这里写回明文（见 `tasks.claim`）。
-        stack.enter_context(tasks.claim("media_export", account=ctx.account, chat_id=chat_id))
-        report = media.export_media(ctx.account, [chat_id], kinds=kinds_to_export, months=months,
-                                    out_dir=_resolve_out(out_dir) if out_dir else None,
-                                    max_files=pkg_clamp_limit(limit),   # 不再硬卡 2000
-                                    force=force,
-                                    con=con, with_cdn=with_cdn)
+                    kinds_to_export = [k for k in kinds if k not in ("video", "sticker")]
+            elif "image" in kinds:
+                # 只导图片时仍要读 `media_refs` 计 `image.missing`：只读连接，索引不存在就不打开
+                # （不在空目录里建库），按「计数不可用」降级。
+                if not store.DB_PATH.exists():
+                    index_note = "本地索引还不存在"
+                else:
+                    try:
+                        con = stack.enter_context(store.open_readonly())
+                    except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
+                        index_note = errors.redact(str(exc))
+            # 显式 out_dir 走 `_resolve_out` 绝对化（同 chat_export / message_media）：相对路径
+            # 会原样回到信封的 out_dir 里，MCP 客户端拿它没用。
+            report = media.export_media(ctx.account, [chat_id], kinds=kinds_to_export, months=months,
+                                        out_dir=_resolve_out(out_dir) if out_dir else None,
+                                        max_files=pkg_clamp_limit(limit),   # 不再硬卡 2000
+                                        force=force,
+                                        con=con, with_cdn=with_cdn)
     if index_note is not None:
         # 中文名与 kind 名分开查表：拿中文首字去 match 英文 kind 名会**恒不命中**，
         # 印出「未导出任何——」这种半截话（写完当场踩过一次）。
@@ -162,6 +163,8 @@ _VOICE_TYPE = messages.TYPE_VOICE
 # `_KIND_OF_TYPE[47]` 就成了静默 no-op。
 _MEDIA_TYPES = (messages.TYPE_IMAGE, messages.TYPE_VIDEO, messages.TYPE_VOICE,
                 messages.TYPE_STICKER)
+# 四态判定只读这几列：不把 content / sender_* 这些可能很长的列取出再丢掉。
+_MEDIA_COLUMNS = ("msg_key", "account", "chat_md5", "local_id", "ts", "msg_type")
 
 
 def _voice_keys_for(account: str) -> frozenset[tuple[str, int, int]] | None:
@@ -419,16 +422,16 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                 for i in range(0, len(uniq), store.KEYS_BATCH):
                     chunk = uniq[i:i + store.KEYS_BATCH]
                     placeholders = ",".join("?" * len(chunk))
-                    sql = (f"SELECT {messages.column_list(*messages.COLUMNS, prefix='m.')} "
+                    sql = (f"SELECT {messages.column_list(*_MEDIA_COLUMNS, prefix='m.')} "
                            f"FROM messages m WHERE m.msg_key IN ({placeholders}) "
-                           f"AND m.chat_md5 = ?{month_sql}{live} ORDER BY m.ts DESC")
-                    rows += [dict(zip(messages.COLUMNS, r))
-                             for r in con.execute(sql, [*chunk, cm, *month_args])]
+                           f"AND m.account = ? AND m.chat_md5 = ?{month_sql}{live}"
+                           " ORDER BY m.ts DESC")
+                    rows += [dict(zip(_MEDIA_COLUMNS, r))
+                             for r in con.execute(sql, [*chunk, ctx.account, cm, *month_args])]
                 # 各块各自有序，拼起来不是全局有序：这里补一次排序，与单条语句的
                 # `ORDER BY m.ts DESC, m.msg_key DESC` 等价（limit 截断取的必须是**最新**的那些；
                 # 同秒按 msg_key 定序，翻页才不重不漏）。
                 rows.sort(key=lambda r: (r["ts"], r["msg_key"]), reverse=True)
-                rows = [r for r in rows if r["account"] == ctx.account]
                 found = {r["msg_key"] for r in rows}
                 unanswered = tuple(k for k in given if full_of[k] not in found)
                 if after is not None:            # 游标之后的（排在前面的已经答过，不算 unanswered）
@@ -447,14 +450,14 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                 # 游标：只要排序键 `(ts, msg_key)` 严格小于它的——与 ORDER BY 同一个全序
                 after_sql = " AND (m.ts < ? OR (m.ts = ? AND m.msg_key < ?))" if after else ""
                 after_args = [after[0], after[0], after[1]] if after else []
-                sql = (f"SELECT {messages.column_list(*messages.COLUMNS, prefix='m.')} "
+                sql = (f"SELECT {messages.column_list(*_MEDIA_COLUMNS, prefix='m.')} "
                        f"FROM messages m WHERE +m.account=? AND m.chat_md5=? "
                        f"AND m.msg_key >= ? AND m.msg_key < ? "
                        f"AND m.msg_type IN ({type_ph}){month_sql}{after_sql}{live} "
                        f"ORDER BY m.ts DESC, m.msg_key DESC LIMIT ?")
                 # 多取一条只为判断「后面还有没有」：truncated / next_cursor 据此是确切的，
                 # 不会给出一个翻过去是空页的 next_cursor
-                rows = [dict(zip(messages.COLUMNS, r))
+                rows = [dict(zip(_MEDIA_COLUMNS, r))
                         for r in con.execute(sql, [ctx.account, cm, prefix, prefix[:-1] + "}",
                                                    *_MEDIA_TYPES, *month_args, *after_args,
                                                    lim + 1])]

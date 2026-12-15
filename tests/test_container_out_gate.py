@@ -15,7 +15,7 @@ import pathlib
 
 import pytest
 
-from agent_wechat import cli, errors, paths, tasks, usecases
+from agent_wechat import cli, errors, media, paths, purge, tasks, usecases
 from moments_fixtures import ACCT, env  # noqa: F401  (EA-117 共享夹具)
 
 XML = """<SnsDataItem><TimelineObject><id>P1</id><username>u</username>
@@ -255,3 +255,26 @@ def test_tasks_persist_refuses_container_home(monkeypatch):
     with pytest.raises(errors.ContainerWriteRefused):
         tasks._persist_locked({})
     assert not home.exists()
+
+
+def test_symlinked_default_export_root_into_container_is_refused(tmp_path, monkeypatch):
+    """`HOME/media` 是指向容器的符号链接时，ensure_tree 在 mkdir/chmod 之前拒绝——
+    否则默认根不经 `--out` 闸门，会在容器里建目录、写明文。"""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    probe = paths.CONTAINER_DATA / "__c11_symlink_root_probe__"
+    (home / "media").symlink_to(probe)
+    monkeypatch.setattr(paths, "HOME_DIR", home)
+    with pytest.raises(errors.ContainerWriteRefused):
+        media.ensure_tree(media.export_root())
+    assert not probe.exists()
+
+
+def test_purge_chat_refuses_export_root_symlinked_into_container(tmp_path, monkeypatch):
+    """`purge --chat` 的导出物根经符号链接指进容器时，计划阶段就拒绝（rmtree 会跟随父链接）。"""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / "media").symlink_to(paths.CONTAINER_DATA / "__c11_purge_probe__")
+    monkeypatch.setattr(paths, "HOME_DIR", home)
+    with pytest.raises(errors.PurgeRefused, match="导出目录"):
+        purge.plan_chat([])

@@ -372,96 +372,102 @@ def ingest(account: str, chat: str | None = None, *,
     def skip(reason: str) -> None:
         result["skipped"][reason] = result["skipped"].get(reason, 0) + 1
 
-    with _lock(), tasks.claim("derived_ingest", account=account):
+    with tasks.claim("derived_ingest", account=account), _lock():
         free = _free_bytes()
         # 0 = 探测失败（未知），与 sync 同一口径放行：当成「磁盘满」会报出一句错话。
         if free and free < MIN_FREE_BYTES:
             raise errors.HomeUnavailable(
                 f"磁盘可用空间不足 {MIN_FREE_BYTES // (1024 * 1024)} MB，派生任务已停止",
                 hint="清理磁盘后重试（识别结果要写索引库）")
-        with store.open() as con:
-            if con.execute("SELECT 1 FROM sqlite_master WHERE name='derived_text'"
-                           ).fetchone() is None:
-                raise errors.DerivedInputError(
-                    "派生表不存在（索引库版本过低）",
-                    hint="用当前版本跑一次 `agent-wechat sync` 或导出，索引库会自动升级")
-            for kind, eng in engines.items():
-                try:
-                    available = bool(eng.available())
-                    version = eng.version() if available else None
-                except Exception:                       # noqa: BLE001 — 探测失败按不可用
-                    available, version = False, None
-                result["engines"][kind] = {
-                    "name": eng.name, "available": available, "version": version}
-            for row in _paged_candidates(con, account, chat, wants, limit * 4, force=force):
-                if sum(result["counts"].values()) >= limit:
-                    break
-                kind = _kind_of(row["msg_type"])
-                if kind is None or kind not in wants:
-                    continue
-                if con.execute("SELECT 1 FROM derived_tombstone"   # 含 v10 前的 4 段墓碑
-                               " WHERE msg_key IN (?, ?) AND kind=?",
-                               (row["msg_key"], messages.legacy_key(row["msg_key"]),
-                                kind)).fetchone():
-                    skip("deleted")
-                    continue
-                if exclusions.is_excluded(con, row["msg_key"]):
-                    # purge 的排除清单同样管派生：被销毁的消息不得再派生（rescan 不复活）
-                    skip("excluded")
-                    continue
-                existing = con.execute(
-                    "SELECT status FROM derived_text WHERE derivation_id=?",
-                    (f"{row['msg_key']}|{kind}",)).fetchone()
-                if existing is not None and (existing["status"] in ("edited", "deleted")
-                                             or not force):
-                    # `--force` 重新识别的是**没编辑过**的行（auto）；用户纠正过的与删掉的永不覆盖
-                    reason = {"edited": "edited", "deleted": "deleted"}.get(
-                        existing["status"], "exists")
-                    skip(reason)
-                    continue
-                path = _media_path(row, out_root)
-                if path is None or not path.exists():
-                    skip("media_not_exported")
-                    continue
-                try:
-                    size = path.stat().st_size
-                except OSError:
-                    skip("media_unreadable")
-                    continue
-                if size > MAX_FILE_BYTES:
-                    skip("too_large")
-                    continue
-                if kind == "asr":
-                    secs = _probe_audio_seconds(path)
-                    if secs is not None and secs > MAX_AUDIO_SECONDS:
-                        skip("too_long")
+        try:
+            with store.open() as con:
+                if con.execute("SELECT 1 FROM sqlite_master WHERE name='derived_text'"
+                               ).fetchone() is None:
+                    raise errors.DerivedInputError(
+                        "派生表不存在（索引库版本过低）",
+                        hint="用当前版本跑一次 `agent-wechat sync` 或导出，索引库会自动升级")
+                for kind, eng in engines.items():
+                    try:
+                        available = bool(eng.available())
+                        version = eng.version() if available else None
+                    except Exception:                       # noqa: BLE001 — 探测失败按不可用
+                        available, version = False, None
+                    result["engines"][kind] = {
+                        "name": eng.name, "available": available, "version": version}
+                for row in _paged_candidates(con, account, chat, wants, limit * 4, force=force):
+                    if sum(result["counts"].values()) >= limit:
+                        break
+                    kind = _kind_of(row["msg_type"])
+                    if kind is None or kind not in wants:
                         continue
-                eng = engines[kind]
-                # 复用本批探测结果，避免每个文件都启动一次版本查询子进程。
-                info = result["engines"][kind]
-                if not info["available"]:
-                    skip("engine_unavailable")
-                    continue
-                try:
-                    text, quality = eng.extract(path)
-                except Exception as exc:               # noqa: BLE001 — 引擎失败不打断整批
-                    result["degraded"].append(f"{kind} 引擎调用失败：{type(exc).__name__}")
-                    skip("engine_failed")
-                    continue
-                if text is None:
-                    skip("engine_failed")
-                    continue
-                if not text.strip():
-                    skip("empty_output")      # 白图/静音：不落空行
-                    continue
-                written = _insert(con, row=row, kind=kind, text=text, engine=eng.name,
-                                  version=info["version"], source=path, quality=quality,
-                                  now=int(now if now is not None else time.time()))
-                _commit(con)
-                if written:
-                    hit(kind)
-                else:
-                    skip(_unwritten_reason(con, row, kind))
+                    if con.execute("SELECT 1 FROM derived_tombstone"   # 含 v10 前的 4 段墓碑
+                                   " WHERE msg_key IN (?, ?) AND kind=?",
+                                   (row["msg_key"], messages.legacy_key(row["msg_key"]),
+                                    kind)).fetchone():
+                        skip("deleted")
+                        continue
+                    if exclusions.is_excluded(con, row["msg_key"]):
+                        # purge 的排除清单同样管派生：被销毁的消息不得再派生（rescan 不复活）
+                        skip("excluded")
+                        continue
+                    existing = con.execute(
+                        "SELECT status FROM derived_text WHERE derivation_id=?",
+                        (f"{row['msg_key']}|{kind}",)).fetchone()
+                    if existing is not None and (existing["status"] in ("edited", "deleted")
+                                                 or not force):
+                        # `--force` 重新识别的是**没编辑过**的行（auto）；用户纠正过的与删掉的永不覆盖
+                        reason = {"edited": "edited", "deleted": "deleted"}.get(
+                            existing["status"], "exists")
+                        skip(reason)
+                        continue
+                    path = _media_path(row, out_root)
+                    if path is None or not path.exists():
+                        skip("media_not_exported")
+                        continue
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        skip("media_unreadable")
+                        continue
+                    if size > MAX_FILE_BYTES:
+                        skip("too_large")
+                        continue
+                    if kind == "asr":
+                        secs = _probe_audio_seconds(path)
+                        if secs is not None and secs > MAX_AUDIO_SECONDS:
+                            skip("too_long")
+                            continue
+                    eng = engines[kind]
+                    # 复用本批探测结果，避免每个文件都启动一次版本查询子进程。
+                    info = result["engines"][kind]
+                    if not info["available"]:
+                        skip("engine_unavailable")
+                        continue
+                    try:
+                        text, quality = eng.extract(path)
+                    except Exception as exc:               # noqa: BLE001 — 引擎失败不打断整批
+                        result["degraded"].append(f"{kind} 引擎调用失败：{type(exc).__name__}")
+                        skip("engine_failed")
+                        continue
+                    if text is None:
+                        skip("engine_failed")
+                        continue
+                    if not text.strip():
+                        skip("empty_output")      # 白图/静音：不落空行
+                        continue
+                    written = _insert(con, row=row, kind=kind, text=text, engine=eng.name,
+                                      version=info["version"], source=path, quality=quality,
+                                      now=int(now if now is not None else time.time()))
+                    _commit(con)
+                    if written:
+                        hit(kind)
+                    else:
+                        skip(_unwritten_reason(con, row, kind))
+
+        except (sqlite3.Error, OSError) as exc:
+            raise errors.IndexUnavailable(
+                f"派生识别读写索引失败：{errors.redact(str(exc))}",
+                hint="索引库可能被占用或损坏：等导出 / 构建结束后重试；持续失败请检查索引库") from exc
 
     if result["skipped"].get("engine_unavailable"):
         result["degraded"].append(

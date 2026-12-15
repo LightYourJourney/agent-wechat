@@ -593,10 +593,16 @@ def _route(path: str, qs: dict) -> dict:
         return dataclasses.asdict(res) if dataclasses.is_dataclass(res) else dict(res)
     if path == "/api/diagnostics":
         info = sync.diagnose(acct)
+        sync_state = info["sync_state"]
+        if sync_state:
+            # 同步失败文案是自由文本，可能带本机绝对路径；这是工具自己的诊断记录，不是聊天正文，
+            # 走与错误信封同一份脱敏（`_strip_paths` 只按 path/out_dir 键截不到它）。
+            sync_state = {**sync_state,
+                          "error": _scrub_abs_paths(sync_state.get("error"))}
         return {"wechat": info["wechat"], "schema": info["schema"],
                 "fts": info["fts"], "dirty": info["dirty"],
                 "vector": info["vector"], "tasks": info["tasks"],
-                "sync_state": info["sync_state"], "disk": info["disk"],
+                "sync_state": sync_state, "disk": info["disk"],
                 "engines": derived.engine_status(),
                 "problems_count": len(info["problems"])}
     raise errors.SearchInputError("未知接口")

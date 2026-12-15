@@ -369,7 +369,7 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
 ```
 
 - 一行 = 一条「被用户明确要求销毁过」的消息。**它是本工具唯一删了就不可重建的产物**：
-  `index.db` 能重扫微信库重建、`media/` 能联网重抓、密钥能重新 bootstrap，而这张表没了，
+  `index.db` 能重扫微信库重建、`media/` 能从本机重新导出（仅贴纸在显式开启 `--with-cdn` 时联网取件；历史媒体可能已被微信清理）、密钥能重新 bootstrap，而这张表没了，
   被删的会话会在下一次全量导出时**整批复活**（见 §9）。
 - `account` / `chat_md5` 两列是 `msg_key` 前两段的投影，存下来只为能建上面那条索引：
   五条复活路径里的名册重建那条按 **`(account, chat_md5)` 整会话**判（逐条判要解析全表

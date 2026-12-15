@@ -551,6 +551,9 @@ def atomic_copy(src: pathlib.Path, dest: pathlib.Path, *, mode: int = 0o600) -> 
 
 
 def _atomic(dest: pathlib.Path, fill: Callable[[pathlib.Path], object], mode: int) -> None:
+    # 写前扫同目标的崩溃残骸（SIGKILL 留下的明文 tmp）：所有 atomic_write / atomic_copy 调用点
+    # 都经过这里，不必逐个入口记得调 `sweep_stale_tmp`。只清死 pid 的，不碰并发写者。
+    sweep_stale_tmp(dest)
     # 名字里带线程号：同一进程的两个线程写同一个目标（MCP 的同步工具跑在工作线程里，两次并发的
     # 媒体导出会撞上同一个文件）时，各写各的 tmp；只带 pid 的话一方的 `O_TRUNC` / `replace` /
     # 失败清理会踩掉另一方的，成功的写被报成失败。`sweep_stale_tmp` 只看第一段的 pid。

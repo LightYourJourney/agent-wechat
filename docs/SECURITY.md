@@ -220,7 +220,9 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
   `…/com.tencent.xinWeChat`（整个容器 bundle，不只是 `Data` / `Documents`）之内、**或是它的
   任何一级祖先目录**（一路到 `/`，含 `/` 本身）即拒绝（`paths.in_wechat_container`，
   按解析后的路径判，覆盖 `..`、符号链接与大小写变体；
-  **不静默改写落点、也不警告后照写**）；
+  **不静默改写落点、也不警告后照写**）；默认产物根（`HOME/media`、`HOME/moments`、`HOME/tmp`）
+  同样在写入 / 建目录前过闸（`media.ensure_tree`），`purge --chat` 也检查 `media/` 不得经
+  符号链接解析进容器；
   **`AGENT_WECHAT_HOME` 指进同一范围时，`paths.ensure_home_dirs` 同样拒绝**（本工具的数据
   目录整体不落容器）；解密用 db+wal+shm **快照**进行，即使微信正在写入也不受影响
   （其余已知口子见下面的边界段）
@@ -244,10 +246,10 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 
 | 控制项 | 措施 |
 |---|---|
-| 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读） |
+| 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读）；索引库与排除清单的文件族（`index.db` / `exclusions.db` 及 `-wal` / `-shm`）回收紧到 `0600`——`AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（不顺着链接改目标目录权限）也不被同机其他用户读到 |
 | 全盘加密 | 索引明文依赖 **FileVault**（**建议开启**，见 INSTALL.md）；未开 FileVault 的机器不建议使用本项目的导出功能。⚠️ **代码不校验也不阻断**，建议自行用 `fdesetup status` 确认 |
 | 备份排除 | 代码先用 `tmutil isexcluded` 查询，未排除时自动执行 `tmutil addexclusion ~/.agent-wechat`（每个进程查一次；已排除不再重复执行）；失败时请手动执行，防止明文档案绕过 FileVault 进入备份盘 |
-| 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表；写出时的临时文件 `<out>.<pid>.<tid>.tmp` 同为整库明文，进程被强杀留下的残留由下一次写同一个 `--out` 时清掉，只清死进程的） |
+| 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表；写出时的临时文件 `<out>.<pid>.<tid>.tmp` 同为整库明文，进程被强杀留下的残留由下一次写同一个 `--out` 时清掉，只清死进程的）。所有 `atomic_write` / `atomic_copy`（媒体、会话页、朋友圈页、提示缓存、索引页等）写前都会清同目标的死进程残骸（`paths.sweep_stale_tmp`），强杀留下的明文 tmp 不会永久留存 |
 | 传输 | MCP 走 stdio。可选工作台只监听本机回环地址，Agent 客户端可能将结果传给云端模型 |
 | 销毁 | `agent-wechat purge --all --yes` 清除**整个 `~/.agent-wechat/` 超集**——不只是「密钥 + 索引」，还包括 `media/`、`moments/`、`models/`、`tasks.json`、`tmp/` 等全部产物；不加 `--yes` 只预览，删完给出残留核查。手工 `rm -rf ~/.agent-wechat` 仍是等价后备 |
 | 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行——删后下次同步重扫该会话，旧行由墓碑挡住、新消息照常进）、`media/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录与翻页提示缓存里该会话的条目——核查同样覆盖任务记录），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）、空锁文件 `passphrase.json.lock`，以及写缓存时被杀留下的 `passphrase.json*.tmp`（同样含密钥）。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。默认导出根的 `chat index` 总目录页（`media/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
@@ -259,7 +261,7 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 > 默认只有密文快照在 `tmp/`（0700）短暂存在，CLI 回退时才是明文，都用后即焚（即上表「临时文件」那一行的机制，本条不改变它）。
 
 > **`exclusions.db` 是唯一不可重建的产物，且它的保证边界要说准**：其余产物都能重来（索引
-> ≈2.5–3 小时、密钥要重新 bootstrap、`media/` 要联网重抓），排除清单不能——它没了，`purge --chat`
+> ≈2.5–3 小时、密钥要重新 bootstrap、`media/` 要从本机重新导出且历史媒体可能已被微信清理），排除清单不能——它没了，`purge --chat`
 > 删掉的内容下次 `export --full` 就会回来。它**活过** `purge --index`（重建索引后排除仍生效），
 > 但**活不过** `purge --all`（全清就该什么都不剩，CLI 会当场报出有多少条排除随之失效）。
 > 而这条命令保证的是「索引里没有存活行 + 它们的 `msg_key` 进了排除清单」，**不是「字节层面

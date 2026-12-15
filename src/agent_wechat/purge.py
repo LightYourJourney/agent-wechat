@@ -1282,6 +1282,21 @@ def index_page_listing(chat_ids: Iterable[str]) -> pathlib.Path | None:
     return page if any(messages.chat_md5(c) in text for c in chat_ids) else None
 
 
+def _check_export_root_is_sane() -> None:
+    """`purge --chat` 的导出物根（`media/`）不得经符号链接解析进微信容器：rmtree 会跟随父级
+    链接删掉容器里的同名目录。判不出来（None）同样拒绝（fail-closed）。"""
+    root = media.export_root()
+    verdict = paths.container_verdict(root)
+    if verdict is True:
+        raise errors.PurgeRefused(
+            f"拒绝销毁落在微信容器（或其上级目录）的导出目录：{root}",
+            hint="检查数据目录下的 media 是否为指向微信容器的符号链接；微信容器是只读的")
+    if verdict is None:
+        raise errors.PurgeRefused(
+            f"无法确认导出目录是否落在微信容器内，拒绝销毁：{root}",
+            hint="请先修正父目录权限后重试")
+
+
 def plan_chat(resolved: list[dict]) -> ChatPlan:
     """**纯只读**：只算将删什么，一个字节都不动。`resolved` 是
     `[{"account":…, "chat_id":…}, …]`（`usecases.purge_chat_targets` 的返回契约：**不带**
@@ -1303,6 +1318,7 @@ def plan_chat(resolved: list[dict]) -> ChatPlan:
     `media.export_root()`，本模块开篇那条「不得自己拼字面量」禁的正是这种第二份来源。
     """
     _check_home_is_sane(paths.HOME_DIR)
+    _check_export_root_is_sane()
     try:
         entries = []
         for item in resolved:
@@ -1412,6 +1428,7 @@ def execute_chat(plan: ChatPlan) -> tuple[ChatReport, ...]:
     抛的是 `ContainerWriteRefused`——而本命令对坏 HOME 的口径是 `PurgeRefused`（「未做任何
     删除」），文案与修法都不同。"""
     _check_home_is_sane(paths.HOME_DIR)
+    _check_export_root_is_sane()
     with tasks.claim("purge_chat") as own:
         return _execute_chat_locked(plan, own)
 

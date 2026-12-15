@@ -271,6 +271,18 @@ def test_responses_do_not_leak_absolute_paths(srv):
         assert str(srv.tmp) not in raw.decode(), path
 
 
+def test_diagnostics_scrubs_sync_state_error_paths(srv):
+    """`/api/diagnostics` 的 sync_state.error 是自由文本，可能带本机绝对路径；按错误信封口径脱敏。"""
+    home = str(store.DB_PATH.parent)
+    with store.open() as con:
+        store.record_sync_state(con, ACCT, started_at=1, finished_at=2, status="failed",
+                                error=f"读取不了 {home}/secret/index.db", stats="{}")
+        con.commit()
+    res, raw = _req(srv, f"/api/diagnostics?account={ACCT}")
+    assert res.status == 200
+    assert home not in raw.decode()
+
+
 def test_server_refuses_non_loopback_bind():
     with pytest.raises(errors.ScopeDenied):
         webui.create_server("0.0.0.0", 0)

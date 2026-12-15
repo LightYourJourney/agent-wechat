@@ -758,6 +758,9 @@ def ensure_tree(root: pathlib.Path, *parts: str) -> pathlib.Path:
     mkdir 失败（只读目录/磁盘满/不可写 HOME）→ MediaOutputError：输出根建不出来的意思是
     整次导出无从落盘，不是某个文件失败；裸 OSError 会穿透 core 层的错误契约。
     """
+    # 默认根（HOME/media 等）与子目录都可能是符号链接：解析后落进微信容器时必须在 mkdir/chmod
+    # 之前拒绝（否则会经由链接在容器里建目录、改权限、写明文——只读红线）。
+    paths.refuse_container_out(root)
     p = root
     try:
         p.mkdir(mode=0o700, parents=True, exist_ok=True)
