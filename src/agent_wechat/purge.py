@@ -217,9 +217,10 @@ def _purge_table(a: Artifact, failed: list[tuple[pathlib.Path, str]],
     辅助 FTS 不逐行抹零、删完整表 optimize（`store.fts_bulk_delete`，同一事务）。
 
     `parts` 范围的两张表另有连带（`store.drop_aux_vectors`，与删行同一事务、在删之前）：辅助文本
-    派生的分段向量删掉、受影响的消息进重嵌队列；删到分段的账号，其 ANN 文件随后删掉（同 `--chat`），
-    删不掉的记进 `failed`（行已删掉、照样算删了；核查另由 `verify` 的 ANN 残留一项报出）。
-    两张表各调一次：第二次通常是空操作，只兜住两步之间新写进来的辅助文本。"""
+    派生的分段向量删掉、受影响的消息进重嵌队列；受影响账号（删到分段，或仅主向量含引用 / 转发文本）
+    的 ANN 文件随后删掉（同 `--chat`），删不掉的记进 `failed`（行已删掉、照样算删了；核查另由
+    `verify` 的 ANN 残留一项报出）。两张表各调一次：第二次通常是空操作，只兜住两步之间新写进来的
+    辅助文本。"""
     if not name_there(a.path):
         return False
     parts = a.scope == "parts"
@@ -1063,9 +1064,10 @@ def _tmutil(args: list[str]) -> str:
 
 def _ann_left(db: pathlib.Path, accounts: Iterable[str] | None = None) -> list[str]:
     """`--parts` 的 ANN 核查：本次受影响的账号里，与当前向量状态对不上的 ANN 文件（同
-    `verify_chat`，`vector.ann_residue`）。删到分段的账号 token 已换，它的 ANN 文件没删掉就
-    在这里现形。`accounts=None` 时退回核对 `vector_state` 里所有账号（兼容直接调 `verify`
-    的调用方）；给了列表就只看这些账号，不把别的账号早先留下的旧残留算进来。
+    `verify_chat`，`vector.ann_residue`）。受影响账号（删到分段，或仅主向量含引用 / 转发文本）
+    token 已换，它的 ANN 文件没删掉就在这里现形。`accounts=None` 时退回核对 `vector_state` 里
+    所有账号（兼容直接调 `verify` 的调用方）；给了列表就只看这些账号，不把别的账号早先留下的
+    旧残留算进来。
     **只读打开**（同 `_table_rows`）；库不在（同时给了 `--index`）就无从对照，不报。"""
     if not name_there(db):
         return []
@@ -1313,7 +1315,9 @@ def _check_export_root_is_sane() -> None:
 
 
 def plan_chat(resolved: list[dict]) -> ChatPlan:
-    """**纯只读**：只算将删什么，一个字节都不动。`resolved` 是
+    """只算将删什么，**不删不改索引内容**；但别读成「磁盘零变化」——与写命令同一口径经
+    `store.open()` 打开索引：缺 `exclusions.db` 时会建出一个空文件，旧 schema 会跑升级、
+    权限会被收紧（USAGE §7 的 dry-run 说明）。`resolved` 是
     `[{"account":…, "chat_id":…}, …]`（`usecases.purge_chat_targets` 的返回契约：**不带**
     `chat_md5`，EA-092——本模块就地派生，见下文 F7）。
 
@@ -1577,7 +1581,10 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
             # `store.delete_chat` 里换过，下一次向量构建按删后的向量重建）。删不掉由核查报出。
             # 空账号（索引与排除清单里都没有活行，只为删导出物而设的目标）不碰任何账号级向量产物。
             if e.account:
-                with contextlib.suppress(OSError):
+                # `drop_ann` 的容器写闸会抛 `ContainerWriteRefused`（AgentWeChatError，非
+                # OSError）：删行已提交，这里漏接会跳过导出物删除与后续账号，核查也跑不到。
+                # 吞掉并继续——核查的 ANN 残留一项会把它报出来。
+                with contextlib.suppress(OSError, errors.AgentWeChatError):
                     vector.drop_ann(e.account)
         except (sqlite3.Error, OSError, errors.IndexUnavailable, errors.SchemaMigrationError) as exc:   # EA-074：connect 段已翻过一次
             # **这一层必须包住 `_open_index()` 本身**，不能只包 `BEGIN IMMEDIATE`——

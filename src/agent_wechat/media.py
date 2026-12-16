@@ -827,7 +827,7 @@ def ensure_tree(root: pathlib.Path, *parts: str) -> pathlib.Path:
                 os.close(fd)
             except OSError:
                 pass            # 收尾关闭失败不掩盖原异常
-    return pathlib.Path(root).joinpath(*safe_parts)
+    return full
 
 
 def _safe_iter(d: pathlib.Path, pattern: str | None = None) -> list[pathlib.Path]:

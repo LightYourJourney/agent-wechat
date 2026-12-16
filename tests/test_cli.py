@@ -1501,10 +1501,11 @@ def test_purge_chat_dry_run_shows_the_resolved_identity_and_the_moments_warning(
 def test_purge_chat_plan_warns_about_the_write_lock(tmp_path, monkeypatch, capsys):
     """spec §5.3 点名要求计划表写明的这一句：「执行期间正在跑的导出任务会因写锁而失败」。
 
-    为什么非印不可：purge 在读任何东西**之前**就 `BEGIN IMMEDIATE` 取写锁（SQLite 同时只
-    允许一个写者），正在跑的导出下一批写入会等满 5 秒然后 `database is locked`；而**提前
-    拦截做不到**——purge 是独立进程，`tasks` 注册表一读就把磁盘上的 running 改判成 failed。
-    于是这张表是用户唯一能提前知道的出口。判别法：删掉那行 print，这条当场红。
+    为什么非印不可：purge 在每条待删记录开始写墓碑**之前**才 `BEGIN IMMEDIATE` 取写锁
+    （SQLite 同时只允许一个写者；计划与安全检查先只读完成），正在跑的导出下一批写入会
+    等满 5 秒然后 `database is locked`；而**提前拦截做不到**——purge 是独立进程，`tasks`
+    注册表一读就把磁盘上的 running 改判成 failed。于是这张表是用户唯一能提前知道的出口。
+    判别法：删掉那行 print，这条当场红。
     """
     _isolate(tmp_path, monkeypatch)
     from agent_wechat import messages

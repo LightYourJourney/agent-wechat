@@ -1,0 +1,220 @@
+"""第七轮全量审查的回归用例（launchd plist 位置闸门、位置/名片值的凭据过滤、
+会话导出目录名的单段校验、工作台诊断引擎错误脱敏、purge 吞下 ANN 容器拒写、
+重嵌失败记账的异常翻译、get_message_parts 的 unanswered 预算、ensure_tree 返回解析路径）。
+全部合成数据。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import pathlib
+import plistlib
+import sqlite3
+import threading
+
+import pytest
+
+from agent_wechat import (errors, media, messages, mcp_server, msgextra, paths, purge,
+                          store, sync, usecases, vector, webui)
+
+ACCT = "wxid_testacct01_ab12"
+CHAT = "wxid_friend01"
+
+
+def _md5(chat: str) -> str:
+    import hashlib
+    return hashlib.md5(chat.encode()).hexdigest()
+
+
+# ================================================================ 1. launchd plist 位置闸门
+
+def test_launchd_plist_refuses_home_inside_container(tmp_path, monkeypatch):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    monkeypatch.setattr(paths, "CONTAINER_DATA", bundle / "Data")
+    monkeypatch.setattr(paths, "HOME_DIR", bundle / "Data" / "home")
+    with pytest.raises(errors.ContainerWriteRefused):
+        sync.launchd_plist()
+
+
+def test_launchd_plist_refuses_an_unrelated_home_directory(tmp_path, monkeypatch):
+    home = tmp_path / "docs"
+    home.mkdir()
+    (home / "notes.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(paths, "HOME_DIR", home)
+    with pytest.raises(errors.HomeUnavailable):
+        sync.launchd_plist()
+
+
+def test_launchd_plist_accepts_a_custom_home_with_a_marker(tmp_path, monkeypatch):
+    home = tmp_path / "custom"
+    home.mkdir()
+    (home / "passphrase.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(paths, "HOME_DIR", home)
+    d = plistlib.loads(sync.launchd_plist().encode())
+    assert d["EnvironmentVariables"] == {"AGENT_WECHAT_HOME": str(home)}
+
+
+# ================================================================ 2. msgextra 值的凭据过滤
+
+def test_msgextra_drops_secret_marker_and_opaque_values():
+    blob = "CiAxMDVkNjdjZjg1MDJkYmY3MWZkMGY0ZjNmYTQ3MTliNBLEAmh0dHA6Ly92d2VpeGlu" * 4
+    raw = ('<msg><location x="1" y="2" label="&lt;img aeskey=&quot;SECRET123&quot;/&gt;" '
+           f'poiname="{blob}" sign="{"长" * 2100}" adcode="100000"/></msg>')
+    fields = dict(msgextra.parse(48, raw).fields)
+    assert "label" not in fields and "poiname" not in fields and "sign" not in fields
+    assert fields["adcode"] == "100000", "干净的值照常保留"
+
+
+# ================================================================ 3. 会话导出目录名单段校验
+
+def _chat_env(tmp_path, monkeypatch):
+    db = tmp_path / "index.db"
+    monkeypatch.setattr(store, "DB_PATH", db)
+    c = store.connect(db)
+    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
+        "C", (), {"account": "acct", "reader": type(
+            "R", (), {"_drift": [], "display_name": lambda self, cid: cid})(),
+            "resolve": lambda self, contact, *, deny=frozenset(): contact,
+            "degradations": lambda self: ()})())
+    monkeypatch.setattr(usecases, "message_media", lambda *a, **k: usecases.MessageMediaResult(
+        chat_id="wxid_friend01", out_dir=str(tmp_path), states=[], counts={}))
+    return c, tmp_path / "media"
+
+
+def test_chat_export_keeps_a_malformed_chat_md5_inside_the_out_root(tmp_path, monkeypatch):
+    c, out = _chat_env(tmp_path, monkeypatch)
+    try:
+        c.execute(
+            "INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, local_id,"
+            " ts, msg_type, is_self, content, exported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("acct|../escape|message_0.db|1", "acct", "../escape", "wxid_friend01",
+             "message_0.db", 1, 101, 1, 0, "正文", 0))
+        c.commit()
+        res = usecases.chat_export("wxid_friend01", out_dir=str(out), account="acct")
+        for f in res.files:
+            p = pathlib.Path(f)
+            assert p.is_relative_to(out.resolve())
+        assert not (tmp_path / "escape").exists()
+        assert (out / _md5("wxid_friend01") / "chat" / "index.html").exists()
+    finally:
+        c.close()
+
+
+# ================================================================ 4. 工作台诊断引擎错误脱敏
+
+def test_webui_diagnostics_scrubs_engine_error_paths(tmp_path, monkeypatch):
+    from test_webui import _env, _req, Simple
+    _env(tmp_path, monkeypatch)
+    home = str(store.DB_PATH.parent)
+    monkeypatch.setattr(webui.derived, "engine_status", lambda: {
+        "ocr": {"name": "tesseract", "available": False, "error": f"读不了 {home}/model"}})
+    httpd = webui.create_server("127.0.0.1", 0)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = httpd.server_address[1]
+        srv = Simple(port=port, token=httpd.aw_state.token, tmp=tmp_path)
+        res, raw = _req(srv, f"/api/diagnostics?account={ACCT}")
+        assert res.status == 200
+        assert home not in raw.decode()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# ================================================================ 5. purge 吞下 drop_ann 的策略拒写
+
+def test_execute_chat_continues_when_drop_ann_refuses(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(store, "DB_PATH", home / "index.db")
+    md5 = _md5(CHAT)
+    with store.open() as con:
+        store.upsert_batch(con, [messages.make_row(
+            account=ACCT, chat_md5=md5, chat_id=CHAT, shard="message_0.db", local_id=1,
+            ts=1700000000, msg_type=1, sender_id=None, sender_name=None, is_self=0,
+            content="要删的", media_hint=None)])
+    export_dir = home / "media" / md5
+    export_dir.mkdir(parents=True)
+    (export_dir / "x.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(vector, "drop_ann", lambda acct: (_ for _ in ()).throw(
+        errors.ContainerWriteRefused("拒绝写入")))
+    plan = purge.plan_chat([{"account": ACCT, "chat_id": CHAT}])
+    reports = purge.execute_chat(plan)
+    assert reports[0].export_removed is True
+    assert not export_dir.exists()
+
+
+# ================================================================ 6. 重嵌失败记账的异常翻译
+
+def test_apply_dirty_translates_failure_bookkeeping_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
+    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    con = vector.connect()
+    try:
+        store.upsert_batch(con, [messages.make_row(
+            account=ACCT, chat_md5=_md5(CHAT), chat_id=CHAT, shard="message_0.db",
+            local_id=1, ts=1700000001, msg_type=1, sender_id=None, sender_name=None,
+            is_self=0, content="明天上午开会", media_hint=None)])
+        vector.build_index(accounts=[ACCT], embedder=_GoodEmbedder())
+        store.upsert_batch(con, [messages.make_row(
+            account=ACCT, chat_md5=_md5(CHAT), chat_id=CHAT, shard="message_0.db",
+            local_id=1, ts=1700000001, msg_type=1, sender_id=None, sender_name=None,
+            is_self=0, content="明天上午开例会", media_hint=None)])
+
+        class _Boom:
+            def embed(self, texts):
+                raise ValueError("onnx boom")
+
+        def _locked(*a, **k):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(store, "record_reembed_failure", _locked)
+        with pytest.raises(errors.IndexUnavailable):
+            vector.apply_dirty(con, accounts=[ACCT], embedder=_Boom())
+    finally:
+        con.close()
+
+
+class _GoodEmbedder:
+    def __init__(self):
+        self.v = [1.0] + [0.0] * (vector.DIM - 1)
+
+    def embed(self, texts):
+        return [list(self.v) for _ in texts]
+
+    def embed_query(self, text):
+        return list(self.v)
+
+
+# ================================================================ 7. get_message_parts 的 unanswered 预算
+
+def test_get_message_parts_budget_covers_unanswered(tmp_path, monkeypatch):
+    store.DB_PATH.touch()
+    keys = tuple(messages.row_key(ACCT, _md5(CHAT), "message_0.db", i, 1700000000 + i)
+                 + "a" * 120 for i in range(50))
+    fake = usecases.MessagePartsResult(
+        parts=(), unparsed=0, rejected=0, dropped_blobs=0, backfilled=True,
+        extras=(), unanswered=keys)
+    monkeypatch.setattr(usecases, "message_parts", lambda *a, **k: fake)
+    monkeypatch.setattr(mcp_server, "OUTPUT_CHAR_BUDGET", 1500)
+    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 10**6)
+    r = asyncio.run(mcp_server.server.call_tool(
+        "get_message_parts", {"contact": "张三", "keys": "k", "account": ACCT}))
+    text = r.content[0].text
+    data = json.loads(text)
+    assert len(text) <= 1500, len(text)
+    assert data["truncated"] is True
+    assert data["omitted_unanswered"] > 0
+    assert len(data["unanswered"]) < len(keys)
+
+
+# ================================================================ 8. ensure_tree 返回解析路径
+
+def test_ensure_tree_expands_and_resolves_the_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(paths, "CONTAINER_DATA", tmp_path / "bundle" / "Data")
+    p = media.ensure_tree(pathlib.Path("~/aw-export"), "chat")
+    assert p == (tmp_path / "aw-export" / "chat").resolve()
+    assert p.is_dir()

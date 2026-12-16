@@ -46,6 +46,9 @@ _KEEP = {
                 "regionCode", "certflag", "certinfo", "imagestatus", "scene"),
 }
 
+# 白名单属性的值长度上限：真机的地址 / 签名等远短于此；超长的（内层载荷、长串）不进产物。
+_MAX_VALUE_LEN = 2000
+
 
 @dataclass(frozen=True)
 class Extra:
@@ -89,7 +92,11 @@ def parse(msg_type: int, raw: str) -> Extra | None:
         value = el.get(name)
         if not value:                      # 缺属性与空串同待：都不落字段
             continue
-        if appmsg.is_secret(name, value):  # 与 `fields` 同源的一道凭据闸（防御纵深）
+        # 与 appmsg 字段表同一套凭据过滤（名字/查询参数 `is_secret`、属性/XML 标记
+        # `has_secret_marker`、长 Base64 块 `is_opaque_blob`），另加长度上限：白名单属性
+        # 本身可能被对手填进内层 XML 形态或长载荷，打不动名字规则就改走值通道。
+        if (appmsg.is_secret(name, value) or appmsg.has_secret_marker(value)
+                or appmsg.is_opaque_blob(value) or len(value) > _MAX_VALUE_LEN):
             continue
         out.append((name, value))
     return Extra(msg_type, tuple(out))

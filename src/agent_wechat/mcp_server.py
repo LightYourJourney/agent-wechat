@@ -880,7 +880,7 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
 @_guard
 @_needs_index
 def get_message_parts(contact: str, keys: str, account: str | None = None) -> dict:
-    """取指定会话的引用、链接、文件、转账等 appmsg 及 extras 位置、名片。keys 逗号分隔≤50 个 msg_key，未答见 unanswered，parts/extras 超预算分别按 omitted_keys/omitted_extra_keys 分批再查；结果顶层带 untrusted。
+    """取指定会话的引用、链接、文件、转账等 appmsg 及 extras 位置、名片。keys 逗号分隔≤50 个 msg_key，未答见 unanswered，parts/extras/unanswered 超预算分别按 omitted_keys/omitted_extra_keys/omitted_unanswered 分批再查；结果顶层带 untrusted。
     parts 含 kind/kind_name、title、fields（路径值对，已剔凭据）、quote/link/file/transfer、可空 ref_msg_key。合并转发 children≤200 条×500 字，超限见 children_omitted/children_clipped。
     unparsed/rejected/dropped_blobs 计解析失败、拒绝危险载荷和凭据块。金额与双方用户名照实返回。缺内容按 degraded 和 hint 跑 agent-wechat appmsg rebuild，extras 需另跑 agent-wechat extras rebuild，缺失无提示。"""
     key_list = [k.strip() for k in keys.split(",") if k.strip()]
@@ -911,15 +911,20 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
                "kind_name": msgextra.kind_name(e.extra.kind),
                "fields": [[name, value] for name, value in e.extra.fields]}
               for e in res.extras]
+    unanswered = list(res.unanswered)
     base: dict[str, Any] = {
         "unparsed": res.unparsed, "rejected": res.rejected,
-        "dropped_blobs": res.dropped_blobs, "unanswered": list(res.unanswered),
+        "dropped_blobs": res.dropped_blobs,
         # 「没回填」/「这几条 appmsg 缺内容」的降级与下一步由用例结果答（判据与文案同处）
         "degraded": list(res.degraded), "untrusted": True}
     base_hints = [res.hint] if res.hint else []
+    trunc_hint = ("结果过大，omitted_keys / omitted_extra_keys 里的没有给出："
+                  "缩小 keys 分批再查")
+    unanswered_hint = "结果过大，unanswered 只列了前一部分：缩小 keys 分批再查"
 
-    def _render(kp: int, ke: int) -> dict[str, Any]:
-        payload = {**base, "parts": parts[:kp], "extras": extras[:ke]}
+    def _render(kp: int, ke: int, uk: int) -> dict[str, Any]:
+        payload = {**base, "unanswered": unanswered[:uk], "parts": parts[:kp],
+                   "extras": extras[:ke]}
         hints = list(base_hints)
         omitted_parts = [messages.short_key(p["msg_key"]) for p in parts[kp:]]
         omitted_extras = [messages.short_key(e["msg_key"]) for e in extras[ke:]]
@@ -930,21 +935,27 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
             payload["truncated"] = True
             payload["omitted_extra_keys"] = omitted_extras
         if omitted_parts or omitted_extras:
-            hints.append("结果过大，omitted_keys / omitted_extra_keys 里的没有给出："
-                         "缩小 keys 分批再查")
+            hints.append(trunc_hint)
+        if uk < len(unanswered):
+            payload["truncated"] = True
+            payload["omitted_unanswered"] = len(unanswered) - uk
+            hints.append(unanswered_hint)
         if hints:
             payload["hint"] = "；".join(hints)
         return payload
 
-    # 篇幅预算（按实际输出形态计入固定字段 + parts + extras）：先保 parts 前缀，再保 extras
-    # 前缀；各自超出的 key 分别列在 omitted_keys / omitted_extra_keys。至少留一条。
-    # 预先把每条 part/extra 的 JSON 片段与估分算一次，按前缀和判断候选 (kp, ke) 是否超预算，
+    # 篇幅预算（按实际输出形态计入固定字段 + parts + extras + unanswered）：先保 parts 前缀，
+    # 再保 extras 前缀，最后保 unanswered 前缀；超出的部分分别列在 omitted_keys /
+    # omitted_extra_keys / omitted_unanswered。至少留一条 part。unanswered 也是调用方给的
+    # 原样字符串（没有长度上限），不裁的话少量超长 key 就能突破预算。
+    # 预先把每条 part/extra/unanswered 的 JSON 片段与估分算一次，按前缀和判断候选是否超预算，
     # 避免每减一条都重新 json.dumps 整份负载（O(n²)）。
     dumps = functools.partial(json.dumps, ensure_ascii=False, separators=(",", ":"))
     base_agent = _for_agent(base)
     base_pairs = [f"{dumps(k)}:{dumps(v)}" for k, v in base_agent.items()]
     part_texts = [dumps(_for_agent(p)) for p in parts]
     extra_texts = [dumps(_for_agent(e)) for e in extras]
+    unanswered_texts = [dumps(u) for u in unanswered]
     part_shorts = [messages.short_key(p["msg_key"]) for p in parts]
     extra_shorts = [messages.short_key(e["msg_key"]) for e in extras]
     omitted_part_texts = [dumps(part_shorts[kp:]) for kp in range(len(parts) + 1)]
@@ -957,55 +968,81 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
             centi.append(centi[-1] + _token_centi(s))
         return chars, centi
 
+    comma_centi, comma_chars = _token_centi(","), 1
+
+    def _array_prefix(texts: list[str]) -> tuple[list[int], list[int]]:
+        chars, centi = [2], [_token_centi("[]")]
+        for i, s in enumerate(texts):
+            chars.append(chars[-1] + len(s) + (comma_chars if i else 0))
+            centi.append(centi[-1] + _token_centi(s) + (comma_centi if i else 0))
+        return chars, centi
+
     p_chars, p_centi = _prefix(part_texts)
     e_chars, e_centi = _prefix(extra_texts)
-    base_text = "{" + ",".join(base_pairs) + ',"parts":['
+    u_chars, u_centi = _array_prefix(unanswered_texts)
+    front_text = "{" + ",".join(base_pairs) + ',"unanswered":'
+    parts_open_text = ',"parts":['
     middle_text = '],"extras":['
     suffix_text = "]"
-    comma_centi, comma_chars = _token_centi(","), 1
-    trunc_hint = ("结果过大，omitted_keys / omitted_extra_keys 里的没有给出："
-                  "缩小 keys 分批再查")
-    hint_none = "；".join(base_hints) if base_hints else None
-    hint_trunc = "；".join([*base_hints, trunc_hint])
-    hint_none_text = f',"hint":{dumps(hint_none)}' if hint_none is not None else ""
-    hint_trunc_text = f',"hint":{dumps(hint_trunc)}'
+    hint_frags: dict[tuple[bool, bool], str] = {}
+    for pe in (False, True):
+        for uo in (False, True):
+            parts_ = list(base_hints)
+            if pe:
+                parts_.append(trunc_hint)
+            if uo:
+                parts_.append(unanswered_hint)
+            hint_frags[(pe, uo)] = (f',"hint":{dumps("；".join(parts_))}'
+                                    if parts_ else "")
 
-    def _fits(kp: int, ke: int) -> bool:
-        chars = len(base_text) + p_chars[kp] + max(0, kp - 1) * comma_chars
-        centi = _token_centi(base_text) + p_centi[kp] + max(0, kp - 1) * comma_centi
+    def _fits(kp: int, ke: int, uk: int) -> bool:
+        chars = len(front_text) + u_chars[uk] + len(parts_open_text)
+        centi = (_token_centi(front_text) + u_centi[uk]
+                 + _token_centi(parts_open_text))
+        chars += p_chars[kp] + max(0, kp - 1) * comma_chars
+        centi += p_centi[kp] + max(0, kp - 1) * comma_centi
         chars += len(middle_text) + e_chars[ke] + max(0, ke - 1) * comma_chars
         centi += _token_centi(middle_text) + e_centi[ke] + max(0, ke - 1) * comma_centi
         chars += len(suffix_text)
         centi += _token_centi(suffix_text)
         omitted_p, omitted_e = kp < len(parts), ke < len(extras)
+        omitted_u = uk < len(unanswered)
         if omitted_p:
-            s = f',"truncated":true,"omitted_keys":{omitted_part_texts[kp]}'
+            s = f',"omitted_keys":{omitted_part_texts[kp]}'
             chars += len(s)
             centi += _token_centi(s)
         if omitted_e:
-            lead = ',"omitted_extra_keys":' if omitted_p else ',"truncated":true,"omitted_extra_keys":'
-            s = lead + omitted_extra_texts[ke]
+            s = f',"omitted_extra_keys":{omitted_extra_texts[ke]}'
             chars += len(s)
             centi += _token_centi(s)
-        if omitted_p or omitted_e:
-            chars += len(hint_trunc_text)
-            centi += _token_centi(hint_trunc_text)
-        elif hint_none is not None:
-            chars += len(hint_none_text)
-            centi += _token_centi(hint_none_text)
+        if omitted_u:
+            s = f',"omitted_unanswered":{len(unanswered) - uk}'
+            chars += len(s)
+            centi += _token_centi(s)
+        if omitted_p or omitted_e or omitted_u:
+            s = ',"truncated":true'
+            chars += len(s)
+            centi += _token_centi(s)
+        s = hint_frags[(omitted_p or omitted_e, omitted_u)]
+        chars += len(s)
+        centi += _token_centi(s)
         chars += 1                    # 结尾 `}`
         return -(-centi // 100) <= OUTPUT_TOKEN_BUDGET and chars <= OUTPUT_CHAR_BUDGET
 
     kp, ke = len(parts), len(extras)
     while True:
-        if _fits(kp, ke):
-            return _render(kp, ke)
+        if _fits(kp, ke, 0):
+            break
         if ke > 0 and (kp > 0 or ke > 1):
             ke -= 1
         elif kp > 1:
             kp -= 1
         else:
-            return _render(kp, ke)
+            break
+    uk = len(unanswered)
+    while uk > 0 and not _fits(kp, ke, uk):
+        uk -= 1
+    return _render(kp, ke, uk)
 
 
 # 启动后隔几秒再预热：别和客户端的握手抢 CPU。

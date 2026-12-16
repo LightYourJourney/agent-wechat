@@ -453,7 +453,11 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
 
         # 会话根：chat_md5 取**行里那个**（`messages.chat_md5` 列就是 Msg_<md5> 表的 md5 部分，
         # 也是 msg_key 的第二段）；范围内没有消息时回落到 `messages.chat_md5(chat_id)`。
-        chat_md5 = rows[0]["chat_md5"] if rows else messages.chat_md5(chat_id)
+        # 列值要被拼进导出路径：只接受单段形态（不含分隔符 / NUL / `.`/`..`），被改坏时回落。
+        raw_md5 = rows[0]["chat_md5"] if rows else None
+        chat_md5 = (raw_md5 if raw_md5 and raw_md5 not in (".", "..")
+                    and "/" not in raw_md5 and "\\" not in raw_md5 and "\x00" not in raw_md5
+                    else messages.chat_md5(chat_id))
 
         # 四元组的第一、二项（`appmsg_type` / `ref_svrid`）**刻意不用**：它们是 raw_xml 的投影，
         # 存在的理由是「不必解压就能筛选 / 重解析」，而这里已经把 XML 解开了 —— 用解析结果更权威。
@@ -666,6 +670,8 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     prefix = messages.msg_key_prefix(ctx.account, messages.chat_md5(chat_id))
     # 去重保序在**这里**做（与 `message_media` 的 `list(dict.fromkeys(keys))` 同位置）：
     # 入口只管把逗号串拆成 list，归属过滤与去重是入口策略。
+    # 再判一次索引库在不在：上面那次检查之后还要解析账号与会话（读 contact.db 快照，秒级），
+    # 这期间 `purge --index` 可能删掉索引；不判的话这里的 `store.open()` 会把空库建回来。
     if not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     try:
@@ -770,12 +776,12 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
 
     `out_dir` 落在微信容器目录之内时**拒绝**（C-11）——在任何读取之前叫停。
 
-    **与 `purge` 互斥**（只在默认导出根上）：`purge --chat` / `--media` / `--all` 会删总目录页
-    与 `media/<md5>/`，而本命令是「先枚举目录、再写页」——两者交错时，枚举发生在删除之前、
-    写页发生在删除之后，被删的会话就那样留在索引页上（死链 + 条数）。互斥用任务注册表：
-    `tasks.claim` 在有销毁在跑时拒绝登记；销毁那边登记后查 `running()`，看见本命令的记录也
-    拒绝——两种先后顺序各有一方看得见对方。自定义 `--out` 不在 purge 的删除面里
-    （SECURITY.md），不占记录、保持零依赖。
+    **与 `purge` 互斥**（输出根落在 `HOME_DIR` 内且已存在时——默认导出根，或落在数据目录内的
+    自定义 `--out`）：`purge --chat` / `--media` / `--all` 会删总目录页与 `media/<md5>/`，而本命令是
+    「先枚举目录、再写页」——两者交错时，枚举发生在删除之前、写页发生在删除之后，被删的会话就那样
+    留在索引页上（死链 + 条数）。互斥用任务注册表：`tasks.claim` 在有销毁在跑时拒绝登记；销毁那边
+    登记后查 `running()`，看见本命令的记录也拒绝——两种先后顺序各有一方看得见对方。不在 purge 删除面
+    里的自定义 `--out`（以及导出根还不存在时）不占记录、保持零依赖。
     """
     if out_dir:
         paths.refuse_container_out(out_dir)
@@ -822,9 +828,10 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
     if not found:
         return ChatIndexResult(out_dir=str(out_root), file=None, chats=0)
     rows: list[tuple] = []
-    # 索引库不存在时**不打开**（`store.open()` 会把空 index.db / exclusions.db 建出来）：按
-    # 「索引里查不到」回落成 md5 形态；也不在这里解析账号——默认账号解析依赖微信运行态，
-    # `purge --index` 之后重建索引页不该因此失败。只读作用域同时避免把写侧迁移带进这个查询。
+    # 索引库不存在时**不打开、也不解析账号**（`store.open()` 会把空 index.db /
+    # exclusions.db 建出来）：按「索引里查不到」回落成 md5 形态——默认账号解析依赖微信
+    # 运行态，`purge --index` 之后重建索引页不该因此失败。索引库存在时才解析账号，并在
+    # 只读作用域里打开它（同时避免把写侧迁移带进这个查询）。
     if store.DB_PATH.exists():
         try:
             ctx = pkg_context(account)

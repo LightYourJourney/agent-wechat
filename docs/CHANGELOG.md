@@ -3,6 +3,12 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 第七轮全量审查（2026-12-17）
+
+- 安全：`launchd_plist` / `schedule_install` 先过数据目录位置闸门与两个日志路径的容器写闸（`StandardOutPath` / `StandardErrorPath` 由 launchd 在进程启动前打开，绕得过 Python 写闸门）；`msgextra` 白名单属性的值补上 `appmsg` 字段表同一套凭据过滤（属性 / XML 标记、长 Base64 块）与 2000 字符上限；`chat_export` 的会话目录名改用 `messages.chat_md5` 派生并校验单段形态（索引列被改坏为 `../` 或绝对路径时不逃出导出根）；工作台 `/api/diagnostics` 的 `engines.*.error` 同样走 `_scrub_abs_paths`。
+- 正确性：`purge --chat` 删除提交后 `vector.drop_ann` 抛 `ContainerWriteRefused`（非 OSError）不再中断后续导出物删除与核查；`vector.apply_dirty` 的失败记账与向量数不足分支的 `sqlite3.Error` / `OSError` 统一翻成 `IndexUnavailable`，`build_index` 外层同样接 `OSError`；`get_message_parts` 的 `unanswered` 受篇幅预算约束（超预算时截短并给 `omitted_unanswered` 与 `truncated`）；`media.ensure_tree` 返回解析后的绝对路径（`~` / 相对路径建出的目录与写入路径一致）。
+- 文档校正：`TOOLS` / `SECURITY` / `USAGE` 改正 `chat index` 的缺索引回落与账号解析、互斥范围（含落在数据目录内的自定义 `--out`）；`USAGE` 补 `chat index` 只接受 `--out` / `--account`；`USAGE` 补 `purge --parts` 的受影响账号口径（含仅主向量受影响的账号）与 ANN 核查范围；`TOOLS` / `USAGE` / `CONTEXT` / `SECURITY` 的互斥任务 kind 名单补派生编辑 / 删除与事实记忆写操作；`USAGE` / `TOOLS` / `SECURITY` 同步 launchd 位置闸门、`get_message_parts` 的 `omitted_unanswered` 与 `extras` 值过滤；`DATA_MODEL` 补 `purge --parts` 删 ANN；`cli` / 测试注释对齐 `purge --chat` 写锁时机。
+
 ### 第六轮全量审查（2026-12-16）
 
 - 安全：`AGENT_WECHAT_DENY` 下 `search_messages` 对显式输入的 username（大小写不敏感匹配）只用用户原样输入回显，且不刷新名册；`message_context` 跨拒读会话的 `msg_key` 按「不属于该联系人」/通用拒读文案报错，不回显被拒会话的规范 `chat_id`；`derived.delete_derived` 拒读文案同样不回显 `chat_id`；工作台错误脱敏补容器 bundle 根；LaunchAgent 安装 / 卸载对 `~/Library/LaunchAgents` 目录过容器写闸门（卸载也可删悬空符号链接）；数据目录标记补 `exclusions.db-journal`；`tasks._file_lock(create=False)` 不再重建被 purge 删掉的锁文件；`keys._cache_lock` 统一走 `open_append_private`（`O_NOFOLLOW|O_APPEND` + `0600` 收紧已有锁）。

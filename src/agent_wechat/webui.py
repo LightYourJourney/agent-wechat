@@ -623,11 +623,15 @@ def _route_impl(path: str, qs: dict) -> dict:
             # 走与错误信封同一份脱敏（`_strip_paths` 只按 path/out_dir 键截不到它）。
             sync_state = {**sync_state,
                           "error": _scrub_abs_paths(sync_state.get("error"))}
+        engines = derived.engine_status()
+        for eng in engines.values():
+            if eng.get("error"):
+                eng["error"] = _scrub_abs_paths(eng["error"])
         return {"wechat": info["wechat"], "schema": info["schema"],
                 "fts": info["fts"], "dirty": info["dirty"],
                 "vector": info["vector"], "tasks": info["tasks"],
                 "sync_state": sync_state, "disk": info["disk"],
-                "engines": derived.engine_status(),
+                "engines": engines,
                 "problems_count": len(info["problems"])}
     raise errors.SearchInputError("未知接口")
 

@@ -53,7 +53,8 @@
   凭空建出 `index.db` 与 `exclusions.db`。这些只读入口也不跑 schema 自愈/迁移、不改文件权限：`exclusions.db`
   缺失时按空排除清单处理（不落新文件），旧 schema 库需先跑一次 export/sync 升级。CLI 的只读查询
   （`search` / `retrieve` / `context` / `semantic` / `media locate` / `derived list|search|show` /
-  `memory list|show` / `chat index`）同样走只读作用域，缺索引直接报错。
+  `memory list|show`）同样走只读作用域，缺索引直接报错；`chat index` 也走只读作用域，但索引库不存在时
+  不报错、按 `md5:<hex>` 标签回落（同时不解析账号；见 USAGE §7）。
 - **带会话过滤的检索**（`contact` / 会话限定）按该会话的**两种 id 形态**一起搜：真名与读不出名字时的退化形态
   `md5:<hex>`，不再只搜到与入参同形态的那一半。检索（关键词、语义、派生文本三路）与 `get_message_context` 的前后文
   都**不返回已立墓碑的消息**（`purge --chat` 先落墓碑再删行，两步之间或第二步失败时行还在；同一会话里墓碑之外的
@@ -362,8 +363,8 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 - `kind: "vector"`（`build_vector_index`）：`rows` = 本轮**已嵌入行数**，`skipped` =
   **本轮**按规则跳过的行数（非文本/无标题的 appmsg、正文短于 2 字符的消息）；该任务
   带 `account`（索引全部账号时为 `null`）与 `rebuild`，**没有** `chat_id` / `full` 键。
-- `kind: "media_export"` / `"chat_export"` / `"moments_export"` / `"chat_index"` / `"cli_export"` / `"cli_vector"` / `"rebuild"` / `"purge_chat"` / `"purge"` / `"sync"` / `"derived_ingest"`：
-  同步导出（含 CLI `export` 的 `cli_export`、`vector-build` 的 `cli_vector`、朋友圈导出）、回填（`appmsg rebuild` / `extras rebuild` / `media rebuild-refs` 共用 `rebuild`）、总目录页生成、销毁、同步编排与本地 OCR/ASR 识别期间通过 `tasks.claim` 登记的在飞 `running` 记录，
+- `kind: "media_export"` / `"chat_export"` / `"moments_export"` / `"chat_index"` / `"cli_export"` / `"cli_vector"` / `"rebuild"` / `"purge_chat"` / `"purge"` / `"sync"` / `"derived_ingest"` / `"derived_edit"` / `"derived_delete"` / `"memory_add"` / `"memory_status"` / `"memory_delete"`：
+  同步导出（含 CLI `export` 的 `cli_export`、`vector-build` 的 `cli_vector`、朋友圈导出）、回填（`appmsg rebuild` / `extras rebuild` / `media rebuild-refs` 共用 `rebuild`）、总目录页生成、销毁、同步编排、本地 OCR/ASR 识别，以及派生文本编辑 / 删除与事实记忆写入 / 状态更新 / 删除期间通过 `tasks.claim` 登记的在飞 `running` 记录，
   用于与 `purge` 等操作互斥；结束（含出错）即删除，不留已结束记录。它们没有进度可查，列表里偶尔会看到。
   **互斥是双向的**：有销毁（`purge` 任一形态）在跑时，上面的 `export` / `vector` 任务与这些同步操作都**拒绝开始**，
   返回 `{"error": "正在销毁数据（purge…），本次操作没有开始", "hint": …}`（`sync` 记为 `concurrent`，且不写终态）。
@@ -1110,8 +1111,9 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - 每条恒有十个键：`msg_key` / `kind` / `kind_name` / `title` / `fields` / `quote` / `link` /
   `file` / `transfer` / `ref_msg_key`。顺序按入参 `keys`（去重后、保序）。
 - **结果超过篇幅预算**（与 §3 / §6 / §8 同一个预算；一条合并转发就可能上万字；固定信封字段也计入）时
-  按实际输出形态统一计费：先保前面的 `parts`（至少一条），再保 `extras` 前缀；没给出的 key 分别列在
-  `omitted_keys`（parts）与 `omitted_extra_keys`（extras），信封另带 `truncated: true` 与 `hint`，按对应
+  按实际输出形态统一计费：先保前面的 `parts`（至少一条），再保 `extras` 前缀，最后保 `unanswered` 前缀；
+  没给出的 key 分别列在 `omitted_keys`（parts）与 `omitted_extra_keys`（extras），`unanswered` 放不下时
+  只列前一部分并另带 `omitted_unanswered`（省略个数），信封另带 `truncated: true` 与 `hint`，按对应
   列表分批再查。没截断时这些键不出现（`hint` 仍可能因表为空 / 缺内容而出现）。
 - **合并转发（`kind=19`）另有 `children`**（第十轮；为空时不出现）：内层 `<recorditem>` 解析出的子消息列表，
   每条恒为四个键 `{sender, time, datatype, text}`——发送人显示名（转发那一刻的快照）、`<sourcetime>` 原样的
@@ -1132,7 +1134,9 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   `poiname`…、名片的 `username`/`nickname`/`alias`…），真机里同族的
   `antispamticket`（加好友凭据）、`brandHomeUrl` / `brandSubscriptConfigUrl` /
   `biznamecardinfo`（官方号装修块，最长 2,487 字符）**一律不进信封**——它们是凭据或纯噪声，
-  而 `appmsg` 那套「名字像密钥 / 值像不透明块」的过滤器抓不住它们。
+  而 `appmsg` 那套「名字像密钥 / 值像不透明块」的过滤器抓不住它们。白名单属性的**值**另过与
+  `fields` 同一套过滤：凭据参数 / 属性或 XML 标记 / 长 Base64 块（≥128 字符）以及超长值
+  （>2000 字符）同样剔除。
   **需先运行 `agent-wechat extras rebuild`**；没跑过时这个键是空数组（与「这些消息本来就没有
   位置/名片」**在信封里分不开**——这一族没有 `msg_parts` 那样的账号级回填状态，故不设降级位）。
 - `kind` 是 appmsg 的数字 `type`；`kind_name` 是中文名（引用 57 / 链接 5 / 文件 6 / 转账 2000 /

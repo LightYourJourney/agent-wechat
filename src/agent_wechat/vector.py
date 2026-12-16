@@ -1051,10 +1051,11 @@ def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
         if embed_error is not None:
             raise embed_error
         return {"embedded_this_run": embedded, "skipped_this_run": skipped}
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         # 增量段（建 meta、逐批写向量、推水位线）的裸 sqlite3 异常此前直接逃出 core：
         # 两条构建并发时后者拿到的是英文 `database is locked`，而 `sync._sync_vector`
-        # 只接项目异常——整次同步被记成 failed 而不是 vector_unavailable。
+        # 只接项目异常——整次同步被记成 failed 而不是 vector_unavailable。OSError（磁盘满 /
+        # 权限）同理：`apply_dirty` 的失败记账段也可能抛出来。
         raise VectorError(
             f"向量索引写入失败：{redact(str(exc))}",
             hint="多半是另一条向量构建或同步正持有写锁——等它结束后重跑（不带 rebuild 会从"
@@ -1369,21 +1370,31 @@ def apply_dirty(con: sqlite3.Connection, *, accounts: Sequence[str] | None = Non
             flat_vecs = embedder.embed([todo[i][2][j] for i, j in flat])
         except Exception as exc:                       # noqa: BLE001 — 出口统一翻译
             reason = redact(str(exc))[:300]
-            for key, _, _, _ in todo:
-                store.record_reembed_failure(con, key, reason)
-            _commit(con)
+            try:
+                for key, _, _, _ in todo:
+                    store.record_reembed_failure(con, key, reason)
+                _commit(con)
+            except (sqlite3.Error, OSError) as db_exc:
+                if con.in_transaction:
+                    con.rollback()
+                raise store.index_unavailable(db_exc) from db_exc
             stats["failed"] = len(todo)
             raise VectorError(
                 f"重嵌失败（{len(todo)} 条已记录，队列保留）：{reason}",
                 hint="确认模型可加载后重跑；失败次数见 CLI `agent-wechat vector-status`"
             ) from exc
-        if len(flat_vecs) != len(flat):
-            for key, _, _, _ in todo:
-                store.record_reembed_failure(con, key, "嵌入返回的向量数不足")
-            _commit(con)
-            raise VectorError(
-                f"嵌入返回的向量数不足（{len(flat_vecs)} != {len(flat)}）：本批未写入",
-                hint="重跑一次即可（队列行还在）；反复出现请检查 embedder")
+        try:
+            if len(flat_vecs) != len(flat):
+                for key, _, _, _ in todo:
+                    store.record_reembed_failure(con, key, "嵌入返回的向量数不足")
+                _commit(con)
+                raise VectorError(
+                    f"嵌入返回的向量数不足（{len(flat_vecs)} != {len(flat)}）：本批未写入",
+                    hint="重跑一次即可（队列行还在）；反复出现请检查 embedder")
+        except (sqlite3.Error, OSError) as db_exc:
+            if con.in_transaction:
+                con.rollback()
+            raise store.index_unavailable(db_exc) from db_exc
         per: list[list[Sequence[float]]] = [[] for _ in todo]
         for (i, j), v in sorted(zip(flat, flat_vecs), key=lambda p: p[0]):
             per[i].append(v)

@@ -360,11 +360,16 @@ agent-wechat chat index
 # 产物：/Users/you/.agent-wechat/media/index.html
 ```
 
-`chat index` 与 `purge --chat` **互斥**（默认导出根上）：purge 会删总目录页与 `media/<md5>/`，
+`chat index` 与 `purge --chat` **互斥**（输出根落在数据目录内且已存在时——默认导出根，或落在
+`$AGENT_WECHAT_HOME` 内的自定义 `--out`）：purge 会删总目录页与 `media/<md5>/`，
 而本命令是「先枚举目录、再写页」——两边交错时被删的会话会留在索引页上（死链 + 旧条数）。
 销毁进行中时 `chat index` 报错让你稍后重试；`chat index` 进行中时 `purge --chat` 拒绝执行。
 
-**参数**：
+`chat index` 只在索引库存在时查询会话名与条数（只读作用域，不建库、不迁移）：此时会解析账号，
+省略 `--account` 需要微信在运行或已登录，否则报账号错误；索引库不存在（例如刚 `purge --index`）时
+不解析账号、不报错，按 `md5:{chat_md5}` 标签回落；一个已导出产物都没有时保持零依赖。
+
+**参数**（`chat index` 只接受 `--out` 与 `--account`，其余参数只属于 `chat export`）：
 
 | 参数 | 说明 |
 |---|---|
@@ -672,8 +677,9 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 `msg_parts` 时触发器也会连带它，辅助全文索引开了 `secure-delete`、不留 trigram；超过 5000 行时改为删完对辅助全文索引整份 optimize，同一事务），**库文件留着**——不必为了它连 68 万向量一起
 `--index` 重建。辅助文本派生的向量同一事务里一并处理：长合并转发的**分段向量**（`vec_chunks`，每段都是
 转发子消息正文的嵌入）全部删掉，带引用原文 / 转发记录的消息投进重嵌队列——它们的主向量留到下一次
-`vector-build`（或 `sync` 的向量阶段）按不含引用 / 转发的文本重算；删到分段的账号，其近似索引
-（`vector_ann/` 下该账号的文件）随之删掉，下一次构建整份重建（同 `purge --chat`）；删不掉的记为失败（退 1），核查也把与当前向量对不上的近似索引文件列为残留。计划表的体积列印的是**行数**；删除前开 `secure_delete`、删后尽力截断 `-wal`
+`vector-build`（或 `sync` 的向量阶段）按不含引用 / 转发的文本重算；受影响账号（删到分段，或只有主向量
+含引用 / 转发文本）的近似索引（`vector_ann/` 下该账号的文件）随之删掉，下一次构建整份重建（同 `purge --chat`）；
+删不掉的记为失败（退 1），核查只核对这些受影响账号，把与当前向量对不上的近似索引文件列为残留。计划表的体积列印的是**行数**；删除前开 `secure_delete`、删后尽力截断 `-wal`
 （同 `purge --chat`），释放量记 0（删行不缩小库文件）。要按会话删请用 `purge --chat`（它本就连
 该会话的 `msg_parts` 与检索投影一起删）。删后重跑 `appmsg rebuild` 即可回填；之后的 `export` 也会把
 新到与回看到的 appmsg 写回来。它按行删、
@@ -712,11 +718,12 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
   `status == "running"` 的那批；同步执行的媒体导出（`media export` / `export_chat_media`）与会话导出
   （`chat export` / `export_chat`）在写盘期间也登记一条，`sync` 与 `derived ingest` 运行期间同样登记，
   CLI 的 `export`（kind `cli_export`）与 `vector-build`（kind `cli_vector`）、`chat index`（kind `chat_index`）、
-  朋友圈导出（kind `moments_export`）以及三个回填命令（`appmsg rebuild` / `extras rebuild` / `media rebuild-refs`，kind `rebuild`）也登记，
-  都会挡住 purge。**不要用 `agent-wechat status` 判断**：那条命令印的是登录态、
+  朋友圈导出（kind `moments_export`）、三个回填命令（`appmsg rebuild` / `extras rebuild` / `media rebuild-refs`，kind `rebuild`），
+  以及派生编辑 / 删除与事实记忆写操作（`derived edit` / `derived delete` / `memory add` / `memory confirm|retract|dispute` / `memory delete`，
+  kind `derived_edit` / `derived_delete` / `memory_add` / `memory_status` / `memory_delete`）也登记，都会挡住 purge。**不要用 `agent-wechat status` 判断**：那条命令印的是登录态、
   账号与密钥缓存，根本不列任务；只回最近 10 条的是 MCP 的 `get_task_status`。
   **这个互斥是双向的**：有销毁（`purge` 任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 /
-  `chat index` / 派生识别**拒绝开始**，报「正在销毁数据（purge…），本次操作没有开始」（MCP 返回 error + hint；
+  `chat index` / 派生识别 / 派生编辑与删除 / 事实记忆写操作**拒绝开始**，报「正在销毁数据（purge…），本次操作没有开始」（MCP 返回 error + hint；
   `sync` 记为 `concurrent` 且不写终态——终态写在索引库里，正是 `purge --all` / `--index` 在删的东西）。
   只做 purge 查任务表这一半的话，purge 通过检查、开始删除之后才登记的导出照样会把产物写回去。
   `--all` 先把数据目录**原子改名**为同级的 `<数据目录名>.purging-<pid>-<时刻>` 再删：改名之前进场的写入者
@@ -897,7 +904,7 @@ agent-wechat logs clean --yes       # 清理 sync.log 与 launchd out/err（默�
 - 调度只写 `~/Library/LaunchAgents/com.agent-wechat.sync.plist`，启用/停用命令打印给你自己执行。
   数据目录不是默认的 `~/.agent-wechat`（设了 `AGENT_WECHAT_HOME`）时，生成的 plist 会带
   `EnvironmentVariables: AGENT_WECHAT_HOME`，定时任务才会同步进同一个目录；默认目录时 plist 不带这一项。
-  `AGENT_WECHAT_HOME` 是相对路径时 `schedule print` / `install` 报错退 1（launchd 下相对路径永远找不到数据目录）。
+  `AGENT_WECHAT_HOME` 是相对路径、指向微信容器、系统 / 共享目录或已有无关非空目录时 `schedule print` / `install` 报错退 1（与 `ensure_home_dirs` / `logs clean` 同一道位置闸门；plist 里的日志路径由 launchd 在启动前自行打开，必须先拦）。
 - 完整状态码与排障见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。
 
 

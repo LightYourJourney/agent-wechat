@@ -646,12 +646,12 @@ def launchd_plist(*, account: str | None = None,
         raise errors.SyncInputError(
             f"interval_minutes 至少 5 分钟（收到 {interval_minutes}）",
             hint="用 --interval-minutes 给一个 ≥5 的值（默认 360）")
-    # 相对的数据目录会原样写进 plist（含两个日志路径）：launchd 起的进程没有当前工作目录可依，
-    # 每次都失败、日志也落不下来，静默永不工作。与 `paths.ensure_home_dirs` 同一条规则与文案。
-    if not paths.HOME_DIR.is_absolute():
-        raise errors.HomeUnavailable(
-            f"AGENT_WECHAT_HOME 必须是绝对路径：{paths.HOME_DIR}",
-            hint="设为绝对路径，或删掉该变量用默认 ~/.agent-wechat")
+    # 数据目录的位置闸门与 `ensure_home_dirs` / `logs clean` 同一份：填进 plist 的
+    # StandardOutPath / StandardErrorPath 由 launchd 在进程启动前自行打开，绕得过 Python
+    # 侧任何写闸门——HOME 在容器 / 系统目录 / 相对路径时必须在生成 plist 之前拒绝。
+    paths.refuse_unsafe_home_location()
+    for name in LAUNCHD_LOGS:
+        paths.refuse_container_write(paths.HOME_DIR / name, what="launchd 日志")
     args = [_program(), "sync", "--json"]
     if account:
         args += ["--account", account]
