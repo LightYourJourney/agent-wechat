@@ -592,7 +592,7 @@ def delete_derived(derivation_id: str, *, now: int | None = None,
         if deny and messages.chat_md5(row["chat_id"]) in {
                 messages.chat_md5(c) for c in deny}:
             raise errors.ScopeDenied(
-                f"会话 {row['chat_id']} 不在读取范围内（AGENT_WECHAT_DENY）",
+                "该派生文本所属会话不在读取范围内（AGENT_WECHAT_DENY）",
                 hint="从 AGENT_WECHAT_DENY 里去掉它，或改用其它会话")
         con.execute(
             "UPDATE derived_text SET text='', status='deleted', edited_at=?"
@@ -724,10 +724,13 @@ def add_claim(account: str, claim: str, *, evidence: list[str],
             raise errors.DataNotFound(
                 f"证据 {next(iter(excluded))} 已被 purge 排除，不能作为事实记忆证据",
                 hint="被 purge 的消息不能作为证据")
-        rows = con.execute(
-            "SELECT msg_key, chat_id FROM messages WHERE msg_key IN ("
-            + ",".join("?" * len(evidence)) + ") AND account=?",
-            (*evidence, account)).fetchall()
+        rows = []
+        for i in range(0, len(evidence), store.KEYS_BATCH):
+            chunk = evidence[i:i + store.KEYS_BATCH]
+            rows += con.execute(
+                "SELECT msg_key, chat_id FROM messages WHERE msg_key IN ("
+                + ",".join("?" * len(chunk)) + ") AND account=?",
+                (*chunk, account)).fetchall()
         found = {r["msg_key"] for r in rows}
         missing = [k for k in evidence if k not in found]
         if missing:

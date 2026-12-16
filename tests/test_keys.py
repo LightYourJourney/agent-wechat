@@ -195,4 +195,6 @@ def test_the_temp_cache_file_is_born_0600(tmp_path, monkeypatch):
         return real_fdopen(fd, *a, **k)
     monkeypatch.setattr(os, "fdopen", _spy)
     keys.save_cached_hex("wxid_testacct01", "ab" * 32)
-    assert modes == [0o600], modes
+    # 锁文件与临时缓存文件都经 os.fdopen 建出：两者都必须从建出那刻就是 0600
+    assert modes and all(m == 0o600 for m in modes), modes
+    assert (home / "passphrase.json").stat().st_mode & 0o777 == 0o600

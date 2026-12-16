@@ -3,6 +3,12 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 第六轮全量审查（2026-12-16）
+
+- 安全：`AGENT_WECHAT_DENY` 下 `search_messages` 对显式输入的 username（大小写不敏感匹配）只用用户原样输入回显，且不刷新名册；`message_context` 跨拒读会话的 `msg_key` 按「不属于该联系人」/通用拒读文案报错，不回显被拒会话的规范 `chat_id`；`derived.delete_derived` 拒读文案同样不回显 `chat_id`；工作台错误脱敏补容器 bundle 根；LaunchAgent 安装 / 卸载对 `~/Library/LaunchAgents` 目录过容器写闸门（卸载也可删悬空符号链接）；数据目录标记补 `exclusions.db-journal`；`tasks._file_lock(create=False)` 不再重建被 purge 删掉的锁文件；`keys._cache_lock` 统一走 `open_append_private`（`O_NOFOLLOW|O_APPEND` + `0600` 收紧已有锁）。
+- 正确性：向量嵌入推理 / 查询异常（含注入的 embedder）统一翻成 `VectorError`，构建与 hybrid 检索降级契约恢复；`extras rebuild` / `appmsg rebuild` 改为按批短事务提交并释放写锁（每批判据读与写入仍在 `BEGIN IMMEDIATE` 下，TEMP 表 `sid_map` 跨提交保留）；`get_message_media` 篇幅预算计入固定信封字段与 `unanswered`，超预算时截短 `unanswered` 并给 `omitted_unanswered` 与 `truncated`；`derived.add_claim` 证据存在性查询按 `store.KEYS_BATCH` 分批；`store.chats_in_index` 按 `chat_md5` 归并同一会话的真名与退化 `md5:<hex>` 形态，规范 id 优先真名；`purge --parts` 的 ANN 核查只查本次受影响账号，不再把别的账号早先留下的旧 ANN 残留误报成本次残留。
+- 文档校正：索引库损坏 hint 与 `DATA_MODEL` / `USAGE` 的备份、文件族说明补 `-journal`；`USAGE` 改正 `purge --chat` 写锁（每条待删记录开始写墓碑前取 `BEGIN IMMEDIATE`）与名字选择规则（唯一候选且任一名字字段整串相等）；`FAQ` 的朋友圈评论表情命令改为 `moments export --with-media`；`TOOLS` 补 `get_message_media` 的 `omitted_unanswered`。
+
 ### 第五轮全量审查（2026-12-16）
 
 - 安全：`purge --all` 与数据目录闸门要求顶层存在**真实普通文件**型标记（同名目录 / 符号链接不算；只剩 `media/`、`models/`、`tmp/` 等通用目录时拒绝整树删除）；`exclusions.standalone()` 统一检查文件族符号链接（含 `-journal`）与容器 fail-closed，只读调用以 `mode=ro`/`query_only` 打开（`--undo --yes` 才走可写）；索引库与排除清单文件族纳入 `-journal`；`AGENT_WECHAT_DENY` 下展示名 / 备注 / 昵称唯一解析到被拒会话时按 `ContactNotFound` 处理，显式 chat_id / username 仍 `ScopeDenied` 且只回显用户输入；同步日志与各锁文件改用 `O_NOFOLLOW|O_CREAT|O_APPEND` + `0600` 并收紧已有文件；工作台错误脱敏同时替换解析后的数据目录 / 微信根。

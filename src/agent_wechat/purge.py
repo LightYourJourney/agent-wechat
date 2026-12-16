@@ -207,7 +207,8 @@ def _table_rows(a: Artifact) -> int | None:
         con.close()
 
 
-def _purge_table(a: Artifact, failed: list[tuple[pathlib.Path, str]]) -> bool:
+def _purge_table(a: Artifact, failed: list[tuple[pathlib.Path, str]],
+                 ann_affected: set[str]) -> bool:
     """按行删一个表产物，返回是否删掉了行。库文件不在就什么都不做——**不许**经 `store.open()`
     把刚被 `--index` 删掉（或从没建过）的库连 schema 建回来。
 
@@ -234,6 +235,7 @@ def _purge_table(a: Artifact, failed: list[tuple[pathlib.Path, str]]) -> bool:
         con.commit()
         with contextlib.suppress(sqlite3.Error):
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    ann_affected.update(ann_accts)                   # 核查只查本次受影响的账号，不误报别的账号的旧残留
     for acct in ann_accts:                           # int8 向量里有转发子消息的嵌入：删不掉不能静默
         try:
             vector.drop_ann(acct)
@@ -625,6 +627,9 @@ class PurgeReport:
     failed: tuple[tuple[pathlib.Path, str], ...]
     freed: int                      # 已删除项的字节数之和
     home_removed: bool
+    # 仅 `--parts`：本次连带影响到的账号（其 ANN 文件已被作废）。verify 只核查这些账号，
+    # 避免把别的账号早先刷新失败留下的旧 ANN 文件误报成本次残留。
+    parts_accounts: tuple[str, ...] = ()
 
 
 def _remove(item: PlanItem) -> bool:
@@ -847,6 +852,7 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
 
     removed: list[pathlib.Path] = []
     failed: list[tuple[pathlib.Path, str]] = []
+    ann_affected: set[str] = set()
     freed = 0
 
     if not plan.all_:
@@ -870,7 +876,7 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
         # 释放量不计：删行不缩小库文件（要缩只能 VACUUM 或 `--index` 重建）。
         for item in tables:
             try:
-                if _purge_table(item.artifact, failed):
+                if _purge_table(item.artifact, failed, ann_affected):
                     removed.append(item.artifact.path)
             except (sqlite3.Error, OSError, errors.AgentWeChatError) as exc:
                 hint = getattr(exc, "hint", None)          # 修法只在 hint 里（如向量依赖没装）
@@ -924,7 +930,8 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
                 if not name_there(left):
                     removed.append(left)
                     freed += size
-    return PurgeReport(tuple(removed), tuple(failed), freed, home_removed)
+    return PurgeReport(tuple(removed), tuple(failed), freed, home_removed,
+                       tuple(sorted(ann_affected)))
 
 
 def _remove_home_tree(home: pathlib.Path,
@@ -1054,18 +1061,24 @@ def _tmutil(args: list[str]) -> str:
     return (r.stdout or "").strip() or "无输出"
 
 
-def _ann_left(db: pathlib.Path) -> list[str]:
-    """`--parts` 的 ANN 核查：各有向量的账号里，与当前向量状态对不上的 ANN 文件（同 `verify_chat`，
-    `vector.ann_residue`）。删到分段的账号 token 已换，它的 ANN 文件没删掉就在这里现形。
+def _ann_left(db: pathlib.Path, accounts: Iterable[str] | None = None) -> list[str]:
+    """`--parts` 的 ANN 核查：本次受影响的账号里，与当前向量状态对不上的 ANN 文件（同
+    `verify_chat`，`vector.ann_residue`）。删到分段的账号 token 已换，它的 ANN 文件没删掉就
+    在这里现形。`accounts=None` 时退回核对 `vector_state` 里所有账号（兼容直接调 `verify`
+    的调用方）；给了列表就只看这些账号，不把别的账号早先留下的旧残留算进来。
     **只读打开**（同 `_table_rows`）；库不在（同时给了 `--index`）就无从对照，不报。"""
     if not name_there(db):
         return []
     try:
         con = sqlite3.connect(paths.sqlite_ro_uri(db), uri=True)
         try:
-            if not store.has_table(con, "vector_state"):
-                return []
-            accts = [r[0] for r in con.execute("SELECT account FROM vector_state ORDER BY account")]
+            if accounts is None:
+                if not store.has_table(con, "vector_state"):
+                    return []
+                accts = [r[0] for r in con.execute(
+                    "SELECT account FROM vector_state ORDER BY account")]
+            else:
+                accts = sorted(set(accounts))
             return [f"{acct}: 近似索引 {p}" for acct in accts for p in vector.ann_residue(con, acct)]
         finally:
             con.close()
@@ -1075,7 +1088,7 @@ def _ann_left(db: pathlib.Path) -> list[str]:
             hint="确认 index.db 与 vector_ann/ 可读后重跑核查") from exc
 
 
-def verify(plan: PurgePlan) -> ResidueReport:
+def verify(plan: PurgePlan, *, parts_accounts: Iterable[str] | None = None) -> ResidueReport:
     """删后核查。**必须接收 plan**：判据是「计划内的是否都没了、计划外的是什么」，
     不是「HOME_DIR 是否为空」——后者会把按范围故意保留的产物误报为残留。"""
     # 计划内 = 具名产物 ∪（--all 时的）loose 顶层条目。**两者都在删除范围内，故都要查存活**：
@@ -1122,7 +1135,7 @@ def verify(plan: PurgePlan) -> ResidueReport:
     parts_db = next((i.artifact.path for i in plan.items
                      if i.artifact.kind == "table" and i.artifact.scope == "parts"), None)
     if parts_db is not None:
-        rows_left += _ann_left(parts_db)
+        rows_left += _ann_left(parts_db, parts_accounts)
 
     held = {i.artifact.path.name: pids
             for i in plan.items

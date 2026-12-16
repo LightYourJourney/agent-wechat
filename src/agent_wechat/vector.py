@@ -450,11 +450,27 @@ class FastEmbedEmbedder:
 
     def embed(self, texts: list[str]) -> list[Sequence[float]]:
         with self._lock:
-            return list(self._ensure().embed(texts, batch_size=EMBED_BATCH))
+            try:
+                return list(self._ensure().embed(texts, batch_size=EMBED_BATCH))
+            except VectorError:
+                raise
+            except Exception as exc:                # noqa: BLE001 — onnx 推理异常统一翻译
+                raise VectorError(
+                    f"嵌入推理失败：{redact(str(exc))}",
+                    hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+                ) from exc
 
     def embed_query(self, text: str) -> Sequence[float]:
         with self._lock:
-            return next(iter(self._ensure().query_embed([text])))
+            try:
+                return next(iter(self._ensure().query_embed([text])))
+            except VectorError:
+                raise
+            except Exception as exc:                # noqa: BLE001 — onnx 推理异常统一翻译
+                raise VectorError(
+                    f"查询嵌入失败：{redact(str(exc))}",
+                    hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+                ) from exc
 
 
 _default_embedder: FastEmbedEmbedder | None = None
@@ -644,7 +660,15 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
         # 实测混长吞吐仅为等长的 1/5）。结果向量按原扫描顺序配对回去——
         # 单事务内行序无影响。
         order = sorted(range(len(buf_texts)), key=lambda i: len(buf_texts[i]))
-        vecs = embedder.embed([buf_texts[i] for i in order])
+        try:
+            vecs = embedder.embed([buf_texts[i] for i in order])
+        except VectorError:
+            raise
+        except Exception as exc:                    # noqa: BLE001 — 嵌入器（含注入的）统一翻译
+            raise VectorError(
+                f"嵌入推理失败：{redact(str(exc))}",
+                hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+            ) from exc
         # EA-123：**维度自检**并在这里——嵌入模型与 `store.VECTOR_DIM`（DDL 用它建 vec0 表）
         # 是两个必须同步的常量，此前没有任何校验：换模型时失败面是循环中途的裸
         # `sqlite3.OperationalError`（vec0 表 512 维、插 768 维的行），且已经嵌了几批。
@@ -2564,7 +2588,15 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         if meta is None or meta["embedded"] == 0 or not _account_has_vectors(con, account):
             raise VectorIndexEmpty("向量索引为空", hint="请先构建向量语义索引")
         con = _attach_vec(con)                  # 有向量：装扩展、核对向量库版本，照旧
-        vec = list((embedder or default_embedder()).embed_query(query_text(query)))
+        try:
+            vec = list((embedder or default_embedder()).embed_query(query_text(query)))
+        except VectorError:
+            raise
+        except Exception as exc:                    # noqa: BLE001 — 查询嵌入失败按项目异常报
+            raise VectorError(
+                f"查询嵌入失败：{redact(str(exc))}",
+                hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+            ) from exc
         if len(vec) != store.VECTOR_DIM:
             raise VectorError(
                 f"查询向量维度 {len(vec)} 与索引库的 {store.VECTOR_DIM} 不一致：换模型后必须重建索引",

@@ -180,18 +180,20 @@ def msgextra_rebuild(account: str | None = None,
     ctx = pkg_context(account)
     stored = empty = skipped = 0
     with store.open() as con:
-        # 入口就开 IMMEDIATE：本函数是这次写入的事务 owner（commit 在 `store.open()` 出口）。
-        # 与 `appmsg_rebuild_parts` 不同，这里**没有 TEMP 表**先开 deferred 事务，
-        # 所以 `upsert_extras` 里那句 guard 会正常触发；入口这一句是为了让整次回填
-        # （含排除判据的读）落在同一把写锁下。
-        store.begin_immediate(con)
         buf: list[tuple[str, int, bytes]] = []
 
         def flush() -> None:
             nonlocal skipped
             if buf:
+                # 每批独立短事务：`upsert_extras` 在批内取 `BEGIN IMMEDIATE`，让排除判据的读
+                # 与批内写入落在同一把写锁下；提交后立刻释放写锁，不在整趟扫描期间占着它。
                 skipped += store.upsert_extras(con, buf)
                 buf.clear()
+                if con.in_transaction:
+                    try:
+                        con.commit()
+                    except (sqlite3.Error, OSError) as exc:
+                        raise store.index_unavailable(exc) from exc
                 if progress:
                     # 报**实际落库**的数（与另两处同款）：报缓冲数会让进度条上的最后一个数
                     # 比完成行还大，两句话对不上。
@@ -260,14 +262,6 @@ def appmsg_rebuild_parts(account: str | None = None,
     parts = rejected = malformed = 0
     skipped = 0
     with _open_rebuild_index() as con:
-        # **入口就把事务开成 IMMEDIATE**：本函数是这次写入的事务 owner（commit 在
-        # `store.open()` 出口），而 `flush()` 里那句 TEMP 表（sid_map）的 INSERT 会先开出一个
-        # **deferred** 事务——`con.in_transaction` 为真、但主库写锁还没拿到
-        # （实测：`CREATE TEMP TABLE` 不会，TEMP 表的 INSERT 会；此刻另一个连接可以提交墓碑）。
-        # 于是 `upsert_msg_parts` 里那句 `if not con.in_transaction: BEGIN IMMEDIATE` 在
-        # **本形态下不触发**，排除判据的「读」与随后的「写」之间就有了窗口：窗口里落下的
-        # 墓碑会被本批的写绕过，被删消息的 appmsg 原始载荷永久复活（spec §5.4）。
-        store.begin_immediate(con)
         con.execute("CREATE TEMP TABLE sid_map("
                     "server_id INTEGER PRIMARY KEY, msg_key TEXT NOT NULL)")
         sid_buf: list[tuple[int, str]] = []
@@ -275,22 +269,36 @@ def appmsg_rebuild_parts(account: str | None = None,
 
         def flush(wrote_parts: bool) -> None:
             """把两批攒下的行落库。**同一批里一起写**：`sid_map` 与 `msg_parts` 都只是
-            缓冲，谁先落都不影响结果（阶段 2 在全部扫完之后才跑）。"""
+            缓冲，谁先落都不影响结果（阶段 2 在全部扫完之后才跑）。
+
+            每批独立提交：写 `msg_parts` 前先取 `BEGIN IMMEDIATE`，让排除判据的读与批内
+            写入在同一把写锁下（TEMP 表的 INSERT 若先开出一个 deferred 事务，
+            `upsert_msg_parts` 里的 guard 就不会触发——窗口里落下的墓碑会被本批绕过）；
+            提交后立刻释放写锁，不让整趟扫描阻塞其它写者。TEMP 表内容跨提交保留。"""
             nonlocal skipped
-            if sid_buf:
-                # `OR IGNORE`：`server_id` 实测全局唯一（846,785 个、重复 0 次），但那是
-                # 上一次测量的结论，而消息还在不断进来。真撞上重复时**静默保留第一条映射**
-                # ——即退化成一个错引用（引用解到先出现的那条），而**不是**以裸
-                # IntegrityError 崩掉整次回填。这正是它被判 Minor 而非 Important 的原因：
-                # 错的是稀有情形下的一个引用，不是进程的存亡。
-                con.executemany("INSERT OR IGNORE INTO sid_map VALUES (?,?)", sid_buf)
-                sid_buf.clear()
-            if part_buf:
-                # 辅助检索文本（引用原文 / 转发子消息正文）与载荷同一句写入：同一批 key 的旧辅助
-                # 文本按本轮解析结果替换（没有的就删），被排除清单挡下的两样都不写
-                skipped += store.upsert_msg_parts(
-                    con, [p.row() for p in part_buf], aux={p.msg_key: p.aux for p in part_buf})
-                part_buf.clear()
+            try:
+                if part_buf and not con.in_transaction:
+                    store.begin_immediate(con)
+                if sid_buf:
+                    # `OR IGNORE`：`server_id` 实测全局唯一（846,785 个、重复 0 次），但那是
+                    # 上一次测量的结论，而消息还在不断进来。真撞上重复时**静默保留第一条映射**
+                    # ——即退化成一个错引用（引用解到先出现的那条），而**不是**以裸
+                    # IntegrityError 崩掉整次回填。这正是它被判 Minor 而非 Important 的原因：
+                    # 错的是稀有情形下的一个引用，不是进程的存亡。
+                    con.executemany("INSERT OR IGNORE INTO sid_map VALUES (?,?)", sid_buf)
+                    sid_buf.clear()
+                if part_buf:
+                    # 辅助检索文本（引用原文 / 转发子消息正文）与载荷同一句写入：同一批 key 的旧辅助
+                    # 文本按本轮解析结果替换（没有的就删），被排除清单挡下的两样都不写
+                    skipped += store.upsert_msg_parts(
+                        con, [p.row() for p in part_buf], aux={p.msg_key: p.aux for p in part_buf})
+                    part_buf.clear()
+                if con.in_transaction:
+                    con.commit()
+            except (sqlite3.Error, OSError) as exc:
+                if con.in_transaction:
+                    con.rollback()
+                raise store.index_unavailable(exc) from exc
             if wrote_parts and progress:
                 # 进度报的也是**实际落库**的数（与 `run_export` / `media_rebuild_refs` 同款）：
                 # 报缓冲数会让进度条上的最后一个数比完成行还大，两句话对不上。
@@ -328,6 +336,7 @@ def appmsg_rebuild_parts(account: str | None = None,
         lookup = "(SELECT msg_key FROM sid_map WHERE server_id = msg_parts.ref_svrid)"
         if getattr(ctx.reader, "skipped_shards", None):
             lookup = f"COALESCE({lookup}, ref_msg_key)"
+        store.begin_immediate(con)
         con.execute(
             f"UPDATE msg_parts SET ref_msg_key = {lookup} "
             "WHERE ref_svrid IS NOT NULL AND substr(msg_key, 1, ?) = ?",
@@ -340,6 +349,7 @@ def appmsg_rebuild_parts(account: str | None = None,
             con.execute("SELECT count(*), count(ref_msg_key) FROM msg_parts "
                         "WHERE ref_svrid IS NOT NULL AND substr(msg_key, 1, ?) = ?",
                         (len(prefix), prefix)).fetchone())
+        con.commit()
     if on_skipped is not None and skipped:
         on_skipped(skipped)
     _report_degraded(ctx, on_degraded)

@@ -504,7 +504,9 @@ def _scrub_abs_paths(text: str | None) -> str | None:
     if not text:
         return text
     roots: list[pathlib.Path] = []
-    for root in (paths.XWECHAT_FILES, paths.HOME_DIR):
+    # 容器 bundle 是 XWECHAT_FILES 的祖先：容器闸门的错误文案里带的是它的绝对路径，
+    # 单靠 XWECHAT_FILES 替换不到（例如 AGENT_WECHAT_HOME 指进容器时的拒绝消息）。
+    for root in (paths.XWECHAT_FILES, paths.HOME_DIR, paths.container_bundle()):
         roots.append(root)
         try:
             resolved = root.resolve(strict=False)

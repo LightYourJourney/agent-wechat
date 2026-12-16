@@ -1979,9 +1979,14 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
     tomb = "".join(f" AND {t}" for t in search.tombstone_filter(con, account))
     blocked = [messages.chat_md5(c) for c in deny]
     scope = f" AND m.chat_md5 NOT IN ({','.join('?' * len(blocked))})" if blocked else ""
+    # 同一会话在索引里可能同时有真名与退化 `md5:<hex>` 两种 `chat_id`（见 `ChatIdentity`）；
+    # 按 `chat_md5` 归并、优先取真名作 `chat_id`，否则会话选择器会出现两行、计数劈成两半。
+    # 过滤里的 `m.chat_id LIKE` 仍按行判（查询词可能命中真名或退化形态），组级只输出一个规范 id。
+    canonical = ("COALESCE(MAX(CASE WHEN m.chat_id NOT LIKE "
+                 f"'{messages.MD5_PREFIX}%' THEN m.chat_id END), MAX(m.chat_id))")
     rows = con.execute(
-        "SELECT m.chat_id AS chat_id,"
-        " COALESCE(MAX(dn.display_name), m.chat_id) AS display,"
+        f"SELECT {canonical} AS chat_id,"
+        f" COALESCE(MAX(dn.display_name), {canonical}) AS display,"
         " COUNT(*) AS messages, MAX(m.ts) AS last_ts"
         " FROM messages m LEFT JOIN display_names dn"
         "   ON dn.account = m.account AND dn.chat_id = m.chat_id"
@@ -1989,7 +1994,7 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
         " WHERE m.account = ?" + tomb + scope +
         " AND (m.chat_id LIKE ? ESCAPE '\\'"
         "   OR COALESCE(dn.display_name, '') LIKE ? ESCAPE '\\')"
-        " GROUP BY m.chat_id ORDER BY last_ts DESC, m.chat_id LIMIT ?",
+        " GROUP BY m.chat_md5 ORDER BY last_ts DESC, chat_id LIMIT ?",
         (account, *blocked, f"%{needle}%", f"%{needle}%", limit)).fetchall()
     return [dict(r) for r in rows]
 

@@ -60,7 +60,7 @@ _tm_seen: str | None = None    # 本进程 `ensure_home_dirs` 查到的 `[Exclud
 _HOME_MARKER_NAMES = frozenset({
     "passphrase.json", "passphrase.json.lock", "passphrase.json.corrupt",
     "index.db", "index.db-wal", "index.db-shm", "index.db-journal",
-    "exclusions.db", "exclusions.db-wal", "exclusions.db-shm",
+    "exclusions.db", "exclusions.db-wal", "exclusions.db-shm", "exclusions.db-journal",
     "tasks.json", "tasks.json.lock", "vector_build.lock", "derived.lock", "shard_hints.json",
     "shard_hints.json.lock", "sync.log", "sync.lock",
     "sync.launchd.out.log", "sync.launchd.err.log",
@@ -677,13 +677,16 @@ def sqlite_rw_uri(p: str | pathlib.Path) -> str:
     return pathlib.Path(p).absolute().as_uri() + "?mode=rw"
 
 
-def open_append_private(p: str | pathlib.Path) -> TextIO:
+def open_append_private(p: str | pathlib.Path, *, create: bool = True) -> TextIO:
     """以 0600 追加模式打开数据目录下的日志 / 锁文件。
 
     `O_NOFOLLOW` 拒绝符号链接（不跟随到容器或其他位置）；对已存在的文件也 `fchmod(0600)`，
-    避免早先以 0644 建出的日志把内容暴露给同机其他用户。异常原样上抛，由调用方按各自
-    语境翻成项目异常或降级。"""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    避免早先以 0644 建出的日志把内容暴露给同机其他用户。`create=False` 时不带 `O_CREAT`：
+    文件不在就抛 `FileNotFoundError`（给「补写不许把被 purge 删掉的锁文件建回来」的调用方用）。
+    异常原样上抛，由调用方按各自语境翻成项目异常或降级。"""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+    if create:
+        flags |= os.O_CREAT
     fd = os.open(p, flags, 0o600)
     try:
         os.fchmod(fd, 0o600)

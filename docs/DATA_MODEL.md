@@ -10,9 +10,9 @@
 ├── passphrase.json         # 密钥缓存（0600），按账号分键
 ├── passphrase.json.lock    # 缓存读-改-写的跨进程锁（空文件）；缓存损坏时另会留一份 passphrase.json.corrupt（同样装着密钥）；`purge --keys` 把缓存、`.corrupt`、这把锁与写缓存时被杀留下的 `passphrase.json*.tmp` 一起删
 ├── index.db                # 本地检索库（SQLite, WAL 模式，明文 + FileVault）
-├── index.db-wal / -shm     # WAL 伴生文件
+├── index.db-wal / -shm / -journal  # WAL 与回滚日志伴生文件
 ├── exclusions.db           # 排除清单：被销毁会话的墓碑；**唯一不可重建的产物**（见 §3、§9）
-├── exclusions.db-wal / -shm # 排除清单也是 WAL（`-wal` 里可能有还没 checkpoint 的墓碑，与基库同样不可重建）
+├── exclusions.db-wal / -shm / -journal # 排除清单也是 WAL（`-wal` 里可能有还没 checkpoint 的墓碑，与基库同样不可重建）
 ├── tasks.json              # 导出长任务的状态与进度（已结束的最多留 200 条、30 天；purge --chat 删掉指名该会话的已结束记录）
 ├── tasks.json.lock         # tasks.json 的跨进程锁（空文件）
 ├── sync.lock               # sync 的全局互斥锁（空文件）
@@ -585,7 +585,7 @@ for chat, in con.execute("SELECT DISTINCT chat_id FROM messages"):
 
 ## 9. 备份与销毁
 
-- 备份：拷贝 `index.db` **与 `exclusions.db`**，两个都连同各自的 `-wal`/`-shm`（两个库都是 WAL，最新的写入可能还在 `-wal` 里；
+- 备份：拷贝 `index.db` **与 `exclusions.db`**，两个都连同各自的 `-wal`/`-shm`/`-journal`（两个库都是 WAL，最新的写入可能还在 `-wal` 里；回滚日志窗口或崩溃残留也可能带 `-journal`；
   或先确认没有进程开着库——最后一条连接关闭时会把 `-wal` 并回基库）；`~/.agent-wechat/` 会自动尝试排除出
   Time Machine（用 `status` 的「备份排除」一行确认）。**`exclusions.db` 不能漏**：它是唯一不可重建的产物，只恢复 `index.db` 的话，
   被销毁的会话会在下次 `export --full` 时**整批复活**——索引里没有墓碑可拦，而文件系统上看

@@ -150,7 +150,9 @@ def _file_lock(create: bool = True) -> Iterator[None]:
         paths.refuse_container_write(lock, what="任务锁")
         if create:      # `create=False`：目录不在就失败（补写不许把 purge 掉的数据目录建回来）
             lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        f = paths.open_append_private(lock)
+        # `create=False` 时锁文件已不在也不新建：purge --all 删掉 tasks.json.lock 之后，
+        # 锁外那次 exists() 与这里之间被删完的窗口里不许把锁文件重新建回数据目录。
+        f = paths.open_append_private(lock, create=create)
     except OSError as exc:
         # A 矩阵：建锁目录 / 开锁文件此前裸穿（R2-A-002/003 的同类；ENOSPC / EACCES / EINTR
         # 都实测到）。任务注册表与锁都在数据目录里——不可用就是 HomeUnavailable。

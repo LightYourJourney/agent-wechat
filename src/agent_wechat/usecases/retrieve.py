@@ -183,9 +183,13 @@ def search_messages(query: str, *, contact: str | None = None,
     没有「全部命中」的概念，不补）。"""
     ctx = pkg_context(account)
     # retrieval.search_messages 自己按 AGENT_WECHAT_DENY 过滤/拒读；这里同步用来过滤歧义候选。
-    chat_id = ctx.resolve_optional(contact, deny=retrieval.denied_chat_ids())
+    denied = retrieval.denied_chat_ids()
+    chat_id = ctx.resolve_optional(contact, deny=denied)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
+    # 显式给出被拒会话时在入口就拒，且错误只回显用户输入；也避免为注定失败的一次调用
+    # 去刷新名册（会解密 contact.db 并可能写入名册缓存）。
+    retrieval.ensure_allowed(chat_id, denied, shown=contact)
     _refresh_roster(ctx)
     res = retrieval.search_messages(
         query, account=ctx.account, chat_id=chat_id,
@@ -195,7 +199,7 @@ def search_messages(query: str, *, contact: str | None = None,
     if with_chats:
         if not chat_id and mode in ("keyword", "hybrid"):
             _add_chat_hits(res, query, account=ctx.account, after_ts=after_ts,
-                           before_ts=before_ts, deny=retrieval.denied_chat_ids())
+                           before_ts=before_ts, deny=denied)
         fell_back = _add_chat_names(ctx, res)
     res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]
     if fell_back:
@@ -238,8 +242,19 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
         return retrieval.get_context_at(chat_id, at, account=ctx.account,
                                         before=before, after=after)
     assert msg_key is not None
-    res = retrieval.get_context(msg_key, account=ctx.account,
-                                before=before, after=after)
+    try:
+        res = retrieval.get_context(msg_key, account=ctx.account,
+                                    before=before, after=after)
+    except errors.ScopeDenied:
+        if chat_id is not None:
+            # contact 已在上面的 ensure_allowed 过关，这里被拒的只可能是 msg_key 所属的
+            # **另一个**被拒会话——按「不属于该联系人」答，不泄露它的规范 chat_id。
+            raise errors.DataNotFound(
+                "msg_key 不属于该联系人",
+                hint="核对 contact 是否就是该 msg_key 所属的会话") from None
+        raise errors.ScopeDenied(
+            "该消息所属会话不在读取范围内（AGENT_WECHAT_DENY）",
+            hint="从 AGENT_WECHAT_DENY 里去掉它，或改用其它会话") from None
     # 按 chat_md5 比：索引里的会话名可能退化成 `md5:<hex>`，而 contact 解析出的是真名
     if chat_id and messages.chat_md5(res["chat_id"]) != messages.chat_md5(chat_id):
         raise errors.DataNotFound(

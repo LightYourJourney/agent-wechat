@@ -677,6 +677,8 @@ def schedule_install(*, account: str | None = None,
     dest = paths.launch_agents_dir() / f"{LABEL}.plist"
     # 先生成内容（相对路径等校验在这里报错），再建目录：拒绝时不留下空的 LaunchAgents 目录
     body = launchd_plist(account=account, interval_minutes=interval_minutes)
+    # LaunchAgents 目录本身可能是符号链接（指向微信容器时不许把 plist 写进去）。
+    paths.refuse_container_write(paths.launch_agents_dir(), what="LaunchAgents 目录")
     try:
         paths.launch_agents_dir().mkdir(parents=True, exist_ok=True)
         paths.atomic_write(dest, body, mode=0o600)
@@ -689,8 +691,10 @@ def schedule_install(*, account: str | None = None,
 
 def schedule_uninstall() -> bool:
     dest = paths.launch_agents_dir() / f"{LABEL}.plist"
+    # 卸载只删名字，但父目录若是指向容器的符号链接，unlink 仍会删到容器里的同名文件。
+    paths.refuse_container_write(paths.launch_agents_dir(), what="LaunchAgents 目录")
     try:
-        if dest.exists():
+        if dest.is_symlink() or dest.exists():
             dest.unlink()
             return True
     except OSError as exc:

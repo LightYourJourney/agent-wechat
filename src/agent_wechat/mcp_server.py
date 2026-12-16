@@ -424,7 +424,7 @@ def _guard(fn: Callable[..., Any]) -> Callable[..., Any]:
 def _needs_index(fn: Callable[..., Any]) -> Callable[..., Any]:
     """依赖本地索引的**只读**工具：索引库不存在时直接答「还没有」，不进用例。
 
-    这些工具标了 readOnlyHint，不该在空数据目录下凭空建出 index.db / -wal / -shm 与
+    这些工具标了 readOnlyHint，不该在空数据目录下凭空建出 index.db / -wal / -shm / -journal 与
     exclusions.db（用例里的 `store.open()` 会建）。放在 `_guard` 之内：抛 `IndexMissing`，
     导出工具名由 `_guard` 按类型追加。"""
     @functools.wraps(fn)
@@ -739,7 +739,7 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
 def get_message_media(contact: str, keys: str | None = None, months: str | None = None,
                       limit: int = 200, cursor: str | None = None, out_dir: str | None = None,
                       account: str | None = None) -> dict:
-    """查会话媒体是否存在、可否导出和本机路径。省略 keys 查全部图片、语音、视频、贴纸。也可逗号分隔≤500 个 msg_key，未答见 unanswered。out_dir 须与导出一致，避免误判。
+    """查会话媒体是否存在、可否导出和本机路径。省略 keys 查全部图片、语音、视频、贴纸。也可逗号分隔≤500 个 msg_key，未答见 unanswered（超预算时截短并见 omitted_unanswered）。out_dir 须与导出一致，避免误判。
     按 by_kind 看状态。exported 有 path，exportable 本体可导（视频可能仅缩略图），gone 本机缺失（图片视频常见，贴纸可用 export_chat_media 加 sticker 和 with_cdn=true），none 类型不支持。
     truncated 时 counts/by_kind 仅本页，传 cursor=next_cursor。查无记录且无截断时按当前索引回答，无需额外导出。"""
     paths.refuse_mcp_out(out_dir)
@@ -757,30 +757,56 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
     msgs = [{k: v for k, v in {"msg_key": s.msg_key, "when": _when(s.ts) if s.ts > 0 else "",
                                "kind": s.kind, "status": s.status, "path": s.path}.items()
              if v not in (None, "")} for s in res.states]
-    # 篇幅预算与检索类工具同一口径；超了只留前面的，counts / by_kind / next_cursor 由用例按
-    # 留下的那些重算（翻页逻辑只在用例层一处）
-    keep = _fit_budget(msgs, newest_first=True)
-    over = keep < len(msgs)
-    res = res.head(keep)
-    # by_kind 由用例层从 states 派生（cli.py 读的是同一份）：两个入口逐字重复过这段推导，
-    # 而 TOOLS.md / USAGE.md 承诺两边暴露同一套 by_kind。
-    payload: dict[str, Any] = {
-        "chat_id": res.chat_id, "out_dir": res.out_dir,
-        "counts": res.counts, "by_kind": res.by_kind, "truncated": res.truncated,
-        "messages": msgs[:keep], "degraded": [d.envelope() for d in res.degraded]}
-    if res.next_cursor is not None:
-        payload["next_cursor"] = res.next_cursor
-    if over:
-        payload["hint"] = "结果过大，只给了前一部分：传 cursor=next_cursor 续取"
-    if keys:
-        payload["unanswered"] = list(res.unanswered)
-    if not res.states and not usecases.index_ready():
-        # 与 search_history 同一个道理（文案是 MCP 专属渲染，故留在这里）：索引里一条消息
-        # 都没有时，上面那份信封（counts 全 0、messages 为空、degraded 为空）与「这个会话
-        # 没有媒体消息」逐字节相同，不给 hint 就无从区分。`not res.states` 是**便宜的前置
-        # 条件**——非空答案不必再去开一次索引库。
-        payload["hint"] = "本地索引为空：请先运行 export_full_history"
-    return payload
+    unanswered = list(res.unanswered) if keys else []
+    empty_hint = not res.states and not usecases.index_ready()
+
+    def _build(keep: int, u_keep: int) -> dict[str, Any]:
+        # by_kind 由用例层从 states 派生（cli.py 读的是同一份）：两个入口逐字重复过这段推导，
+        # 而 TOOLS.md / USAGE.md 承诺两边暴露同一套 by_kind。
+        page = res.head(keep)
+        out: dict[str, Any] = {
+            "chat_id": page.chat_id, "out_dir": page.out_dir,
+            "counts": page.counts, "by_kind": page.by_kind, "truncated": page.truncated,
+            "messages": msgs[:keep], "degraded": [d.envelope() for d in page.degraded]}
+        if page.next_cursor is not None:
+            out["next_cursor"] = page.next_cursor
+        if empty_hint:
+            # 与 search_history 同一个道理（文案是 MCP 专属渲染，故留在这里）：索引里一条消息
+            # 都没有时，上面那份信封（counts 全 0、messages 为空、degraded 为空）与「这个会话
+            # 没有媒体消息」逐字节相同，不给 hint 就无从区分。`not res.states` 是**便宜的前置
+            # 条件**——非空答案不必再去开一次索引库。
+            out["hint"] = "本地索引为空：请先运行 export_full_history"
+        if keep < len(msgs):
+            messages.append_hint(
+                out, "结果过大，只给了前一部分：传 cursor=next_cursor 续取")
+        if keys:
+            out["unanswered"] = unanswered[:u_keep]
+            if u_keep < len(unanswered):
+                out["truncated"] = True
+                out["omitted_unanswered"] = len(unanswered) - u_keep
+                messages.append_hint(
+                    out, f"unanswered 还有 {len(unanswered) - u_keep} 个未列出：缩小 keys 分批再查")
+        return out
+
+    def _fits(payload: dict[str, Any]) -> bool:
+        text = json.dumps(_for_agent(payload), ensure_ascii=False, separators=(",", ":"))
+        return (_est_tokens(text) <= OUTPUT_TOKEN_BUDGET
+                and len(text) <= OUTPUT_CHAR_BUDGET)
+
+    # 篇幅预算与检索类工具同一口径：固定信封（含 chat_id / out_dir / counts / by_kind /
+    # degraded）也计费；超了只留前面的，counts / by_kind / next_cursor 由用例按留下的那些重算
+    # （翻页逻辑只在用例层一处）。unanswered 先用剩余预算尽量列出，放不下的截短并计数。
+    envelope = {"chat_id": res.chat_id, "out_dir": res.out_dir,
+                "counts": res.counts, "by_kind": res.by_kind,
+                "truncated": res.truncated,
+                "degraded": [d.envelope() for d in res.degraded]}
+    keep = _fit_budget(msgs, newest_first=True, envelope=envelope)
+    while keep > 1 and not _fits(_build(keep, 0)):
+        keep -= 1
+    u_keep = len(unanswered)
+    while u_keep > 0 and not _fits(_build(keep, u_keep)):
+        u_keep -= 1
+    return _build(keep, u_keep)
 
 
 @server.tool(annotations=_IDEMPOTENT_NET)

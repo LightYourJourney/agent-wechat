@@ -961,7 +961,11 @@ def cmd_purge(args: argparse.Namespace) -> int:
     # `1 if report.failed or res.not_removed else 0`）同一条规则。此前只读 `report.failed`，
     # 于是「报告说删了 0 项、核查印 ❌、退出码 0」可以在同一份输出里并存——脚本只看退出码
     # 就会把一次什么都没删的销毁读成完成（spec §6 那张表要求「部分失败 → 1」）。
-    res = purge.verify(plan)
+    # `--parts` 的 ANN 核查只查本次受影响的账号，不把别的账号的旧残留误报进来
+    if any(i.artifact.kind == "table" and i.artifact.scope == "parts" for i in plan.items):
+        res = purge.verify(plan, parts_accounts=report.parts_accounts)
+    else:
+        res = purge.verify(plan)
     _render_residue(res)
     return 1 if (report.failed or res.not_removed or res.rows_left) else 0
 

@@ -69,7 +69,7 @@
    朋友圈那套「精确主机」机制）；不上传任何聊天 / 索引内容；端口同样**只放行缺省或 80/443**
    （见 SECURITY.md §1）。
 
-4. **朋友圈评论表情**：只有 `export_moments --with-media`（MCP `with_media=True`）时才取件，
+4. **朋友圈评论表情**：只有 `agent-wechat moments export --with-media`（MCP `export_moments(with_media=True)`）时才取件，
    走贴纸 CDN 的同一个取件函数——允许后缀 `*.tc.qq.com` / `*.qpic.cn` / `*.wechat.com`，
    端口同样只放行缺省或 80/443。它可能是**明文 HTTP**（URL 查询串携带 `filekey`，按凭据对待，
    不进入产物/日志）；同一表情地址一次导出至多取一次件（含重试），不上传聊天 / 索引内容，不使用代理。

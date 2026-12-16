@@ -61,7 +61,7 @@ def index_snapshot() -> tuple[dict, list[str]]:
             schema_notes = [
                 f"索引库读不出来（{errors.redact(str(exc))}）——index 计数按零呈现；"
                 + ("多半是别的进程正持写锁（导出 / 构建 / 另一个 MCP server），等它结束再试"
-                   if stale else "用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出可重建")]
+                   if stale else "用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm / -journal）后重跑一次导出可重建")]
     return index, schema_notes
 
 
@@ -428,7 +428,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
             # 索引读不了就是什么都答不了：一个空产物只会把「库坏了」谎报成「这个会话没有消息」。
             raise errors.IndexUnavailable(
                 f"本地检索库不可用：{errors.redact(str(exc))}",
-                hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出即可重建"
+                hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm / -journal）后重跑一次导出即可重建"
             ) from exc
 
         # 媒体：直接复用丙的 message_media，`states` 就是 `MediaRefState`。`_ctx=ctx` 复用刚解析
@@ -700,7 +700,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     except (sqlite3.Error, OSError) as exc:
         raise errors.IndexUnavailable(
             f"本地检索库不可用：{errors.redact(str(exc))}",
-            hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出即可重建"
+            hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm / -journal）后重跑一次导出即可重建"
         ) from exc
     out: list[MessagePart] = []
     unparsed = rejected = dropped_blobs = 0
@@ -850,7 +850,7 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
             # 退回「没有已导出的会话」是**谎报**——产物明明在，用户会以为导出白做了。
             raise errors.IndexUnavailable(
                 f"本地检索库不可用：{errors.redact(str(exc))}",
-                hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm）后重跑一次导出即可重建"
+                hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm / -journal）后重跑一次导出即可重建"
             ) from exc
     indexed = {r[0]: r for r in rows}
     entries = []
