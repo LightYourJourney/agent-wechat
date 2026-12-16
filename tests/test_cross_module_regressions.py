@@ -33,7 +33,7 @@ class _Ctx:
     def __init__(self, account=None):
         self.account = ACCT
 
-    def resolve(self, contact):
+    def resolve(self, contact, *, deny=frozenset()):
         return CHAT
 
 

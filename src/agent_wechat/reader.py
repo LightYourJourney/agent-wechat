@@ -223,6 +223,7 @@ def hints_lock_file() -> pathlib.Path:
 def _hints_file_lock() -> Iterator[None]:
     """跨进程互斥（写法同 `tasks._file_lock`）。**不建目录**：数据目录不在时 `open` 抛
     FileNotFoundError，由调用方当作「不存」处理——purge --all 之后不许把数据目录建回来。"""
+    paths.refuse_container_write(hints_lock_file(), what="提示缓存锁")
     with open(hints_lock_file(), "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
@@ -240,7 +241,8 @@ def _file_epoch(data: object) -> int:
 def _hints_dir_writable() -> bool:
     """能不能落提示文件：数据目录在（不建它：purge --all 之后不许建回来），且不在微信容器里
     （`ensure_home_dirs` 的容器红线；读消息这条路径上没有别处会过那道闸）。"""
-    return paths.HOME_DIR.is_dir() and not paths._write_gate_refuses(paths.HOME_DIR)
+    return (paths.HOME_DIR.is_dir() and not paths._write_gate_refuses(paths.HOME_DIR)
+            and not paths._write_gate_refuses(hints_lock_file()))
 
 
 def _fresh_epoch() -> int:
@@ -950,17 +952,29 @@ class MessageReader:
                     sticker_names: Mapping[str, str] | None = None,
                     shard: str = "") -> Message:
         """单行解码：压缩、类型掩码、群前缀、媒体提示。所有读取路径共用此函数。"""
+        return self._decode_row_raw(lid, ltype, sender, ts, mc, ct, md5hex, chat_map, n2i,
+                                    sticker_names=sticker_names, shard=shard)[0]
+
+    def _decode_row_raw(self, lid: int, ltype: int, sender: int | None, ts: int,
+                        mc: bytes | str | None, ct: int | None, md5hex: str,
+                        chat_map: Mapping[str, str], n2i: Mapping[int, str],
+                        sticker_names: Mapping[str, str] | None = None,
+                        shard: str = "") -> tuple[Message, str | None]:
+        """同 `_decode_row`，同时返回**解压后的原始文本**（未剥群前缀 / 未替换占位），
+        让导出管道复用同一次 zstd 解压（图片/视频 XML 与 appmsg 载荷都从它取）。
+        解压失败时原始文本为 None（`_decode_row` 已记过降级）。"""
         # 源表的 `create_time` 可空。`row_key` 把 NULL 记成 0，这里用同一口径：留着 None 的话
         # `messages.ts NOT NULL` 会让这一行每轮导出都失败（水位线推不过去），`recent` 的排序
         # 也会在 None 与 int 之间抛 TypeError。
         ts = int(ts) if ts is not None else 0
         chat_id = chat_map.get(md5hex) or messages.degraded_chat_id(md5hex)
         try:
-            content = _decode_content(mc, ct)
+            content = raw_content = _decode_content(mc, ct)
         except errors.DecryptError:
             # 一条坏帧只坏这一条：此前它让 `iter_all` 整轮中止（水位线推不过去，之后永远导不进）、
             # `recent` 整页失败。占位正文 + 一条源级降级，不静默。
             content = UNDECODABLE
+            raw_content = None
             self._record_source_degrade("message_content", f"message/{shard}" if shard else "")
         t = ltype & 0xffffffff
         sender_u, sender_name = (n2i.get(sender) if sender is not None else None), None
@@ -1010,7 +1024,7 @@ class MessageReader:
         return Message(chat_id=chat_id, shard="", local_id=lid, ts=ts,
                        msg_type=t, type_name=_type_name(t), sender_id=sender_u,
                        sender_name=sender_name, is_self=(sender_u == self.self_wxid),
-                       content=body, media_hint=hint, sticker_md5=sticker_md5)
+                       content=body, media_hint=hint, sticker_md5=sticker_md5), raw_content
 
     def _read_rows(self, con: decrypt.ReadConnection, table: str, shard: str, md5hex: str,
                    chat_map: Mapping[str, str], n2i: Mapping[int, str],
@@ -1057,7 +1071,6 @@ class MessageReader:
         chat_map = {md5hex: chat_id}
         if before_ts is not None:
             _load_hints()                      # 上次进程记下的「这片里没有更早的」
-        names = self.sticker_captions()        # **循环外取一次**，见该方法 docstring
         pieces: list[Message] = []
         learned = False                              # 这一趟有没有学到新的「这片是空的」
         bound = float("inf") if before_ts is None else before_ts
@@ -1078,7 +1091,7 @@ class MessageReader:
                 for table in tables:
                     got += self._read_rows(con, table, shard.name, md5hex, chat_map,
                                            n2i, order_desc=True, limit=limit,
-                                           sticker_names=names, before_ts=before_ts)
+                                           sticker_names=None, before_ts=before_ts)
             if not got:
                 empty_below = bound if tables else float("inf")
                 with _empty_lock:
@@ -1093,6 +1106,18 @@ class MessageReader:
             pieces += got
             if len(pieces) >= limit:
                 break
+        # 只有真的读到贴纸才去解密 `emoticon.db`（无贴纸会话不再白付一次快照+解密）；
+        # 名字只补 XML 没带名字的那些（content 仍是短 ID 形态的），与 `_decode_row` 同口径。
+        if any(m.msg_type == messages.TYPE_STICKER and m.sticker_md5 for m in pieces):
+            captions = self.sticker_captions()
+            if captions:
+                pieces = [
+                    dataclasses.replace(
+                        m, content=messages.sticker_display(m.sticker_md5, captions[m.sticker_md5]))
+                    if (m.sticker_md5 in captions and
+                        m.content == messages.sticker_display(m.sticker_md5, None))
+                    else m
+                    for m in pieces]
         # 一趟扫描学到的提示**一次写盘**：放到循环里逐片写的话，30 s 的限流会让这次跳转
         # 只存下第一片，其余几片下次还要重开（实测只落下 1/6 条，跨进程提速几乎为零）。
         if learned and before_ts is not None:
@@ -1122,17 +1147,12 @@ class MessageReader:
         规范化 / 解析 / 压缩；被守卫拒绝或解不开的不产出（同回填，两种都不落库）。
         """
         lid, ltype, sender, ts, mc, ct, packed = row
-        m = self._decode_row(lid, ltype, sender, ts, mc, ct, md5hex, chat_map, n2i,
-                             sticker_names=sticker_names, shard=shard)
+        m, raw = self._decode_row_raw(lid, ltype, sender, ts, mc, ct, md5hex, chat_map, n2i,
+                                      sticker_names=sticker_names, shard=shard)
         ref = None
         if m.msg_type in (messages.TYPE_IMAGE, messages.TYPE_VIDEO):
-            # 提取只用原始 XML（_decode_row 产出的 content 是 [image] 占位）；
-            # 只在图片/视频上多解一次压缩，量小可忽略。解不开的那条 `_decode_row` 已记过降级。
-            try:
-                raw_xml = _decode_content(mc, ct)
-            except errors.DecryptError:
-                raw_xml = None
-            got = media.extract_media_ref(m.msg_type, raw_xml, packed)
+            # 提取只用原始 XML（_decode_row 产出的 content 是 [image] 占位）；复用同一次解压。
+            got = media.extract_media_ref(m.msg_type, raw, packed)
             if got:
                 kind, fk, xm = got
                 ref = (messages.row_key(self.acct, md5hex, shard, lid, m.ts), kind, fk, xm)
@@ -1141,14 +1161,9 @@ class MessageReader:
             ref = (messages.row_key(self.acct, md5hex, shard, lid, m.ts),
                    "sticker", m.sticker_md5, None)
         part = None
-        if m.msg_type == messages.TYPE_APPMSG and mc is not None:
-            try:
-                raw = _decode_content(mc, ct)
-            except errors.DecryptError:      # 坏帧：`_decode_row` 已记过降级，载荷就不写了
-                raw = None
-            if raw is not None:
-                part = appmsg.to_part(messages.row_key(self.acct, md5hex, shard, lid, m.ts),
-                                      raw)[1]
+        if m.msg_type == messages.TYPE_APPMSG and mc is not None and raw is not None:
+            part = appmsg.to_part(messages.row_key(self.acct, md5hex, shard, lid, m.ts),
+                                  raw)[1]
         return messages.make_row(
             account=self.acct, chat_md5=md5hex, chat_id=m.chat_id,
             shard=shard, local_id=m.local_id, ts=m.ts,

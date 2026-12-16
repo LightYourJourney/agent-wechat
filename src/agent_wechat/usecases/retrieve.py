@@ -105,7 +105,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     （`before_ts` 为空）另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`）；限定会话时
     补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
     ctx = pkg_context(account)
-    chat_id = ctx.resolve_optional(contact)
+    chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny)
@@ -182,7 +182,8 @@ def search_messages(query: str, *, contact: str | None = None,
     且不限会话时另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`，按时间窗；`semantic`
     没有「全部命中」的概念，不补）。"""
     ctx = pkg_context(account)
-    chat_id = ctx.resolve_optional(contact)
+    # retrieval.search_messages 自己按 AGENT_WECHAT_DENY 过滤/拒读；这里同步用来过滤歧义候选。
+    chat_id = ctx.resolve_optional(contact, deny=retrieval.denied_chat_ids())
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     _refresh_roster(ctx)
@@ -222,7 +223,9 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
     if not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     ctx = pkg_context(account)
-    chat_id = ctx.resolve(contact) if contact is not None else None
+    # retrieval.get_context / get_context_at 自己按 AGENT_WECHAT_DENY 拒读；候选同步过滤。
+    chat_id = (ctx.resolve(contact, deny=retrieval.denied_chat_ids())
+               if contact is not None else None)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     if at is not None:
@@ -250,7 +253,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     （不限会话时下推进 KNN）。`offset + limit` 的上限与 `max_distance` 的校验在
     `vector.semantic_search`（与 sqlite-vec 的 k 上限同处）。"""
     ctx = pkg_context(account)
-    chat_id = ctx.resolve_optional(contact)
+    chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny)

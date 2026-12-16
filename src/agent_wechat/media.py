@@ -784,7 +784,12 @@ def ensure_tree(root: pathlib.Path, *parts: str) -> pathlib.Path:
     root_depth = len(resolved.parts) - 1        # root 本身在 components 里的深度
     fd = -1
     try:
-        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise errors.MediaOutputError(
+                f"无法打开根目录以创建输出目录：{full}",
+                hint=f"{exc}；请检查文件描述符上限与系统状态") from exc
         for idx, name in enumerate(components, start=1):
             try:
                 os.mkdir(name, 0o700, dir_fd=fd)
@@ -801,13 +806,26 @@ def ensure_tree(root: pathlib.Path, *parts: str) -> pathlib.Path:
                 raise errors.MediaOutputError(
                     f"输出目录越出目标根或含符号链接：{full}",
                     hint="改用不经过符号链接的输出目录") from exc
-            os.close(fd)
+            old_fd, fd = fd, -1
+            try:
+                os.close(old_fd)
+            except OSError as exc:
+                try:
+                    os.close(nfd)
+                except OSError:
+                    pass
+                raise errors.MediaOutputError(
+                    f"输出目录不可用：{full}",
+                    hint=f"{exc}；请检查文件描述符上限与磁盘状态") from exc
             fd = nfd
             if idx >= root_depth:
                 _tighten_dir_fd(fd, full)
     finally:
         if fd >= 0:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass            # 收尾关闭失败不掩盖原异常
     return pathlib.Path(root).joinpath(*safe_parts)
 
 
@@ -1803,7 +1821,8 @@ def _cdn_url_allowed(url: str) -> bool:
         port = parts.port
     except ValueError:
         return False
-    return port in (None, 80, 443) and (parts.hostname or "").endswith(_CDN_ALLOWED)
+    host = moments.safe_host(url)
+    return host is not None and port in (None, 80, 443) and host.endswith(_CDN_ALLOWED)
 
 
 def _cdn_opener() -> urllib.request.OpenerDirector:

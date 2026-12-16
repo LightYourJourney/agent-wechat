@@ -70,7 +70,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     with tasks.claim("media_export", account=account) as in_flight_id:
         paths.ensure_home_dirs()
         ctx = pkg_context(account)
-        chat_id = ctx.resolve(contact)
+        chat_id = ctx.resolve(contact, deny=deny)
         if isinstance(chat_id, NeedConfirm):
             return chat_id
         retrieval.ensure_allowed(chat_id, deny)
@@ -390,12 +390,14 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     """
     if cursor is not None:
         _decode_cursor(cursor, "")               # 形状先验（在解析会话之前叫停）
+    validate_months(months)         # 与 media_export / moments_export 同一口径
+    if _con is None and not store.DB_PATH.exists():
+        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     ctx = _ctx or pkg_context(account)
-    chat_id = ctx.resolve(contact)
+    chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny)      # 读取范围（MCP 入口传入，CLI 不传）
-    validate_months(months)         # 与 media_export / moments_export 同一口径
     cm = messages.chat_md5(chat_id)
     prefix = messages.msg_key_prefix(ctx.account, cm)
     after = _decode_cursor(cursor, prefix) if cursor is not None else None

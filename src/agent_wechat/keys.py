@@ -114,7 +114,8 @@ def leftover_tmp_files() -> list[pathlib.Path]:
 def _cache_lock(lock_path: pathlib.Path) -> Iterator[None]:
     """缓存读-改-写的跨进程互斥：`flock` 打在单独的锁文件上（缓存本身每次被 `os.replace`
     换掉 inode，锁在它上面没有意义）。同进程的两个线程各开各的 fd，flock 照样互斥。"""
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    paths.refuse_container_write(lock_path, what="密钥缓存锁")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield

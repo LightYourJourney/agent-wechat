@@ -388,6 +388,8 @@ class FastEmbedEmbedder:
             # 拦住，但那是传递性保证：换一条不碰索引的入口（或将来把模型缓存挪到别处）就没了，
             # 而这里一 `mkdir` 就会把模型落到进程的当前工作目录。
             paths.ensure_home_dirs()
+            # `HOME/models` 也可能是指向容器的符号链接；模型下载会把权重写进它。
+            paths.refuse_container_write(MODEL_CACHE_DIR, what="模型缓存目录")
             try:
                 MODEL_CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             except OSError as exc:
@@ -822,6 +824,7 @@ def _build_lock() -> Iterator[None]:
     """
     paths.ensure_home_dirs()             # 闸门先于 mkdir（同 `_ensure` 对模型目录的做法）
     lock = lock_file()
+    paths.refuse_container_write(lock, what="向量构建锁")
     try:
         f = open(lock, "a")
     except OSError as exc:
@@ -1636,6 +1639,7 @@ def _ann_all_files(account: str) -> list[pathlib.Path]:
 def drop_ann(account: str) -> None:
     """删掉该账号的全部 ANN 文件（不在也算成功）。元数据先删：中途失败时剩下的索引文件没有
     元数据，读侧按「不存在」处理，不会被当成可用的。"""
+    paths.refuse_container_write(ann_dir(), what="近似索引目录")
     idx, meta = ann_files(account)
     didx, dmeta = ann_delta_files(account)
     meta.unlink(missing_ok=True)
@@ -2372,6 +2376,7 @@ def _tmp_of(p: pathlib.Path) -> pathlib.Path:
 
 def _save_index(index: Any, p: pathlib.Path) -> tuple[str, int]:
     """索引存到同目录的临时文件、落盘、算 sha256，返回 (sha256, 字节数)；之后由调用方改名。"""
+    paths.refuse_container_write(p.parent, what="近似索引目录")
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = _tmp_of(p)
     index.save(str(tmp))

@@ -205,6 +205,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
     """
     mode = "fts"
     bulk = False
+    bulk_interrupted = False
     rows: list[sqlite3.Row] = []
     failed = False
     if len(q) >= 3 or try_fts_for_short:
@@ -218,8 +219,12 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
             rows = con.execute(sql, ["{content} : " + fts_phrase(q),
                                      *args, limit]).fetchall()
             # 首次导出的 FTS 批量路径进行中：全文索引要到导出结束才一次建好，此前 MATCH 恒空。
-            bulk = (not rows and con.execute(
-                "SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone() is not None)
+            if not rows and con.execute(
+                    "SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone() is not None:
+                bulk = True
+                # 区分「进行中」与「进程已被杀、触发器还没修」——只读入口不写库修复，
+                # 但提示必须说准（后者要重跑一次导出，不是等它自己结束）。
+                bulk_interrupted = store.fts_bulk_interrupted(con) > 0
         except sqlite3.DatabaseError as exc:
             msg = str(exc)
             if _is_structural(msg):
@@ -230,9 +235,12 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
             else:
                 raise _runtime_failure(msg) from exc
     if bulk:
-        notes.append({"capability": "search_fts",
-                      "effect": "首次导出进行中：全文索引在导出结束时一次建好，"
-                                "此前逐行扫描检索（结果只含已入库的部分，较慢）"})
+        effect = ("首次导出被中断：全文索引尚未建好（需重跑一次导出修复），"
+                  "此前逐行扫描检索（结果只含已入库的部分，较慢）"
+                  if bulk_interrupted else
+                  "首次导出进行中：全文索引在导出结束时一次建好，"
+                  "此前逐行扫描检索（结果只含已入库的部分，较慢）")
+        notes.append({"capability": "search_fts", "effect": effect})
     short = None
     if not rows and mode == "fts" and not bulk and len(q) <= 2:
         # v14：1–2 字走短词索引（命中集合与下面的 LIKE 逐条相同）；没补完 / 失同步 / 结构不完整

@@ -29,7 +29,8 @@
   的 `quote` / `link` / `file` / `transfer` / `ref_msg_key` 与 `children[].sender` / `children[].time`（§13）、`export_moments` 的 `window`（§10）、
   `get_task_status` 的 `error`、导出类记录的 `chat_id`（§5；`vector` 类记录没有 `chat_id` / `full` 键）、`get_account_status` 的 `current_account`（§1）。
 - `list_contacts` 的 `contacts` 与各工具 `need_confirm` 的候选同样省略空值，并省掉可推导的字段（`nick_name`
-  与 `display` 相同、`kind` 为 `direct`；`remark` 非空就保留），见 §2、§3。
+  与 `display` 相同、`kind` 为 `direct`；`remark` 非空就保留），见 §2、§3；两者顶层都带 `"untrusted": true`
+  （联系人元数据同样来自不可信输入）。
 - `truncated: true`（server `instructions` 里写了一次，各工具描述不再重复）表示结果没取全：体积预算或条数上限
   截短了它。照该工具的续取字段（`next_before_ts` / `next_offset` / `next_cursor`，或 `omitted_keys` /
   `omitted_extra_keys`、重跑续传）与 `hint` 继续，不要当作已取全。例外是 `need_confirm` 的候选截断（见 §3）：续查按 `hint` 用
@@ -40,13 +41,17 @@
   会话（`contact` 指向它）返回 `{"error": "会话 … 不在读取范围内（AGENT_WECHAT_DENY）", "hint": …}`；
   `get_message_media` / `get_message_parts` 只对 `contact` 判，`keys` 里属于被拒或其它会话的 key 不报错，
   进 `unanswered`。不限会话时被拒会话不进结果，也不计入 `candidates`。语义检索可能在召回后过滤，返回条数可能少于 `limit`（见 §14）。按会话的 `chat_md5`
-  判，真名与退化形态 `md5:<hex>` 一并拦下。`export_full_history`（只写本地索引）不受它约束。
-  CLI 只有 `retrieve` / `context` 与本地工作台（`ui`）受约束，`moments export` 等其它 CLI 子命令不受。
+  判，真名与退化形态 `md5:<hex>` 一并拦下。`list_contacts` 与所有工具的 `need_confirm` 候选同样排除被拒会话
+  （不计入 `total`；候选全部被拒时按未找到处理，不泄露其存在），`export_full_history` 只写本地索引、不受它约束
+  （但其 `need_confirm` 候选仍按此过滤）。CLI 只有 `retrieve` / `context` 与本地工作台（`ui`）受约束，
+  `moments export` 等其它 CLI 子命令不受。
 - **本地索引不存在时不建库**：六个依赖本地索引的只读工具（`search_history`、`search_messages`、`semantic_search`、
   `get_message_context`、`get_message_media`、`get_message_parts`）在索引库（`index.db`）不存在时直接返回
   ``{"error": "本地索引还不存在", "hint": "请先运行一次导出（MCP：`export_full_history`）"}``——标了只读的工具不该在空数据目录下
   凭空建出 `index.db` 与 `exclusions.db`。这些只读入口也不跑 schema 自愈/迁移、不改文件权限：`exclusions.db`
-  缺失时按空排除清单处理（不落新文件），旧 schema 库需先跑一次 export/sync 升级。
+  缺失时按空排除清单处理（不落新文件），旧 schema 库需先跑一次 export/sync 升级。CLI 的只读查询
+  （`search` / `retrieve` / `context` / `semantic` / `media locate` / `derived list|search|show` /
+  `memory list|show` / `chat index`）同样走只读作用域，缺索引直接报错。
 - **带会话过滤的检索**（`contact` / 会话限定）按该会话的**两种 id 形态**一起搜：真名与读不出名字时的退化形态
   `md5:<hex>`，不再只搜到与入参同形态的那一半。检索（关键词、语义、派生文本三路）与 `get_message_context` 的前后文
   都**不返回已立墓碑的消息**（`purge --chat` 先落墓碑再删行，两步之间或第二步失败时行还在；同一会话里墓碑之外的
@@ -118,7 +123,7 @@
 
 `schema_notes`：索引库只读诊断说明（**只报不改库**），涵盖四类来源：触发器体不一致（「老库 + 新代码」
 触发列差异，重建索引时自然消除）、触发器缺失、排除清单缺失而索引库存在、以及索引库 schema 版本落后或
-损坏/被写锁占用（此时 `index` 计数按 0 呈现）。
+损坏/被写锁占用（仅损坏或被写锁占用时 `index` 计数按 0 呈现；版本落后仍报现有计数）。
 
 `scope_notes`（只在有话要说时出现）：`AGENT_WECHAT_DENY` 里**既不像会话 id、索引与联系人名册里也查不到**的条目。
 **只报序号、不回显条目**（如「第 1、4 个条目可能写错…」）：条目常是展示名，名字与屏蔽意图不进模型上下文。
@@ -151,12 +156,14 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
     { "username": "12345678@chatroom", "display": "产品群", "kind": "group" }
   ],
   "truncated": false,
-  "next_offset": 20
+  "next_offset": 20,
+  "untrusted": true
 }
 ```
 
 每项只列有值的键：`remark` 非空就给（有没有备注能区分同名联系人）；`nick_name` 与 `display` 相同时省略（`display` 取自备注、
 昵称、username 的第一个非空值，没有备注时 `display` 就是昵称，故不再重复）；`kind` 为 `direct` 时省略。`username` 与 `display` 恒在。CLI 的 `contacts` 命令输出不变（仍带全部键与 `kind`）。
+`AGENT_WECHAT_DENY` 命中的联系人在分页前排除（不占名额、不计入后续页）；顶层 `"untrusted": true` 标明联系人元数据不可信。
 
 `next_offset`：后面还有（超出 `limit` 或被截断）时出现，传 `offset=next_offset` 续取，页与页不重不漏。
 篇幅预算与检索类工具同一口径（单个工具结果放不下时只留前面的）：截断时 `truncated=true`，
@@ -251,13 +258,14 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 { "need_confirm": [
     { "username": "wxid_abc123def456", "display": "小李（产品）" },
     { "username": "12345678@chatroom", "display": "产品群", "kind": "group" }
-] }
+], "untrusted": true }
 ```
 
 候选只含 `username`、`display` 与非私聊的 `kind`：`kind` 省略 = `direct` 私聊（与 list_contacts 同一口径）。
+`AGENT_WECHAT_DENY` 命中的候选不入列也不计入 `total`；候选全部被拒时按未找到（`error`）处理，不泄露其存在。
 候选最多列 10 个；命中更多时**不静默截断**，信封另带 `total`（命中总数）、`truncated: true` 与 `hint`
-（用更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余，`next_offset` 续取）。未截断时只有 `need_confirm`
-一个键，形状同上。CLI 的 stdout 候选列表不变，stderr 说明行会补「共 N 个，只列了前 10 个」。
+（用更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余，`next_offset` 续取）。未截断时是 `need_confirm` +
+`untrusted: true` 两个键，形状同上。CLI 的 stdout 候选列表不变，stderr 说明行会补「共 N 个，只列了前 10 个」。
 
 **错误返回**：`{"error": "找不到联系人「XXX」，请用 list_contacts 查询"}`。
 
@@ -940,10 +948,12 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   此时另带 `hint`）——`counts` / `by_kind` 只是**本页给出的这些**，不是全量。还有没答的时返回
   `next_cursor`（指向本页实际给出的最后一条），同一组参数加 `cursor=next_cursor` 重调即续取
   （逐页翻完与一次答完的全集一致）；也可按 `months` 分批。
-- **不写微信目录、不写 `out_dir`、不联网**——判定只做 `pathlib` 探测与索引只读查询。
-  唯一的磁盘写入是**语音本体判定**：要解密 `media_*.db`，默认（进程内解密后端）只有**密文**快照在
-  `~/.agent-wechat/tmp/`（0700）短暂存在，回退到 CLI 后端时才是明文，都用后即焚（与解密管道是同一个
-  机制，见 SECURITY.md §4「临时文件」）。该会话一条语音消息都没有时，连这一步都不发生。
+- **不写微信目录、不写 `out_dir`、不联网**——判定只做 `pathlib` 探测与索引只读查询（索引只读作用域，
+  缺索引或旧 schema 不自动建库/迁移）。
+  磁盘写入只有两类短暂临时快照：**语音本体判定**要解密 `media_*.db`，**按展示名解析联系人**要读
+  `contact.db`；默认（进程内解密后端）只有**密文**快照在 `~/.agent-wechat/tmp/`（0700）短暂存在，
+  回退到 CLI 后端时才是明文，都用后即焚（与解密管道是同一个机制，见 SECURITY.md §4「临时文件」）。
+  会话里一条语音都没有、或 `contact` 直接是 `username` 时，对应那一步不发生。
 - 会话在 `AGENT_WECHAT_DENY` 里时返回 error（见「通用约定」）。
 
 ---
@@ -1237,7 +1247,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 所以 `chat_hits` 里的会话可能少于 `hits` 里的）。`chats_complete=false` 时恒带 `chat_hits_omitted`：`null` = 扫描触顶、总数未知，
 数字 = 没列出的会话数。`semantic` 没有「全部命中」的概念，不给；CLI `retrieve` 也不给。
 每条 hit 有 `msg_key / chat_id / when / sender / snippet`（没有 `ts`：秒级时间在 `msg_key` 末段；**自己发的
-`sender` 是「我」**，所以不再单给 `is_self`，对方恰好也叫「我」时那条带 `"is_self": false`，口径同 §3），`hybrid` 下另有
+`sender` 是「我」**，所以不再单给 `is_self`，对方恰好也叫「我」时那条带 `"is_self": false`，口径同 §3；系统消息与撤回消息
+另带 `msg_type`，口径同 §6），`hybrid` 下另有
 `sources / ranks`（命中自哪几路、各路名次；**只在本次结果里出现 ≥2 路时才返回**——单路模式、或 hybrid 但全部命中同出一路（如没有向量索引，只有 keyword）时它们不携带信息，MCP 整体省略），语义命中另有
 `distance`；微信里已删除的命中另有 `source_deleted: true`（只在为真时出现）；关键词一路只在引用原文 /
 合并转发子消息里命中的另有 `matched_in`（`"quote"` / `"forwarded"`，口径见 §6），它的 `snippet` 取自命中的

@@ -216,10 +216,10 @@ class _Ctx:
     def reader(self):
         return self._r
 
-    def resolve(self, contact):
+    def resolve(self, contact, *, deny=frozenset()):
         return contact
 
-    def resolve_optional(self, contact):
+    def resolve_optional(self, contact, *, deny=frozenset()):
         return contact
 
     def degradations(self):
@@ -692,6 +692,7 @@ def test_chat_index_refuses_while_a_chat_purge_is_running(con, tmp_path):
     """互斥的一半：`purge --chat` 在跑时不重建总目录页——否则会把它刚删的会话写回页上。"""
     root = paths.HOME_DIR / "media"          # 默认导出根（conftest 已把 HOME 指到临时目录）
     root.mkdir(parents=True)
+    (paths.HOME_DIR / "passphrase.json").write_text("{}")   # 数据目录文件型标记（新闸门）
     with tasks.claim("purge_chat", chat_id="wxid_otherchat"):
         with pytest.raises(errors.TaskBusy, match="purge --chat"):
             usecases.chat_index(account="acct")

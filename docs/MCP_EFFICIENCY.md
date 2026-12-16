@@ -148,10 +148,12 @@ get_recent_messages` 变成 `get_recent_messages` 一步；「找提到报销的
 ## 6. 回归护栏
 
 `test_descriptions_are_dedented_and_within_budget` 把「描述 + inputSchema」的总字符数限定在 10,500
-以内（现在约 9.4k）。给工具补内容是允许的，但请有意识地调高这个预算，并在本文记一笔，
+以内。给工具补内容是允许的，但请有意识地调高这个预算，并在本文记一笔，
 不要悄悄把每个会话的固定开销涨回去。第四轮与全量审查修复之后实测为 9,864（2026-11-26），2026-12-01 复测为 9,923；
 之后逐步涨到 10,499（贴着护栏）。2026-12-09 精简各工具描述里与 TOOLS.md 重复的口径（只留参数含义、关键约束与
-出错怎么办），同时给 `get_message_media` 加了 `offset`、给三个点读工具补了截断说明，实测 9,418，护栏不变。
+出错怎么办），同时给 `get_message_media` 加了翻页参数（现为 `cursor` / `next_cursor`）、给三个点读工具补了截断说明，
+实测 9,418，护栏不变；2026-12-16 第三/四轮审查后（含 `list_contacts` / `need_confirm` 的 `untrusted` 与描述校正）
+复测为 6,873，护栏仍为 10,500。
 
 ## 7. 第二轮：短 msg_key、可读时间、翻页与按需加载
 
@@ -901,7 +903,7 @@ Sonnet，10 个任务各 1 次，新旧两版同时跑：
 | # | 改动 | 位置 |
 |---|---|---|
 | 1 | `NeedConfirm` 新增 `total`（命中总数，`ChatContext.resolve` 恒记；旧的直接构造不带，默认 0）与 `truncated` 属性（`total` 多于候选数），CLI 与 MCP 都只读 `truncated` | `usecases/_core.py` `NeedConfirm` / `ChatContext.resolve` |
-| 2 | MCP `_need_confirm`：未截断时形状不变（只有 `need_confirm`）；截断时另带 `total`、`truncated: true` 与 `hint`（更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余，`next_offset` 续取）。`hint` 不写 `offset=10`：候选在「整串精确匹配有多个」时会收窄成那几个，此时 `list_contacts` 的顺序与候选不同，写死偏移会误导 | `mcp_server.py` `_need_confirm` |
+| 2 | MCP `_need_confirm`：未截断时带 `need_confirm` 与顶层 `untrusted: true`（第四轮起；候选元数据不可信）；截断时另带 `total`、`truncated: true` 与 `hint`（更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余，`next_offset` 续取）。`hint` 不写 `offset=10`：候选在「整串精确匹配有多个」时会收窄成那几个，此时 `list_contacts` 的顺序与候选不同，写死偏移会误导 | `mcp_server.py` `_need_confirm` |
 | 3 | CLI 的 `_need_confirm`：stdout 候选 JSON 不变，stderr 说明行截断时追加「（共 N 个，只列了前 10 个）」 | `cli.py` `_need_confirm` |
 | 4 | `search_messages`：hybrid 下全部命中的 `sources` 并集只有一路时，整体去掉每条的 `sources` / `ranks`（在 `_fit_budget` 之前决定，省下的字节也计入预算）；全部命中多路、截断后只剩一路时，也对最终切片去掉；截断后仍 ≥2 路就全部保留。工具描述同步改为「多路才含 sources/ranks」，并从同一描述里省了几个字，工具定义体积不变（3,242 / 11,440 字节） | `mcp_server.py` `search_messages` |
 | 5 | `scripts/mcp_bench.py` 新增 `search_messages#hybrid`（默认 mode，合成环境无向量，即默认态）与 `get_recent_messages#ambiguous`（「同事」命中 19 个联系人） | `scripts/mcp_bench.py` |

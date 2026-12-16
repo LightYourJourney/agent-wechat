@@ -183,7 +183,8 @@ def test_export_full_history_need_confirm_survives_call_tool(monkeypatch):
     assert r.is_error is False
     assert json.loads(r.content[0].text) == {"need_confirm": [
         {"username": "wxid_a", "display": "张三"},
-        {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]}
+        {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}],
+        "untrusted": True}
 
 
 def test_unknown_task_id_envelope_unchanged(monkeypatch, tmp_path):
@@ -468,7 +469,8 @@ def test_export_chat_media_need_confirm_passthrough(monkeypatch):
     res = _call(mcp_server.export_chat_media, contact="张三")
     assert res == {"need_confirm": [
         {"username": "wxid_a", "display": "张三01"},
-        {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]}
+        {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}],
+        "untrusted": True}
 
 
 # ---------- T6：消息信封加稳定标识 msg_key（spec §4.3） ----------
@@ -688,7 +690,8 @@ def test_export_chat_need_confirm_passthrough(monkeypatch):
     res = _call(mcp_server.export_chat, contact="张三")
     assert res == {"need_confirm": [
         {"username": "wxid_a", "display": "张三01"},
-        {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]}
+        {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}],
+        "untrusted": True}
 
 
 # ---------- T11：get_message_parts（第 13 个工具）的信封 ----------
@@ -707,7 +710,7 @@ class _StubCtx:
     def reader(self):
         return SimpleNamespace(iter_parts_input=lambda: iter(self._rows))
 
-    def resolve(self, contact):
+    def resolve(self, contact, *, deny=frozenset()):
         if self._candidates:
             return usecases.NeedConfirm([usecases.Candidate(*c) for c in self._candidates])
         return self._chat_id
@@ -968,7 +971,8 @@ def test_get_message_parts_need_confirm_passthrough(monkeypatch):
     res = _call(mcp_server.get_message_parts, contact="张三", keys="x")
     assert res == {"need_confirm": [
         {"username": "wxid_a", "display": "张三01"},
-        {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}]}
+        {"username": "888@chatroom", "display": "张三（群）", "kind": "group"}],
+        "untrusted": True}
 
 
 def test_get_message_parts_index_unavailable_is_error_envelope(monkeypatch):

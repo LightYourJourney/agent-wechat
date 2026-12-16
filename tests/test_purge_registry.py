@@ -127,6 +127,7 @@ def test_named_scope_on_a_symlinked_home_still_registers(tmp_path, monkeypatch):
     link = tmp_path / "home"
     link.symlink_to(real)
     _redirect(link, monkeypatch)
+    (link / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
     (link / "media").mkdir()
     (link / "media" / "payload.bin").write_bytes(b"x")
     verdicts = _probe_claims_while_deleting(monkeypatch)

@@ -21,7 +21,10 @@ sqlcipher3 = pytest.importorskip("sqlcipher3")
 
 @pytest.fixture(autouse=True)
 def _home(tmp_path, monkeypatch):
-    monkeypatch.setattr(keys.paths, "HOME_DIR", tmp_path / "home")
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
+    monkeypatch.setattr(keys.paths, "HOME_DIR", home)
     monkeypatch.delenv(decrypt.BACKEND_ENV, raising=False)
     decrypt._derive_cached.cache_clear()
 

@@ -187,6 +187,7 @@ def test_stale_awdec_dirs_of_dead_processes_are_swept(tmp_path, monkeypatch):
     from agent_wechat import decrypt
     home = tmp_path / "home"
     (home / "tmp").mkdir(parents=True)
+    (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
     monkeypatch.setattr(paths, "HOME_DIR", home)
     monkeypatch.setattr(decrypt, "_swept_stale", False)
 
@@ -209,6 +210,7 @@ def test_the_sweep_runs_before_the_first_decryption(tmp_path, monkeypatch):
     from agent_wechat import decrypt
     home = tmp_path / "home"
     (home / "tmp").mkdir(parents=True)
+    (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
     monkeypatch.setattr(paths, "HOME_DIR", home)
     monkeypatch.setattr(decrypt, "_swept_stale", False)
 
@@ -246,6 +248,7 @@ def test_the_sweep_keeps_anything_it_cannot_prove_is_dead(tmp_path, monkeypatch)
     """
     home = tmp_path / "home"
     (home / "tmp").mkdir(parents=True)
+    (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
     monkeypatch.setattr(paths, "HOME_DIR", home)
 
     import errno as _errno
@@ -268,6 +271,7 @@ def test_the_tmpdir_the_pipeline_creates_is_recognizable_by_the_sweeper(tmp_path
     """
     home = tmp_path / "home"
     (home / "tmp").mkdir(parents=True)
+    (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
     monkeypatch.setattr(paths, "HOME_DIR", home)
     monkeypatch.setattr(decrypt, "_swept_stale", True)      # 只看它建了什么
 
@@ -301,6 +305,7 @@ def test_the_plaintext_workspace_is_gone_after_success(fake_wechat_db, tmp_path,
     enc, passphrase = fake_wechat_db
     home = tmp_path / "home"
     (home / "tmp").mkdir(parents=True)
+    (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
     monkeypatch.setattr(paths, "HOME_DIR", home)
 
     with decrypt.decrypted(enc, passphrase) as plain:
@@ -319,6 +324,7 @@ def test_a_zero_exit_that_produced_no_file_is_still_a_failure(tmp_path, monkeypa
     db.write_bytes(b"x" * 8192)                     # ≥1 页，过「不足一页」判据
     home = tmp_path / "home"
     (home / "tmp").mkdir(parents=True)
+    (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
     monkeypatch.setattr(paths, "HOME_DIR", home)
 
     class _R:
@@ -364,6 +370,7 @@ def test_the_sweeper_also_reclaims_voice_workspaces(tmp_path, monkeypatch):
     from agent_wechat import decrypt
     home = tmp_path / "home"
     (home / "tmp").mkdir(parents=True)
+    (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
     monkeypatch.setattr(paths, "HOME_DIR", home)
     monkeypatch.setattr(decrypt, "_swept_stale", False)
 
@@ -396,6 +403,7 @@ def test_sqlcipher_is_run_with_a_timeout(tmp_path, monkeypatch):
     from agent_wechat import decrypt
     home = tmp_path / "home"
     (home / "tmp").mkdir(parents=True)
+    (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
     monkeypatch.setattr(paths, "HOME_DIR", home)
     monkeypatch.setattr(decrypt, "_swept_stale", True)
 

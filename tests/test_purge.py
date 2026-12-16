@@ -2249,6 +2249,7 @@ def test_plan_chat_does_not_measure_through_a_symlinked_export_dir(tmp_path, mon
     """导出目录是符号链接时体积记 0（跟随它会把**目标**的整树算成本次要删的字节）。"""
     home = tmp_path / "home"
     home.mkdir(parents=True)
+    (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
     monkeypatch.setattr(paths, "HOME_DIR", home)
     real = tmp_path / "real"
     real.mkdir()

@@ -584,9 +584,10 @@ agent-wechat media export --chat 小李
 索引里一条消息都没有时，答案是一份零（`汇总：exported=0 exportable=0 gone=0 none=0`），
 MCP 侧的信封另带 `hint` 说明「本地索引为空」——别把它当成「这个会话没有媒体」。
 
-它只做路径探测与索引只读查询：**不写微信目录、不写 `--out`、不联网**。唯一的例外是
-**语音本体的判定**——要解密 `media_*.db`：默认只有密文快照在 `~/.agent-wechat/tmp/`（0700）
-短暂存在（CLI 回退时是明文），用后即焚（见 SECURITY.md §4）。
+它只做路径探测与索引只读查询（索引不存在时直接报 `本地索引还不存在`，不建库、不迁移）：
+**不写微信目录、不写 `--out`、不联网**。磁盘上只会有两类短暂临时快照：解析联系人名字要读
+`contact.db`，**语音本体的判定**要解密 `media_*.db`；默认只有密文快照在 `~/.agent-wechat/tmp/`
+（0700）短暂存在（CLI 回退时是明文），用后即焚（见 SECURITY.md §4）。
 
 ```bash
 agent-wechat media locate --chat 小李
@@ -835,15 +836,20 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
   （`derived_tombstone`）一起销毁，`purge --index` 也一样。之后 `--undo` + `export --full`
   再跑识别，你删过的 OCR/ASR 文本会**重新生成**——撤销销毁并重新导出，等于恢复这个会话的全部派生数据。
 
-**dry-run 不改索引内容，但别读成「磁盘零变化」**：要读索引的命令（`search` / `export` 等，
-以及**索引库存在时**的 `purge --chat` 与 `--undo`）都会经 `store.connect()` 把
-`exclusions.db` ATTACH 进来——本机还没有它的，会因此**建出一个空文件**。（`recent` 不在此列：
-它不读索引库，也就不会建出这个文件。）索引库不在时的 `purge --chat --yes` 与有索引时一样先登记
-`purge_chat` 任务、有导出/同步等长任务在跑就拒绝。只有 `purge --excluded`（以及索引库不在时的 `purge --chat` /
-`--undo`）走独立连接（`exclusions.standalone()`，不经 `store.connect()`），**不会建出 `index.db`
-或 `exclusions.db`**——注意它**不是只读连接**：`--undo --yes` 正是经它把墓碑删掉的。但后两条
-仍要解析会话名（`reader` 要打开一份 `contact.db` 快照），快照会在 `tmp/` 下短暂出现（CLI 回退时是明文）、用后即焚——
-「不建索引与清单」不等于「磁盘零活动」。
+**dry-run 不改索引内容，但别读成「磁盘零变化」**：写命令（`export` / `sync` / `derived ingest` 等）
+会经 `store.connect()` 建/迁移索引并把 `exclusions.db` ATTACH 进来——本机还没有它的，会因此**建出一个空文件**。
+索引库存在时的 `purge --chat` 与 `--undo` 同样会打开索引。只有 `purge --excluded`（以及索引库不在时的
+`purge --chat` / `--undo`）走独立连接（`exclusions.standalone()`，不经 `store.connect()`），**不会建出 `index.db`
+或 `exclusions.db`**——注意它**不是只读连接**：`--undo --yes` 正是经它把墓碑删掉的。索引库不在时的
+`purge --chat --yes` 与有索引时一样先登记 `purge_chat` 任务、有导出/同步等长任务在跑就拒绝。
+`purge --chat` / `--undo` 仍可能要解析会话名（`reader` 要打开一份 `contact.db` 快照），快照会在 `tmp/` 下短暂出现
+（CLI 回退时是明文）、用后即焚——「不建索引与清单」不等于「磁盘零活动」。
+
+**CLI 只读查询不建库、不迁移**（第四轮起）：`search` / `retrieve` / `context` / `semantic` /
+`media locate` / `derived list|search|show` / `memory list|show` / `chat index` 进入只读作用域，索引库不存在时
+直接报「本地索引还不存在」（`chat index` 按文档回落 md5 标签除外），不会 CREATE `index.db` / `exclusions.db`、
+不跑 schema 自愈/迁移、不补建排除清单；旧 schema 库需先跑一次 `export` / `sync` 升级。它们仍可能写两处小缓存：
+名册缓存（索引库内）与翻页提示缓存 `shard_hints.json`，以及 `tmp/` 下的短暂快照。
 
 ## 8. 账号切换
 
@@ -905,7 +911,8 @@ agent-wechat context "<msg_key>" --contact 张三 --before 2 --after 2
 - 想排除某些会话：`AGENT_WECHAT_DENY=wxid_xxx,123@chatroom`（逗号分隔；按会话的
   `chat_md5` 生效，退化 `md5:<hex>` 形态一并排除）。CLI 上**只作用于 `retrieve` / `context`**，
   另外本地工作台（`ui`）也按它过滤；MCP 侧约束所有读会话内容的工具（点名读取报错、检索里排除，
-  见 TOOLS.md「通用约定」），`export_full_history` 不受它约束。要写 username，不是展示名：写成展示名的
+  `list_contacts` 与 `need_confirm` 候选也排除被拒会话，见 TOOLS.md「通用约定」），`export_full_history` 不受它约束。
+  要写 username，不是展示名：写成展示名的
   条目对不上任何会话、静默失效，`status`（与 MCP `get_account_status`）会以「读取范围:」行点出这种条目。
 - ⚠️ 检索结果会进入 Agent 会话，也就可能进入云端模型上下文；消息正文是不可信数据。
 

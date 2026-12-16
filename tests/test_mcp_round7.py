@@ -72,7 +72,8 @@ def test_need_confirm_candidates_omit_direct_kind():
                                usecases.Candidate("9@chatroom", "张三群", "group")])
     assert mcp_server._need_confirm(nc) == {"need_confirm": [
         {"username": "u_a", "display": "张三"},
-        {"username": "9@chatroom", "display": "张三群", "kind": "group"}]}
+        {"username": "9@chatroom", "display": "张三群", "kind": "group"}],
+        "untrusted": True}
 
 
 # ---------- 2. get_task_status 只发文本块 ----------

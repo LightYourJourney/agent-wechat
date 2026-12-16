@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import pathlib
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
 from .. import (appmsg, chatview, errors, exclusions, export, keys, media, messages,
@@ -146,13 +146,24 @@ def account_status(account: str | None = None) -> dict:
 
 
 def contacts(query: str = "", limit: int = 200,
-             account: str | None = None, offset: int = 0) -> list[dict]:
+             account: str | None = None, offset: int = 0,
+             deny: Collection[str] = ()) -> list[dict]:
     """联系人模糊搜索。limit 默认 200 是 reader 的默认值：MCP 传 20，CLI 不传。
-    offset：跳过前面多少条（MCP 截断后续取用；负数按 0）。"""
+    offset：跳过前面多少条（MCP 截断后续取用；负数按 0）。
+
+    `deny`（`AGENT_WECHAT_DENY`）：排除命中的联系人（按 `chat_md5` 判，覆盖真名 / 退化 id），
+    在分页之前过滤——否则被拒联系人会占满一页、让 `next_offset` 把后面的人挤掉。
+    """
     off = pkg_clamp_limit(offset, (0, None))
-    rows = pkg_context(account).reader.contacts(query=query or None,
-                                                limit=off + pkg_clamp_limit(limit))
-    return rows[off:]
+    lim = pkg_clamp_limit(limit)
+    reader_ = pkg_context(account).reader
+    if not deny:
+        rows = reader_.contacts(query=query or None, limit=off + lim)
+        return rows[off:]
+    denied_md5 = {messages.chat_md5(c) for c in deny}
+    rows = [r for r in reader_.contacts(query=query or None, limit=None)
+            if messages.chat_md5(r["username"]) not in denied_md5]
+    return rows[off:off + lim]
 
 
 def timeline(chat_id: str, *, account: str | None = None,
@@ -208,7 +219,7 @@ def recent_messages(contact: str, limit: int = 50,
     """
     search.check_ts("before_ts", before_ts)      # 超出 int64 的值绑定进 SQL 时抛裸 OverflowError
     ctx = pkg_context(account)
-    chat_id = ctx.resolve(contact)
+    chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny)
@@ -252,23 +263,26 @@ def _whole_second_page(ctx, chat_id: str, before_ts: int | None,
 
 
 def export_plan(contact: str | None = None, full: bool = False,
-                account: str | None = None) -> ExportPlan | NeedConfirm:
-    """导出目标解析：歧义/未命中和其它工具同一策略（不再自成一派）。"""
+                account: str | None = None, *,
+                deny: frozenset[str] = frozenset()) -> ExportPlan | NeedConfirm:
+    """导出目标解析：歧义/未命中和其它工具同一策略（不再自成一派）。
+    `deny` 只用于过滤歧义候选；`export_full_history` 本身按文档不受 DENY 约束。"""
     ctx = pkg_context(account)
-    chat_id = ctx.resolve_optional(contact)
+    chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     return ExportPlan(account=ctx.account, chat_id=chat_id, full=full)
 
 
 def export_history(contact: str | None = None, full: bool = False,
-                   account: str | None = None) -> dict | NeedConfirm:
+                   account: str | None = None, *,
+                   deny: frozenset[str] = frozenset()) -> dict | NeedConfirm:
     """登记导出长任务，立即返回 {task_id, status}（MCP 走这条；CLI 同步跑 export_plan）。
 
     任务登记归本层所有：core 模块只提供管道（export.run_export / vector.build_index），
     不带任务注册表。
     """
-    plan = pkg_call("export_plan", contact=contact, full=full, account=account)
+    plan = pkg_call("export_plan", contact=contact, full=full, account=account, deny=deny)
     if isinstance(plan, NeedConfirm):
         return plan
 
@@ -353,7 +367,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
     if out_dir:
         paths.refuse_container_out(out_dir)
     ctx = pkg_context(account)
-    chat_id = ctx.resolve(contact)
+    chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny)
@@ -634,8 +648,10 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     索引库读不了抛 `errors.IndexUnavailable`（不是空结果）：一个空 `parts` 只会把「库坏了」
     谎报成「这些消息没有可读内容」——与 `message_media` 同款翻译。
     """
+    if not store.DB_PATH.exists():
+        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     ctx = pkg_context(account)
-    chat_id = ctx.resolve(contact)
+    chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny)      # 读取范围（MCP 入口传入，CLI 不传）
@@ -790,13 +806,17 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
             found.setdefault(p.parent.parent.name, set()).add(p.name)
     if not found:
         return ChatIndexResult(out_dir=str(out_root), file=None, chats=0)
-    ctx = pkg_context(account)
     rows: list[tuple] = []
     # 索引库不存在时**不打开**（`store.open()` 会把空 index.db / exclusions.db 建出来）：按
-    # 「索引里查不到」回落成 md5 形态；只读连接同时避免把写侧迁移带进这个查询。
+    # 「索引里查不到」回落成 md5 形态；也不在这里解析账号——默认账号解析依赖微信运行态，
+    # `purge --index` 之后重建索引页不该因此失败。只读作用域同时避免把写侧迁移带进这个查询。
     if store.DB_PATH.exists():
         try:
-            with store.open_readonly() as con:
+            ctx = pkg_context(account)
+            with store.readonly_scope(), store.open() as con:
+                # 两阶段销毁中已立碑但尚未删行的消息不计入条数（与其它读路径同口径）。
+                tfilter = search.tombstone_filter(con, ctx.account, alias="messages")
+                extra = (" AND " + " AND ".join(tfilter)) if tfilter else ""
                 # 只为磁盘上实际存在的会话查名字与条数：把 chat_md5 分批发进 IN，避免对
                 # 全账号 messages 做无谓的 GROUP BY（只导出少量会话时尤其明显）。
                 md5s = sorted(found)
@@ -808,7 +828,7 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
                         " THEN chat_id END), MAX(chat_id)) AS chat_id,"
                         " count(*) AS n FROM messages WHERE account=?"
                         f" AND chat_md5 IN ({','.join('?' * len(chunk))})"
-                        " GROUP BY chat_md5",
+                        f"{extra} GROUP BY chat_md5",
                         (ctx.account, *chunk)).fetchall()
         except (sqlite3.Error, OSError) as exc:
             # 与 chat_export 同一口径：索引读不了就什么都答不了，且裸异常不得逃出 core 层。

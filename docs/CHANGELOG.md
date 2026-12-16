@@ -3,6 +3,14 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 第四轮全量审查（2026-12-16）
+
+- 安全：CDN 主机白名单（贴纸与朋友圈）先校验主机字符——拒绝 `%`、反斜杠、非 ASCII、控制字符/空白、首尾点与非法标签，封堵 `127.0.0.1%00.tc.qq.com` 之类绕过；`AGENT_WECHAT_HOME` 彻底收紧：拒绝用户主目录及其祖先，已有目录只认专属文件型产物（`media` / `tmp` 等通用目录名不再单独作凭据），属主不符或权限收紧失败即报错；索引库/排除清单文件族与 `HOME/tmp`、同步锁/日志、派生/向量/任务/密钥/提示缓存锁、模型缓存与近似索引目录在打开/写入前过容器写闸，数据库文件族拒绝符号链接、`_harden_db_perms` 用 `O_NOFOLLOW` 防跟随；`list_contacts` 与 `need_confirm` 顶层补 `untrusted: true`，并按 `AGENT_WECHAT_DENY` 过滤联系人/候选（候选全被拒按 `ContactNotFound` 处理）。
+- 只读边界：CLI 只读查询（`search` / `retrieve` / `context` / `semantic` / `media locate` / `derived list|search|show` / `memory list|show` / `chat index`）统一进入 `store.readonly_scope()`，缺索引报 `IndexMissing`，不建库、不迁移、不补建 `exclusions.db`。
+- 正确性：`chat index` 统计排除墓碑消息，索引库不存在时不再解析账号（按 md5 回落）；`purge --parts` 对只有主向量受影响的账号也换 ANN token；派生文本/记忆写入口（`edit_derived` / `delete_derived` / `add_claim` / `set_claim_status` / `delete_claim`）登记 `tasks.claim` 与销毁互斥；`appmsg rebuild` 事务体内裸 sqlite/OSError 统一翻 `IndexUnavailable`；`ensure_tree` 的根目录打开/关闭错误也翻为 `MediaOutputError`；FTS 批量首次导出被中断时降级文案区分「进行中」与「需重跑导出修复」。
+- 优化：`store.resolve_msg_key_map` 批量短键按 `(local_id, create_time)` 建索引，不再逐行×整批重复 `split_key`；导出管道复用 `_decode_row` 的解压结果，图片/视频与 appmsg 不再二次 zstd 解压；`recent` 仅在确有贴纸时才读取/解密 `emoticon.db`。
+- 文档校正：`TOOLS.md` §1 `schema_notes` 计数口径、§2/§3 `untrusted` 与 DENY 候选过滤、§11 临时写入说明、§14 `search_messages` 的 `msg_type`；`get_message_context` 平铺/完整日期描述；`MCP_EFFICIENCY.md` §6 `cursor` 参数名与当前描述体积；`SECURITY.md` / `USAGE.md` / `INSTALL.md` 同步新闸门与 CLI 只读口径。
+
 ### 第三轮全量审查（2026-12-16）
 
 - 安全：非文本引用的内层 appmsg 标题过滤凭据/XML 形态并截到 500 字；`get_message_parts` 顶层补 `untrusted: true`；`AGENT_WECHAT_HOME` 拒绝系统/共享目录与已有无关非空目录；`_atomic` 改为持有 fd 写入并在换名前核对 inode，`media.ensure_tree` 改为 dir_fd 逐级建目录、校验属主并强制 0700；`purge --chat --undo`、`purge --excluded` 与 `logs clean` 补数据目录/容器位置闸门，`--undo --yes` 与在飞任务互斥；工作台派生删除补 `AGENT_WECHAT_DENY` 与可选 `account` 校验。

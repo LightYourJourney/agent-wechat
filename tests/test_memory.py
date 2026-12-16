@@ -149,7 +149,9 @@ def test_evidence_check_and_insert_share_one_write_lock(tmp_path, monkeypatch):
         finally:
             other.close()
         return real()
-    monkeypatch.setattr(derived.uuid, "uuid4", between_check_and_insert)
+    # 只替掉 derived 模块看到的 uuid4（`tasks.claim` 也用全局 uuid.uuid4，不能误触这个探针）
+    import types
+    monkeypatch.setattr(derived, "uuid", types.SimpleNamespace(uuid4=between_check_and_insert))
     derived.add_claim(ACCT, "周末去爬山", evidence=[_key(1)])
     assert seen == ["locked"]
 

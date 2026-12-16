@@ -398,7 +398,7 @@ def test_webui_origin_80_and_mcp_annotations_and_media_empty_kinds(tmp_path, mon
     class _FakeCtx:
         account = "acct"
 
-        def resolve(self, contact):
+        def resolve(self, contact, *, deny=frozenset()):
             return "bob"
 
     monkeypatch.setattr("agent_wechat.usecases.media.pkg_context", lambda _a=None: _FakeCtx())

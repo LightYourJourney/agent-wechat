@@ -319,10 +319,19 @@ def _matched_suffix(hit: dict) -> str:
     return f"（命中{where}：{text[:60]}{'…' if len(text) > 60 else ''}）"
 
 
+def _require_index_for_cli() -> None:
+    """CLI 只读查询的索引前置：缺索引直接报 IndexMissing，不在空目录里建库。"""
+    from . import store
+    if not store.DB_PATH.exists():
+        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+
+
 def cmd_search(args: argparse.Namespace) -> int:
-    from . import usecases
-    res = usecases.search_history(args.query, contact=args.contact, limit=args.n,
-                                  account=args.account)
+    from . import store, usecases
+    with store.readonly_scope():
+        _require_index_for_cli()
+        res = usecases.search_history(args.query, contact=args.contact, limit=args.n,
+                                      account=args.account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
     print(f"mode={res['mode']} total={res['total']}")
@@ -375,11 +384,13 @@ def cmd_retrieve(args: argparse.Namespace) -> int:
     """统一检索（Phase 05）：关键词 / 语义 / RRF 融合，只输出证据片段。"""
     import json
 
-    from . import usecases
-    res = usecases.search_messages(args.query, contact=args.contact,
-                                   account=args.account, after_ts=args.after,
-                                   before_ts=args.before, limit=args.limit,
-                                   mode=args.mode)
+    from . import store, usecases
+    with store.readonly_scope():
+        _require_index_for_cli()
+        res = usecases.search_messages(args.query, contact=args.contact,
+                                       account=args.account, after_ts=args.after,
+                                       before_ts=args.before, limit=args.limit,
+                                       mode=args.mode)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -390,10 +401,12 @@ def cmd_context(args: argparse.Namespace) -> int:
     """第二阶段：按 msg_key 取完整原文与同会话上下文。"""
     import json
 
-    from . import usecases
-    res = usecases.message_context(args.msg_key, contact=args.contact,
-                                   before=args.before, after=args.after,
-                                   account=args.account)
+    from . import store, usecases
+    with store.readonly_scope():
+        _require_index_for_cli()
+        res = usecases.message_context(args.msg_key, contact=args.contact,
+                                       before=args.before, after=args.after,
+                                       account=args.account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -403,7 +416,7 @@ def cmd_context(args: argparse.Namespace) -> int:
 def cmd_derived(args: argparse.Namespace) -> int:
     import json
 
-    from . import derived
+    from . import derived, store
     if args.derived_cmd == "status":
         res = derived.engine_status()
     elif args.derived_cmd == "ingest":
@@ -413,13 +426,16 @@ def cmd_derived(args: argparse.Namespace) -> int:
                              limit=args.limit, force=args.force,
                              allow_all=args.all)
     elif args.derived_cmd == "list":
-        res = derived.list_derived(args.account, chat=args.chat, kind=args.kind,
-                                   status=args.status, limit=args.limit)
+        with store.readonly_scope():
+            res = derived.list_derived(args.account, chat=args.chat, kind=args.kind,
+                                       status=args.status, limit=args.limit)
     elif args.derived_cmd == "search":
-        res = derived.search_derived(args.query, account=args.account,
-                                     chat_id=args.chat, limit=args.limit)
+        with store.readonly_scope():
+            res = derived.search_derived(args.query, account=args.account,
+                                         chat_id=args.chat, limit=args.limit)
     elif args.derived_cmd == "show":
-        res = derived.get_derived(args.derivation_id)
+        with store.readonly_scope():
+            res = derived.get_derived(args.derivation_id)
     elif args.derived_cmd == "edit":
         res = derived.edit_derived(args.derivation_id, args.text)
     else:
@@ -431,15 +447,17 @@ def cmd_derived(args: argparse.Namespace) -> int:
 def cmd_memory(args: argparse.Namespace) -> int:
     import json
 
-    from . import derived
+    from . import derived, store
     if args.memory_cmd == "add":
         res = derived.add_claim(args.account, args.text,
                                 evidence=[k.strip() for k in args.evidence.split(",") if k.strip()],
                                 chat_id=args.chat, note=args.note)
     elif args.memory_cmd == "list":
-        res = derived.list_claims(args.account, status=args.status, limit=args.limit)
+        with store.readonly_scope():
+            res = derived.list_claims(args.account, status=args.status, limit=args.limit)
     elif args.memory_cmd == "show":
-        res = derived.get_claim(args.claim_id)
+        with store.readonly_scope():
+            res = derived.get_claim(args.claim_id)
     elif args.memory_cmd == "delete":
         # 与 show / confirm 同一口径：找不到就是错误（exit 1），不回 `{"deleted": false}` + 退 0
         # ——这是硬删除，id 打错时用户必须知道什么都没删。
@@ -538,9 +556,11 @@ def cmd_logs_clean(args: argparse.Namespace) -> int:
 
 def cmd_semantic(args: argparse.Namespace) -> int:
     """语义检索。chat_id 原样打印（与 search 子命令一致），展示名只用于 MCP 的返回结构。"""
-    from . import usecases, vector
-    res = usecases.semantic_search(args.query, contact=args.contact, limit=args.n,
-                                   account=args.account, max_distance=args.max_distance)
+    from . import store, usecases, vector
+    with store.readonly_scope():
+        _require_index_for_cli()
+        res = usecases.semantic_search(args.query, contact=args.contact, limit=args.n,
+                                       account=args.account, max_distance=args.max_distance)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
     print(f"mode={res['mode']} total={res['total']}")
@@ -648,12 +668,13 @@ def cmd_media_locate(args: argparse.Namespace) -> int:
     `--out`、不联网**；但语音本体的判定要解密 `media_*.db`，明文只在 `~/.agent-wechat/tmp/`
     短暂存在（用后即焚，见 SECURITY.md）。
     """
-    from . import usecases
+    from . import store, usecases
     keys = [s.strip() for s in args.keys.split(",") if s.strip()] if args.keys else None
     months = ([m.strip() for m in args.months.split(",") if m.strip()]
               if args.months else None)
-    res = usecases.message_media(args.chat, keys=keys, months=months, limit=args.limit,
-                                 cursor=args.cursor, out_dir=args.out, account=args.account)
+    with store.readonly_scope():
+        res = usecases.message_media(args.chat, keys=keys, months=months, limit=args.limit,
+                                     cursor=args.cursor, out_dir=args.out, account=args.account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.chat, res)
     print(f"会话 {res.chat_id}    产物根 {res.out_dir}")

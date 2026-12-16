@@ -114,6 +114,8 @@ def sweep_stale_tempdirs() -> int:
 def ensure_home_dirs() -> None:
     global _swept_stale
     paths.ensure_home_dirs()
+    # `HOME/tmp` 本身可能是符号链接；落到微信容器里时 mkdir / mkdtemp 会把明文快照写进容器。
+    paths.refuse_container_write(tmp_dir(), what="解密临时目录")
     try:
         tmp_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as exc:

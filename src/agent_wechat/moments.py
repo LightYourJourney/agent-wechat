@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import pathlib
+import re
 import sqlite3
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -55,12 +56,33 @@ def split_url(url: str | None) -> urllib.parse.SplitResult | None:
         return None
 
 
+_SAFE_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$")
+
+
 def safe_host(url: str | None) -> str | None:
-    """URL → 小写主机名；畸形输入或没有主机时返回 `None`。"""
+    """URL → 合法的小写主机名；畸形输入、没有主机或主机含可疑字符时返回 `None`。
+
+    白名单判据（`sns_media.host_allowed` / `media._cdn_url_allowed`）都经这里拿主机。
+    只做 `endswith(suffix)` 而不校验主机字符会被绕过：`urlsplit` 不解百分号编码，而
+    `urllib` / socket 路径会解——例如 `127.0.0.1%00.tc.qq.com` 后缀命中白名单，解码后
+    却在 NUL 截断成 `127.0.0.1`，请求（带 filekey/token）就发到了白名单外的地址。
+    反斜杠同理：`urlsplit` 留它在 netloc 里，浏览器/部分解析器会按 `/` 处理并改写主机。
+    因此拒绝非 ASCII、`%`、反斜杠、控制字符/空白、空标签与首尾点/连字符的 host。
+    """
     s = split_url(url)
     if s is None:
         return None
-    return (s.hostname or "").lower() or None
+    netloc = s.netloc
+    if "\\" in netloc or "%" in netloc or any(
+            ord(c) <= 0x20 or ord(c) == 0x7f for c in netloc):
+        return None
+    host = (s.hostname or "").lower()
+    if not host or not host.isascii() or len(host) > 253:
+        return None
+    if not _SAFE_HOST_RE.fullmatch(host):
+        return None
+    return host
 
 
 @dataclass(frozen=True)

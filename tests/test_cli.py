@@ -75,6 +75,8 @@ def test_search_clamps_non_positive_limit(env, monkeypatch):
 
     monkeypatch.setattr(account, "resolve_account", lambda a: "acct")
     monkeypatch.setattr(search, "search", fake_search)
+    with store.open():
+        pass
     for n in (-1, 0):
         cli.cmd_search(SimpleNamespace(account=None, contact=None, query="会议", n=n))
         assert seen["limit"] == 1, f"-n {n} 未被夹到 1"
@@ -92,6 +94,7 @@ def test_search_renders_self_as_me(monkeypatch, capsys):
                   "sender_id": "wxid_t", "sender_name": None, "is_self": 1,
                   "content": "今晚一起吃饭吗"}],
         "degraded": []})
+    store.DB_PATH.touch()
     cli.cmd_search(SimpleNamespace(account=None, contact=None, query="吃饭", n=10))
     assert capsys.readouterr().out == (
         "mode=fts total=1\n  [1700000000] wxid_friend01 我: 今晚一起吃饭吗\n")
@@ -144,6 +147,8 @@ def test_semantic_core_error_reaches_stderr_with_hint(env, monkeypatch, capsys):
         raise errors.VectorIndexEmpty("向量索引为空", hint="请先构建向量语义索引")
 
     monkeypatch.setattr(vector, "semantic_search", boom)
+    with store.open():
+        pass
     with pytest.raises(SystemExit) as ei:
         cli.main(["semantic", "爬山"])
     assert ei.value.code == 1
@@ -917,6 +922,8 @@ def test_search_renders_roster_degradation_to_stderr_not_stdout(env, tmp_path,
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="chat_room")
     monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    with store.open():
+        pass
     assert cli.cmd_search(SimpleNamespace(account=ACCT, contact=None,
                                           query="会议记录", n=5)) == 0
     out, err = capsys.readouterr()
@@ -945,6 +952,8 @@ def test_semantic_renders_degradation_to_stderr_not_stdout(monkeypatch, capsys, 
     monkeypatch.setattr(reader, "MessageReader", _DriftedReader)
     monkeypatch.setattr(vector, "semantic_search", lambda *a, **k: {
         "mode": "semantic", "total": 0, "hits": []})
+    with store.open():
+        pass
     assert cli.cmd_semantic(SimpleNamespace(account=None, contact=None,
                                             query="爬山", n=5, max_distance=None)) == 0
     out, err = capsys.readouterr()
@@ -1399,6 +1408,7 @@ def test_cli_query_commands_do_not_print_msg_key(monkeypatch, capsys):
     monkeypatch.setattr(usecases, "search_history",
                         lambda *a, **k: {"mode": "fts", "total": 1, "hits": [hit],
                                          "degraded": []})
+    store.DB_PATH.touch()
     assert cli.cmd_search(SimpleNamespace(query="你好", contact=None, n=5,
                                           account=None)) == 0
     out = capsys.readouterr().out
@@ -1528,6 +1538,7 @@ def test_purge_chat_with_no_messages_still_plans_and_removes_the_export(
     d = home / "media" / md5
     d.mkdir(parents=True)
     (d / "chat.html").write_bytes("<html>解密后的会话</html>".encode())
+    (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
     with store.open() as con:                  # 索引在，但这个会话一行都没有
         store.upsert_batch(con, [_chat_row(1, chat_id="别的会话")])
     _stub_resolution(monkeypatch, "victim")    # 不桩 purge_chat_targets：要跑的正是空集那条路
@@ -1721,6 +1732,7 @@ def test_purge_chat_plan_counts_a_shared_export_dir_once(tmp_path, monkeypatch, 
     d = home / "media" / md5
     d.mkdir(parents=True)
     (d / "chat.html").write_bytes(b"x" * 1_200_000)
+    (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
     with store.open() as con:                    # 有索引的机器（索引库不在时走的是另一条提示）
         store.upsert_batch(con, [_chat_row(1)])
     monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **kw: [
@@ -1748,6 +1760,7 @@ def test_purge_chat_reports_an_undeletable_export_dir_and_exits_1(tmp_path, monk
     media.mkdir()
     link = media / md5
     link.symlink_to(media / "早就没有了")
+    (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1)])
     monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **kw: [
@@ -1848,6 +1861,7 @@ def test_purge_chat_exits_1_even_when_the_check_says_clean(tmp_path, monkeypatch
     media = home / "media"
     media.mkdir()
     (media / md5).symlink_to(media / "早就没有了")
+    (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1)])
     monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **kw: [

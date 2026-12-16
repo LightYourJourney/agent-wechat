@@ -53,8 +53,9 @@ HOME_DIR = pathlib.Path(
 _tm_exclusion_checked = False
 _tm_seen: str | None = None    # 本进程 `ensure_home_dirs` 查到的 `[Excluded]`（见 `time_machine_state`）
 
-# 数据目录顶层可识别的本工具产物（purge 的产物清单在这里的等价名单）：已有目录里只要
-# 有其中任一项，就视为「本工具的数据目录」并允许收紧权限；无关目录一律拒绝。
+# 数据目录顶层可识别的本工具**文件型**产物（第四轮收紧）：已有目录里只有出现其中任一项，
+# 才视为「本工具的数据目录」并允许写入/收紧权限。`media` / `tmp` / `models` 这类通用目录名
+# 不再单独作为凭据——任意项目的 `tmp/` 都可能命中，随后 `purge --all` 会把它当成本工具目录。
 _HOME_MARKER_NAMES = frozenset({
     "passphrase.json", "passphrase.json.lock", "passphrase.json.corrupt",
     "index.db", "index.db-wal", "index.db-shm", "index.db-journal",
@@ -62,15 +63,44 @@ _HOME_MARKER_NAMES = frozenset({
     "tasks.json", "tasks.json.lock", "vector_build.lock", "derived.lock", "shard_hints.json",
     "shard_hints.json.lock", "sync.log", "sync.lock",
     "sync.launchd.out.log", "sync.launchd.err.log",
-    "media", "moments", "tmp", "models", "vector_ann",
 })
 
 
 def _is_home_marker_name(name: str) -> bool:
-    """目录顶层项是否像本工具产物：已知名字，或已知产物被 SIGKILL 留下的 `.tmp` 残骸。"""
+    """目录顶层项是否像本工具产物：已知**文件型**产物，或它被 SIGKILL 留下的 `.tmp` 残骸。"""
     if name in _HOME_MARKER_NAMES:
         return True
     return name.endswith(".tmp") and any(name.startswith(m + ".") for m in _HOME_MARKER_NAMES)
+
+
+def _user_home_dirs() -> tuple[pathlib.Path, ...]:
+    """数据目录闸门用的「用户主目录」候选（`$HOME`、uid 的家目录、`$SUDO_UID` 的家目录），
+    均已 resolve。与 purge 的同名判据同口径，避免 sudo 下 HOME 变成 /var/root 时漏拦。"""
+    raw = {pathlib.Path.home()}
+    env_home = os.environ.get("HOME")
+    if env_home:
+        raw.add(pathlib.Path(env_home))
+    uids = [os.getuid()]
+    sudo_uid = os.environ.get("SUDO_UID", "")
+    if sudo_uid.isdigit():
+        uids.append(int(sudo_uid))
+    try:
+        import pwd
+    except ImportError:
+        pwd = None
+    if pwd is not None:
+        for uid in uids:
+            try:
+                raw.add(pathlib.Path(pwd.getpwuid(uid).pw_dir))
+            except KeyError:
+                continue
+    out = []
+    for h in raw:
+        try:
+            out.append(h.resolve(strict=False))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return tuple(out)
 
 
 def protected_system_dirs() -> frozenset[pathlib.Path]:
@@ -122,6 +152,11 @@ def refuse_unsafe_home_location() -> None:
         raise HomeUnavailable(
             f"拒绝把数据目录指向系统或共享目录：{resolved}",
             hint="AGENT_WECHAT_HOME 必须指向独立的数据子目录（如 ~/.agent-wechat）")
+    for home in _user_home_dirs():
+        if resolved == home or home.is_relative_to(resolved):
+            raise HomeUnavailable(
+                f"拒绝把数据目录指向用户主目录或其祖先：{resolved}",
+                hint="AGENT_WECHAT_HOME 必须指向独立的数据子目录（如 ~/.agent-wechat）")
     if resolved.exists():
         try:
             if not resolved.is_dir():
@@ -137,7 +172,7 @@ def refuse_unsafe_home_location() -> None:
             raise HomeUnavailable(
                 f"拒绝把已有目录用作数据目录（看起来不是本工具的数据目录）：{HOME_DIR}",
                 hint="AGENT_WECHAT_HOME 指向空目录，或已含 index.db / passphrase.json / "
-                     "media 等本工具产物的目录；本次不会改动该目录")
+                     "tasks.json 等本工具文件型产物的目录；本次不会改动该目录")
 
 
 def in_wechat_container(p: str | pathlib.Path) -> bool:
@@ -314,6 +349,25 @@ def mcp_out_roots() -> tuple[pathlib.Path, ...]:
     return tuple(roots)
 
 
+def refuse_container_write(p: str | pathlib.Path, *, what: str = "数据") -> None:
+    """写侧子路径闸门：`p` 解析后落在微信容器（或其祖先）内、或判不出来时拒绝写入。
+
+    与 `refuse_container_out` 共用同一份 `_write_gate_refuses` 判据；用于数据目录下的
+    已知写入点（索引库文件族、排除清单、`tmp/`、同步锁与日志）——它们各自都可能是符号链接，
+    不能只靠 `AGENT_WECHAT_HOME` 本体的闸门。调用方应在打开/创建/写入之前调用。
+    """
+    _require_guard_resolvable()
+    try:
+        target = pathlib.Path(p).expanduser()
+    except RuntimeError:
+        target = pathlib.Path(p)
+    if _write_gate_refuses(target):
+        raise ContainerWriteRefused(
+            f"拒绝把{what}写入微信容器目录（{container_bundle()} 及其所有上级目录）：{p}",
+            hint="检查 AGENT_WECHAT_HOME 下的路径是否被符号链接指向容器，"
+                 "或把数据目录指向容器之外（例如 ~/.agent-wechat）")
+
+
 def refuse_mcp_out(out_dir: str | None, default_root: pathlib.Path | None = None) -> None:
     """MCP 的 `out_dir` 不在放行范围内 → `OutDirRefused`。**只给 MCP 入口用**。
 
@@ -349,27 +403,36 @@ def refuse_mcp_out(out_dir: str | None, default_root: pathlib.Path | None = None
 
 
 def _tighten_home_mode() -> None:
-    """把**已存在**的数据目录收紧到 0700（SECURITY：「全目录 0700」）。
+    """把**已存在**的数据目录收紧到 0700（SECURITY：「全目录 0700」），失败即报错。
 
     `mkdir(mode=0o700)` 只管新建：`AGENT_WECHAT_HOME` 指向一个既有的 0755 目录时，里面的
     明文索引（sqlite 建的文件是 0644）对本机其他用户可读。父目录 0700 即可挡住其下全部
-    文件，故只收紧这一层。**不碰 `$HOME` 及其祖先**：把它们 chmod 掉是越权的副作用。
-    收紧失败（目录不归本用户）不抛——`doctor` 会把权限问题报出来。
+    文件，故只收紧这一层。**`$HOME` 及其祖先已在位置闸门拒绝**，这里不再需要放过它们。
 
-    **数据目录本身是符号链接时不动**：`os.chmod` 跟着链接改的是**目标**（`AGENT_WECHAT_HOME`
-    指向某个共享目录时，会把那个目录一起收紧——那不是我们的目录）。
+    属主不是当前用户、或 chmod 失败（权限不足 / 只读挂载 / IO 错误）时**必须拒绝继续写入**：
+    静默继续会让明文索引落进收不紧权限的目录。**数据目录本身是符号链接时不动其目标**：
+    `os.chmod` 跟着链接改的是目标（那不是我们的目录）；但目标的属主仍须是当前用户。
     """
     try:
-        if HOME_DIR.is_symlink():
-            return
-        if HOME_DIR.stat().st_mode & 0o077 == 0:
-            return
-        home = pathlib.Path.home().resolve()
-        if HOME_DIR.resolve() in (home, *home.parents):
-            return
+        st = HOME_DIR.stat()
+    except OSError as exc:
+        raise HomeUnavailable(
+            f"数据目录不可用：{HOME_DIR}",
+            hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可用") from exc
+    if st.st_uid != os.geteuid():
+        raise HomeUnavailable(
+            f"数据目录不归当前用户所有：{HOME_DIR}",
+            hint="AGENT_WECHAT_HOME 必须指向当前用户拥有的独立目录（如 ~/.agent-wechat）")
+    if HOME_DIR.is_symlink():
+        return
+    if st.st_mode & 0o077 == 0:
+        return
+    try:
         os.chmod(HOME_DIR, 0o700)
-    except OSError:
-        pass
+    except OSError as exc:
+        raise HomeUnavailable(
+            f"无法把数据目录权限收紧到 0700：{HOME_DIR}",
+            hint=f"{exc}；请先手工修正目录权限与属主后重试") from exc
 
 
 def ensure_home_dirs() -> None:

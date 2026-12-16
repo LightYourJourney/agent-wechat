@@ -127,6 +127,10 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
     会通过白名单并真的向该端口发起连接，恶意 XML 可借此对这几台微信 CDN 主机做端口探测。
     现在显式端口不是 80/443、或端口写法畸形（越界 / 非数字）的一律判白名单外、一个请求都不发；
     首跳与每一跳重定向共用这个判据（`sns_media.https_allowed`）。
+  - **主机字符严格校验**（第四轮起）：主机名含 `%`、反斜杠、非 ASCII、控制字符/空白、空标签、首尾点/
+    连字符的一律拒绝——`endswith` 后缀匹配会被 `127.0.0.1%00.tc.qq.com` 这类主机绕过（`urlsplit`
+    不解码，底层 socket 路径在 NUL 截断），反斜杠也会被不同解析器当成路径分隔符；贴纸 CDN 与朋友圈
+    CDN 共用这一判据（`moments.safe_host`）。
 - **发送内容**：请求只携带微信自己签发的媒体 `token` 与固定 `User-Agent`
   （`MicroMessenger Client`），**不含本机任何聊天 / 索引 / 密钥内容**，无请求体。
 - **不走代理**：一律直连，不读 `http_proxy` 等环境变量。
@@ -225,17 +229,22 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
   同样在写入 / 建目录前过闸（`media.ensure_tree`），`purge --chat` 也检查 `media/` 不得经
   符号链接解析进容器；
   **`AGENT_WECHAT_HOME` 指进同一范围时，`paths.ensure_home_dirs` 同样拒绝**（本工具的数据
-  目录整体不落容器）；解密用 db+wal+shm **快照**进行，即使微信正在写入也不受影响
+  目录整体不落容器）；数据目录下的已知写入子路径（索引库 / 排除清单文件族、`HOME/tmp`、同步锁与日志、
+  任务/派生/向量/密钥/提示缓存锁、模型缓存目录、近似索引目录）也在打开或写入前按解析后的路径再过一次容器写闸，指向容器的符号链接
+  被拒绝；索引库 / 排除清单文件族若是符号链接同样拒绝，文件族权限加固用 `O_NOFOLLOW` 打开后 `fchmod`；
+  解密用 db+wal+shm **快照**进行，即使微信正在写入也不受影响
   （其余已知口子见下面的边界段）
 - **账号隔离**：数据目录按 `wxid` 物理隔离；passphrase 按账号分键；读取/导出默认
   操作**当前登录账号**，可用 `--account` 显式指定本机已有账号。**技术上无法访问
   未在本机登录过的他人账号数据**（没有其密钥）
 - **权限边界**：不使用辅助功能权限；不需要关闭 SIP；MCP 走 stdio，不监听任何网络端口
-- **标了只读的 MCP 工具**（`readOnlyHint`）与工作台 GET 接口不改微信数据；依赖本地索引的那六个在索引库不存在时直接答
-  「本地索引还不存在」，**不建库**（不会在空数据目录下凭空建出 `index.db` 与 `exclusions.db`）。只读入口进入
-  `store.readonly_scope()`：不跑 schema 自愈/迁移、不改文件权限，`exclusions.db` 缺失时用内存空表，已有的以只读方式
-  ATTACH；旧 schema 库需先跑一次 export/sync 升级。它们会写的只有两处小缓存：检索前刷新的名册缓存
-  （`display_names`，在索引库内）与翻页提示缓存 `shard_hints.json`；解析联系人/语音时仍可能在 `tmp/` 产生短暂密文快照（见 §4）
+- **标了只读的 MCP 工具**（`readOnlyHint`）、工作台 GET 接口与 CLI 只读查询（`search` / `retrieve` / `context` /
+  `semantic` / `media locate` / `derived list|search|show` / `memory list|show` / `chat index`）不改微信数据；
+  依赖本地索引的入口在索引库不存在时直接答「本地索引还不存在」，**不建库**（不会在空数据目录下凭空建出
+  `index.db` 与 `exclusions.db`）。只读入口进入 `store.readonly_scope()`：不跑 schema 自愈/迁移、不改文件权限，
+  `exclusions.db` 缺失时用内存空表，已有的以只读方式 ATTACH；旧 schema 库需先跑一次 export/sync 升级。
+  它们会写的只有两处小缓存：检索前刷新的名册缓存（`display_names`，在索引库内）与翻页提示缓存
+  `shard_hints.json`；解析联系人/语音时仍可能在 `tmp/` 产生短暂密文快照（见 §4）
 
 **上面那条「不存在写路径」的边界**：产品面的两个同族口子（`AGENT_WECHAT_HOME` 指进容器、
 容器的祖先不收）已于 **2026-10-18** 收进判据（用户裁定「两条都收」）。**产品面上没有
@@ -249,7 +258,7 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 
 | 控制项 | 措施 |
 |---|---|
-| 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读）；索引库与排除清单的文件族（`index.db` / `exclusions.db` 及 `-wal` / `-shm`）回收紧到 `0600`——`AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（不顺着链接改目标目录权限）也不被同机其他用户读到。数据目录闸门拒绝系统 / 共享目录（`/tmp`、`/private/tmp`、`/var`、`/Library` 等及 `$TMPDIR` 根）与已有非空且不含本工具标记（`index.db` / `passphrase.json` / `media` 等）的无关目录 |
+| 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读）；索引库与排除清单的文件族（`index.db` / `exclusions.db` 及 `-wal` / `-shm` / `-journal`）回收紧到 `0600`（`O_NOFOLLOW` + `fchmod`，不跟随符号链接）——`AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（不顺着链接改目标目录权限）也不被同机其他用户读到。数据目录闸门拒绝用户主目录及其祖先、系统 / 共享目录（`/tmp`、`/private/tmp`、`/var`、`/Library` 等及 `$TMPDIR` 根）与已有非空且不含本工具**文件型**标记（`index.db` / `passphrase.json` / `tasks.json` 等；`media` / `tmp` 这类通用目录名不再单独作凭据）的无关目录；目录属主不是当前用户或权限收紧失败时直接报错、不再继续写入 |
 | 全盘加密 | 索引明文依赖 **FileVault**（**建议开启**，见 INSTALL.md）；未开 FileVault 的机器不建议使用本项目的导出功能。⚠️ **代码不校验也不阻断**，建议自行用 `fdesetup status` 确认 |
 | 备份排除 | 代码先用 `tmutil isexcluded` 查询，未排除时自动执行 `tmutil addexclusion ~/.agent-wechat`（每个进程查一次；已排除不再重复执行）；失败时请手动执行，防止明文档案绕过 FileVault 进入备份盘 |
 | 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表；写出时的临时文件 `<out>.<pid>.<tid>.tmp` 同为整库明文，进程被强杀留下的残留由下一次写同一个 `--out` 时清掉，只清死进程的）。所有 `atomic_write` / `atomic_copy`（媒体、会话页、朋友圈页、提示缓存、索引页等）写前都会清同目标的死进程残骸（`paths.sweep_stale_tmp`），强杀留下的明文 tmp 不会永久留存；临时文件以 `O_EXCL | O_NOFOLLOW` 建出后**持有同一个 fd 写入**（`os.fdopen` + `fchmod` + `fsync`），换名前核对路径与 fd 的 `(st_dev, st_ino)` 一致，不再按路径重开；`media.ensure_tree` 从 `/` 起逐级 `mkdir(dir_fd=…)`/`open(O_DIRECTORY | O_NOFOLLOW, dir_fd=…)`，root 及以下校验属主并强制 `fchmod(0700)`，失败直接报 `MediaOutputError`（不再静默继续写） |
@@ -348,7 +357,7 @@ Time Machine 的排除是绑在 **inode** 上的扩展属性，文件一旦被�
 | 2 | **git 提交**（含提交信息） | `pre-commit` + `commit-msg` 两个钩子，命中即拦。**这是本仓库唯一反复复发过的出口（2026-09-13 / 09-17 / 09-27 三次）**。机制：钩子**源随仓库入库**（`security/hooks/`，带执行位），每个 clone 跑一次 `git config core.hooksPath security/hooks`；`pull` 后**立即生效、不需要重装**，且**安装路径**上丢不了执行位（由 git 跟踪）——但本地 `chmod -x` 仍会让 git 跳过钩子，自检会报出来。⚠️ 该 clone 下 `.git/hooks/` 被**整体旁路**。**自检**：`uv run python security/scan.py --check-hooks`（五态；它的失效形态可以完全静默，所以要主动跑）。本机**已装且已验**：2026-10-12 实测伪造值提交被 `pre-commit` 拦、只进提交信息的同串被 `commit-msg` 拦（四条与收尾自证见 spec §7 的执行记录）——「**已装**」与「**已验**」是两件事，这行现在两者都有 |
 | 3 | 备份 | 承载内容的位置已 `tmutil addexclusion`（见 §4），**当下七条全在排除范围内**。⚠️ 其中 `~/.claude/bash-commands.log` 是**活跃日志**：文件重建后排除随旧 inode 一起丢失（实测发生过一次），**要定期用 `tmutil isexcluded` 复查、丢了就 `tmutil addexclusion` 重做**。**清单是短的、人工确认的**——不要照抄扫描输出（扫描会把第三方插件夹具也列进来） |
 | 4 | `/tmp` | 一次性清理，不改配置。系统重启也会清 |
-| 5 | MCP 信封 → LLM | **无机制，且已不可撤回**（见 §1）。读取范围 `AGENT_WECHAT_DENY` 约束 MCP 所有读会话内容的工具（含 `export_moments`，动态作者与评论 / 点赞者都拦；点名读取报错、检索在 SQL/KNN 里排除，按 `chat_md5` 判；`get_message_media` / `get_message_parts` 只对 `contact` 判，`keys` 里属于被拒或其它会话的 key 进 `unanswered`；`export_full_history` 只写本地索引，不受约束），CLI 上只约束 `retrieve`/`context`，另有本地工作台（`ui`）。它是本地配置，不是安全边界——数据仍在索引里，管的只是「哪些会话不进信封」 |
+| 5 | MCP 信封 → LLM | **无机制，且已不可撤回**（见 §1）。读取范围 `AGENT_WECHAT_DENY` 约束 MCP 所有读会话内容的工具（含 `export_moments`，动态作者与评论 / 点赞者都拦；点名读取报错、检索在 SQL/KNN 里排除，按 `chat_md5` 判；`get_message_media` / `get_message_parts` 只对 `contact` 判，`keys` 里属于被拒或其它会话的 key 进 `unanswered`；`list_contacts` 与 `need_confirm` 候选同样排除被拒会话；`export_full_history` 只写本地索引，不受约束），CLI 上只约束 `retrieve`/`context`，另有本地工作台（`ui`）。它是本地配置，不是安全边界——数据仍在索引里，管的只是「哪些会话不进信封」 |
 
 **自动层的触发边界**（EA-066）：`pre-commit` / `commit-msg` 只由 `git commit` 触发（`merge`
 会触发 `commit-msg`）；`cherry-pick` / `revert` / `rebase` **两枚都不触发**。经这些路径进来的

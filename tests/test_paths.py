@@ -509,13 +509,14 @@ def test_an_existing_loose_data_dir_is_tightened_to_0700(tmp_path, monkeypatch):
     assert home.stat().st_mode & 0o777 == 0o700
 
 
-def test_the_user_home_itself_is_never_chmodded(tmp_path, monkeypatch):
-    """数据目录误指到 `$HOME` 时不得顺手把主目录收紧——那是越权的副作用。"""
+def test_the_user_home_itself_is_rejected(tmp_path, monkeypatch):
+    """数据目录就是 `$HOME` 本身（或其祖先）时拒绝：绝不把主目录当数据目录或收紧权限。"""
     tmp_path.chmod(0o755)
     monkeypatch.setattr(paths.pathlib.Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
     monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
-    paths.ensure_home_dirs()
+    with pytest.raises(errors.HomeUnavailable, match="用户主目录"):
+        paths.ensure_home_dirs()
     assert tmp_path.stat().st_mode & 0o777 == 0o755
 
 

@@ -163,6 +163,7 @@ def default_asr() -> WhisperCliAsr:
 def _lock() -> Iterator[None]:
     paths.ensure_home_dirs()
     lock = paths.HOME_DIR / LOCK_NAME
+    paths.refuse_container_write(lock, what="派生锁")
     try:
         f = open(lock, "a")
     except OSError as exc:
@@ -555,7 +556,8 @@ def edit_derived(derivation_id: str, text: str, *, now: int | None = None) -> di
     if not text or not text.strip():
         raise errors.DerivedInputError(
             "纠正后的文本不能为空", hint="要删除请用 `derived delete`")
-    with _open_index() as con:
+    # 登记在飞记录：与 purge 双向互斥（销毁中途不许把派生文本写回来，反之有销毁在跑时拒绝写入）。
+    with tasks.claim("derived_edit"), _open_index() as con:
         store.begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
         if row["status"] == "deleted":
@@ -577,7 +579,7 @@ def delete_derived(derivation_id: str, *, now: int | None = None,
     `deny`（工作台传入的 `AGENT_WECHAT_DENY`）命中该派生所属会话时拒绝；`account` 非空时
     还要求行属于该账号（工作台显式账号校验）。"""
     stamp = int(now if now is not None else time.time())
-    with _open_index() as con:
+    with tasks.claim("derived_delete"), _open_index() as con:
         store.begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
         if account is not None and row["account"] != account:
@@ -709,7 +711,7 @@ def add_claim(account: str, claim: str, *, evidence: list[str],
         raise errors.DerivedInputError(
             "事实记忆必须有原始证据", hint="给至少一个 msg_key（来自检索结果）")
     stamp = int(now if now is not None else time.time())
-    with _open_index() as con:
+    with tasks.claim("memory_add"), _open_index() as con:
         # v10 前的 4 段旧键唯一时换成新键；重复 key 去重（PK 冲突会逃出项目异常）
         evidence = store.resolve_msg_keys(con, account, evidence)
         # 证据判据与写入同一把写锁（同 `store.upsert_batch` 的立场）：判完、写之前 `purge --chat`
@@ -766,7 +768,7 @@ def set_claim_status(claim_id: str, status: str, *, conflicts_with: str | None =
         raise errors.DerivedInputError(
             f"未知状态：{status}", hint=f"可用：{', '.join(CLAIM_STATUSES)}")
     stamp = int(now if now is not None else time.time())
-    with _open_index() as con:
+    with tasks.claim("memory_status"), _open_index() as con:
         store.begin_immediate(con)  # 确认证据和迁移状态期间，purge 不能撤掉最后一条证据
         row = con.execute("SELECT status, account FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
@@ -830,7 +832,7 @@ def list_claims(account: str, *, status: str | None = None,
 
 
 def delete_claim(claim_id: str) -> bool:
-    with _open_index() as con:
+    with tasks.claim("memory_delete"), _open_index() as con:
         row = con.execute("SELECT 1 FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
         if row is None:

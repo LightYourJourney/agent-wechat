@@ -42,7 +42,7 @@ class _FakeCtx:
         self.account, self._chat = account, chat_id
         self.reader = _FakeReader(drift)
 
-    def resolve(self, contact):
+    def resolve(self, contact, *, deny=frozenset()):
         return self._chat
 
     def drift(self):

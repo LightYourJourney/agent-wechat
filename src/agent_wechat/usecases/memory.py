@@ -1,6 +1,7 @@
 """销毁与回填用例：按会话销毁目标、媒体引用/部件/位置名片的回填。"""
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 
 from typing import TYPE_CHECKING
@@ -9,10 +10,22 @@ from .. import appmsg, errors, exclusions, messages, store
 from ._core import NeedConfirm, in_flight, pkg_call, pkg_context
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from ._core import ChatContext, Degradation
 from .media import _decode_extra
+
+
+@contextlib.contextmanager
+def _open_rebuild_index() -> Iterator[sqlite3.Connection]:
+    """appmsg 回填的索引连接：事务体内裸 sqlite/OSError 统一翻成 IndexUnavailable（core 契约）。"""
+    try:
+        with store.open() as con:
+            yield con
+    except (sqlite3.Error, OSError) as exc:
+        raise errors.IndexUnavailable(
+            f"appmsg 回填写不进去：{errors.redact(str(exc))}",
+            hint="检查索引库权限与磁盘空间；索引可能被占用或损坏，等其它写入结束后重试") from exc
 
 
 def _report_degraded(ctx: ChatContext,
@@ -239,7 +252,7 @@ def appmsg_rebuild_parts(account: str | None = None,
     prefix = f"{ctx.account}|"
     parts = rejected = malformed = 0
     skipped = 0
-    with store.open() as con:
+    with _open_rebuild_index() as con:
         # **入口就把事务开成 IMMEDIATE**：本函数是这次写入的事务 owner（commit 在
         # `store.open()` 出口），而 `flush()` 里那句 TEMP 表（sid_map）的 INSERT 会先开出一个
         # **deferred** 事务——`con.in_transaction` 为真、但主库写锁还没拿到

@@ -279,7 +279,7 @@ def test_cli_four_commands_render_ambiguity_identically(name, run, stub, capsys,
 def test_mcp_tools_return_need_confirm_envelope(name, kwargs, stub):
     _ambiguous(stub)
     res = getattr(mcp_server, name)(**kwargs)
-    assert res == {"need_confirm": MCP_EXPECTED}
+    assert res == {"need_confirm": MCP_EXPECTED, "untrusted": True}
 
 
 def test_mcp_and_cli_report_miss_identically(stub):
@@ -320,7 +320,7 @@ def test_export_ambiguity_returns_need_confirm_not_not_found(stub, monkeypatch):
     monkeypatch.setattr(usecases.tasks, "start", _boom)
     res = mcp_server.export_full_history(contact="张三")
     assert "error" not in res, res
-    assert res == {"need_confirm": MCP_EXPECTED}
+    assert res == {"need_confirm": MCP_EXPECTED, "untrusted": True}
 
 
 def test_cli_export_ambiguity_lists_candidates(stub, monkeypatch, capsys):

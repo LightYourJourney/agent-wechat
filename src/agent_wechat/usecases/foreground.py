@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import pathlib
+import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
@@ -34,7 +35,10 @@ def export_now(plan: ExportPlan, *, progress: Callable[[int], None],
                                   pkg_call("collect_degradations", r)),
                               on_skipped=on_skipped)
         with store.open() as con:
-            counts = store.counts(con)
+            try:
+                counts = store.counts(con)
+            except (sqlite3.Error, OSError) as exc:
+                raise store.index_unavailable(exc) from exc
     return ForegroundExport(rows=n, counts=counts, degraded=tuple(degraded))
 
 

@@ -147,6 +147,7 @@ def _file_lock(create: bool = True) -> Iterator[None]:
     """
     lock = lock_file()
     try:
+        paths.refuse_container_write(lock, what="任务锁")
         if create:      # `create=False`：目录不在就失败（补写不许把 purge 掉的数据目录建回来）
             lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         f = open(lock, "a")

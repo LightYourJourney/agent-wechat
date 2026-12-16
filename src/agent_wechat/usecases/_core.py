@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import ParamSpec, TypeVar
 
 from .. import account as acc_mod
-from .. import errors, reader, store, tasks
+from .. import errors, messages, reader, store, tasks
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -193,11 +193,20 @@ class ChatContext:
             self._reader = reader.MessageReader(self.account)
         return self._reader
 
-    def resolve(self, contact: str, *, prefer_exact: bool = True) -> str | NeedConfirm:
-        """contact → 唯一 chat_id；歧义返回候选，未命中抛 ContactNotFound。"""
+    def resolve(self, contact: str, *, prefer_exact: bool = True,
+                deny: frozenset[str] = frozenset()) -> str | NeedConfirm:
+        """contact → 唯一 chat_id；歧义返回候选，未命中抛 ContactNotFound。
+
+        `deny`（`AGENT_WECHAT_DENY`）命中的候选从列表里排除，且不计入 `total`；全部被拒时
+        按找不到处理，不泄露被拒联系人的元数据（显示名 / username / 数量）。
+        """
         chat_id, cands = self.reader.resolve_one(contact, prefer_exact=prefer_exact)
         if chat_id:
             return chat_id
+        if deny and cands:
+            denied_md5 = {messages.chat_md5(c) for c in deny}
+            cands = [c for c in cands
+                     if messages.chat_md5(c["username"]) not in denied_md5]
         if not cands:
             # 文案保持中立于入口：CLI 该提示 `contacts`、MCP 该提示 `list_contacts`，
             # 后缀由各自的适配层追加——本层不产生展示文案。
@@ -206,12 +215,14 @@ class ChatContext:
                             for c in cands[:MAX_CANDIDATES]],
                            total=len(cands))
 
-    def resolve_optional(self, contact: str | None) -> str | None | NeedConfirm:
+    def resolve_optional(self, contact: str | None, *,
+                         deny: frozenset[str] = frozenset()
+                         ) -> str | None | NeedConfirm:
         """可选 contact：空 → None（不限会话）；否则同 resolve（歧义给候选、未命中抛错）。
 
         三个「可选 contact」的用例共用，省得同一段判断在每处重写。
         """
-        return self.resolve(contact) if contact else None
+        return self.resolve(contact, deny=deny) if contact else None
 
     def drift(self) -> tuple[Degradation, ...]:
         """本次调用见过的降级（`Degradation` 元组——结果类型里装的是它，转成信封归入口层）。

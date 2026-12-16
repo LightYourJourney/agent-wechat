@@ -47,10 +47,10 @@ def test_need_confirm_over_ten_says_truncated_and_how_to_continue():
 def test_need_confirm_at_most_ten_keeps_its_shape():
     nc = _Ctx(usecases.MAX_CANDIDATES).resolve("同事")
     out = mcp_server._need_confirm(nc)
-    assert list(out) == ["need_confirm"] and len(out["need_confirm"]) == 10
+    assert list(out) == ["need_confirm", "untrusted"] and len(out["need_confirm"]) == 10
     # 老的直接构造（不带 total）同样不多出键
     assert list(mcp_server._need_confirm(usecases.NeedConfirm(
-        [usecases.Candidate("u_a", "张三", "direct")]))) == ["need_confirm"]
+        [usecases.Candidate("u_a", "张三", "direct")]))) == ["need_confirm", "untrusted"]
 
 
 def test_cli_need_confirm_truncation_adds_total_to_stderr(capsys):

@@ -42,7 +42,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     paths.ensure_home_dirs()
     from .. import messages, moments, moments_html, retrieval, sns_media
     ctx = pkg_context(account)
-    author = ctx.resolve_optional(contact)
+    author = ctx.resolve_optional(contact, deny=deny)
     if isinstance(author, NeedConfirm):
         return author
     retrieval.ensure_allowed(author, deny)

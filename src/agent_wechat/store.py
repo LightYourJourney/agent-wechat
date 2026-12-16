@@ -824,14 +824,53 @@ def reset_vector_changes(con: sqlite3.Connection, account: str | None = None) ->
 def _harden_db_perms(*dbs: pathlib.Path) -> None:
     """把索引库 / 排除清单的文件族收到 0600（尽力而为）。父目录 0700 被挡住时通常无感，
     但 `AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（`_tighten_home_mode` 刻意不改
-    链接目标权限），SQLite 建出的基库与 WAL/SHM 默认 0644 会让同机其他用户读到明文页。"""
+    链接目标权限），SQLite 建出的基库与 WAL/SHM 默认 0644 会让同机其他用户读到明文页。
+
+    用 `O_NOFOLLOW` 打开后 `fchmod`：不跟随符号链接改目标权限（符号链接文件族在
+    `_refuse_unsafe_db_paths` 已拒绝，这里再做一层 fd 级纵深防御）。"""
     for db in dbs:
         for f in (db, pathlib.Path(f"{db}-wal"), pathlib.Path(f"{db}-shm"),
                   pathlib.Path(f"{db}-journal")):
+            fd = -1
             try:
-                os.chmod(f, 0o600)
+                fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+                os.fchmod(fd, 0o600)
             except OSError:
                 pass
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+
+def _refuse_unsafe_db_paths(db: pathlib.Path, ex_path: pathlib.Path | None = None) -> None:
+    """索引库 / 排除清单文件族的写侧闸门（第四轮加固）。
+
+    数据目录本体过了闸，不代表下面的文件不是符号链接：`HOME/index.db` 或
+    `HOME/exclusions.db` 指向微信容器时，`sqlite3.connect` / ATTACH / 迁移 / `_harden_db_perms`
+    会沿着链接写进容器；指向容器外任意文件也会改坏它。因此在打开连接前：
+    ① 文件族里任何**已存在**的基库 / WAL / SHM / journal 是符号链接 → 拒绝；
+    ② 基库、排除清单及其文件族解析后落在容器（或判不出来）→ `ContainerWriteRefused`。
+    """
+    families = [(db, "索引库")]
+    if ex_path is not None:
+        families.append((ex_path, "排除清单"))
+    for base, what in families:
+        # 先把文件族里的符号链接全部拒掉（不跟随链接打开/改权限）；再对基库路径（缺失时
+        # 解析到的父目录）与已存在的文件族过容器写闸。
+        family = [base, pathlib.Path(f"{base}-wal"), pathlib.Path(f"{base}-shm"),
+                  pathlib.Path(f"{base}-journal")]
+        for f in family:
+            if f.is_symlink():
+                raise errors.IndexUnavailable(
+                    f"{what}路径是符号链接，拒绝使用：{f}",
+                    hint="把该符号链接换回普通文件或删掉；数据目录下的数据库文件不能是符号链接")
+        paths.refuse_container_write(base, what=what)
+        for f in family[1:]:
+            if f.exists():
+                paths.refuse_container_write(f, what=what)
 
 
 _readonly_state = threading.local()
@@ -883,17 +922,18 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     readonly = in_readonly_scope()
     if not readonly:
         paths.ensure_home_dirs()
-    db = db_path or DB_PATH
+    db = pathlib.Path(db_path or DB_PATH)
+    ex_path = exclusions.path_for(db)
+    _refuse_unsafe_db_paths(db, ex_path)
     con = None
     try:
         if readonly:
-            if not pathlib.Path(db).exists():
+            if not db.exists():
                 raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
             con = sqlite3.connect(paths.sqlite_rw_uri(db), uri=True)
         else:
             con = sqlite3.connect(db)
         con.row_factory = sqlite3.Row
-        ex_path = exclusions.path_for(pathlib.Path(db))
         if readonly:
             if ex_path.exists():
                 con.execute("ATTACH DATABASE ? AS exclusions", (paths.sqlite_ro_uri(ex_path),))
@@ -991,8 +1031,10 @@ def open_readonly(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Conne
     并在旧库上跑迁移，把诊断变成写操作；另一个进程持写锁时它还要等满 timeout，然后把
     「忙」报成「库坏了」。这里只读，版本落后由调用方如实提示。
     """
+    db = pathlib.Path(db_path or DB_PATH)
+    _refuse_unsafe_db_paths(db)
     try:
-        con = sqlite3.connect(paths.sqlite_ro_uri(db_path or DB_PATH), uri=True)
+        con = sqlite3.connect(paths.sqlite_ro_uri(db), uri=True)
     except (sqlite3.Error, OSError) as exc:
         raise index_unavailable(exc) from exc
     try:
@@ -1778,6 +1820,9 @@ def drop_aux_vectors(con: sqlite3.Connection) -> list[str]:
             chunk_accts.add(acct)
             affected.add(acct)
     for acct in affected - chunk_accts:
+        # 只有主向量受影响的账号：清变更日志/ANN 代（`reset_vector_changes`）**同时换 token**，
+        # 否则 `vector._ann_status` 只看 token 仍会把含删除前正文的旧 ANN 判为 present。
+        bump_vector_state(con, acct, 0)
         reset_vector_changes(con, acct)
     return sorted(affected)
 
@@ -2520,13 +2565,6 @@ def _resolve_short_key(con: sqlite3.Connection, account: str, key: str,
     return found.pop() if found else key
 
 
-def _short_key_matches(key: str, account: str, md5_prefix: str,
-                       local_id: int, create_time: int) -> bool:
-    kp = messages.split_key(key)
-    return (kp is not None and kp.account == account and kp.local_id == local_id
-            and kp.create_time == create_time and kp.chat_md5.startswith(md5_prefix))
-
-
 def resolve_msg_key_map(con: sqlite3.Connection, account: str,
                         keys: Iterable[str]) -> dict[str, str]:
     """批量版 `resolve_msg_key`（逐键语义不变），返回 `{原键: 解析后的键}`。
@@ -2562,9 +2600,17 @@ def resolve_msg_key_map(con: sqlite3.Connection, account: str,
         rows = con.execute(
             "SELECT msg_key FROM messages WHERE account=? AND ("
             + " OR ".join(clauses) + ")", args).fetchall()
+        # 按 (local_id, create_time) 建索引：每个返回行只解析一次，再只比对同槽位的短键，
+        # 不再对整批短键逐个 `split_key`（250 键一批时原为约 250×250 次解析）。
+        targets: dict[tuple[int, int], list[tuple[str, str]]] = {}
+        for key, (prefix, local_id, create_time) in chunk:
+            targets.setdefault((local_id, create_time), []).append((key, prefix))
         for (mk,) in rows:
-            for key, (prefix, local_id, create_time) in chunk:
-                if _short_key_matches(mk, account, prefix, local_id, create_time):
+            kp = messages.split_key(mk)
+            if kp is None or kp.account != account or kp.create_time is None:
+                continue
+            for key, prefix in targets.get((kp.local_id, kp.create_time), ()):
+                if kp.chat_md5.startswith(prefix):
                     found[key].add(mk)
     unresolved = {k: v for k, v in shorts.items() if not found[k]}
     if unresolved:
@@ -2582,10 +2628,17 @@ def resolve_msg_key_map(con: sqlite3.Connection, account: str,
                     if "no such table" in str(exc) or "unknown database" in str(exc):
                         continue
                     raise index_unavailable(exc) from exc
+                fallback_targets: dict[tuple[int, int], list[str]] = {}
+                for key, local_id, create_time in group:
+                    fallback_targets.setdefault((local_id, create_time), []).append(key)
                 for (mk,) in rows:
-                    for key, local_id, create_time in group:
-                        if _short_key_matches(mk, account, prefix, local_id, create_time):
-                            found[key].add(mk)
+                    kp = messages.split_key(mk)
+                    if (kp is None or kp.account != account
+                            or kp.create_time is None
+                            or not kp.chat_md5.startswith(prefix)):
+                        continue
+                    for key in fallback_targets.get((kp.local_id, kp.create_time), ()):
+                        found[key].add(mk)
     for key, matches in found.items():
         if len(matches) > 1:
             raise errors.SearchInputError(

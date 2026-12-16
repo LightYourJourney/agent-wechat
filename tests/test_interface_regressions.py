@@ -268,7 +268,7 @@ def test_search_history_clamps_limit_to_a_ceiling(monkeypatch):
     class _Ctx:
         account = ACCT
 
-        def resolve_optional(self, contact):
+        def resolve_optional(self, contact, *, deny=frozenset()):
             return None
 
         def degradations(self):

@@ -457,12 +457,15 @@ def _slim_contact(c: dict) -> dict:
 
 
 def _need_confirm(nc: usecases.NeedConfirm) -> dict:
-    """消歧是正常结果而非错误：翻成与 TOOLS.md 一致的 need_confirm 信封。"""
+    """消歧是正常结果而非错误：翻成与 TOOLS.md 一致的 need_confirm 信封。
+
+    候选来自联系人库（备注 / 昵称等发送方可影响的元数据），顶层带 `untrusted: true`。"""
     out: dict[str, Any] = {"need_confirm": [_slim_contact(c.to_dict()) for c in nc.candidates]}
     if nc.truncated:                      # 候选被截过：不静默，说清总数与怎么看其余
         out["total"], out["truncated"] = nc.total, True
         out["hint"] = (f"共 {nc.total} 个候选，只列了前 {len(nc.candidates)} 个：用更完整的名字或 "
                        "username 重试，或 list_contacts(query=该名字) 翻看其余（next_offset 续取）")
+    out["untrusted"] = True
     return out
 
 
@@ -478,14 +481,16 @@ def get_account_status(account: str | None = None) -> dict:
 def list_contacts(query: str = "", limit: int = 20, offset: int = 0,
                   account: str | None = None) -> dict:
     """按备注、昵称或微信号模糊找人，重名请用户选。可直接按名读消息，无需预查。
-    contacts 含 username、展示名 display，kind 省略为私聊（group 群、official 公众号）。用 offset=next_offset 续取。"""
+    contacts 含 username、展示名 display，kind 省略为私聊（group 群、official 公众号）。用 offset=next_offset 续取。结果顶层带 untrusted。"""
     lim, off = usecases.clamp_limit(limit), usecases.clamp_limit(offset, (0, None))
     rows = [_slim_contact(c) for c in
-            usecases.contacts(query=query, limit=lim + 1, offset=off, account=account)]
+            usecases.contacts(query=query, limit=lim + 1, offset=off, account=account,
+                              deny=retrieval.denied_chat_ids())]
     more = len(rows) > lim                      # 多取一条：只为答「后面还有没有」
     rows = rows[:lim]
     keep = _fit_budget(rows, newest_first=True)  # limit 不设上界：篇幅靠预算兜住
-    out: dict[str, Any] = {"contacts": rows[:keep], "truncated": keep < len(rows)}
+    out: dict[str, Any] = {"contacts": rows[:keep], "truncated": keep < len(rows),
+                           "untrusted": True}
     if more or keep < len(rows):
         out["next_offset"] = off + keep
     if keep < len(rows):
@@ -527,7 +532,8 @@ def export_full_history(contact: str | None = None, full: bool = False,
                         account: str | None = None, wait: int = 0) -> dict:
     """导出到本地索引。省略 contact 即全部会话，默认幂等续传，同目标复用。full=true 全量重扫。
     等结果传 wait=60（秒上限），未完成凭 task_id 调 get_task_status(wait=60)。done 时 rows 仅计新增，全量导出条数看 processed，无需另查索引。"""
-    res = usecases.export_history(contact=contact, full=full, account=account)
+    res = usecases.export_history(contact=contact, full=full, account=account,
+                                  deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):    # 歧义不是「找不到」：列出候选
         return _need_confirm(res)
     if wait > 0:
@@ -638,7 +644,7 @@ def search_messages(query: str, contact: str | None = None,
                     account: str | None = None) -> dict:
     """首选检索，返回片段和 msg_key。仅举例或列会话用 keyword、limit=1。任选一条看前后文时先取 5 条，优先用较早候选的键调 get_message_context，最新的可能无下文。
     mode 可选 keyword、semantic 或默认 hybrid（关键词、语义、OCR/ASR 按键去重，多路才含 sources/ranks）。无向量时 hybrid 查关键词和派生文本，semantic 返回空，见 degraded。
-    仅引用或转发子消息命中带 matched_in。片段每条≤200 字、共≤8000 字，截短或命中多于 limit 标 truncated。candidates 为去重候选数。
+    仅引用或转发子消息命中带 matched_in，系统与撤回命中带 msg_type。片段每条≤200 字、共≤8000 字，截短或命中多于 limit 标 truncated。candidates 为去重候选数。
     chats 给显示名。不限 contact 的 keyword/hybrid 另给时间窗内全部关键词命中数 chat_hits 和完整标记 chats_complete，与 limit 无关。after_ts 含，before_ts 不含。"""
     res = usecases.search_messages(query, contact=contact, account=account,
                                    after_ts=after_ts, before_ts=before_ts,
@@ -671,7 +677,7 @@ def get_message_context(contact: str, msg_key: str | None = None, before: int = 
                         after: int = 2, account: str | None = None,
                         at: str | None = None) -> dict:
     """按 msg_key 或 at（二选一）取原文及前后文（before/after 各≤10）。校验 contact，已销毁消息拒读。
-    at 填完整 when（YYYY-MM-DD HH:MM），从整分钟首尾向外取。messages 同最近消息，目标带 target=true 和 msg_key。超预算舍远邻、保目标。"""
+    at 填完整 when（YYYY-MM-DD HH:MM），从整分钟首尾向外取。messages 为平铺列表，每条 when 带完整日期；目标带 target=true 和 msg_key。超预算舍远邻、保目标。"""
     res = usecases.message_context(msg_key, contact=contact, before=before,
                                    after=after, account=account, at=at)
     if isinstance(res, usecases.NeedConfirm):
