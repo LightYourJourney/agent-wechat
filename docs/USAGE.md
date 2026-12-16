@@ -365,9 +365,11 @@ agent-wechat chat index
 而本命令是「先枚举目录、再写页」——两边交错时被删的会话会留在索引页上（死链 + 旧条数）。
 销毁进行中时 `chat index` 报错让你稍后重试；`chat index` 进行中时 `purge --chat` 拒绝执行。
 
-`chat index` 只在索引库存在时查询会话名与条数（只读作用域，不建库、不迁移）：此时会解析账号，
-省略 `--account` 需要微信在运行或已登录，否则报账号错误；索引库不存在（例如刚 `purge --index`）时
-不解析账号、不报错，按 `md5:{chat_md5}` 标签回落；一个已导出产物都没有时保持零依赖。
+`chat index` 只在索引库存在时查询会话名与条数（只读作用域，不建库、不迁移）：显式 `--account` 照常
+校验账号目录存在；省略 `--account` 时先取当前登录账号，**微信未运行时回落索引里已有的账号**——唯一
+一个就直接用，一个都没有按 `md5:{chat_md5}` 标签回落，多个账号报账号错误并列出候选。索引库不存在
+（例如刚 `purge --index`）时不解析账号、不报错，按 `md5:{chat_md5}` 标签回落；一个已导出产物都没有时
+保持零依赖。
 
 **参数**（`chat index` 只接受 `--out` 与 `--account`，其余参数只属于 `chat export`）：
 
@@ -848,10 +850,12 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
 
 **dry-run 不改索引内容，但别读成「磁盘零变化」**：写命令（`export` / `sync` / `derived ingest` 等）
 会经 `store.connect()` 建/迁移索引并把 `exclusions.db` ATTACH 进来——本机还没有它的，会因此**建出一个空文件**。
-索引库存在时的 `purge --chat` 与 `--undo` 同样会打开索引。只有 `purge --excluded`（以及索引库不在时的
-`purge --chat` / `--undo`）走独立连接（`exclusions.standalone()`，不经 `store.connect()`），**不会建出 `index.db`
-或 `exclusions.db`**；只读调用以只读方式打开，只有 `--undo --yes` 才走可写连接把墓碑删掉。索引库不在时的
-`purge --chat --yes` 与有索引时一样先登记 `purge_chat` 任务、有导出/同步等长任务在跑就拒绝。
+`purge --chat` 的 dry-run 计划与核查（`plan_chat` / `verify_chat`）、目标解析（`purge_chat_targets`）与
+`--undo` 预览都在**只读作用域**里打开索引：不建 `exclusions.db`、不跑 schema 自愈/迁移、不改权限；
+WAL 库以只读方式 ATTACH 时 SQLite 可能留下空的 `-wal` / `-shm` 辅助文件（不是数据改动）。`purge --excluded`
+与 `--undo` 走独立连接（`exclusions.standalone()`，不经 `store.connect()`），**不会建出 `index.db`
+或 `exclusions.db`**；只有 `--undo --yes` 与 `purge --chat --yes` 的执行段走可写连接（写墓碑 / 删行）。
+索引库不在时的 `purge --chat --yes` 与有索引时一样先登记 `purge_chat` 任务、有导出/同步等长任务在跑就拒绝。
 `purge --chat` / `--undo` 仍可能要解析会话名（`reader` 要打开一份 `contact.db` 快照），快照会在 `tmp/` 下短暂出现
 （CLI 回退时是明文）、用后即焚——「不建索引与清单」不等于「磁盘零活动」。
 

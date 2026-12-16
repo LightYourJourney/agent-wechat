@@ -882,22 +882,30 @@ def test_exclusions_is_a_known_artifact():
 # ---------- `purge --chat`：plan / execute / verify ----------
 
 def test_plan_chat_touches_nothing(tmp_path):
-    """dry-run 的本质是「没动手」，不是「返回值对」——两个库都要逐字节不变。
+    """dry-run 的本质是「没动手」，不是「返回值对」——已有文件逐字节、mtime 不变，
+    缺的 `exclusions.db` 也不许被建出来。
 
     **夹具是真库，不是两个垃圾文件。** brief 原版往 index.db / exclusions.db 各写 100 字节
     `b"x"`——plan_chat 必须从索引里数行，而垃圾字节连 `store.connect()` 的
     `executescript(SCHEMA)` 都过不去（`file is not a database`），于是那条测试对**任何**
-    实现都红，红的还不是它要守的东西。改用真库后判据反而更硬：真库打开是读、关闭是 checkpoint，
-    实测两个文件的字节与 mtime 都不变；而写墓碑动的是 exclusions.db、写索引动的是 index.db，
-    两边的字节都在比。Task 7 的 dry-run 测试同样是真库形态（判据：墓碑 0 条 + 消息还在）。
+    实现都红，红的还不是它要守的东西。改用真库后判据反而更硬：只读作用域下真库打开是读，
+    两个文件的字节与 mtime 都不变；而写墓碑动的是 exclusions.db、写索引动的是 index.db，
+    两边的字节都在比。WAL 库以只读方式 ATTACH 时 SQLite 会留下空的 `-wal` / `-shm`
+    辅助文件（不是数据改动），故只比较种子之后已存在的文件与「缺的清单没被建出来」。
+    Task 7 的 dry-run 测试同样是真库形态（判据：墓碑 0 条 + 消息还在）。
     """
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1), _victim_row(2)])
-    before = {p.name: p.read_bytes() for p in home.iterdir()}
+    ex = exclusions.path_for(store.DB_PATH)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        pathlib.Path(f"{ex}{suffix}").unlink(missing_ok=True)
+    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in home.iterdir()}
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
-    after = {p.name: p.read_bytes() for p in home.iterdir()}
-    assert before == after, "dry-run 动了磁盘"
+    after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in home.iterdir()
+             if p.name in before}
+    assert before == after, "dry-run 动了已有文件"
+    assert not ex.exists(), "只读计划不许把缺的 exclusions.db 建出来"
     assert plan.entries[0].counts["messages"] == 2, \
         "计划必须真的数过索引——这条同时证明上面那两行是被读过的，不是碰巧没动"
 
@@ -2395,6 +2403,8 @@ def test_chat_purge_refuses_while_a_long_task_is_running(tmp_path, monkeypatch):
     monkeypatch.setattr(tasks, "running",
                         lambda: [{"task_id": "t1", "kind": "vector_build",
                                   "status": "running"}])
+    with store.open():
+        pass                       # plan_chat 走只读作用域，库文件必须先存在
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.execute_chat(plan)

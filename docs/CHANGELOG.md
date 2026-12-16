@@ -7,6 +7,7 @@
 
 - 安全：`launchd_plist` / `schedule_install` 先过数据目录位置闸门与两个日志路径的容器写闸（`StandardOutPath` / `StandardErrorPath` 由 launchd 在进程启动前打开，绕得过 Python 写闸门）；`msgextra` 白名单属性的值补上 `appmsg` 字段表同一套凭据过滤（属性 / XML 标记、长 Base64 块）与 2000 字符上限；`chat_export` 的会话目录名改用 `messages.chat_md5` 派生并校验单段形态（索引列被改坏为 `../` 或绝对路径时不逃出导出根）；工作台 `/api/diagnostics` 的 `engines.*.error` 同样走 `_scrub_abs_paths`。
 - 正确性：`purge --chat` 删除提交后 `vector.drop_ann` 抛 `ContainerWriteRefused`（非 OSError）不再中断后续导出物删除与核查；`vector.apply_dirty` 的失败记账与向量数不足分支的 `sqlite3.Error` / `OSError` 统一翻成 `IndexUnavailable`，`build_index` 外层同样接 `OSError`；`get_message_parts` 的 `unanswered` 受篇幅预算约束（超预算时截短并给 `omitted_unanswered` 与 `truncated`）；`media.ensure_tree` 返回解析后的绝对路径（`~` / 相对路径建出的目录与写入路径一致）。
+- 行为：`chat index` 省略 `--account` 且微信未运行时回落索引里已有的账号（唯一一个就用，一个都没有按 md5 标签回落，多个账号报错并列出候选）；`purge --chat` 的计划（`plan_chat`）/ 核查（`verify_chat`）/ 目标解析（`purge_chat_targets`）与 `--undo` 预览改走只读作用域（不建 `exclusions.db`、不迁移、不改权限；只读 ATTACH WAL 库可能留下空的 `-wal` / `-shm` 辅助文件）。
 - 文档校正：`TOOLS` / `SECURITY` / `USAGE` 改正 `chat index` 的缺索引回落与账号解析、互斥范围（含落在数据目录内的自定义 `--out`）；`USAGE` 补 `chat index` 只接受 `--out` / `--account`；`USAGE` 补 `purge --parts` 的受影响账号口径（含仅主向量受影响的账号）与 ANN 核查范围；`TOOLS` / `USAGE` / `CONTEXT` / `SECURITY` 的互斥任务 kind 名单补派生编辑 / 删除与事实记忆写操作；`USAGE` / `TOOLS` / `SECURITY` 同步 launchd 位置闸门、`get_message_parts` 的 `omitted_unanswered` 与 `extras` 值过滤；`DATA_MODEL` 补 `purge --parts` 删 ANN；`cli` / 测试注释对齐 `purge --chat` 写锁时机。
 
 ### 第六轮全量审查（2026-12-16）

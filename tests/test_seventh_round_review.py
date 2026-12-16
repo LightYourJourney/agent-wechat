@@ -218,3 +218,103 @@ def test_ensure_tree_expands_and_resolves_the_root(tmp_path, monkeypatch):
     p = media.ensure_tree(pathlib.Path("~/aw-export"), "chat")
     assert p == (tmp_path / "aw-export" / "chat").resolve()
     assert p.is_dir()
+
+
+# ================================================================ 9. chat index 微信未运行时回落索引账号
+
+def _chat_index_env(tmp_path, monkeypatch, accounts=("acct",)):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
+
+    def _not_running(account):
+        raise errors.AccountNotFound("微信未运行或无法确定当前登录账号")
+
+    monkeypatch.setattr("agent_wechat.account.resolve_account", _not_running)
+    with store.open() as con:
+        for acct in accounts:
+            con.execute(
+                "INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, local_id,"
+                " ts, msg_type, is_self, content, exported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (f"{acct}|{_md5(CHAT)}|message_0.db|1|101", acct, _md5(CHAT), CHAT,
+                 "message_0.db", 1, 101, 1, 0, "正文", 0))
+        con.commit()
+    out = tmp_path / "media"
+    (out / _md5(CHAT) / "chat").mkdir(parents=True)
+    (out / _md5(CHAT) / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
+    return out
+
+
+def test_chat_index_falls_back_to_the_single_indexed_account(tmp_path, monkeypatch):
+    out = _chat_index_env(tmp_path, monkeypatch)
+    res = usecases.chat_index(out_dir=str(out))
+    page = pathlib.Path(res.file).read_text(encoding="utf-8")
+    assert CHAT in page and "1 条" in page
+
+
+def test_chat_index_wechat_not_running_and_empty_index_falls_back_to_md5(
+        tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
+    monkeypatch.setattr("agent_wechat.account.resolve_account",
+                        lambda account: (_ for _ in ()).throw(errors.AccountNotFound("x")))
+    with store.open():
+        pass
+    out = tmp_path / "media"
+    (out / _md5(CHAT) / "chat").mkdir(parents=True)
+    (out / _md5(CHAT) / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
+    res = usecases.chat_index(out_dir=str(out))
+    assert "md5:" in pathlib.Path(res.file).read_text(encoding="utf-8")
+
+
+def test_chat_index_wechat_not_running_with_multiple_accounts_asks_for_account(
+        tmp_path, monkeypatch):
+    out = _chat_index_env(tmp_path, monkeypatch, accounts=("acct_a", "acct_b"))
+    with pytest.raises(errors.AccountNotFound) as ei:
+        usecases.chat_index(out_dir=str(out))
+    assert "--account" in str(ei.value.hint or "")
+
+
+def test_chat_index_explicit_missing_account_does_not_fall_back(tmp_path, monkeypatch):
+    out = _chat_index_env(tmp_path, monkeypatch)
+    with pytest.raises(errors.AccountNotFound):
+        usecases.chat_index(out_dir=str(out), account="acct_missing")
+
+
+# ================================================================ 10. purge 计划 / 目标解析只读
+
+def _purge_ro_env(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(store, "DB_PATH", home / "index.db")
+    with store.open() as con:
+        store.upsert_batch(con, [messages.make_row(
+            account=ACCT, chat_md5=_md5(CHAT), chat_id=CHAT, shard="message_0.db",
+            local_id=1, ts=1700000000, msg_type=1, sender_id=None, sender_name=None,
+            is_self=0, content="要删的", media_hint=None)])
+    ex = home / "exclusions.db"
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        pathlib.Path(f"{ex}{suffix}").unlink(missing_ok=True)
+    assert not ex.exists()
+    return home, ex
+
+
+def test_plan_chat_does_not_create_the_missing_exclusions_db(tmp_path, monkeypatch):
+    home, ex = _purge_ro_env(tmp_path, monkeypatch)
+    plan = purge.plan_chat([{"account": ACCT, "chat_id": CHAT}])
+    assert plan.entries[0].counts["messages"] == 1
+    assert not ex.exists(), "只读计划不许补建 exclusions.db"
+
+
+def test_purge_chat_targets_does_not_create_the_missing_exclusions_db(tmp_path, monkeypatch):
+    from agent_wechat.usecases import memory
+    home, ex = _purge_ro_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(memory, "pkg_context", lambda account=None: type(
+        "C", (), {"account": ACCT, "resolve": lambda self, c, *, prefer_exact: CHAT})())
+    targets = memory.purge_chat_targets("小李")
+    assert targets == [{"account": ACCT, "chat_id": CHAT}]
+    assert not ex.exists(), "解析销毁目标不许补建 exclusions.db"

@@ -806,6 +806,27 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
         return _write_index(out_root, account)
 
 
+def _index_account(account: str | None, con: sqlite3.Connection) -> str | None:
+    """`chat index` 查名字 / 条数时用哪个账号。
+
+    显式 `--account` 照常经 `pkg_context`（`resolve_account`）校验目录存在；省略时先按
+    当前登录账号解析；微信未运行（`AccountNotFound`）时回落到**索引里已有的账号**——只有
+    唯一一个就直接用，一个都没有返回 None（按 md5 标签回落），多个账号无法代替用户选择，
+    报账号错误并列出候选。这样在没有微信运行态的环境里重建索引页也能成功。"""
+    try:
+        return pkg_context(account).account
+    except errors.AccountNotFound:
+        if account is not None:
+            raise
+    accts = [r[0] for r in con.execute(
+        "SELECT DISTINCT account FROM messages ORDER BY account")]
+    if len(accts) <= 1:
+        return accts[0] if accts else None
+    raise errors.AccountNotFound(
+        f"微信未运行，索引里有 {len(accts)} 个账号，无法确定当前账号",
+        hint="用 --account 显式指定：" + "、".join(accts))
+
+
 def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult:
     """`chat_index` 的读—渲染—写三段（互斥已由调用方处理）。"""
     # EA-035：枚举 `index.*` 后按 `{chat_md5}` **归并**——此前只枚举 `index.html`，
@@ -829,29 +850,32 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
         return ChatIndexResult(out_dir=str(out_root), file=None, chats=0)
     rows: list[tuple] = []
     # 索引库不存在时**不打开、也不解析账号**（`store.open()` 会把空 index.db /
-    # exclusions.db 建出来）：按「索引里查不到」回落成 md5 形态——默认账号解析依赖微信
-    # 运行态，`purge --index` 之后重建索引页不该因此失败。索引库存在时才解析账号，并在
-    # 只读作用域里打开它（同时避免把写侧迁移带进这个查询）。
+    # exclusions.db 建出来）：按「索引里查不到」回落成 md5 形态——`purge --index` 之后
+    # 重建索引页不该因此失败。索引库存在时在只读作用域里打开它（不建库、不迁移）；省略
+    # `--account` 且微信未运行时按索引里已有的账号回落（见 `_index_account`）。
     if store.DB_PATH.exists():
         try:
-            ctx = pkg_context(account)
             with store.readonly_scope(), store.open() as con:
-                # 两阶段销毁中已立碑但尚未删行的消息不计入条数（与其它读路径同口径）。
-                tfilter = search.tombstone_filter(con, ctx.account, alias="messages")
-                extra = (" AND " + " AND ".join(tfilter)) if tfilter else ""
-                # 只为磁盘上实际存在的会话查名字与条数：把 chat_md5 分批发进 IN，避免对
-                # 全账号 messages 做无谓的 GROUP BY（只导出少量会话时尤其明显）。
-                md5s = sorted(found)
-                for i in range(0, len(md5s), store.KEYS_BATCH):
-                    chunk = md5s[i:i + store.KEYS_BATCH]
-                    rows += con.execute(
-                        "SELECT chat_md5,"
-                        f" COALESCE(MAX(CASE WHEN chat_id NOT LIKE '{messages.MD5_PREFIX}%'"
-                        " THEN chat_id END), MAX(chat_id)) AS chat_id,"
-                        " count(*) AS n FROM messages WHERE account=?"
-                        f" AND chat_md5 IN ({','.join('?' * len(chunk))})"
-                        f"{extra} GROUP BY chat_md5",
-                        (ctx.account, *chunk)).fetchall()
+                acct = _index_account(account, con)
+                if acct is None:
+                    rows = []
+                else:
+                    # 两阶段销毁中已立碑但尚未删行的消息不计入条数（与其它读路径同口径）。
+                    tfilter = search.tombstone_filter(con, acct, alias="messages")
+                    extra = (" AND " + " AND ".join(tfilter)) if tfilter else ""
+                    # 只为磁盘上实际存在的会话查名字与条数：把 chat_md5 分批发进 IN，避免对
+                    # 全账号 messages 做无谓的 GROUP BY（只导出少量会话时尤其明显）。
+                    md5s = sorted(found)
+                    for i in range(0, len(md5s), store.KEYS_BATCH):
+                        chunk = md5s[i:i + store.KEYS_BATCH]
+                        rows += con.execute(
+                            "SELECT chat_md5,"
+                            f" COALESCE(MAX(CASE WHEN chat_id NOT LIKE '{messages.MD5_PREFIX}%'"
+                            " THEN chat_id END), MAX(chat_id)) AS chat_id,"
+                            " count(*) AS n FROM messages WHERE account=?"
+                            f" AND chat_md5 IN ({','.join('?' * len(chunk))})"
+                            f"{extra} GROUP BY chat_md5",
+                            (acct, *chunk)).fetchall()
         except (sqlite3.Error, OSError) as exc:
             # 与 chat_export 同一口径：索引读不了就什么都答不了，且裸异常不得逃出 core 层。
             # 退回「没有已导出的会话」是**谎报**——产物明明在，用户会以为导出白做了。

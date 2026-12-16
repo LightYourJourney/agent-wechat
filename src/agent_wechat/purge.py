@@ -1315,9 +1315,10 @@ def _check_export_root_is_sane() -> None:
 
 
 def plan_chat(resolved: list[dict]) -> ChatPlan:
-    """只算将删什么，**不删不改索引内容**；但别读成「磁盘零变化」——与写命令同一口径经
-    `store.open()` 打开索引：缺 `exclusions.db` 时会建出一个空文件，旧 schema 会跑升级、
-    权限会被收紧（USAGE §7 的 dry-run 说明）。`resolved` 是
+    """**纯只读**：只算将删什么，不建库、不迁移、不改权限、不改任何已有文件——库连接在
+    `store.readonly_scope()` 里打开（缺 `exclusions.db` 时用内存空表，旧 schema 不升级）。
+    WAL 库以只读方式 ATTACH 时 SQLite 可能留下空的 `-wal` / `-shm` 辅助文件（不是数据
+    改动）。`resolved` 是
     `[{"account":…, "chat_id":…}, …]`（`usecases.purge_chat_targets` 的返回契约：**不带**
     `chat_md5`，EA-092——本模块就地派生，见下文 F7）。
 
@@ -1341,7 +1342,7 @@ def plan_chat(resolved: list[dict]) -> ChatPlan:
     try:
         entries = []
         for item in resolved:
-            with _open_index() as con:
+            with store.readonly_scope(), _open_index() as con:
                 counts = store.chat_row_counts(con, item["account"], item["chat_id"])
             md5 = messages.chat_md5(item["chat_id"])
             d = chat_export_dir(item["chat_id"])      # 与 CLI 那条路同一个出处（见本函数）
@@ -1709,7 +1710,7 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
     try:
         leftover = []
         for e in plan.entries:
-            with _open_index() as con:
+            with store.readonly_scope(), _open_index() as con:
                 # 若本会话已立碑，只数「墓碑里有、库里还在」的残留（删除之后并发新到的消息不算残留）；
                 # 若根本没写进任何墓碑（例如删除前即被拒绝），则全量统计，让核查如实报出未删行。
                 has_tombstone = exclusions.count_chat(con, e.account, messages.chat_md5(e.chat_id)) > 0
@@ -1719,7 +1720,7 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
                 stale_ann = vector.ann_residue(con, e.account)
             leftover += [f"{e.account}/{e.chat_id}:{k}={v}" for k, v in counts.items() if v]
             leftover += [f"{e.account}: 近似索引 {p}" for p in stale_ann]
-        with _open_index() as con:
+        with store.readonly_scope(), _open_index() as con:
             # **按会话数，不是全局总数**：全局数会被早先别的会话的排除垫高，于是「本次一条没写成」
             # 也照样 ≥ 期望 → 核查报 ✅ 而不可逆性其实没建立。这条命令最不该有的假象。
             # 判据走 `exclusions.count_chat`（`msg_key` 前缀）——与删除端（`store.delete_chat`）、

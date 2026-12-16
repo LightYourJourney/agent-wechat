@@ -54,7 +54,8 @@
   缺失时按空排除清单处理（不落新文件），旧 schema 库需先跑一次 export/sync 升级。CLI 的只读查询
   （`search` / `retrieve` / `context` / `semantic` / `media locate` / `derived list|search|show` /
   `memory list|show`）同样走只读作用域，缺索引直接报错；`chat index` 也走只读作用域，但索引库不存在时
-  不报错、按 `md5:<hex>` 标签回落（同时不解析账号；见 USAGE §7）。
+  不报错、按 `md5:<hex>` 标签回落（同时不解析账号；微信未运行且省略 `--account` 时回落索引里已有账号，
+  多账号仍报错；见 USAGE §7）。
 - **带会话过滤的检索**（`contact` / 会话限定）按该会话的**两种 id 形态**一起搜：真名与读不出名字时的退化形态
   `md5:<hex>`，不再只搜到与入参同形态的那一半。检索（关键词、语义、派生文本三路）与 `get_message_context` 的前后文
   都**不返回已立墓碑的消息**（`purge --chat` 先落墓碑再删行，两步之间或第二步失败时行还在；同一会话里墓碑之外的
