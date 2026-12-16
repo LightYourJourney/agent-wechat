@@ -73,7 +73,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
         chat_id = ctx.resolve(contact, deny=deny)
         if isinstance(chat_id, NeedConfirm):
             return chat_id
-        retrieval.ensure_allowed(chat_id, deny)
+        retrieval.ensure_allowed(chat_id, deny, shown=contact)
         tasks.update(in_flight_id, account=ctx.account, chat_id=chat_id)
         index_note = None
         kinds_to_export = list(kinds)
@@ -375,6 +375,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                   _ctx: ChatContext | None = None,
                   _con: sqlite3.Connection | None = None,
                   _voice_memo: dict | None = None,
+                  _chat_id: str | None = None,
                   deny: frozenset[str] = frozenset()) -> MessageMediaResult | NeedConfirm:
     """消息 → 媒体状态（spec §4.1 的四态）。
 
@@ -394,10 +395,14 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     if _con is None and not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     ctx = _ctx or pkg_context(account)
-    chat_id = ctx.resolve(contact, deny=deny)
-    if isinstance(chat_id, NeedConfirm):
-        return chat_id
-    retrieval.ensure_allowed(chat_id, deny)      # 读取范围（MCP 入口传入，CLI 不传）
+    if _chat_id is not None:
+        # 批量调用方（chat_export）已解析并校验过会话，直接复用，省掉每批重复解析 contact.db。
+        chat_id = _chat_id
+    else:
+        chat_id = ctx.resolve(contact, deny=deny)
+        if isinstance(chat_id, NeedConfirm):
+            return chat_id
+    retrieval.ensure_allowed(chat_id, deny, shown=contact)   # 读取范围（MCP 入口传入，CLI 不传）
     cm = messages.chat_md5(chat_id)
     prefix = messages.msg_key_prefix(ctx.account, cm)
     after = _decode_cursor(cursor, prefix) if cursor is not None else None

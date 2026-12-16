@@ -37,8 +37,10 @@
   `list_contacts(query=…)` 或 `next_offset`，`need_confirm` 信封本身没有续取字段。所有工具只发文本块，没有 `structuredContent`，也不广播 `outputSchema`。
 - **读取范围 `AGENT_WECHAT_DENY`**（逗号分隔的 chat_id）：约束**所有读会话内容的工具**——
   `get_recent_messages`、`search_history`、`semantic_search`、`search_messages`、`get_message_context`、
-  `get_message_media`、`get_message_parts`、`export_chat`、`export_chat_media`、`export_moments`。点名读取被拒
-  会话（`contact` 指向它）返回 `{"error": "会话 … 不在读取范围内（AGENT_WECHAT_DENY）", "hint": …}`；
+  `get_message_media`、`get_message_parts`、`export_chat`、`export_chat_media`、`export_moments`。用户**显式给出**
+  被拒会话的 chat_id / username（`wxid_*`、`*@chatroom` 等 id 形态，或与规范 chat_id 整串相等的 username）时返回
+  `{"error": "会话 <用户输入> 不在读取范围内（AGENT_WECHAT_DENY）", "hint": …}`，错误台账只回显用户输入；
+  用展示名 / 备注 / 昵称或子串唯一解析到被拒会话时按找不到联系人处理（不确认其存在、不泄露规范 username）。
   `get_message_media` / `get_message_parts` 只对 `contact` 判，`keys` 里属于被拒或其它会话的 key 不报错，
   进 `unanswered`。不限会话时被拒会话不进结果，也不计入 `candidates`。语义检索可能在召回后过滤，返回条数可能少于 `limit`（见 §14）。按会话的 `chat_md5`
   判，真名与退化形态 `md5:<hex>` 一并拦下。`list_contacts` 与所有工具的 `need_confirm` 候选同样排除被拒会话
@@ -123,7 +125,8 @@
 
 `schema_notes`：索引库只读诊断说明（**只报不改库**），涵盖四类来源：触发器体不一致（「老库 + 新代码」
 触发列差异，重建索引时自然消除）、触发器缺失、排除清单缺失而索引库存在、以及索引库 schema 版本落后或
-损坏/被写锁占用（仅损坏或被写锁占用时 `index` 计数按 0 呈现；版本落后仍报现有计数）。
+损坏/被写锁占用。仅损坏、被写锁占用或**排除清单缺失而索引库存在**时 `index` 计数按 0 呈现且跳过版本/触发器检查；
+版本落后仍报现有计数。
 
 `scope_notes`（只在有话要说时出现）：`AGENT_WECHAT_DENY` 里**既不像会话 id、索引与联系人名册里也查不到**的条目。
 **只报序号、不回显条目**（如「第 1、4 个条目可能写错…」）：条目常是展示名，名字与屏蔽意图不进模型上下文。

@@ -26,24 +26,28 @@ DB_PATH = paths.HOME_DIR / "index.db"
 
 
 def db_paths() -> tuple[pathlib.Path, ...]:
-    """index 库的文件族：基库 + WAL + SHM。
+    """index 库的文件族：基库 + WAL + SHM + 回滚日志。
 
     为什么需要它：本模块的 DDL 设了 `PRAGMA journal_mode=WAL`，所以基库被删除时，
     若进程仍在运行或曾异常崩溃，`-wal` 会独立存在且**含明文页**——只删基库会留残留。
+    回滚日志 `-journal` 在非 WAL 模式或崩溃恢复的窗口里也可能存在，同样可能含明文页。
     「index 由哪些文件构成」是只有本模块有资格定义的知识，让调用方自己拼串就是复制一份。
     """
-    return (DB_PATH, pathlib.Path(f"{DB_PATH}-wal"), pathlib.Path(f"{DB_PATH}-shm"))
+    return (DB_PATH, pathlib.Path(f"{DB_PATH}-wal"), pathlib.Path(f"{DB_PATH}-shm"),
+            pathlib.Path(f"{DB_PATH}-journal"))
 
 
 def exclusions_db_paths() -> tuple[pathlib.Path, ...]:
-    """排除清单的文件族：基库 + WAL + SHM。**调用时求值**（`exclusions.path()`，理由见那个模块）。
+    """排除清单的文件族：基库 + WAL + SHM + 回滚日志。**调用时求值**（`exclusions.path()`，理由见那个模块）。
 
     排除清单也是 WAL：`connect()` 先 ATTACH 它、再执行不带库名的 `PRAGMA journal_mode=WAL`，
     那条 PRAGMA 作用于所有已 ATTACH 的库。`-wal` 里可能有还没 checkpoint 的墓碑——它与基库
     同属「删了就不可重建」的那一份。WAL 是本模块的 PRAGMA 定下的，所以文件族也由本模块定义。
+    `-journal` 同样属于文件族（回滚日志窗口与崩溃残留）。
     """
     p = exclusions.path()
-    return (p, pathlib.Path(f"{p}-wal"), pathlib.Path(f"{p}-shm"))
+    return (p, pathlib.Path(f"{p}-wal"), pathlib.Path(f"{p}-shm"),
+            pathlib.Path(f"{p}-journal"))
 
 
 BATCH = 2000
@@ -1864,7 +1868,9 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
     md5 = ident.md5
     acct_chat = messages.acct_chat(account, md5)
     p = messages.msg_key_prefix(account, md5)
-    if has_table(con, "vec_messages"):                 # 轻装安装上不存在——见 has_table
+    # 空账号是 `purge_chat_targets` 为「索引与清单里都没有活行、只剩导出物」造的目标：
+    # 没有任何账号级向量状态可改，跳过全部向量表的写操作，避免写出 account='' 的幽灵行。
+    if account and has_table(con, "vec_messages"):     # 轻装安装上不存在——见 has_table
         # 按 **`acct_chat` 分区键**删，而不是按 `msg_rowid IN (SELECT id FROM messages …)`：
         # 后者会漏掉孤儿向量（消息行已经不在了的那些），而孤儿正是隐私删除最该清的东西。
         # 实测（sqlite-vec 0.1.9，两个分区各 100 行）：`DELETE … WHERE acct_chat=?` 成立，
@@ -1907,8 +1913,10 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
                 ident.messages_args)  # FTS 与短词索引跟随（触发器；secure-delete 见 `_ensure_fts_secure_delete`）
     con.execute(f"DELETE FROM display_names WHERE account=? AND {ident.chat_id_where}",
                 ident.chat_id_args)
-    # 进度元数据（水位线 / 回看游标）带该会话的 md5，一并删；下次同步重扫该会话（旧行由
-    # 墓碑挡住，新的照常进）。全局的 aux_backfill 游标不属于单个会话，不动。
+    # 进度元数据（水位线 / 回看游标）带该会话的 md5，一并删；下次同步从 0 重扫该会话
+    # （旧行由墓碑挡住，新的照常进）。若随后 --undo 且期间没有新同步重建水位线，普通
+    # export 会因水位线缺失从 0 重扫并带回旧消息；若水位线已被重建，则需历史回看或
+    # export --full。全局的 aux_backfill 游标不属于单个会话，不动。
     con.execute("DELETE FROM watermark WHERE account=? AND chat_md5=?", (account, md5))
     con.execute("DELETE FROM audit_cursor WHERE account=? AND chat_md5=?", (account, md5))
     # 重嵌队列与失败账本：它们是**工作清单**，不是用户数据。删掉与删除同一事务——
@@ -1924,7 +1932,7 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
     # 这几行必须留在删除的**同一事务**里：先提交删除、再单独修水位线，中间崩一次就是
     # 「行没了、水位线还停在旧高位」，此后复用的 id ≤ 水位线 → 静默不被嵌入
     # （没有任何地方会报错，只有向量检索悄悄少结果）。
-    if has_table(con, "vector_watermark"):
+    if account and has_table(con, "vector_watermark"):
         con.execute(
             "UPDATE vector_watermark SET last_rowid = min(last_rowid, "
             "  (SELECT COALESCE(max(id), 0) FROM messages WHERE account=?)) "
@@ -1943,7 +1951,7 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
     # **这条 UPDATE 不能删掉**：`embedded == 0` 是空索引判据（`vector.semantic_search` 读 `vector_meta.embedded`）。
     # 守卫要两张表都在——重算的来源是 `vec_messages`（`vector_meta` 存在而它不存在时无从重算，
     # 那种状态只在手工建表的测试夹具里出现）。
-    if has_table(con, "vec_messages") and has_table(con, "vector_meta"):
+    if account and has_table(con, "vec_messages") and has_table(con, "vector_meta"):
         _vec_exec(con, "UPDATE vector_meta SET embedded = (SELECT count(*) FROM vec_messages)")
 
 

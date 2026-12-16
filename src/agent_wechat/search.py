@@ -193,7 +193,7 @@ def _fts_desynced(con: sqlite3.Connection) -> bool:
 
 def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], limit: int,
                 *, columns: str, like_columns: str, join: str, order: str, notes: list[dict],
-                count_only: bool, try_fts_for_short: bool
+                count_only: bool
                 ) -> tuple[list[sqlite3.Row], str, bool]:
     """正文一路的选路：FTS → 短词索引 → LIKE 兜底；`search` 与 `chat_hit_counts`
     （`_body_match_rows`）共用，避免两份选路逻辑日后各自漂移。
@@ -208,7 +208,9 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
     bulk_interrupted = False
     rows: list[sqlite3.Row] = []
     failed = False
-    if len(q) >= 3 or try_fts_for_short:
+    if len(q) >= 3:
+        # trigram 对 1–2 字恒不命中：短查询直接走短词索引 / LIKE，避免无谓 MATCH，也避免
+        # messages_fts 结构不完整时把 mode 提前置 like 而跳过尚可用的短词索引。
         try:
             # MATCH 限定到 content 列：messages_fts 还有 chat_id 列，不限定时恰好是会话 id
             # 子串的查询（某个 username 的前缀、`chatroom`）会命中该会话的全部消息——正文里
@@ -339,7 +341,7 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
             columns=f"{_HIT_COLUMNS}, snippet(messages_fts, 0, '【', '】', '…', 12) AS snip",
             like_columns=f"{_HIT_COLUMNS}, NULL AS snip",
             join=store.SENDER_JOIN, order=" ORDER BY m.ts DESC", notes=notes,
-            count_only=False, try_fts_for_short=True)
+            count_only=False)
         aux_rows = _aux_rows(con, query.strip(), w, args, limit, notes)
 
     hits = [messages.take_source_deleted(dict(r)) for r in rows]
@@ -488,8 +490,8 @@ def _short_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
         if not _is_structural(msg):
             raise _runtime_failure(msg) from exc
         notes.append({"capability": "search_short",
-                      "effect": f"短词索引不完整（{msg}）——这次 1–2 字检索已退回逐行扫描；"
-                                "重跑一次导出即可重建"})
+                      "effect": f"索引库结构不完整（短词索引：{msg}）——这次 1–2 字检索已退回"
+                                "逐行扫描；重跑一次导出即可重建"})
         return None
 
 
@@ -552,7 +554,7 @@ def _body_match_rows(con: sqlite3.Connection, q: str, w: str, args: list[object]
     LIKE / 折叠兜底。无法可靠计数时返回 None，区别于正常的零命中。"""
     rows, _mode, reliable = _body_route(
         con, q, w, args, limit, columns=_COUNT_COLUMNS, like_columns=_COUNT_COLUMNS,
-        join="", order="", notes=[], count_only=True, try_fts_for_short=False)
+        join="", order="", notes=[], count_only=True)
     return rows if reliable else None
 
 

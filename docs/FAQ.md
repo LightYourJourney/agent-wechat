@@ -51,7 +51,7 @@
 解密、索引和嵌入推理在本机完成。**使用云端模型时，Agent 客户端可能把 MCP 返回的聊天内容
 发往云端**。本地 stdio 只覆盖客户端到 MCP 服务端这一段。使用前请确认客户端的数据处理设置。
 
-本工具有三类按需发起的下载请求。
+本工具有四类按需发起的下载请求。
 
 1. 首次构建向量索引时下载约 95MB 的模型文件（fastembed + `bge-small-zh-v1.5`）到
    `~/.agent-wechat/models`；模型就位后嵌入与检索完全离线（见 Q15）。
@@ -68,6 +68,12 @@
    / `*.qpic.cn` / `*.wechat.com`（`wxapp.tc.qq.com` 由第一个后缀覆盖，贴纸侧**没有**
    朋友圈那套「精确主机」机制）；不上传任何聊天 / 索引内容；端口同样**只放行缺省或 80/443**
    （见 SECURITY.md §1）。
+
+4. **朋友圈评论表情**：只有 `export_moments --with-media`（MCP `with_media=True`）时才取件，
+   走贴纸 CDN 的同一个取件函数——允许后缀 `*.tc.qq.com` / `*.qpic.cn` / `*.wechat.com`，
+   端口同样只放行缺省或 80/443。它可能是**明文 HTTP**（URL 查询串携带 `filekey`，按凭据对待，
+   不进入产物/日志）；同一表情地址一次导出至多取一次件（含重试），不上传聊天 / 索引内容，不使用代理。
+   详见 SECURITY.md §1「零网络例外」第 2 条。
 
 请求携带的参数与网络限制详见 [SECURITY.md](SECURITY.md) §1。
 
@@ -104,7 +110,9 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 所以重跑 `export --full` / `appmsg rebuild` / `media rebuild-refs` 都不会把它们带回来，而删除
 之后新来的消息照常进索引。**删除是永久的，但保证的是「索引里没有存活行 + `msg_key` 已入排除
 清单」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`。
-`--undo` 只解除排除、**不会把已删的数据找回来**。另外：`exclusions.db` 是唯一删了就不可重建的
+`--undo` 只解除排除、**不直接恢复数据**：`purge --chat` 同时删掉了该会话的水位线，若之后未再同步，
+下一次普通 `export` 会从 0 重扫该会话并带回旧消息；若水位线已被新同步重建，旧消息要靠历史回看或
+`export --full` 才回来（见 USAGE.md §7）。另外：`exclusions.db` 是唯一删了就不可重建的
 产物，`purge --index` 不动它，但 `purge --all` 会连它一起清掉——清了之后那些内容下次导出就会回来。
 细节见 USAGE.md §7「按会话销毁」。
 

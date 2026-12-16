@@ -275,7 +275,7 @@ def test_search_reports_a_damaged_index_instead_of_silently_zero(con, monkeypatc
     # 注入这条连接：`store.open()` 会按 SCHEMA 把删掉的 FTS 表**重建**回来（IF NOT EXISTS），
     # 直接调它测不到损坏形态。
     monkeypatch.setattr(store, "open", lambda: _Ctx(con))
-    res = search.search("爬山", account="acct")
+    res = search.search("爬山去", account="acct")     # ≥3 字才会走 trigram FTS
     assert res["mode"] == "like", res
     assert res["degraded"] and "索引库结构不完整" in res["degraded"][0]["effect"], res
 

@@ -231,7 +231,10 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
   **`AGENT_WECHAT_HOME` 指进同一范围时，`paths.ensure_home_dirs` 同样拒绝**（本工具的数据
   目录整体不落容器）；数据目录下的已知写入子路径（索引库 / 排除清单文件族、`HOME/tmp`、同步锁与日志、
   任务/派生/向量/密钥/提示缓存锁、模型缓存目录、近似索引目录）也在打开或写入前按解析后的路径再过一次容器写闸，指向容器的符号链接
-  被拒绝；索引库 / 排除清单文件族若是符号链接同样拒绝，文件族权限加固用 `O_NOFOLLOW` 打开后 `fchmod`；
+  被拒绝；索引库 / 排除清单文件族若是符号链接同样拒绝（包括 `exclusions.standalone()` 独立连接：
+  文件族符号链接拒绝、容器 fail-closed，只读调用以 `mode=ro` / `query_only` 打开），文件族权限加固用
+  `O_NOFOLLOW` 打开后 `fchmod`；同步日志与各锁文件（任务、派生、向量、提示缓存）以 `O_NOFOLLOW|O_CREAT|O_APPEND`
+  与 0600 打开并 `fchmod`，已有更宽权限的文件也会收紧、不跟随非容器符号链接；
   解密用 db+wal+shm **快照**进行，即使微信正在写入也不受影响
   （其余已知口子见下面的边界段）
 - **账号隔离**：数据目录按 `wxid` 物理隔离；passphrase 按账号分键；读取/导出默认
@@ -258,7 +261,7 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 
 | 控制项 | 措施 |
 |---|---|
-| 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读）；索引库与排除清单的文件族（`index.db` / `exclusions.db` 及 `-wal` / `-shm` / `-journal`）回收紧到 `0600`（`O_NOFOLLOW` + `fchmod`，不跟随符号链接）——`AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（不顺着链接改目标目录权限）也不被同机其他用户读到。数据目录闸门拒绝用户主目录及其祖先、系统 / 共享目录（`/tmp`、`/private/tmp`、`/var`、`/Library` 等及 `$TMPDIR` 根）与已有非空且不含本工具**文件型**标记（`index.db` / `passphrase.json` / `tasks.json` 等；`media` / `tmp` 这类通用目录名不再单独作凭据）的无关目录；目录属主不是当前用户或权限收紧失败时直接报错、不再继续写入 |
+| 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读）；索引库与排除清单的文件族（`index.db` / `exclusions.db` 及 `-wal` / `-shm` / `-journal`）回收紧到 `0600`（`O_NOFOLLOW` + `fchmod`，不跟随符号链接）——`AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（不顺着链接改目标目录权限）也不被同机其他用户读到。数据目录闸门拒绝用户主目录及其祖先、系统 / 共享目录（`/tmp`、`/private/tmp`、`/var`、`/Library` 等及 `$TMPDIR` 根）与已有非空且不含本工具**真实普通文件**型标记（`index.db` / `passphrase.json` / `tasks.json` 等；`media` / `tmp` 这类通用目录名或同名目录/符号链接不算凭据）的无关目录；`purge --all` 按同一口径要求顶层存在真实文件型标记，只剩 `media/` / `models/` 等通用目录时不整树删除。目录属主不是当前用户或权限收紧失败时直接报错、不再继续写入 |
 | 全盘加密 | 索引明文依赖 **FileVault**（**建议开启**，见 INSTALL.md）；未开 FileVault 的机器不建议使用本项目的导出功能。⚠️ **代码不校验也不阻断**，建议自行用 `fdesetup status` 确认 |
 | 备份排除 | 代码先用 `tmutil isexcluded` 查询，未排除时自动执行 `tmutil addexclusion ~/.agent-wechat`（每个进程查一次；已排除不再重复执行）；失败时请手动执行，防止明文档案绕过 FileVault 进入备份盘 |
 | 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表；写出时的临时文件 `<out>.<pid>.<tid>.tmp` 同为整库明文，进程被强杀留下的残留由下一次写同一个 `--out` 时清掉，只清死进程的）。所有 `atomic_write` / `atomic_copy`（媒体、会话页、朋友圈页、提示缓存、索引页等）写前都会清同目标的死进程残骸（`paths.sweep_stale_tmp`），强杀留下的明文 tmp 不会永久留存；临时文件以 `O_EXCL | O_NOFOLLOW` 建出后**持有同一个 fd 写入**（`os.fdopen` + `fchmod` + `fsync`），换名前核对路径与 fd 的 `(st_dev, st_ino)` 一致，不再按路径重开；`media.ensure_tree` 从 `/` 起逐级 `mkdir(dir_fd=…)`/`open(O_DIRECTORY | O_NOFOLLOW, dir_fd=…)`，root 及以下校验属主并强制 `fchmod(0700)`，失败直接报 `MediaOutputError`（不再静默继续写） |
@@ -286,8 +289,8 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 > 只有整页重写（optimize、`VACUUM`、重建）才清得掉；自 2026-12 起每条写连接都开
 > `PRAGMA secure_delete=FAST`，之后的写入不再留这种副本，此前写入留下的要等那些页被重写；
 > SQLite < 3.42 没有这个开关，那时 trigram 也会在活跃页里留到下一次段合并；在这种 SQLite 上
-> 升到 v8 的库，之后换成新版 SQLite 时由下一次写连接自动补开——每次打开索引库都核一遍四张 FTS
-> 表（含 1–2 字查询的 `msg_short_fts`）的这项配置，缺就补；补开之前已经删掉的那些照旧留到段合并）
+> 升到 v8 的库，之后换成新版 SQLite 时由下一次写连接自动补开——每次**写连接**都核一遍四张 FTS
+> 表（含 1–2 字查询的 `msg_short_fts`）的这项配置，缺就补；只读入口不补；补开之前已经删掉的那些照旧留到段合并）
 > （**不是**本工具的检索还能搜到：索引查询里它已经没有了）。要字节级清除只能 `purge --index`
 > 后重跑 `export`。
 

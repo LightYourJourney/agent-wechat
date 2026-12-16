@@ -862,7 +862,7 @@ def _exclusion_count() -> tuple[int | None, str | None]:
     try:
         if not exclusions.path_for(store.DB_PATH).exists():   # 哨兵：缺失不是 0 条（见 docstring 末段）
             return None, None
-        with exclusions.standalone(store.DB_PATH) as con:
+        with exclusions.standalone(store.DB_PATH, readonly=True) as con:
             return exclusions.count(con), None
     except Exception as exc:
         return None, str(exc)   # 读不出来要报出来，但这句提示不该把销毁本身弄成失败
@@ -1208,7 +1208,7 @@ def _cmd_purge_excluded() -> int:
             f"无法确认排除清单是否落在微信容器内，拒绝读取：{ex_path}",
             hint="请先修正父目录权限后重试")
     try:
-        with exclusions.standalone(store.DB_PATH) as con:
+        with exclusions.standalone(store.DB_PATH, readonly=True) as con:
             rows = exclusions.by_chat(con)
     except (sqlite3.Error, OSError, errors.AgentWeChatError) as exc:
         # 读不出来**不能**报「0 条」：那是「一条都没被挡」的意思，与事实相反，而用户正是
@@ -1296,10 +1296,13 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
 
 
 def _cmd_purge_chat_undo(targets: list[dict], *, yes: bool) -> int:
-    """撤销：从排除清单里移出该会话。**只删墓碑，不恢复数据**——这句话必须印在输出里。
+    """撤销：从排除清单里移出该会话。**只删墓碑，不立刻恢复数据**——这句话必须印在输出里。
 
-    没有它，`--undo` 会被读成「恢复」：用户撤销后重跑 `export --full` 发现消息没回来，
-    会以为工具坏了（而它按设计工作：撤销只是放开拦截，spec §5.6）。
+    没有它，`--undo` 会被读成「恢复」：用户撤销后当下看不到消息回来，会以为工具坏了
+    （而它按设计工作：撤销只是放开拦截，spec §5.6）。恢复取决于水位线：`purge --chat`
+    删掉了该会话的水位线与回看游标；若 purge 后没有新同步重新建立水位线，下一次普通 export
+    会从 0 重扫该会话并带回旧消息；若水位线已被新同步建立，则旧消息要靠历史回看或
+    `export --full` 才能回来。
 
     业务规则（逐账号数、逐账号删、commit）在 core 的 `purge.undo_chat`：它此前整个住在这里，
     而 plan/execute/verify 都由 `purge` 拥有——同一族的第四件事放在入口层，别的入口就复用它
@@ -1313,8 +1316,10 @@ def _cmd_purge_chat_undo(targets: list[dict], *, yes: bool) -> int:
     for e in per:
         if e.account:      # 空串 = 索引里没有它、清单里也没有（同 _render_chat_plan）
             print(f"  {e.account}  {e.chat_md5}  {e.count} 条")
-    print("⚠️ 这**不会**把数据找回来——被删的消息要重跑 `export --full` 才回来"
-          "（那时它们不再被排除）。")
+    print("⚠️ 这**不会**立刻把数据找回来——它只解除拦截。purge 删掉了该会话的水位线："
+          "若之后没再同步过，下一次普通 `export` 会从 0 重扫该会话并带回旧消息；"
+          "若 purge 后已同步新消息重建了水位线，旧消息要靠历史回看逐步回来，"
+          "或重跑 `export --full`（那时它们不再被排除）。")
     if not yes:
         print("\n未做任何改动。加 --yes 执行。")
         return 0
@@ -1524,7 +1529,7 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--chat", metavar="会话",
                     help="按会话销毁（username 或展示名），与具名范围互斥")
     sp.add_argument("--undo", action="store_true",
-                    help="从排除清单里移出该会话（**不恢复数据**，要重跑 export --full）")
+                    help="从排除清单里移出该会话（**不立刻恢复数据**；之后普通 export 通常可重扫回来，视水位线而定）")
     sp.add_argument("--excluded", action="store_true", help="列出排除清单的规模")
     sp.add_argument("--account", help="解析会话名用的账号（省略＝当前登录的那个）")
     sp.add_argument("--yes", action="store_true", help="真正执行删除")

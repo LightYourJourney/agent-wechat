@@ -826,7 +826,7 @@ def _build_lock() -> Iterator[None]:
     lock = lock_file()
     paths.refuse_container_write(lock, what="向量构建锁")
     try:
-        f = open(lock, "a")
+        f = paths.open_append_private(lock)
     except OSError as exc:
         raise VectorError(f"向量构建锁不可用：{lock}",
                           hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写") from exc

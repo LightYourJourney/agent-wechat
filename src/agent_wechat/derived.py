@@ -165,7 +165,7 @@ def _lock() -> Iterator[None]:
     lock = paths.HOME_DIR / LOCK_NAME
     paths.refuse_container_write(lock, what="派生锁")
     try:
-        f = open(lock, "a")
+        f = paths.open_append_private(lock)
     except OSError as exc:
         raise errors.HomeUnavailable(
             f"无法建立派生锁：{exc}", hint="检查 AGENT_WECHAT_HOME 的权限") from exc
@@ -255,8 +255,9 @@ def _candidates(con: sqlite3.Connection, account: str, chat: str | None,
     where.append(f"m.msg_type IN ({','.join('?' * len(wanted_types))})")
     args.extend(wanted_types)
     if chat:
-        where.append("m.chat_id = ?")
-        args.append(chat)
+        chat_sql, chat_args = search.chat_filter(con, account, chat)
+        where.append(chat_sql)
+        args.extend(chat_args)
     if not force:
         # 已派生的消息**不再出现在候选里**：既让扫描能推进到更早的媒体，也保证
         # 用户纠正过的文本不会被下一次摄取覆盖（force 仍需逐行跳过 edited）。
@@ -497,17 +498,19 @@ def list_derived(account: str, *, chat: str | None = None, kind: str | None = No
     limit = max(1, min(int(limit), 500))
     where = ["account = ?"]
     args: list[object] = [account]
+    prefix_len = len(account) + 1 + 32 + 1
     if exclude_chats:
         # 按 `chat_md5` 判（同 `search_derived`）：派生表没有 chat_md5 列、`chat_id` 可能停在
         # 退化形态，而 msg_key 的前两段就是 `account|chat_md5|`——取它比 JOIN messages 好：
         # 源消息行不在的派生行也排除得掉。
-        prefix_len = len(account) + 1 + 32 + 1
         where.append(f"substr(msg_key, 1, {prefix_len}) NOT IN"
                      f" ({','.join('?' * len(exclude_chats))})")
         args.extend(f"{account}|{messages.chat_md5(c)}|" for c in exclude_chats)
     if chat:
-        where.append("chat_id = ?")
-        args.append(chat)
+        # 同 exclude_chats：按 msg_key 前缀（account|chat_md5|）判，覆盖真名与退化 `md5:<hex>`
+        # 两种 chat_id 形态，且不依赖 messages 行仍存在。
+        where.append(f"substr(msg_key, 1, {prefix_len}) = ?")
+        args.append(f"{account}|{messages.chat_md5(chat)}|")
     if kind:
         where.append("kind = ?")
         args.append(kind)

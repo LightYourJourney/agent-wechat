@@ -285,10 +285,11 @@ def derive_keys(account: str) -> MediaKeys:
 # ---------- 定位 ----------
 
 def month_of(ts: int) -> str:
-    """时间戳 → 本地时区 YYYY-MM。微信按**本机本地月**建目录，用 UTC 会在月初/月末错位。"""
+    """时间戳 → 本地时区 YYYY-MM。微信按**本机本地月**建目录，用 UTC 会在月初/月末错位。
+    源表 `create_time` 可为 NULL（与消息 ts 归 0 同口径），None 也落 1970-01 而不是裸 TypeError。"""
     try:
         return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m")
-    except (ValueError, OverflowError, OSError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return "1970-01"
 
 
@@ -951,6 +952,8 @@ def exported_path(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
 
     参数不全（image/sticker 无 file_key / voice 无 local_id）→ None。
     """
+    # 源 `create_time` 可为 NULL：导出侧与 messages 的 ts 一样归 0，探测必须用同一个值。
+    ts = int(ts) if ts is not None else 0
     if kind == "voice":
         if local_id is None:
             return None
@@ -1049,7 +1052,7 @@ def _refuse_purged(account: str, chat_ids: list[str]) -> None:
     读到另一份（空的）清单而放行。清单文件不在时给内存空表，只读检查不落盘。
     """
     try:
-        with exclusions.standalone(store.DB_PATH) as xcon:
+        with exclusions.standalone(store.DB_PATH, readonly=True) as xcon:
             for chat_id in chat_ids:
                 # `ScopeDenied` 不是 sqlite 错误，下面的 except 不收它——留在 try 里不必
                 # 先把所有会话的条数查完再判。
@@ -1750,8 +1753,8 @@ def voice_body_keys(account: str) -> frozenset[tuple[str, int, int]] | None:
                              if isinstance(u, bytes) else u)
                        for rid, u in con.execute("SELECT rowid, user_name FROM Name2Id")}
                 for cid, lid, ts in con.execute(
-                        "SELECT chat_name_id, local_id, create_time FROM VoiceInfo "
-                        "WHERE voice_data IS NOT NULL"):
+                        "SELECT chat_name_id, local_id, COALESCE(create_time, 0) "
+                        "FROM VoiceInfo WHERE voice_data IS NOT NULL"):
                     u = n2i.get(cid)
                     if u:
                         out.add((messages.md5_of(u), lid, ts))
@@ -2387,8 +2390,8 @@ def _export_voices_from(st: _ExportState, con: decrypt.ReadConnection,
         if rid is None:
             continue                     # 本分片没有它：别的分片可能还有（Ruling 22）
         for ts, lid, blob in con.execute(
-                "SELECT create_time, local_id, voice_data FROM VoiceInfo "
-                "WHERE chat_name_id=? ORDER BY create_time, local_id", (rid,)):
+                "SELECT COALESCE(create_time, 0), local_id, voice_data FROM VoiceInfo "
+                "WHERE chat_name_id=? ORDER BY COALESCE(create_time, 0), local_id", (rid,)):
             mon = month_of(ts)
             if st.want is not None and mon not in st.want:
                 continue                     # 月份外的条目本来就不导出，不算「因上限收手」

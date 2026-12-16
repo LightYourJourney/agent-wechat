@@ -3,6 +3,13 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 第五轮全量审查（2026-12-16）
+
+- 安全：`purge --all` 与数据目录闸门要求顶层存在**真实普通文件**型标记（同名目录 / 符号链接不算；只剩 `media/`、`models/`、`tmp/` 等通用目录时拒绝整树删除）；`exclusions.standalone()` 统一检查文件族符号链接（含 `-journal`）与容器 fail-closed，只读调用以 `mode=ro`/`query_only` 打开（`--undo --yes` 才走可写）；索引库与排除清单文件族纳入 `-journal`；`AGENT_WECHAT_DENY` 下展示名 / 备注 / 昵称唯一解析到被拒会话时按 `ContactNotFound` 处理，显式 chat_id / username 仍 `ScopeDenied` 且只回显用户输入；同步日志与各锁文件改用 `O_NOFOLLOW|O_CREAT|O_APPEND` + `0600` 并收紧已有文件；工作台错误脱敏同时替换解析后的数据目录 / 微信根。
+- 正确性：`media rebuild-refs` 每批提交释放写锁（排除判据与写入仍在同事务）；语音 `VoiceInfo.create_time` 为 NULL 时归 0（`month_of` 捕获 `TypeError`，`exported_path` 同步归一化）；派生候选与 `list_derived --chat` 覆盖真名与退化 `md5:<hex>` 两种形态；空账号 `purge --chat` 目标跳过向量状态 / ANN 处理；`chat index` 数据目录不可解析时翻成 `HomeUnavailable`。
+- 优化：1–2 字检索跳过必然无命中的 trigram FTS，避免 FTS 结构不完整时跳过短词索引；`get_message_parts` 预算改为预序列化分段计分（避免 O(n²) 重复 `json.dumps`）；`list_contacts` 配置 DENY 时按有界窗口取数；`chat_export` 批量调用 `message_media` 复用已解析会话；文档门禁补硬限制常量与审计行数上界对账。
+- 文档校正：`purge --chat --undo` 的恢复行为（水位线缺失时普通 export 重扫，否则靠历史回看或 `export --full`）同步到 CLI / USAGE / store 注释；FTS 自愈与 schema 迁移限定为写连接（只读入口跳过）；FAQ 补朋友圈评论表情的网络例外；USAGE 修正相对 `AGENT_WECHAT_HOME` 与 `purge --chat` 名字规则；TOOLS 补 `schema_notes` 在排除清单缺失时的口径；CONTRIBUTING 同步 pre-commit 实际步骤。
+
 ### 第四轮全量审查（2026-12-16）
 
 - 安全：CDN 主机白名单（贴纸与朋友圈）先校验主机字符——拒绝 `%`、反斜杠、非 ASCII、控制字符/空白、首尾点与非法标签，封堵 `127.0.0.1%00.tc.qq.com` 之类绕过；`AGENT_WECHAT_HOME` 彻底收紧：拒绝用户主目录及其祖先，已有目录只认专属文件型产物（`media` / `tmp` 等通用目录名不再单独作凭据），属主不符或权限收紧失败即报错；索引库/排除清单文件族与 `HOME/tmp`、同步锁/日志、派生/向量/任务/密钥/提示缓存锁、模型缓存与近似索引目录在打开/写入前过容器写闸，数据库文件族拒绝符号链接、`_harden_db_perms` 用 `O_NOFOLLOW` 防跟随；`list_contacts` 与 `need_confirm` 顶层补 `untrusted: true`，并按 `AGENT_WECHAT_DENY` 过滤联系人/候选（候选全被拒按 `ContactNotFound` 处理）。

@@ -137,9 +137,10 @@ export.run_export
      同一事务里还写：media_refs（图片/视频/贴纸）与 msg_parts（appmsg 49：完整 XML 经 appmsg.to_part，
      与 `appmsg rebuild` 同一份产出）+ 它的检索投影 msg_aux_text（引用原文 / 转发子消息正文）
      首次导出（消息表为空）：先拆 3 条 FTS 触发器并落中断标记（同一事务），灌完一次 rebuild、
-     恢复触发器、清标记（store.fts_bulk）。store.connect() 跑的 DDL 不含 FTS 触发器，最后由
+     恢复触发器、清标记（store.fts_bulk）。写路径的 store.connect() DDL 不含 FTS 触发器，最后由
      _ensure_fts_triggers 在写锁下判标记：灌库进行中不建；灌库已不在进行（进程被杀——含 pid
-     已被一个晚于标记启动的进程复用——或本进程收口失败）当场补建；没有标记就照常补建缺的触发器。进行中的关键词检索改走 LIKE
+     已被一个晚于标记启动的进程复用——或本进程收口失败）当场补建；没有标记就照常补建缺的触发器。
+     只读连接不跑这段修复（中断标记只通过降级说明提示重跑导出）。进行中的关键词检索改走 LIKE
      短词索引的 3 条触发器不拆：补建窗口开成 (0, ∞) 让它们停手，收口时封顶到 max(id)，导出收尾当场分批切词
   → 数据提交之后才推进 audit_cursor（回看游标；绕圈覆盖整段历史）
   → ①② 读完整的区间内，索引有、源表回查不到的行标 source_gone_at（标记不删；分片读完才落库，
@@ -270,9 +271,11 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
 
 ### 3.9 索引库 schema 升级（Phase 01）
 
-`store.connect()` / `vector.connect()` 在**每次连接**上分两步：先跑整套
-`CREATE … IF NOT EXISTS`（缺对象就补建的自愈），再按 scope 跑版本化迁移——后者只处理
+`store.connect()` / `vector.connect()` 在**写路径连接**（不在 `store.readonly_scope()` 内）上分两步：
+先跑整套 `CREATE … IF NOT EXISTS`（缺对象就补建的自愈），再按 scope 跑版本化迁移——后者只处理
 `IF NOT EXISTS` **表达不了**的变更（改触发器体、加列、重建表），每条只执行一次。
+只读入口（MCP 只读工具、工作台 GET、CLI 只读查询）进入 `readonly_scope()`：跳过 ensure 自愈与迁移，
+只校验版本不过新，旧 schema 库需先跑一次 `export` / `sync` 升级。
 
 版本表 `schema_version(scope, version, applied_at)`，scope = `main` / `vector` /
 `exclusions`。整次升级 = 一笔 `BEGIN IMMEDIATE … COMMIT`（DDL 与版本行同事务）：失败整次

@@ -224,7 +224,7 @@ def _hints_file_lock() -> Iterator[None]:
     """跨进程互斥（写法同 `tasks._file_lock`）。**不建目录**：数据目录不在时 `open` 抛
     FileNotFoundError，由调用方当作「不存」处理——purge --all 之后不许把数据目录建回来。"""
     paths.refuse_container_write(hints_lock_file(), what="提示缓存锁")
-    with open(hints_lock_file(), "a") as f:
+    with paths.open_append_private(hints_lock_file()) as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield

@@ -138,8 +138,14 @@ def test_denied_chat_is_refused_by_every_point_read(wx, monkeypatch, name, args,
     wx([(1, T0, "会议")])
     _index([])          # 依赖索引的读工具在索引库不存在时不进用例（mcp_server._needs_index）
     monkeypatch.setenv("AGENT_WECHAT_DENY", deny)
+    # 展示名唯一解析到被拒会话：按找不到处理，不确认存在也不泄露规范 username
     res = _call(name, {"contact": "张三", **args})
+    assert "找不到联系人" in res.get("error", ""), res
+    assert FRIEND not in res.get("error", ""), res
+    # 显式给出被拒 chat_id：仍点名拒读，且错误里只回显用户输入
+    res = _call(name, {"contact": deny, **args})
     assert "不在读取范围内" in res.get("error", ""), res
+    assert deny in res.get("error", ""), res
 
 
 def test_search_history_pushes_the_deny_list_into_sql(wx, monkeypatch):

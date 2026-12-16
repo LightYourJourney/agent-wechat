@@ -202,6 +202,14 @@ class ChatContext:
         """
         chat_id, cands = self.reader.resolve_one(contact, prefer_exact=prefer_exact)
         if chat_id:
+            if deny and messages.chat_md5(chat_id) in {
+                    messages.chat_md5(c) for c in deny}:
+                # 只有用户显式给出的会话 id / 规范 chat_id（含自定义 username 整串相等）才算
+                # 「点名拒读」，交由调用方的 ensure_allowed 回显用户输入；由展示名 / 备注 / 昵称
+                # 或子串唯一解析到被拒会话时按找不到处理，不确认其存在、也不泄露规范 username。
+                explicit = reader.is_chat_id(contact) or contact.lower() == chat_id.lower()
+                if not explicit:
+                    raise errors.ContactNotFound(f"找不到联系人「{contact}」")
             return chat_id
         if deny and cands:
             denied_md5 = {messages.chat_md5(c) for c in deny}

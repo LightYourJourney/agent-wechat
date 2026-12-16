@@ -164,7 +164,12 @@ def test_a_minute_with_only_tombstoned_messages_is_not_found(wx):
 @pytest.mark.parametrize("deny", [FRIEND, messages.degraded_chat_id(md5(FRIEND))])
 def test_a_denied_chat_is_refused_by_at(minute, monkeypatch, deny):
     monkeypatch.setenv("AGENT_WECHAT_DENY", deny)
-    assert "不在读取范围内" in _ctx(at=AT).get("error", "")
+    # 展示名唯一命中的是「张三」，被拒后按找不到处理，不泄露规范 username
+    res = _ctx(at=AT)
+    assert "找不到联系人" in res.get("error", "") and FRIEND not in res.get("error", "")
+    # 显式输入被拒 chat_id 仍按读取范围拒读
+    res = _call("get_message_context", {"contact": deny, "at": AT})
+    assert "不在读取范围内" in res.get("error", ""), res
 
 
 def test_another_accounts_messages_are_not_visible(wx):

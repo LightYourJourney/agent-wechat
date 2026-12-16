@@ -194,7 +194,6 @@ def test_purge_all_refuses_a_directory_that_is_not_ours():
     (),                                           # 空目录：幂等
     ("tasks.json", "stray.txt"),                  # 有本工具的文件型产物
     ("index.db",),
-    ("media/", "models/"),                        # 只剩已知的目录型产物
 ])
 def test_purge_all_accepts_our_data_directory(names, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", paths.HOME_DIR / "index.db")
@@ -205,6 +204,19 @@ def test_purge_all_accepts_our_data_directory(names, monkeypatch):
     p = purge.plan(frozenset(), all_=True)
     rep = purge.execute(p)
     assert not home.exists() and rep.home_removed is True
+
+
+@pytest.mark.parametrize("names", [
+    ("media/", "models/"),                        # 只剩通用目录型产物不再放行
+    ("media/", "tmp/"),
+])
+def test_purge_all_refuses_generic_dirs_only(names, monkeypatch):
+    home = _home(*names)
+    with pytest.raises(errors.PurgeRefused, match="看起来不是数据目录"):
+        purge.plan(frozenset(), all_=True)
+    assert home.exists(), "拒绝时不得删除任何目录"
+    with pytest.raises(errors.PurgeRefused, match="看起来不是数据目录"):
+        purge.execute(purge.PurgePlan(all_=True, items=(), loose=()))
 
 
 def test_named_scopes_are_not_subject_to_the_lookalike_gate(monkeypatch):

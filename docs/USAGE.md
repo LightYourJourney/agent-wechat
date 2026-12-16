@@ -746,7 +746,7 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
   APFS 的写时复制克隆（`cp -c`）连 `nlink` 都不变，检测不到——那半靠人（见 SECURITY.md §4）。
 - **请求了不存在的范围**（例如开关名与实现漂移）——响亮的拒绝，绝不静默空操作：一门用来
   销毁数据的命令报「已删除 0 项」并退 0 是最坏的一种假象；
-- `AGENT_WECHAT_HOME` 指向不像数据目录的位置：相对路径（它按当前工作目录解析）、`/`、用户主目录及其祖先、
+- `AGENT_WECHAT_HOME` 指向不像数据目录的位置：相对路径（要求绝对路径，直接拒绝，不会按当前工作目录解析）、`/`、用户主目录及其祖先、
   系统或共享目录（`/tmp`、`/var`、`/etc`、`/Library`、`/System`、`/Applications`、`/usr`、`/bin`、`/sbin` 与
   `$TMPDIR` 根，其下的独立子目录不受影响）、微信容器及其上级。主目录、其祖先与系统目录按**目录身份**比
   （`samefile`），大小写变体（`/users/<你>`）与 `/System/Volumes/Data/...` 这类拼写同样拦住；**判不出来的同样拒绝**
@@ -756,10 +756,10 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
   例如 `AGENT_WECHAT_HOME=/private` 时 `--tmp` 指向的就是系统的 `/private/tmp`，拒绝（提示带「（--tmp 的待删路径）」）。
   数据目录里指向主目录的符号链接（如 `<数据目录>/me -> ~`）不会被误判成「主目录的祖先」；`--all` 删除时
   不跟随符号链接（安全检查之后数据目录被换成链接，报失败、不删链接目标）；
-- **`purge --all` 的目录看起来不是本工具的数据目录**：目录非空、里面没有任何本工具的文件型产物（索引库 / 密钥缓存 /
-  排除清单 / 任务表…）、且顶层条目不全是已知产物——拒绝（「看起来不是数据目录」，常见成因是 `AGENT_WECHAT_HOME`
-  指错了），dry-run 也拒。空目录、正常数据目录、只剩 `media/` `models/` 这类已知目录的不受影响；
-  具名范围（`--media` / `--tmp` 等）不受这条约束。确认无误请手工删除该目录。
+- **`purge --all` 的目录看起来不是本工具的数据目录**：目录非空、顶层没有任何本工具的**真实普通文件**型标记（索引库 /
+  密钥缓存 / 排除清单 / 任务表…；同名目录或符号链接不算）——拒绝（「看起来不是数据目录」，常见成因是 `AGENT_WECHAT_HOME`
+  指错了），dry-run 也拒。空目录与正常数据目录不受影响；只剩 `media/` `models/` `tmp/` 这类通用目录也会拒绝，
+  确需清理请用具名范围（`--media` / `--tmp` 等）或手工删除。
 
 #### 按会话销毁（`purge --chat`）
 
@@ -769,7 +769,7 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 ```bash
 agent-wechat purge --chat 小李             # 预览：将删哪些行、哪份导出物
 agent-wechat purge --chat 小李 --yes       # 执行：删 + 写入永久排除
-agent-wechat purge --chat 小李 --undo      # 预览：从排除清单里移出（**不恢复数据**）
+agent-wechat purge --chat 小李 --undo      # 预览：从排除清单里移出（**不立刻恢复数据**）
 agent-wechat purge --chat 小李 --undo --yes
 agent-wechat purge --excluded              # 列出排除清单的规模（按会话 md5 分组）
 ```
@@ -827,11 +827,13 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
 - `purge --index` **不会**动它——重建索引后排除仍生效，CLI 会报「排除清单保留：N 条」；
 - `purge --all` 会**连它一起清掉**，CLI 当场报「排除清单已随之删除：N 条排除失效，被删内容
   下次导出会回来」；
-- `--undo` **只删墓碑、不恢复数据**：被删的内容不会因为 `--undo` 立刻回来。新消息照常入库；旧消息
-  则靠普通增量导出每轮的**历史回看**（每个分片 × 会话每轮最多重读 `store.audit_rows()`（默认 100，`AGENT_WECHAT_AUDIT_ROWS` 可调）行旧消息并写回，
-  游标走到表尾再从头）在**若干轮增量里逐步**回到索引，不需要 `--full`；想一次回来仍可重跑 `export --full`
-  （那时它们不再被排除）。它在索引已被
-  `purge --index` 删掉时**照样能用**——走排除清单那一支，不会把刚删掉的索引重建回来。
+- `--undo` **只删墓碑、不立刻恢复数据**：被删的内容不会因为 `--undo` 当下回来，新消息照常入库。
+  `purge --chat` 同时删掉了该会话的 `watermark` 与 `audit_cursor`：若 purge 后**没有新同步重建水位线**，
+  下一次普通 `export` / `sync` 会从 0 重扫该会话，旧消息（此时已不再被排除）随那一次导出直接回来，**不需要 `--full`**；
+  若 purge 之后已经同步过新消息、该会话水位线已重新建立，则旧消息靠后续增量导出每轮的**历史回看**
+  （每个分片 × 会话每轮最多重读 `store.audit_rows()`（默认 100，`AGENT_WECHAT_AUDIT_ROWS` 可调）行旧消息并写回，
+  游标走到表尾再从头）在若干轮里逐步回来，想一次回来可重跑 `export --full`（那时它们不再被排除）。
+  它在索引已被 `purge --index` 删掉时**照样能用**——走排除清单那一支，不会把刚删掉的索引重建回来。
 - **OCR/ASR 的删除记录不跨 purge 保留**：`purge --chat` 会连同该会话的派生文本删除墓碑
   （`derived_tombstone`）一起销毁，`purge --index` 也一样。之后 `--undo` + `export --full`
   再跑识别，你删过的 OCR/ASR 文本会**重新生成**——撤销销毁并重新导出，等于恢复这个会话的全部派生数据。
@@ -840,7 +842,7 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
 会经 `store.connect()` 建/迁移索引并把 `exclusions.db` ATTACH 进来——本机还没有它的，会因此**建出一个空文件**。
 索引库存在时的 `purge --chat` 与 `--undo` 同样会打开索引。只有 `purge --excluded`（以及索引库不在时的
 `purge --chat` / `--undo`）走独立连接（`exclusions.standalone()`，不经 `store.connect()`），**不会建出 `index.db`
-或 `exclusions.db`**——注意它**不是只读连接**：`--undo --yes` 正是经它把墓碑删掉的。索引库不在时的
+或 `exclusions.db`**；只读调用以只读方式打开，只有 `--undo --yes` 才走可写连接把墓碑删掉。索引库不在时的
 `purge --chat --yes` 与有索引时一样先登记 `purge_chat` 任务、有导出/同步等长任务在跑就拒绝。
 `purge --chat` / `--undo` 仍可能要解析会话名（`reader` 要打开一份 `contact.db` 快照），快照会在 `tmp/` 下短暂出现
 （CLI 回退时是明文）、用后即焚——「不建索引与清单」不等于「磁盘零活动」。
@@ -866,7 +868,7 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
   候选列表（JSON，含 `kind`；与 MCP 的 `need_confirm` 同形）打到 **stdout**，
   一行「无法唯一解析…」打到 **stderr**，退出码 **1**——歧义不会被当成「找不到」，
   也不会替你猜。请核对候选后用明确的会话 ID 重试。
-  读取时优先采用唯一的整串匹配。`purge --chat` 对名字使用更严格的规则，只要有多个子串候选就要求确认，即使传了 `--yes`。
+  读取时优先采用唯一的整串匹配。`purge --chat` 对名字使用更严格的规则：输入（忽略大小写）整串等于某个候选的 username 时直接选中；否则有多个子串候选就要求确认，即使传了 `--yes`。
 - `contact` 传展示名且未命中任何联系人时，报错并提示用 `contacts`（MCP 侧为
   `list_contacts`）查询，不会静默扩大到全部会话
 - 非文本消息以 `[image]` / `[appmsg: 标题]` / `[voice]` 等提示代替正文，
@@ -910,7 +912,8 @@ agent-wechat context "<msg_key>" --contact 张三 --before 2 --after 2
 - 没有向量索引时 `hybrid` 仍查关键词和本地 OCR/ASR 派生文本，`degraded` 会说明语义检索不可用。
 - 想排除某些会话：`AGENT_WECHAT_DENY=wxid_xxx,123@chatroom`（逗号分隔；按会话的
   `chat_md5` 生效，退化 `md5:<hex>` 形态一并排除）。CLI 上**只作用于 `retrieve` / `context`**，
-  另外本地工作台（`ui`）也按它过滤；MCP 侧约束所有读会话内容的工具（点名读取报错、检索里排除，
+  另外本地工作台（`ui`）也按它过滤；MCP 侧约束所有读会话内容的工具（显式给出被拒会话的 id/username 时报
+  「不在读取范围内」且只回显用户输入，展示名/备注唯一解析到被拒会话时按找不到处理；检索里排除，
   `list_contacts` 与 `need_confirm` 候选也排除被拒会话，见 TOOLS.md「通用约定」），`export_full_history` 不受它约束。
   要写 username，不是展示名：写成展示名的
   条目对不上任何会话、静默失效，`status`（与 MCP `get_account_status`）会以「读取范围:」行点出这种条目。

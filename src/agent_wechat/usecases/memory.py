@@ -85,7 +85,7 @@ def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] |
                     "SELECT account FROM exclusions.excluded WHERE chat_md5=?", (md5,))}
             rows = [(a,) for a in sorted(accts)]
         else:
-            with exclusions.standalone(store.DB_PATH) as con:
+            with exclusions.standalone(store.DB_PATH, readonly=True) as con:
                 rows = con.execute(
                     "SELECT account FROM exclusions.excluded WHERE chat_md5=? "
                     "ORDER BY account", (md5,)).fetchall()
@@ -134,6 +134,13 @@ def media_rebuild_refs(account: str | None = None,
             k = store.upsert_media_refs(con, refs)
             skipped += k
             n += len(refs) - k            # ← 计数契约：只数未被排除的
+            # 每批提交一次：排除判据与批内写入已由 upsert_media_refs 放在同一事务里，提交后
+            # 释放写锁，长回填不再整趟阻塞其它写者，WAL 也不会一路堆积。
+            if con.in_transaction:
+                try:
+                    con.commit()
+                except (sqlite3.Error, OSError) as exc:
+                    raise store.index_unavailable(exc) from exc
             if progress and n and n % 20_000 < store.BATCH:
                 progress(n)
     if on_skipped is not None and skipped:

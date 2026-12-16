@@ -19,6 +19,7 @@ import hmac
 import ipaddress
 import json
 import os
+import pathlib
 import secrets
 import socket
 import threading
@@ -502,7 +503,16 @@ def _scrub_abs_paths(text: str | None) -> str | None:
     """
     if not text:
         return text
+    roots: list[pathlib.Path] = []
     for root in (paths.XWECHAT_FILES, paths.HOME_DIR):
+        roots.append(root)
+        try:
+            resolved = root.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    for root in sorted(roots, key=lambda p: len(str(p)), reverse=True):
         text = text.replace(str(root), os.path.basename(str(root)))
     return text
 

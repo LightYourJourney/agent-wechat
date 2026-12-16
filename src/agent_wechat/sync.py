@@ -112,7 +112,7 @@ def _sync_lock() -> Iterator[None]:
     lock = paths.HOME_DIR / LOCK_NAME
     paths.refuse_container_write(lock, what="同步锁")
     try:
-        f = open(lock, "a")
+        f = paths.open_append_private(lock)
     except OSError as exc:
         raise errors.HomeUnavailable(
             f"无法建立同步锁：{exc}",
@@ -166,11 +166,8 @@ def _append_log(rec: dict) -> None:
     try:
         # `sync.log` 若被换成指向容器的符号链接，追加会写进只读的微信目录——写前拒绝，当作写不进去。
         paths.refuse_container_write(path, what="同步日志")
-        new = not path.exists()
-        with path.open("a", encoding="utf-8") as f:
+        with paths.open_append_private(path) as f:
             f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
-        if new:
-            os.chmod(path, 0o600)
     except (OSError, errors.AgentWeChatError):
         pass          # 日志写不进去不该让同步失败
 

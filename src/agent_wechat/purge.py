@@ -146,9 +146,9 @@ def known_artifacts() -> tuple[Artifact, ...]:
         Artifact(None, reader.hints_lock_file(), "file", False, "无"),
     ]
     # 唯一一个删了就不可重建的产物：它没了，被删的内容下次导出就全回来了（spec §4.1③）。
-    # 它也是 WAL（`store.exclusions_db_paths`）：`-wal` / `-shm` 列为已知产物（`--all` 不把它们当
-    # 来历不明的散落条目），同级敏感（`-wal` 里可能有还没 checkpoint 的墓碑）；「不可重建」这一句
-    # 仍只挂在基库上——计划表据它单列一次，三个文件是同一份清单。
+    # 它也是 WAL（`store.exclusions_db_paths`）：`-wal` / `-shm` / `-journal` 列为已知产物
+    # （`--all` 不把它们当来历不明的散落条目），同级敏感（`-wal` 里可能有还没 checkpoint 的
+    # 墓碑）；「不可重建」这一句仍只挂在基库上——计划表据它单列一次，文件族是同一份清单。
     ex_db, *ex_side = store.exclusions_db_paths()
     out += [Artifact(None, ex_db, "file", True,
                      "不可重建：它没了，被删内容下次导出会回来", unrebuildable=True)]
@@ -489,9 +489,9 @@ def _check_home_looks_like_ours(home: pathlib.Path) -> None:
     真实目录它拦不住——`AGENT_WECHAT_HOME=~/Documents` 时 `purge --all --yes` 会把整个目录
     rmtree 掉。这里补一道正面判据，满足任一条即放行：
       · 目录不存在或是空的（幂等删除）；
-      · 里面有任何一个本工具的**文件型**产物（索引库、密钥缓存、排除清单、任务表…）；
-      · 顶层条目**全是**已知产物（例如 `purge --index --keys` 之后只剩 `media/`、`models/`）。
-    都不满足＝一个装着别的东西、却没有任何本工具文件的目录：不删，让人自己确认。
+      · 顶层有一个本工具的**真实普通文件**型产物（索引库、密钥缓存、排除清单、任务表…）。
+    只有 `media/`、`models/`、`tmp/` 这类通用目录名不算凭据（与数据目录位置闸门同口径）：
+    一个只装着通用子目录、没有任何本工具文件的目录不整树删除，让人自己确认。
     """
     try:
         ours = _looks_like_ours(home)
@@ -510,7 +510,9 @@ def _check_home_looks_like_ours(home: pathlib.Path) -> None:
 
 def _looks_like_ours(d: pathlib.Path) -> bool:
     """`_check_home_looks_like_ours` 的判据本身，对任意目录 `d` 判（已知产物按相对数据目录的
-    位置平移到 `d` 下）：上次 `--all` 中途被打断留下的改名目录也走这一套。读不了目录抛 OSError。"""
+    位置平移到 `d` 下）：上次 `--all` 中途被打断留下的改名目录也走这一套。读不了目录抛 OSError。
+
+    只认真实普通文件（`lstat` + `S_ISREG`）：同名目录或符号链接不能冒充数据目录标记。"""
     entries = list(d.iterdir()) if d.is_dir() else []
     if not entries:
         return True
@@ -522,10 +524,12 @@ def _looks_like_ours(d: pathlib.Path) -> bool:
             known[d / a.path.relative_to(paths.HOME_DIR)] = a.kind
         except ValueError:
             continue
-    if any(kind == "file" and name_there(path) and path.parent == d
-           for path, kind in known.items()):
-        return True
-    return all(e in known for e in entries)
+    for e in entries:
+        if not stat.S_ISREG(e.lstat().st_mode):
+            continue
+        if known.get(e) == "file" or paths._is_home_marker_entry(e):
+            return True
+    return False
 
 
 _PURGING_INFIX = ".purging-"
@@ -1558,8 +1562,10 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             # 该账号的 ANN 文件里有这个会话的向量（int8 量化）：删向量的同时删掉它（token 已在
             # `store.delete_chat` 里换过，下一次向量构建按删后的向量重建）。删不掉由核查报出。
-            with contextlib.suppress(OSError):
-                vector.drop_ann(e.account)
+            # 空账号（索引与排除清单里都没有活行，只为删导出物而设的目标）不碰任何账号级向量产物。
+            if e.account:
+                with contextlib.suppress(OSError):
+                    vector.drop_ann(e.account)
         except (sqlite3.Error, OSError, errors.IndexUnavailable, errors.SchemaMigrationError) as exc:   # EA-074：connect 段已翻过一次
             # **这一层必须包住 `_open_index()` 本身**，不能只包 `BEGIN IMMEDIATE`——
             # `store.connect()` 每次都跑 `executescript(SCHEMA)`，而那是 DDL、要写锁。
@@ -1736,7 +1742,7 @@ class UndoEntry:
 
 
 def undo_chat(targets: list[dict], *, apply: bool = False) -> tuple[UndoEntry, ...]:
-    """把该会话的墓碑从排除清单里移出。**只删墓碑，不恢复数据**（spec §5.6）。
+    """把该会话的墓碑从排除清单里移出。**只删墓碑，不直接恢复数据**（spec §5.6）。
 
     与 plan/execute/verify 同族，所以住在 core 而不是入口层：那三件事都由本模块拥有，
     撤销却整个住在 `cli.py` 里，别的入口就没法复用它——而 `--undo` 恰恰是「一次误删之后」
@@ -1771,7 +1777,7 @@ def undo_chat(targets: list[dict], *, apply: bool = False) -> tuple[UndoEntry, .
     def _apply() -> tuple[UndoEntry, ...]:
         try:
             # 同上：位置与墓碑写入端同源（`store.connect()` 的 ATTACH 用 `path_for(DB_PATH)`）。
-            with exclusions.standalone(store.DB_PATH) as con:
+            with exclusions.standalone(store.DB_PATH, readonly=not apply) as con:
                 per = []
                 for t in targets:
                     md5 = messages.chat_md5(t["chat_id"])      # 就地派生，理由见 docstring

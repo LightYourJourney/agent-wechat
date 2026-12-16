@@ -50,7 +50,8 @@ def path_for(db_path: pathlib.Path) -> pathlib.Path:
 
 
 @contextlib.contextmanager
-def standalone(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
+def standalone(db_path: pathlib.Path | None = None, *,
+               readonly: bool = False) -> Iterator[sqlite3.Connection]:
     """只连排除清单本身的连接：`:memory:` + `ATTACH DATABASE ? AS exclusions`。
 
     给**不能走 `store.open()`** 的场合用——`store.connect()` 会 `ensure_home_dirs()` 并把整个
@@ -68,16 +69,36 @@ def standalone(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connecti
     **不把默认值改成 `path_for(store.DB_PATH)`**：那要 import `store`（`store` 已 import
     本模块，成环），且 `store.DB_PATH` 在 import 期绑定——测试靠 monkeypatch `paths.HOME_DIR`
     重定向，默认值跟着 import 期常量走会读到真实数据目录。
+
+    **安全边界**：文件族（基库 / `-wal` / `-shm` / `-journal`）任何一项是符号链接即拒绝；
+    解析后落在微信容器（或判不出来）时 fail-closed。`readonly=True` 时用 `mode=ro`（缺失时是
+    内存空表 + `PRAGMA query_only`）打开，纯读调用不会修改外部 SQLite 文件；只有显式写入口
+    （`purge --chat --undo --yes`）走可写连接。
     """
     p = path_for(db_path) if db_path is not None else path()
+    family = (p, pathlib.Path(f"{p}-wal"), pathlib.Path(f"{p}-shm"),
+              pathlib.Path(f"{p}-journal"))
     con: sqlite3.Connection | None = None
     try:
-        con = sqlite3.connect(":memory:")
+        for f in family:
+            if f.is_symlink():
+                raise errors.IndexUnavailable(
+                    f"排除清单路径是符号链接，拒绝使用：{f}",
+                    hint="把该符号链接换回普通文件或删掉；数据目录下的数据库文件不能是符号链接")
+        paths.refuse_container_write(p, what="排除清单")
+        for f in family[1:]:
+            if f.exists():
+                paths.refuse_container_write(f, what="排除清单")
+        # uri=True：Python 3.12 下 ATTACH 的 `file:…?mode=ro` 只有在连接启用 URI 解析时生效。
+        con = sqlite3.connect(":memory:", uri=True)
         if p.exists():
-            con.execute("ATTACH DATABASE ? AS exclusions", (str(p),))
+            target = (paths.sqlite_ro_uri(p) if readonly else str(p))
+            con.execute("ATTACH DATABASE ? AS exclusions", (target,))
         else:
             con.execute("ATTACH DATABASE ':memory:' AS exclusions")
             con.executescript(SCHEMA)
+        if readonly:
+            con.execute("PRAGMA query_only=ON")
     except (sqlite3.Error, OSError) as exc:
         if con is not None:
             with contextlib.suppress(sqlite3.Error):

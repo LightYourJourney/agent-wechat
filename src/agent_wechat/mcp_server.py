@@ -212,14 +212,18 @@ def _compact_text(text: str) -> str:
 _CENTI_DIGIT, _CENTI_ASCII, _CENTI_BMP, _CENTI_ASTRAL = 75, 40, 110, 260
 
 
-def _est_tokens(text: str) -> int:
-    """估 token：ASCII 数字 / 其余 ASCII / 其余 BMP 字符（中文等）/ BMP 以外（emoji）各一个权重。"""
+def _token_centi(text: str) -> int:
+    """0.01 token 为单位的估分；按字符类别可加，分段求和与整段估分一致。"""
     n_ascii = len(text.encode("ascii", "ignore"))
     n_astral = len(text.encode("utf-16-le", "surrogatepass")) // 2 - len(text)
     n_digit = sum(text.count(d) for d in "0123456789")
-    centi = (n_digit * _CENTI_DIGIT + (n_ascii - n_digit) * _CENTI_ASCII
-             + n_astral * _CENTI_ASTRAL + (len(text) - n_ascii - n_astral) * _CENTI_BMP)
-    return -(-centi // 100)
+    return (n_digit * _CENTI_DIGIT + (n_ascii - n_digit) * _CENTI_ASCII
+            + n_astral * _CENTI_ASTRAL + (len(text) - n_ascii - n_astral) * _CENTI_BMP)
+
+
+def _est_tokens(text: str) -> int:
+    """估 token：ASCII 数字 / 其余 ASCII / 其余 BMP 字符（中文等）/ BMP 以外（emoji）各一个权重。"""
+    return -(-_token_centi(text) // 100)
 
 
 # get_task_status 的 wait 上限与轮询间隔（秒）。同步工具跑在 SDK 的线程池里，等待不挡别的调用。
@@ -908,18 +912,74 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
 
     # 篇幅预算（按实际输出形态计入固定字段 + parts + extras）：先保 parts 前缀，再保 extras
     # 前缀；各自超出的 key 分别列在 omitted_keys / omitted_extra_keys。至少留一条。
+    # 预先把每条 part/extra 的 JSON 片段与估分算一次，按前缀和判断候选 (kp, ke) 是否超预算，
+    # 避免每减一条都重新 json.dumps 整份负载（O(n²)）。
+    dumps = functools.partial(json.dumps, ensure_ascii=False, separators=(",", ":"))
+    base_agent = _for_agent(base)
+    base_pairs = [f"{dumps(k)}:{dumps(v)}" for k, v in base_agent.items()]
+    part_texts = [dumps(_for_agent(p)) for p in parts]
+    extra_texts = [dumps(_for_agent(e)) for e in extras]
+    part_shorts = [messages.short_key(p["msg_key"]) for p in parts]
+    extra_shorts = [messages.short_key(e["msg_key"]) for e in extras]
+    omitted_part_texts = [dumps(part_shorts[kp:]) for kp in range(len(parts) + 1)]
+    omitted_extra_texts = [dumps(extra_shorts[ke:]) for ke in range(len(extras) + 1)]
+
+    def _prefix(texts: list[str]) -> tuple[list[int], list[int]]:
+        chars, centi = [0], [0]
+        for s in texts:
+            chars.append(chars[-1] + len(s))
+            centi.append(centi[-1] + _token_centi(s))
+        return chars, centi
+
+    p_chars, p_centi = _prefix(part_texts)
+    e_chars, e_centi = _prefix(extra_texts)
+    base_text = "{" + ",".join(base_pairs) + ',"parts":['
+    middle_text = '],"extras":['
+    suffix_text = "]"
+    comma_centi, comma_chars = _token_centi(","), 1
+    trunc_hint = ("结果过大，omitted_keys / omitted_extra_keys 里的没有给出："
+                  "缩小 keys 分批再查")
+    hint_none = "；".join(base_hints) if base_hints else None
+    hint_trunc = "；".join([*base_hints, trunc_hint])
+    hint_none_text = f',"hint":{dumps(hint_none)}' if hint_none is not None else ""
+    hint_trunc_text = f',"hint":{dumps(hint_trunc)}'
+
+    def _fits(kp: int, ke: int) -> bool:
+        chars = len(base_text) + p_chars[kp] + max(0, kp - 1) * comma_chars
+        centi = _token_centi(base_text) + p_centi[kp] + max(0, kp - 1) * comma_centi
+        chars += len(middle_text) + e_chars[ke] + max(0, ke - 1) * comma_chars
+        centi += _token_centi(middle_text) + e_centi[ke] + max(0, ke - 1) * comma_centi
+        chars += len(suffix_text)
+        centi += _token_centi(suffix_text)
+        omitted_p, omitted_e = kp < len(parts), ke < len(extras)
+        if omitted_p:
+            s = f',"truncated":true,"omitted_keys":{omitted_part_texts[kp]}'
+            chars += len(s)
+            centi += _token_centi(s)
+        if omitted_e:
+            lead = ',"omitted_extra_keys":' if omitted_p else ',"truncated":true,"omitted_extra_keys":'
+            s = lead + omitted_extra_texts[ke]
+            chars += len(s)
+            centi += _token_centi(s)
+        if omitted_p or omitted_e:
+            chars += len(hint_trunc_text)
+            centi += _token_centi(hint_trunc_text)
+        elif hint_none is not None:
+            chars += len(hint_none_text)
+            centi += _token_centi(hint_none_text)
+        chars += 1                    # 结尾 `}`
+        return -(-centi // 100) <= OUTPUT_TOKEN_BUDGET and chars <= OUTPUT_CHAR_BUDGET
+
     kp, ke = len(parts), len(extras)
     while True:
-        payload = _render(kp, ke)
-        text = json.dumps(_for_agent(payload), ensure_ascii=False, separators=(",", ":"))
-        if _est_tokens(text) <= OUTPUT_TOKEN_BUDGET and len(text) <= OUTPUT_CHAR_BUDGET:
-            return payload
+        if _fits(kp, ke):
+            return _render(kp, ke)
         if ke > 0 and (kp > 0 or ke > 1):
             ke -= 1
         elif kp > 1:
             kp -= 1
         else:
-            return payload
+            return _render(kp, ke)
 
 
 # 启动后隔几秒再预热：别和客户端的握手抢 CPU。

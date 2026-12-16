@@ -45,7 +45,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     author = ctx.resolve_optional(contact, deny=deny)
     if isinstance(author, NeedConfirm):
         return author
-    retrieval.ensure_allowed(author, deny)
+    retrieval.ensure_allowed(author, deny, shown=contact)
     denied_md5 = {messages.chat_md5(c) for c in deny}
     validate_months(months)
     cap = pkg_clamp_limit(limit)          # 不再硬卡 2000

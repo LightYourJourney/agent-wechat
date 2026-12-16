@@ -86,12 +86,14 @@ def _denied_md5(chat_id: str, denied: frozenset[str] | None = None) -> bool:
         messages.chat_md5(c) for c in (denied_chat_ids() if denied is None else denied)}
 
 
-def ensure_allowed(chat_id: str | None, denied: frozenset[str] | None = None) -> None:
+def ensure_allowed(chat_id: str | None, denied: frozenset[str] | None = None, *,
+                   shown: str | None = None) -> None:
     """会话被拒读就抛 `ScopeDenied`。`denied` 省略 = 读环境变量（本模块两个工具的口径）；
-    usecases 的其它用例由 MCP 入口显式传入，CLI 不传（空集合 = 不限）。"""
+    usecases 的其它用例由 MCP 入口显式传入，CLI 不传（空集合 = 不限）。`shown` 是错误文案
+    里回显的会话标识（调用方传用户原样输入，避免把解析后的规范 username 写进错误）。"""
     if chat_id and _denied_md5(chat_id, denied):
         raise errors.ScopeDenied(
-            f"会话 {chat_id} 不在读取范围内（AGENT_WECHAT_DENY）",
+            f"会话 {shown or chat_id} 不在读取范围内（AGENT_WECHAT_DENY）",
             hint="从 AGENT_WECHAT_DENY 里去掉它，或改用其它会话")
 
 

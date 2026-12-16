@@ -190,7 +190,7 @@ ARCHITECTURE.md §3.6，全在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `
 **vector scope v4**（第十轮 code review 收尾）：长合并转发的分段向量。
 
 - `vec_chunks(chunk_rowid PK, embedding, acct_chat partition key, account, msg_rowid, ts)`（vec0，DDL 在
-  `store.VEC_CHUNKS_DDL`，`VECTOR_SCHEMA` 每次连接也建）：子消息拼起来（「 / 」相接）超过主向量那 200 字的转发，
+  `store.VEC_CHUNKS_DDL`，`VECTOR_SCHEMA` 在写连接上也建）：子消息拼起来（「 / 」相接）超过主向量那 200 字的转发，
   其余部分按子消息边界切成每段 ≤ 400 字（单条更长的硬切），每段一行。**不与 `vec_messages` 混存**——那边
   `msg_rowid = messages.id` 是回表、存活复查、孤儿核查共同依赖的不变量。`chunk_rowid = 2^62 + msg_rowid × 1024 + n`
   （`vector.chunk_key`，n ≥ 1）：确定性、与消息 rowid 和 ANN 合并补零的临时键（2^63 起）都不相交，所以直接当
@@ -201,7 +201,7 @@ ARCHITECTURE.md §3.6，全在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `
 - `purge --chat` 按 `acct_chat` 分区键连带删分段，核查的 `vectors` 计数（含孤儿）两张表合计；按账号 / 整表重建一并清。
 
 `display_names` 与 `roster_meta` 两张表由 `store.SCHEMA` 建
-（`CREATE TABLE IF NOT EXISTS`，每次连接都会跑），无需迁移。
+（`CREATE TABLE IF NOT EXISTS`，写连接上会跑；只读入口跳过自愈），无需迁移。
 
 **媒体映射表 `media_refs`**（同一批 DDL 建，无迁移）：
 
@@ -342,7 +342,7 @@ CREATE TABLE IF NOT EXISTS aux_backfill (id INTEGER PRIMARY KEY CHECK (id = 1),
   漏掉它；`delete_chat` 另按 `msg_key` 前缀再删一遍（盖住触发器之外的孤儿），`chat_row_counts` 计 `aux` 与
   全局不变量 `aux_fts_orphans`（计划与核查都看得见）。`purge --parts` 的计划多一行这张表，并在同一事务里删掉
   全部 `vec_chunks`、把有辅助文本的消息投进重嵌队列（原因 `aux`），见 USAGE `purge --parts`。迁移 v13 给
-  `msg_aux_fts` 开了 FTS5 `secure-delete`（同 v8；之后每次连接还核一遍、缺就补），被删的引用原文不留 trigram（SQLite < 3.42 除外）。
+  `msg_aux_fts` 开了 FTS5 `secure-delete`（同 v8；之后每次写连接还核一遍、缺就补，只读入口不补），被删的引用原文不留 trigram（SQLite < 3.42 除外）。
 - **检索**：`search.search` 的关键词一路同时查它（同一组 WHERE：账号 / 会话 / 时间窗 / DENY / 墓碑），只在
   这里命中的 hit 带 `matched_in`；向量文档文本经 LEFT JOIN 取 kind=quote 的那段（`vector.doc_text`）。
 - **存量补建**：迁移 v13 只建表并插一行进度（`done=0`），**不在迁移里逐行解析**（几万行解压 + 解析会长时间
@@ -606,8 +606,10 @@ CREATE TABLE IF NOT EXISTS schema_version (
 
 - **三个 scope**：`main`（`index.db` 主表，当前 **14**）、`vector`（向量表，当前 **4**：v2 补了 ANN 变更日志 `vector_changes` 与 `vector_ann`，v3 把合并转发投进重嵌队列，v4 加长转发分段向量 `vec_chunks`）、
   `exclusions`（在 `exclusions.db` 里，SQL 写作 `exclusions.schema_version`，当前 **1**）。
-- **ensure 与 migrate 分工**：`CREATE … IF NOT EXISTS` 每次连接照跑（缺对象就补建的自愈）；
+- **ensure 与 migrate 分工**：`CREATE … IF NOT EXISTS` 在**写连接**上照跑（缺对象就补建的自愈）；
   迁移只处理 `IF NOT EXISTS` **表达不了**的变更（改触发器体、加列、重建表），每条只跑一次。
+  `store.readonly_scope()` 内的只读入口（MCP 只读工具、工作台 GET、CLI 只读查询）跳过这两步，
+  只拒绝版本过新的库；旧 schema 库需先跑一次 `export` / `sync` 升级。
   版本迁移：`main v2` 把 FTS 三条触发器重建为代码里的最新定义（EA-077 的旧体漂移）；
   `main v3`（Phase 02）建立历史回看游标与重嵌队列（`audit_cursor` / `pending_reembed`）
   并重建重嵌触发器；`main v4`（Phase 03）新增重嵌失败账本 `reembed_failures`；

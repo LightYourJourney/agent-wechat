@@ -161,9 +161,16 @@ def contacts(query: str = "", limit: int = 200,
         rows = reader_.contacts(query=query or None, limit=off + lim)
         return rows[off:]
     denied_md5 = {messages.chat_md5(c) for c in deny}
-    rows = [r for r in reader_.contacts(query=query or None, limit=None)
-            if messages.chat_md5(r["username"]) not in denied_md5]
-    return rows[off:off + lim]
+    need = off + lim
+    # 按有界窗口取而不是全量加载：被拒条目最多占 len(deny) 个，先多取这么多；不够再翻倍，
+    # 直到凑齐 need 条或读到通讯录末尾。
+    window = need + len(deny)
+    while True:
+        rows = reader_.contacts(query=query or None, limit=window)
+        kept = [r for r in rows if messages.chat_md5(r["username"]) not in denied_md5]
+        if len(kept) >= need or len(rows) < window:
+            return kept[off:off + lim]
+        window *= 2
 
 
 def timeline(chat_id: str, *, account: str | None = None,
@@ -222,7 +229,7 @@ def recent_messages(contact: str, limit: int = 50,
     chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
-    retrieval.ensure_allowed(chat_id, deny)
+    retrieval.ensure_allowed(chat_id, deny, shown=contact)
     lim = pkg_clamp_limit(limit, LIMIT_RECENT)
     # 多取一条：只为看出页尾那一秒是不是被 limit 切开了（见 `_whole_second_page`）
     msgs = ctx.reader.recent(chat_id, limit=lim + 1 if whole_second else lim,
@@ -370,7 +377,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
     chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
-    retrieval.ensure_allowed(chat_id, deny)
+    retrieval.ensure_allowed(chat_id, deny, shown=contact)
     validate_months(months)
     after_ts = before_ts = None
     if months:
@@ -439,7 +446,8 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
         for i in range(0, len(keys), batch):
             chunk = keys[i:i + batch]
             mm = pkg_call("message_media", contact, keys=chunk, out_dir=str(out_root),
-                          limit=len(chunk), _ctx=ctx, _voice_memo=voice_memo)
+                          limit=len(chunk), _ctx=ctx, _voice_memo=voice_memo,
+                          _chat_id=chat_id)
             states.update((s.msg_key, s) for s in mm.states)
             media_degraded.update(dict.fromkeys(mm.degraded))
 
@@ -654,7 +662,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
-    retrieval.ensure_allowed(chat_id, deny)      # 读取范围（MCP 入口传入，CLI 不传）
+    retrieval.ensure_allowed(chat_id, deny, shown=contact)   # 读取范围（MCP 入口传入，CLI 不传）
     prefix = messages.msg_key_prefix(ctx.account, messages.chat_md5(chat_id))
     # 去重保序在**这里**做（与 `message_media` 的 `list(dict.fromkeys(keys))` 同位置）：
     # 入口只管把逗号串拆成 list，归属过滤与去重是入口策略。
@@ -774,7 +782,14 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
     # 与 `chat_export` 同款绝对化：`--out` 给相对路径时，`out_dir`/`file` 才是能直接打开、
     # 也能与 `chat export` 对齐的路径。
     out_root = _resolve_out(out_dir)
-    home_root = paths.HOME_DIR.resolve()
+    try:
+        home_root = paths.HOME_DIR.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        # 符号链接环 / 权限 / 超长路径：判不出导出根是否在 HOME 的销毁面里就 fail-closed，
+        # 不让裸 RuntimeError / OSError 穿出 core（CLI 会印 traceback、MCP 报内部错误）。
+        raise errors.HomeUnavailable(
+            f"数据目录无法解析，无法确认导出目录是否在销毁范围内：{paths.HOME_DIR}",
+            hint=f"{exc}；请检查 AGENT_WECHAT_HOME 是否为符号链接环或不可读") from exc
     if not out_root.is_relative_to(home_root) or not out_root.exists():
         # 不在 purge 的删除面（HOME_DIR）里，或导出根都还没有：没有要互斥的写盘，保持零依赖。
         return _write_index(out_root, account)

@@ -435,7 +435,8 @@ def test_resolve_one_several_exact_matches_still_ask(env, monkeypatch):
 
 
 def test_resolve_exact_hit_on_denied_chat_still_denied(env, monkeypatch):
-    """精确命中一个被拒会话：解析照常选中，随后的读取范围检查照样拒绝，报错里不带别的候选。"""
+    """精确命中一个被拒会话：展示名 / 昵称解析按找不到处理（不泄露规范 username），
+    显式输入被拒 chat_id 仍报 ScopeDenied 且只回显用户输入。"""
     from agent_wechat import usecases
     monkeypatch.setattr(reader.MessageReader, "_contacts_all_cached", lambda self: [
         {"username": "wxid_a1", "display": "同事1", "remark": "同事1", "nick_name": "nick1",
@@ -443,9 +444,13 @@ def test_resolve_exact_hit_on_denied_chat_still_denied(env, monkeypatch):
         {"username": "wxid_a10", "display": "同事10", "remark": "同事10", "nick_name": "nick10",
          "alias": None, "kind": "direct"}])
     for name in ("同事1", "nick1"):
-        with pytest.raises(errors.ScopeDenied) as ei:
+        with pytest.raises(errors.ContactNotFound) as ei:
             usecases.recent_messages(name, account=ACCT, deny=frozenset({"wxid_a1"}))
-        assert "wxid_a10" not in str(ei.value) and "同事10" not in str(ei.value)
+        assert "wxid_a1" not in str(ei.value) and "wxid_a10" not in str(ei.value)
+        assert "同事10" not in str(ei.value)
+    with pytest.raises(errors.ScopeDenied) as ei:
+        usecases.recent_messages("wxid_a1", account=ACCT, deny=frozenset({"wxid_a1"}))
+    assert "wxid_a1" in str(ei.value)
 
 
 def test_recent_orders_same_second_messages_by_local_id(wechat, env):

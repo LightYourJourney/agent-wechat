@@ -108,7 +108,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
-    retrieval.ensure_allowed(chat_id, deny)
+    retrieval.ensure_allowed(chat_id, deny, shown=contact)
     _refresh_roster(ctx)
     lim = pkg_clamp_limit(limit, LIMIT_HISTORY)
     res = search.search(query, chat_id=chat_id, limit=lim + 1 if whole_second else lim,
@@ -228,6 +228,9 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
                if contact is not None else None)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
+    if isinstance(chat_id, str):
+        # 显式给出被拒会话时在入口就拒，且错误只回显用户输入（不把 row 的规范/退化 id 写出去）
+        retrieval.ensure_allowed(chat_id, retrieval.denied_chat_ids(), shown=contact)
     if at is not None:
         if not chat_id:
             raise errors.SearchInputError("按 at 定位必须给 contact",
@@ -256,7 +259,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
-    retrieval.ensure_allowed(chat_id, deny)
+    retrieval.ensure_allowed(chat_id, deny, shown=contact)
     _refresh_roster(ctx)
     res = vector.semantic_search(query, chat_id=chat_id,
                                  limit=pkg_clamp_limit(limit, LIMIT_SEMANTIC),

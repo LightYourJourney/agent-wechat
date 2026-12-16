@@ -92,3 +92,21 @@ def test_every_tool_parameter_and_default_matches_TOOLS_md():
         if extra:
             problems.append(f"{name}: 参数表里有签名没有的行 {sorted(extra)}")
     assert problems == [], problems
+
+
+def test_documented_hard_limits_match_code_constants():
+    """文档里写死的资源上限必须与代码常量一致（第五轮审查补的门禁）。"""
+    from agent_wechat import media, retrieval, sns_media, usecases, vector
+
+    text = TOOLS_MD.read_text(encoding="utf-8")
+    checks = {
+        f"最多 {usecases.MAX_MEDIA_KEYS} 个": "get_message_media keys 上限",
+        f"最多 {usecases.MAX_PART_KEYS} 个": "get_message_parts keys 上限",
+        f"≤{retrieval.MAX_QUERY_CHARS} 字符": "检索查询长度上限",
+        f"最大 {vector.K_MAX}": "语义检索候选上限",
+        f"≥ {vector.ANN_MIN_VECTORS // 10000} 万": "ANN 向量数门槛",
+        f"{sns_media.MAX_FETCH_BYTES // (1 << 20)} MB": "朋友圈媒体单件上限",
+        f"{media.CDN_MAX_BYTES // (1 << 20)} MB": "贴纸 CDN 单件上限",
+    }
+    missing = [f"{desc}（应出现 {needle!r}）" for needle, desc in checks.items() if needle not in text]
+    assert missing == [], missing

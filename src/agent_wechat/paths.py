@@ -14,12 +14,13 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 from collections.abc import Callable
-from typing import BinaryIO
+from typing import BinaryIO, TextIO
 
 from .errors import ContainerWriteRefused, HomeUnavailable, OutDirRefused
 
@@ -71,6 +72,16 @@ def _is_home_marker_name(name: str) -> bool:
     if name in _HOME_MARKER_NAMES:
         return True
     return name.endswith(".tmp") and any(name.startswith(m + ".") for m in _HOME_MARKER_NAMES)
+
+
+def _is_home_marker_entry(entry: pathlib.Path) -> bool:
+    """顶层项必须是**真实普通文件**（不接受同名目录或符号链接冒充数据目录）。"""
+    if not _is_home_marker_name(entry.name):
+        return False
+    try:
+        return stat.S_ISREG(entry.lstat().st_mode)
+    except OSError:
+        return False
 
 
 def _user_home_dirs() -> tuple[pathlib.Path, ...]:
@@ -168,7 +179,7 @@ def refuse_unsafe_home_location() -> None:
             raise HomeUnavailable(
                 f"数据目录不可读：{HOME_DIR}",
                 hint=f"{exc}；请检查该目录的权限") from exc
-        if entries and not any(_is_home_marker_name(e.name) for e in entries):
+        if entries and not any(_is_home_marker_entry(e) for e in entries):
             raise HomeUnavailable(
                 f"拒绝把已有目录用作数据目录（看起来不是本工具的数据目录）：{HOME_DIR}",
                 hint="AGENT_WECHAT_HOME 指向空目录，或已含 index.db / passphrase.json / "
@@ -664,6 +675,22 @@ def sqlite_ro_uri(p: str | pathlib.Path) -> str:
 def sqlite_rw_uri(p: str | pathlib.Path) -> str:
     """读写但**不建库**的 sqlite URI：文件不存在时连接失败，而不是悄悄建出空库。"""
     return pathlib.Path(p).absolute().as_uri() + "?mode=rw"
+
+
+def open_append_private(p: str | pathlib.Path) -> TextIO:
+    """以 0600 追加模式打开数据目录下的日志 / 锁文件。
+
+    `O_NOFOLLOW` 拒绝符号链接（不跟随到容器或其他位置）；对已存在的文件也 `fchmod(0600)`，
+    避免早先以 0644 建出的日志把内容暴露给同机其他用户。异常原样上抛，由调用方按各自
+    语境翻成项目异常或降级。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    fd = os.open(p, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def atomic_write(dest: pathlib.Path, data: str | bytes, *, mode: int = 0o600) -> None:

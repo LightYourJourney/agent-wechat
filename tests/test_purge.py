@@ -136,20 +136,22 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 调用时取被 patch 的 HOME_DIR，落点在 tmp 内。
     # 20 → 22（全项目审查）：排除清单也是 WAL，`store.exclusions_db_paths()` 补上 `-wal` / `-shm`，
     # 跟随 `exclusions.path()`（调用时取被 patch 的 HOME_DIR），落点在 tmp 内。
-    assert len(arts) == 22, \
-        f"红线：清单条目数由 22 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
+    # 22 → 24（第五轮审查）：两个库的文件族都补上 `-journal`（回滚日志同样可能含明文页）。
+    assert len(arts) == 24, \
+        f"红线：清单条目数由 24 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
     for a in arts:
         assert a.path != REAL_HOME and REAL_HOME not in a.path.parents, \
             f"红线：{a.path} 指向真实数据目录"
 
 
 def test_db_paths_is_the_wal_trio(monkeypatch, tmp_path):
-    """index 是文件族：基库 + WAL + SHM。三者缺一都会在异常路径下留明文（spec §2）。"""
+    """index 是文件族：基库 + WAL + SHM + 回滚日志。缺一都会在异常路径下留明文（spec §2）。"""
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     got = store.db_paths()
     assert got == (tmp_path / "index.db",
                    tmp_path / "index.db-wal",
-                   tmp_path / "index.db-shm")
+                   tmp_path / "index.db-shm",
+                   tmp_path / "index.db-journal")
 
 
 def test_plan_touches_nothing(tmp_path):
@@ -177,12 +179,12 @@ def test_plan_marks_missing_artifacts():
 
 
 def test_plan_index_has_three_items():
-    """index 必须是三个独立 Artifact（基库/-wal/-shm），各自一行、各自 stat（spec §4）。
+    """index 的每个文件族成员各自独立 Artifact（基库/-wal/-shm/-journal），各自一行、各自 stat（spec §4）。
     第十轮阶段 4 起另有近似近邻索引目录 `vector_ann/`（装的是 int8 量化后的向量），同一个开关。"""
     p = purge.plan(frozenset({"index"}))
     assert [i.artifact.path.name for i in p.items] == \
-        ["index.db", "index.db-wal", "index.db-shm", "vector_ann"]
-    assert [i.artifact.kind for i in p.items] == ["file", "file", "file", "dir"]
+        ["index.db", "index.db-wal", "index.db-shm", "index.db-journal", "vector_ann"]
+    assert [i.artifact.kind for i in p.items] == ["file", "file", "file", "file", "dir"]
 
 
 def test_plan_refuses_unknown_scope():

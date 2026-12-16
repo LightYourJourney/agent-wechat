@@ -130,3 +130,10 @@ def test_usage_documented_defaults(monkeypatch, cmd, dest, pattern):
     assert defaults[cmd][dest] == documented, (
         f"USAGE.md 写的是 {documented}，代码是 {defaults[cmd][dest]}"
         f"（正则 {pattern!r}）")
+
+
+def test_usage_documented_audit_rows_max_matches_code():
+    from agent_wechat import store
+    text = USAGE_PATH.read_text(encoding="utf-8")
+    assert f"1–{store.AUDIT_ROWS_MAX}" in text, \
+        "USAGE.md 里 AGENT_WECHAT_AUDIT_ROWS 的上界须与 store.AUDIT_ROWS_MAX 一致"
