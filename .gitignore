@@ -50,3 +50,6 @@ graphify-out/
 
 # Serena MCP 自动生成的本机项目配置
 .serena/
+
+# OMC（oh-my-claudecode）本机运行状态
+.omc/
