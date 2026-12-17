@@ -1,11 +1,12 @@
 """按消息点读的三个工具（get_message_media / get_message_parts / get_message_context）的篇幅预算：
-与检索类工具同一个 `_fit_budget` 口径，超了截断并标 truncated；get_message_media 另有
+与检索类工具同一个 `fit_budget` 口径，超了截断并标 truncated；get_message_media 另有
 cursor / next_cursor 续取，翻完与不截断时的全集一致。keys 条数有上限。全部用合成数据。"""
 import asyncio
 import json
 
 import pytest
 
+from agent_wechat import mcp_budget
 from agent_wechat import appmsg, export, mcp_server, messages, store, usecases
 from helpers import mk_row
 from test_msg_key_v10 import ACCT, FRIEND, T0, wx  # noqa: F401  （夹具）
@@ -49,7 +50,7 @@ def test_media_over_budget_is_truncated_and_pages_back_to_the_full_set(images, m
     full = _call("get_message_media", {**images, "limit": 500})
     assert full["truncated"] is False and "next_cursor" not in full
     assert len(full["messages"]) == 30
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 300)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 300)
     first = _call("get_message_media", {**images, "limit": 500})
     n = len(first["messages"])
     assert 0 < n < 30
@@ -100,8 +101,8 @@ def test_parts_over_budget_name_the_omitted_keys(wx, monkeypatch):
     fake = usecases.MessagePartsResult(parts=tuple(_part(k, "长" * 600) for k in keys),
                                        unparsed=0, rejected=0, dropped_blobs=0, backfilled=True)
     monkeypatch.setattr(usecases, "message_parts", lambda *a, **k: fake)
-    assert "truncated" not in _call("get_message_parts", {"contact": "张三", "keys": "x"})
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
+    assert _call("get_message_parts", {"contact": "张三", "keys": "x"})["truncated"] is False
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
     res = _call("get_message_parts", {"contact": "张三", "keys": "x"})
     n = len(res["parts"])
     assert 0 < n < 6 and res["truncated"] is True
@@ -124,8 +125,8 @@ def test_context_over_budget_drops_the_farthest_and_keeps_the_target(wx, monkeyp
         target = c.execute("SELECT msg_key FROM messages WHERE local_id=11").fetchone()[0]
     args = {"contact": "张三", "msg_key": target, "before": 10, "after": 10}
     full = _call("get_message_context", args)
-    assert len(full["messages"]) == 21 and "truncated" not in full
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 2500)
+    assert len(full["messages"]) == 21 and full["truncated"] is False
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 2500)
     res = _call("get_message_context", args)
     got = [int(m["content"][1:m["content"].index("条")]) for m in res["messages"]]
     assert res["truncated"] is True and "before/after" in res["hint"]

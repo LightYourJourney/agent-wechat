@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (account, errors, export, media, messages, mcp_server, moments,
+from agent_wechat import (account, errors, export, media, messages, mcp_budget, mcp_server, moments,
                           private, reader, store, tasks, usecases)
 # 合成微信目录（真实 sqlcipher 解密链路；路径全部指向 tmp_path，绝不碰真实数据）
 from test_reader_export_pipeline import ACCT, drift_tree, env, wechat  # noqa: F401
@@ -530,7 +530,7 @@ def test_get_message_media_envelope_shape(monkeypatch):
     assert res["truncated"] is False
     assert res["by_kind"] == {"image": {"exported": 1}}
     assert res["messages"] == [{"msg_key": "acct|deadbeef|message_0.db|1",
-                                "when": mcp_server._when(1),       # 取代 time
+                                "when": mcp_budget.when(1),       # 取代 time
                                 "kind": "image", "status": "exported",
                                 "path": "/tmp/m/x.jpg"}]
 
@@ -546,11 +546,13 @@ def test_get_message_media_by_kind_breakdown(monkeypatch):
         return usecases.MediaRefState(msg_key=key, ts=1, kind=kind, status=status, path=None)
 
     def _fake(*a, **k):
+        def k(i: int) -> str:
+            return f"acct|md5|message_0.db|{i}|1"
         return usecases.MessageMediaResult(
             chat_id="wxid_x", out_dir="/tmp/m",
-            states=[_state("k1", "voice", "exportable"), _state("k2", "voice", "exportable"),
-                    _state("k3", "image", "gone"), _state("k4", "image", "exported"),
-                    _state("k5", "video", "gone"), _state("k6", None, "none")],
+            states=[_state(k(1), "voice", "exportable"), _state(k(2), "voice", "exportable"),
+                    _state(k(3), "image", "gone"), _state(k(4), "image", "exported"),
+                    _state(k(5), "video", "gone"), _state(k(6), None, "none")],
             counts={"none": 1, "exported": 1, "exportable": 2, "gone": 2},
             by_kind={"voice": {"exportable": 2}, "image": {"gone": 1, "exported": 1},
                      "video": {"gone": 1}},          # 推导已归用例层：夹具自己给
@@ -794,9 +796,11 @@ def test_get_message_parts_envelope_shape(monkeypatch):
     key, _foreign = _parts_fixture(monkeypatch)
     res = _call(mcp_server.get_message_parts, contact="张三",
                 keys=",".join(key(i) for i in (2, 3, 4, 5, 6)))
-    # 已回填：不带 hint（hint 只在未回填时给）；解不开/被拒/剔块三个计数恒存在（这里都是 0）
+    # 已回填：不带 hint（hint 只在未回填时给）、truncated 恒存在且为 false；
+    # 解不开/被拒/剔块三个计数恒存在（这里都是 0）
     assert set(res) == {"parts", "extras", "unparsed", "rejected", "dropped_blobs",
-                        "unanswered", "degraded", "untrusted"}
+                        "unanswered", "degraded", "untrusted", "truncated"}
+    assert res["truncated"] is False
     assert res["untrusted"] is True
     assert res["unanswered"] == []
     # EA-041：位置/名片**另起一个键**（形状不同，并进 parts 会让每个消费者都要判

@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from agent_wechat import export, mcp_server, messages, private, retrieval, store, usecases
+from agent_wechat import export, mcp_budget, mcp_server, messages, private, retrieval, store, usecases
 from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, SELF, T0, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import build_shard
@@ -163,13 +163,13 @@ def test_a_single_day_is_one_group(wx):
 
 def test_group_days_keeps_a_message_without_when_in_the_previous_group():
     """时间戳越界、算不出 when 的条目并进前一组；排在最前面时单独成一个没有 date 的组。"""
-    got = mcp_server._group_days([{"content": "无时间"},
+    got = mcp_budget.group_days([{"content": "无时间"},
                                   {"when": "2023-11-14 09:05", "content": "甲"},
                                   {"content": "也无时间"}])
     assert got == [{"messages": [{"content": "无时间"}]},
                    {"date": "2023-11-14", "messages": [{"when": "09:05", "content": "甲"},
                                                         {"content": "也无时间"}]}]
-    assert mcp_server._group_days([]) == []
+    assert mcp_budget.group_days([]) == []
 
 
 def test_day_grouping_follows_the_truncated_page_not_the_full_history(wx, monkeypatch):
@@ -178,7 +178,7 @@ def test_day_grouping_follows_the_truncated_page_not_the_full_history(wx, monkey
     _shard([(i, 1, 1, _local("2023-11-14", "10:00") + i * 60, "长" * 400) for i in range(1, 4)]
            + [(i, 1, 1, _local("2023-11-15", "10:00") + i * 60, "长" * 400) for i in range(4, 8)])
     export.run_export(ACCT)
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
     res = _call("get_recent_messages", {"contact": "张三", "limit": 7})
     assert res["truncated"] is True
     groups = res["messages"]
@@ -239,7 +239,7 @@ def test_chats_only_names_chats_that_survive_the_budget_cut(wx, monkeypatch):
     wx([(1, T0, "x")])
     _index([mk_row(ACCT, FRIEND, 1, "会议" + "长" * 400, ts=T0 + 100, sender_id=FRIEND),
             mk_row(ACCT, OTHER, 1, "会议" + "长" * 400, ts=T0 + 10, sender_id=OTHER)])
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 600)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 600)
     res = _call("search_history", {"query": "会议", "before_ts": T0 + 1000})
     assert res["truncated"] is True and len(res["hits"]) == 1
     assert res["chats"] == {FRIEND: "张三"}

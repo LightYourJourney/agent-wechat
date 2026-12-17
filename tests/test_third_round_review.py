@@ -11,7 +11,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import (appmsg, derived, errors, exclusions, mcp_server, messages, msgextra,
+from agent_wechat import (appmsg, derived, errors, exclusions, mcp_budget, mcp_server, messages, msgextra,
                           private, purge, store, sync, tasks, usecases, vector, webui)
 from agent_wechat.usecases import foreground
 from helpers import mk_row, patch_atomic_failure
@@ -184,7 +184,7 @@ def test_get_message_parts_budget_truncates_extras_separately(wx, monkeypatch):
         parts=(), unparsed=0, rejected=0, dropped_blobs=0, backfilled=True,
         extras=tuple(_extra(k) for k in keys), unanswered=())
     monkeypatch.setattr(usecases, "message_parts", lambda *a, **k: fake)
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 700)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 700)
     res = _mcp("get_message_parts", {"contact": "张三", "keys": "k"})
     assert res["untrusted"] is True
     assert res["truncated"] is True
@@ -193,8 +193,8 @@ def test_get_message_parts_budget_truncates_extras_separately(wx, monkeypatch):
     assert res["omitted_extra_keys"] == [messages.short_key(k)
                                          for k in keys[len(res["extras"]):]]
     compact = json.dumps(res, ensure_ascii=False, separators=(",", ":"))
-    assert len(compact) <= mcp_server.OUTPUT_CHAR_BUDGET
-    assert mcp_server._est_tokens(compact) <= mcp_server.OUTPUT_TOKEN_BUDGET
+    assert len(compact) <= mcp_budget.OUTPUT_CHAR_BUDGET
+    assert mcp_budget.est_tokens(compact) <= mcp_budget.OUTPUT_TOKEN_BUDGET
 
 
 # ================================================================ 5. contact / 缺失索引边界

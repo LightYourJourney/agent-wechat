@@ -3,6 +3,7 @@
 import asyncio
 import json
 
+from agent_wechat import mcp_budget
 from agent_wechat import cli, mcp_server, store, usecases
 
 
@@ -107,7 +108,7 @@ def test_hybrid_multiple_routes_keep_sources_and_ranks_on_every_hit(monkeypatch)
 
 
 def test_hybrid_truncated_to_single_route_drops_sources_and_ranks(monkeypatch):
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 0)   # 只留第一条
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 0)   # 只留第一条
     hits = [_hit(0, ["keyword"], {"keyword": 1}), _hit(1, ["semantic"], {"semantic": 1})]
     out = _search(monkeypatch, hits)
     assert out["truncated"] is True and len(out["hits"]) == 1

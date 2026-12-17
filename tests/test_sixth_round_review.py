@@ -8,6 +8,7 @@ import pathlib
 
 import pytest
 
+from agent_wechat import mcp_budget
 from agent_wechat import (derived, errors, messages, private, purge, retrieval, store, sync,
                           tasks, usecases, webui)
 from agent_wechat.usecases import retrieve as uc_retrieve
@@ -387,8 +388,8 @@ def test_mcp_get_message_media_budget_covers_unanswered(tmp_path, monkeypatch):
         by_kind={"image": {"gone": 3}}, truncated=False, degraded=(),
         unanswered=tuple(keys))
     monkeypatch.setattr(usecases, "message_media", lambda *a, **k: fake)
-    monkeypatch.setattr(mcp_server, "OUTPUT_CHAR_BUDGET", 1500)
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 10**6)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_CHAR_BUDGET", 1500)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 10**6)
     r = asyncio.run(mcp_server.server.call_tool(
         "get_message_media",
         {"contact": "张三", "keys": ",".join(keys), "account": ACCT}))

@@ -166,8 +166,8 @@ def semantic_after_truncation(*, offset: int, shown: int, limit: int) -> Semanti
     截断本身（留几条）是入口的渲染决定，这里只答截断之后的业务问题。"""
     nxt = offset + shown
     if nxt + pkg_clamp_limit(limit, LIMIT_SEMANTIC) <= SEMANTIC_WINDOW:
-        return SemanticPage(nxt, "结果过大，只给了最相近的部分：传 offset=next_offset 续读，或调小 limit")
-    return SemanticPage(None, "已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举")
+        return SemanticPage(nxt, "结果过大，已截断：传 offset=next_offset 续读，或调小 limit")
+    return SemanticPage(None, "结果过大，已截断：已到语义检索可翻页的上限，调小 limit 或用 search_history 穷举")
 
 
 @_one_connection

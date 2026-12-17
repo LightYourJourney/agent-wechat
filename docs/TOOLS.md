@@ -31,10 +31,14 @@
 - `list_contacts` 的 `contacts` 与各工具 `need_confirm` 的候选同样省略空值，并省掉可推导的字段（`nick_name`
   与 `display` 相同、`kind` 为 `direct`；`remark` 非空就保留），见 §2、§3；两者顶层都带 `"untrusted": true`
   （联系人元数据同样来自不可信输入）。
-- `truncated: true`（server `instructions` 里写了一次，各工具描述不再重复）表示结果没取全：体积预算或条数上限
-  截短了它。照该工具的续取字段（`next_before_ts` / `next_offset` / `next_cursor`，或 `omitted_keys` /
-  `omitted_extra_keys`、重跑续传）与 `hint` 继续，不要当作已取全。例外是 `need_confirm` 的候选截断（见 §3）：续查按 `hint` 用
-  `list_contacts(query=…)` 或 `next_offset`，`need_confirm` 信封本身没有续取字段。所有工具只发文本块，没有 `structuredContent`，也不广播 `outputSchema`。
+- `truncated: bool`（server `instructions` 里写了一次，各工具描述不再重复）表示结果没取全：体积预算或条数上限
+  截短了它。八个会截断的工具（`list_contacts` / `get_recent_messages` / `search_history` /
+  `semantic_search` / `search_messages` / `get_message_context` / `get_message_media` /
+  `get_message_parts`）**恒带**该布尔字段（未截断为 `false`）。照该工具的续取字段（`next_before_ts` /
+  `next_offset` / `next_cursor`，或 `omitted_keys` / `omitted_extra_keys`、重跑续传）与 `hint` 继续，
+  不要当作已取全；体积预算截断的 `hint` 统一以「结果过大，已截断：」开头。例外的 `need_confirm`
+  候选截断见 §3：续查按 `hint` 用 `list_contacts(query=…)` 或 `next_offset`，`need_confirm` 信封本身没有续取字段。
+  所有工具只发文本块，没有 `structuredContent`，也不广播 `outputSchema`。
 - **读取范围 `AGENT_WECHAT_DENY`**（逗号分隔的 chat_id）：约束**所有读会话内容的工具**——
   `get_recent_messages`、`search_history`、`semantic_search`、`search_messages`、`get_message_context`、
   `get_message_media`、`get_message_parts`、`export_chat`、`export_chat_media`、`export_moments`。用户**显式给出**
@@ -171,8 +175,8 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
 `AGENT_WECHAT_DENY` 命中的联系人在分页前排除（不占名额、不计入后续页）；顶层 `"untrusted": true` 标明联系人元数据不可信。
 
 `next_offset`：后面还有（超出 `limit` 或被截断）时出现，传 `offset=next_offset` 续取，页与页不重不漏。
-篇幅预算与检索类工具同一口径（单个工具结果放不下时只留前面的）：截断时 `truncated=true`，
-另带 `hint`（用 `query` 缩小范围，或按 `next_offset` 续取）。
+篇幅预算与检索类工具同一口径（单个工具结果放不下时只留前面的）：`truncated` 恒为布尔，
+截断时 `true` 并另带 `hint`（「结果过大，已截断：」+ 用 `query` 缩小范围，或按 `next_offset` 续取）。
 
 **说明**：重名会返回多条——调用方应列出让用户确认，不要猜。出错时（如 `account`
 不存在）返回 `{"error": ...}` 信封。
@@ -237,8 +241,8 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 > `get_message_media` / `get_message_parts` / `get_message_context` 靠它指认消息。文字消息用 `at`（§15）。
 
 **体积上限**：返回设了体积预算：约 18k token（按字符类别估算，对 Claude 实际计数标定过，合成工具结果上
-误差 ±4%）且不超过 4 万字符，留在 Claude Code 单个工具结果的两道默认上限（25k token、5 万字符）之内。超出时**丢掉最早的那部分**，留下最新的消息，并返回 `"truncated": true`。
-`truncated` 只表示「因体积预算丢了消息」；没超出时为 `false`，`limit` 内的消息都在。
+误差 ±4%）且不超过 4 万字符，留在 Claude Code 单个工具结果的两道默认上限（25k token、5 万字符）之内。超出时**丢掉最早的那部分**，留下最新的消息，并返回 `"truncated": true` 与一句提示（「结果过大，已截断：传 before_ts=next_before_ts 继续向前翻页」）。
+`truncated` 恒为布尔：没超出时为 `false`，`limit` 内的消息都在。
 
 **翻页**：确实还有更早的消息时返回 `next_before_ts`——被预算丢了消息，或条数到了 `limit` 且更早确有消息
 （实现多取一条来精确判断，所以刚好取尽时不给，不会出现「下一页为空」）。拿它当 `before_ts` 再调一次即可续读。**每页都以整秒为界**：页尾那一秒哪怕
@@ -430,8 +434,8 @@ MCP 返回的命中比 CLI / 核心少几样（只改 MCP 形态）：没有 `ts
 - `mode`: `fts`（trigram 命中，含高亮 `snip`）| `short`（1-2 字走短词索引，schema v14，不含 `snip`；命中集合与
   `like` 逐条相同）| `like`（逐行扫描兜底，不含 `snip`：短词索引补建完成之前的 1-2 字查询、首次导出进行中、
   索引结构不完整时；补建中 `degraded` 里有一条 `search_short`：「短词索引补建中（已补 N/M）」）
-- 命中按时间**从新到旧**。返回带 `truncated`：结果超出体积预算（与 §3 同一个预算，包含会话统计，每个会话名只计一次）时丢掉较旧的命中，
-  `truncated` 为 `true`，并给出 `next_before_ts` 与一句 `hint`——拿它当 `before_ts` 再调一次续搜。
+- 命中按时间**从新到旧**。`truncated` 恒为布尔：结果超出体积预算（与 §3 同一个预算，包含会话统计，每个会话名只计一次）时为 `true`，
+  丢掉较旧的命中并给出 `next_before_ts` 与一句 `hint`（「结果过大，已截断：」+ 拿 `before_ts=next_before_ts` 再调一次续搜）。
   条数到了 `limit` 且确实还有更早的命中时也给 `next_before_ts`（多取一条精确判断，刚好取尽时不给），口径同 §3：**每页都以整秒为界**，
   页尾那一秒的命中整块给出（可超预算、超 `limit`），页与页既不重复也不漏。`total` 是本次返回的条数
 - **大小写**按查询长度分两种口径：≥3 字照 trigram 做 Unicode 简单折叠（`Ä`/`ä`、`Σ`/`σ`/词尾 `ς`、全角
@@ -588,8 +592,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   `capability: "semantic_ann"`：全局查询本该走近似索引（见下面「近似索引」）却没用上，`effect` 写明原因
   （没装 usearch / 还没建 / 已过期 / 文件校验不符或条数对不上 / 读不了；上次构建它失败过时带上脱敏后的失败原因）。
   这一条**不影响结果**：本次走精确检索，只是更慢。
-- 返回带 `truncated`：完整正文超出体积预算（与 §3 同一个预算）时只留最相近的那些，`truncated` 为 `true`，
-  `omitted` 是本页丢掉的条数，`next_offset` 是续读用的 `offset`（同一份索引上翻页结果确定），`hint` 说明怎么续读。
+- `truncated` 恒为布尔、`total` 恒为本次返回条数：完整正文超出体积预算（与 §3 同一个预算）时只留最相近的那些，`truncated` 为 `true`，
+  `omitted` 是本页丢掉的条数，`next_offset` 是续读用的 `offset`（同一份索引上翻页结果确定），`hint` 以「结果过大，已截断：」开头说明怎么续读。
   照 `next_offset` 续读会让 `offset + limit` 超过 4096（续读会被拒）时**不给 `next_offset`**，`hint` 改为
   「已到语义检索可翻页的上限：调小 limit，或用 search_history 穷举」。这个判断在用例层
   （`usecases.semantic_after_truncation`），MCP 只负责按预算截断。
@@ -949,12 +953,14 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - `counts` 四键**恒存在**（含 0）；`degraded` 键**恒存在**（每项是 `{capability, effect}`，
   形状见 §3 的约定）。当前来源是语音库读不到（`message/media_*.db` 漂移）——此时**尚未导出**
   的语音一律按 `gone` 呈现（已导出的语音仍照实报 `exported`），不会假装成 `exportable`。
-- `truncated=true` 表示本页没答完：触及 `limit`，或结果超过篇幅预算（与 §3 / §6 / §8 同一个预算，
+- `truncated` 恒为布尔：`true` 表示本页没答完——触及 `limit`，或结果超过篇幅预算（与 §3 / §6 / §8 同一个预算，
   固定信封字段与 `unanswered` 也计入，此时另带 `hint`）——`counts` / `by_kind` 只是**本页给出的这些**，
   不是全量。还有没答的时返回 `next_cursor`（指向本页实际给出的最后一条），同一组参数加
   `cursor=next_cursor` 重调即续取（逐页翻完与一次答完的全集一致）；也可按 `months` 分批。
-  `unanswered` 放不下时只列前一部分，另带 `omitted_unanswered`（省略个数）且 `truncated=true`，
-  按 `hint` 缩小 `keys` 分批再查。
+  篇幅预算按最终序列化形态判定：`messages`（权重 3）与 `unanswered`（权重 1）两个连续前缀轴之间
+  按价值权重精确最优分配（至少留一条命中；并列优先多留消息）；`unanswered` 放不下时只列前一部分，
+  另带 `omitted_unanswered`（省略个数）且 `truncated` 为 `true`，按 `hint`（「结果过大，已截断：」开头）
+  缩小 `keys` 分批再查。
 - **不写微信目录、不写 `out_dir`、不联网**——判定只做 `pathlib` 探测与索引只读查询（索引只读作用域，
   缺索引或旧 schema 不自动建库/迁移）。
   磁盘写入只有两类短暂临时快照：**语音本体判定**要解密 `media_*.db`，**按展示名解析联系人**要读
@@ -1111,11 +1117,12 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 **说明**：
 - 每条恒有十个键：`msg_key` / `kind` / `kind_name` / `title` / `fields` / `quote` / `link` /
   `file` / `transfer` / `ref_msg_key`。顺序按入参 `keys`（去重后、保序）。
-- **结果超过篇幅预算**（与 §3 / §6 / §8 同一个预算；一条合并转发就可能上万字；固定信封字段也计入）时
-  按实际输出形态统一计费：先保前面的 `parts`（至少一条），再保 `extras` 前缀，最后保 `unanswered` 前缀；
+- **`truncated` 恒为布尔**（未截断时为 `false`）。**结果超过篇幅预算**（与 §3 / §6 / §8 同一个预算；一条合并转发就可能上万字；固定信封字段也计入）时
+  按最终输出形态统一计费：`parts`（权重 3）、`extras`（权重 2）、`unanswered`（权重 1）三个连续前缀轴
+  按价值权重精确最优分配（至少留一条 part；并列按轴顺序优先多留 `parts` → `extras` → `unanswered`）；
   没给出的 key 分别列在 `omitted_keys`（parts）与 `omitted_extra_keys`（extras），`unanswered` 放不下时
-  只列前一部分并另带 `omitted_unanswered`（省略个数），信封另带 `truncated: true` 与 `hint`，按对应
-  列表分批再查。没截断时这些键不出现（`hint` 仍可能因表为空 / 缺内容而出现）。
+  只列前一部分并另带 `omitted_unanswered`（省略个数），`truncated` 为 `true` 且 `hint` 以「结果过大，已截断：」开头，
+  按对应列表分批再查。没截断时 `omitted_*` 与 `hint` 不出现（`hint` 仍可能因表为空 / 缺内容而出现）。
 - **合并转发（`kind=19`）另有 `children`**（第十轮；为空时不出现）：内层 `<recorditem>` 解析出的子消息列表，
   每条恒为四个键 `{sender, time, datatype, text}`——发送人显示名（转发那一刻的快照）、`<sourcetime>` 原样的
   可读时间串（不转 unix 秒、不猜时区）、子项类型（数字）、正文。文本子项（`datatype=1`）给原文（与引用的
@@ -1235,7 +1242,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 只问「哪些会话提到某个关键词」时，传 `mode="keyword", limit=1`，按 `chat_hits` 和 `chats` 读名单，检查 `chats_complete`。
 需要原文时按 `msg_key` 取上下文。用户允许任选一条且要求前后文时，可先取 5 条，优先选择时间稍早的命中，减少会话末尾缺少下文导致的重复查询。指定了时间或消息时应以指定目标为准。
 若只问近况，直接调 `get_recent_messages`，需要时再向前翻页。
-片段与会话映射一起按 §3 的响应预算裁剪。超限时保留排名靠前的命中并置 `truncated=true`，`total` 为实际返回条数，统计口径不变。
+片段与会话映射一起按 §3 的响应预算裁剪。`truncated` 恒为布尔：超限时保留排名靠前的命中并置 `truncated=true`，追加统一截断 `hint`；`total` 恒为实际返回条数，统计口径不变。
 
 **用途**：统一检索——关键词 / 语义 / **RRF 融合**，返回**证据片段**与 `msg_key`。
 
@@ -1267,8 +1274,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 
 - 片段取自命中处（命中前约 40 字起），**先遮盖整条正文再截取**，截断边界不会切出漏网的半截号码；
   命中词落在被遮盖的那段里时片段从正文开头截。没有命中位置（语义路）时取正文开头。
-- 片段 ≤200 字符、总量 ≤8000 字符。`truncated=true` 有两种情形：片段被截断（单条超 200 字，或总量用尽、
-  后面的命中没放进来），或命中多于 `limit`（`candidates` 是去重后的命中数，`total` 是本次返回的条数）。
+- 片段 ≤200 字符、总量 ≤8000 字符。`truncated` 恒为布尔，`true` 有两种情形：片段被截断（单条超 200 字，或总量用尽、
+  后面的命中没放进来），或命中多于 `limit`（`candidates` 是去重后的命中数，`total` 恒为本次返回的条数）。
 - `contact` 指向 `AGENT_WECHAT_DENY` 里的会话时返回 error；不限会话时这些会话不进结果、不计入 `candidates`
   （见「通用约定」）：关键词两路在 SQL 里就排除；语义一路在拒读会话不超过 8 个时下推进 KNN，更多或走近似索引时
   是取回候选后再过滤，被拒会话的向量会占候选位（极端时可能报 `candidates_capped`，或因 0.5 秒补取预算返回更短一页）。
@@ -1320,8 +1327,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 `contact` 的归属校验按会话的 `chat_md5` 比，索引里会话名是真名还是退化形态 `md5:<hex>` 都认；不属于时返回
 `{"error": "msg_key 不属于该联系人", "hint": "核对 contact 是否就是该 msg_key 所属的会话"}`。
 会话在 `AGENT_WECHAT_DENY` 里时拒绝（同样按 `chat_md5` 判，见「通用约定」；`at` 路径查询前就拒）。
-结果超过篇幅预算（与 §3 / §6 / §8 同一个预算）时**所有目标必留**、从离最近一条目标最远的两头往里丢，另带
-`truncated: true` 与 `hint`（缩小 `before` / `after` 重试）；没截断时这两个键不出现。CLI `context` 不截断。
+`truncated` 恒为布尔：结果超过篇幅预算（与 §3 / §6 / §8 同一个预算）时**所有目标必留**、从离最近一条目标最远的两头往里丢，
+置 `truncated: true` 并另带 `hint`（「结果过大，已截断：」+ 缩小 `before` / `after` 重试）；没截断时为 `false` 且不给截断 `hint`。CLI `context` 不截断。
 
 **`at` 的错误**：
 - 格式不对（不是 `YYYY-MM-DD HH:MM`、带秒、日期不存在）→ 输入错误，hint 给出格式。

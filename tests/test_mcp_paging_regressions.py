@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from agent_wechat import mcp_budget
 from agent_wechat import export, mcp_server, messages, store, usecases, vector
 from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, T0, md5, wx  # noqa: F401  （夹具）
@@ -73,7 +74,7 @@ def test_pages_partition_the_history_exactly(wx):
 
 def test_recent_over_budget_within_one_second_does_not_loop(wx, monkeypatch):
     wx([(i, T0, f"{i:02d}" + "长" * 400) for i in range(1, 11)])
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
     pages = _pages("get_recent_messages", {"contact": "张三"}, "messages")
     seen = [m["content"] for p in pages for m in p["messages"]]
     assert len(seen) == len(set(seen)) == 10
@@ -90,7 +91,7 @@ def test_recent_limit_full_of_one_second_does_not_loop(wx):
 def test_search_history_over_budget_within_one_second_does_not_loop(wx, monkeypatch):
     wx([(1, T0 - 60, "预算更早")] + [(i, T0, "预算" + "长" * 400) for i in range(2, 12)])
     export.run_export(ACCT)
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
     pages = _pages("search_history", {"query": "预算"}, "hits")
     assert len({h["msg_key"] for p in pages for h in p["hits"]}) == 11
 

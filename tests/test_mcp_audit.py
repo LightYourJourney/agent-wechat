@@ -6,7 +6,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import errors, mcp_server, messages, reader, store, usecases, vector
+from agent_wechat import errors, mcp_budget, mcp_server, messages, reader, store, usecases, vector
 from helpers import mk_row
 from test_msg_key_v10 import ACCT, FRIEND, T0, wx  # noqa: F401
 
@@ -80,8 +80,8 @@ def test_history_charges_each_chat_name_once_and_pages_without_loss(wx, monkeypa
     for _ in range(8):
         page = _call("search_history", query="会议", limit=500, **args)
         text = json.dumps(page, ensure_ascii=False, separators=(",", ":"))
-        assert mcp_server._est_tokens(text) <= mcp_server.OUTPUT_TOKEN_BUDGET
-        assert len(text) <= mcp_server.OUTPUT_CHAR_BUDGET
+        assert mcp_budget.est_tokens(text) <= mcp_budget.OUTPUT_TOKEN_BUDGET
+        assert len(text) <= mcp_budget.OUTPUT_CHAR_BUDGET
         shown = [h["chat_id"] for h in page["hits"]]
         assert set(page["chats"]) == set(shown) | set(page.get("chat_hits", {}))
         seen.extend(shown)
@@ -168,14 +168,14 @@ def test_snippet_search_counts_metadata_and_preserves_complete_summary(wx, monke
             for i, room in enumerate(rooms)
         ]
     )
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 2200)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 2200)
     res = _call("search_messages", query="会议", mode="keyword", limit=50)
     assert res["truncated"] and 0 < res["total"] == len(res["hits"]) < 25
     assert res["chats_complete"] and set(res["chats"]) == set(res["chat_hits"]) == set(
         rooms
     )
     assert (
-        mcp_server._est_tokens(
+        mcp_budget.est_tokens(
             json.dumps(res, ensure_ascii=False, separators=(",", ":"))
         )
         <= 2200

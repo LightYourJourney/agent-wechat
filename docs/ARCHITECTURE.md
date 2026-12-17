@@ -68,6 +68,7 @@ src/agent_wechat/
 ├── retrieval_modes.py 检索模式常量（`MODES`；轻量模块，避免 CLI 冷启动拉起重依赖）
 ├── sync.py        同步编排与只读诊断（Phase 04）：环境检查→导出→向量脏队列→健康快照；
 │                   全局非阻塞锁；launchd plist 只生成不加载
+├── mcp_budget.py   MCP 响应篇幅预算与传输形态（估算、fit_budget / fit_axes 权重裁剪、形态助手）
 ├── mcp_server.py   MCP 薄适配层（15 工具，只做参数编组与渲染）
 └── cli.py          命令行入口（只做参数编组与渲染）
 ```

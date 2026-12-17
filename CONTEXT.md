@@ -61,6 +61,13 @@
 MCP 与 CLI 两个入口共享的一层：参数归一化、账号/会话解析、结果形状只在此实现一次。
 出处：`usecases/__init__.py`（重导出面）。
 
+## 篇幅预算（response budget）
+MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类别估算）且 ≤4 万字符，按最终序列化
+形态（短键 + 紧凑 JSON）判定。会截断的工具恒带 `truncated: bool`；超出时只保留各轴的连续前缀，
+多轴场景按价值权重（主内容 3 / 辅助 2 / 未答 1）做精确最优分配，截断提示统一以
+「结果过大，已截断：」开头。唯一归属：`mcp_budget.py`。出处：`mcp_budget.py`、
+[docs/MCP_EFFICIENCY.md](docs/MCP_EFFICIENCY.md) §9、[ADR-0002](docs/adr/0002-response-budget-module.md)。
+
 ## 上文前缀
 向量入库文本的确定性前缀，形如 `[2025-09-10 张三] 上文: … | 正文`——用前一条消息给
 短消息补语义（增量续跑时会自动回查水位线前同会话最近一条可嵌入消息，不设条数上限；真名与 `md5:`

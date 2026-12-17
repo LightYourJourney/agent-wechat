@@ -285,7 +285,7 @@ Agent 端到端：见 §7.2。
 |---|---|---|
 | 工具注解：10 个只读工具 `readOnlyHint`，其余 5 个写本地文件的工具带 `idempotentHint` 等写类注解——可能联网的（`export_chat_media`、`export_moments`、`build_vector_index`）另带 `open_world_hint=True`；其中 `build_vector_index` 单独标 `destructiveHint: true`、`idempotentHint: false`（`rebuild=true` 会清空向量索引） | `mcp_server.py` 的注解常量（`_READ_ONLY` / `_IDEMPOTENT` / `_IDEMPOTENT_NET` / `_DESTRUCTIVE_NET`） | 只加 `annotations` 字段（给客户端的元数据；`/context` 的增量与新参数说明的增量相符） |
 | `get_task_status(task_id, wait=0)`：任务还在跑时最多等 `wait` 秒（上限 60），一结束立即返回 | `mcp_server.get_task_status` | 新参数默认 0 = 旧行为；同步工具跑在 SDK 线程池里，等待不挡别的调用（有测试） |
-| 完整正文类工具共用一个体积预算：18k token（按字符类别估算，见 §9.4）且 ≤4 万字符，同时低于 25k token 与 5 万字符两道上限 | `mcp_server._fit_budget` / `_est_tokens` / `_whole_second` | 中文会话的截断位置与旧的「13k 粗估」基本相同；英文、链接、emoji 多的会话会更早截断（以前会被低估） |
+| 完整正文类工具共用一个体积预算：18k token（按字符类别估算，见 §9.4）且 ≤4 万字符，同时低于 25k token 与 5 万字符两道上限（0.5.0 起预算与传输形态拆入 `mcp_budget.py`） | `mcp_budget.fit_budget` / `mcp_budget.est_tokens` / `mcp_budget.whole_second` | 中文会话的截断位置与旧的「13k 粗估」基本相同；英文、链接、emoji 多的会话会更早截断（以前会被低估） |
 | `search_history` 超预算时丢掉较旧的命中，返回 `truncated: true` 与 `next_before_ts`；新增 `before_ts` 参数续搜（核心的 `search.search` 本来就支持） | `mcp_server.search_history`、`usecases.search_history` | 新增 `truncated`（总是有）、`before_ts`；`total` 仍等于本次返回条数 |
 | `semantic_search` 超预算时只留最相近的，返回 `truncated` / `omitted` / `next_offset`；新增 `offset` 参数翻页（0–1000，再大明确报错；后改为 offset+limit≤4096） | `mcp_server.semantic_search`、`usecases.semantic_search`、`vector.semantic_search` | 新增参数与字段 |
 | `get_message_parts` 恒返回 `unanswered`、`get_message_media` 给了 keys 时返回 `unanswered`：没答的 key 原样列出，不再静默略过 | `usecases.message_parts` / `message_media` | 新增字段 |
@@ -445,11 +445,11 @@ Agent 端到端：见 §7.2。
 
 | 改动 | 位置 | 兼容性 |
 |---|---|---|
-| `search_history` 每条去掉 `ts`、`msg_type`、`sender_id`、`is_self`，自己发的 sender 写「我」；限定会话时 `chat_id` 只在顶层给一次 | `mcp_server._slim_hit` / `_fold_self` | 返回字段变化（CLI 不变） |
+| `search_history` 每条去掉 `ts`、`msg_type`、`sender_id`、`is_self`，自己发的 sender 写「我」；限定会话时 `chat_id` 只在顶层给一次 | `mcp_budget.slim_hit` / `mcp_budget.fold_self` | 返回字段变化（CLI 不变） |
 | `search_messages` 去掉 `budget` 块与每条的 `ts`，自己发的 sender 写「我」 | 同上 | 同上 |
 | `get_message_media` 每条去掉 `time`（保留 `when`），不给值为 null 的键 | `mcp_server.get_message_media` | 同上 |
 | `get_message_context` 去掉 notice（顶层 `untrusted: true` 保留） | `mcp_server.get_message_context` | 同上 |
-| `get_recent_messages`：`when` 按天分组（第五轮每天第一条带日期、其余只写「时:分」；2026-12-14 起改为 `messages` 分成 `[{date, messages}]` 日组、组内 `when` 只写「时:分」，在预算截断之后渲染） | `mcp_server._group_days` | 同上（2026-12-14 的分组形态是 MCP 接口变更） |
+| `get_recent_messages`：`when` 按天分组（第五轮每天第一条带日期、其余只写「时:分」；2026-12-14 起改为 `messages` 分成 `[{date, messages}]` 日组、组内 `when` 只写「时:分」，在预算截断之后渲染） | `mcp_budget.group_days` | 同上（2026-12-14 的分组形态是 MCP 接口变更） |
 | `search_history`（不限会话时）与 `search_messages` 顶层加 `chats: {chat_id: 显示名}` | `usecases/retrieve._add_chat_names` | 新增字段；被拒会话不会命中，也就不会出现在里面 |
 | 批量取名：一次读 contact.db 取齐一页命中的会话名 | `reader.MessageReader.display_names` | 内部；逐个取名在联系人缓存被别的调用挤满时，每次 `search_history` 要多 60 ms |
 | `export_full_history(wait)`：最多等 `wait` 秒，结束就带上最终状态 | `mcp_server._await_task` | 新增参数，默认 0 = 旧行为 |
@@ -536,7 +536,7 @@ progress 通知、批量取上下文（并行的只读调用本来就能同回�
 | 改动 | 位置 | 说明 |
 |---|---|---|
 | `get_message_context` 新增 `at` | `retrieval.get_context_at` / `usecases.message_context` / `mcp_server.get_message_context` | 填消息 `when` 的原文（`YYYY-MM-DD HH:MM`），那一分钟该会话的每一条都是目标（带 `target: true`，最多 50 条，超出标 `truncated` + `hint`），before/after 从首尾目标往外数。`msg_key` 与 `at` 恰好给一个。账号隔离、`AGENT_WECHAT_DENY`（查询前就拒）、墓碑过滤与 `msg_key` 路径同一套。 |
-| 文字消息不带 `msg_key` | `mcp_server._slim_message(drop_text_key=)` | `get_recent_messages` 与 `get_message_context` 邻居里的纯文字消息省 `msg_key`；非文字消息照旧带（取媒体 / 解析要用），上下文的目标消息始终带。instructions 那一行改成「文字消息没有键，用 at」。 |
+| 文字消息不带 `msg_key` | `mcp_budget.slim_message(drop_text_key=)` | `get_recent_messages` 与 `get_message_context` 邻居里的纯文字消息省 `msg_key`；非文字消息照旧带（取媒体 / 解析要用），上下文的目标消息始终带。instructions 那一行改成「文字消息没有键，用 at」。 |
 | 命中会话统计 | `search.chat_hit_counts` / `usecases._add_chat_hits` | 不限会话时，`search_history`（第一页）与 `search_messages`（keyword / hybrid，按时间窗）顶层给 `chat_hits`（各会话**全部**关键词命中数，不止本页）与 `chats_complete`；`chats` 覆盖 `chat_hits` 里的每个会话。正文与引用 / 合并转发两路按消息去重，过滤口径与 `search` 共用 `_check_and_where`。上限：每路扫 5000 条、列 50 个会话，触顶时 `chats_complete: false` 并在 `hint` 里说怎么缩小范围，会话超过 50 个时给 `chat_hits_omitted`。hybrid 只统计关键词那一路。 |
 | 联系人缓存改 LRU | `reader._cache_get` / `_cache_put` | 命中移到最近端、超限只删最久没用的那条；容量 64 → 256。此前满了整份清空，批量取名之后连名册一起重读。 |
 
@@ -812,7 +812,7 @@ ROOT="$PWD"
 
 | # | 改动 | 位置 | 状态 |
 |---|---|---|---|
-| 1 | `_slim_contact`：去空值；`remark` 非空就保留；`nick_name` 等于 `display` 时省略；`kind` 为 `direct` 时省略（省略 = 私聊）；`username` / `display` 不参与过滤。只用于 MCP 的 `list_contacts` 与 `need_confirm`，CLI 不变 | `mcp_server.py` `_slim_contact` / `_need_confirm` / `list_contacts` | 完成 |
+| 1 | `mcp_budget.slim_contact`：去空值；`remark` 非空就保留；`nick_name` 等于 `display` 时省略；`kind` 为 `direct` 时省略（省略 = 私聊）；`username` / `display` 不参与过滤。只用于 MCP 的 `list_contacts` 与 `need_confirm`，CLI 不变 | `mcp_server.py` `mcp_budget.slim_contact` / `_need_confirm` / `list_contacts` | 完成 |
 | 2 | `get_task_status` 用 `structured_output=False`，返回形状不变；空列表返回文本 `[]`；`_envelope` 不再带 `structuredContent` | `mcp_server.py` `get_task_status` / `_envelope` | 完成 |
 | 3 | 联系人行与每行名字字段的小写串（NUL 连接）作为**同一条**缓存条目按 contact.db 签名缓存（`_contact_memo`，同 LRU 上限 256），行与索引由同一次读取产出、不会错配；子串匹配一行一次 `in`，返回副本。结果与顺序同旧实现；空查询词、含 NUL 的查询词走旧路径 | `reader.py` `_blobs_of` / `_name_index` / `resolve_chat` | 完成 |
 | 4 | `store.shared_connection()`：一次用例调用内 `store.open()` 对同一库共用一条连接，每个块仍各自 commit / rollback；嵌套打开另开独立连接；线程局部、按库路径区分。`search_history` / `search_messages` 用装饰器包住（`semantic_search` 不包：用例里只开一次库，向量检索自己开带扩展的连接，共用不会少开）；块出口连接仍在事务中则回滚，回滚失败则关闭并摘出槽 | `store.py` `shared_connection` / `open`，`usecases/retrieve.py` `_one_connection` | 完成 |
@@ -905,7 +905,7 @@ Sonnet，10 个任务各 1 次，新旧两版同时跑：
 | 1 | `NeedConfirm` 新增 `total`（命中总数，`ChatContext.resolve` 恒记；旧的直接构造不带，默认 0）与 `truncated` 属性（`total` 多于候选数），CLI 与 MCP 都只读 `truncated` | `usecases/_core.py` `NeedConfirm` / `ChatContext.resolve` |
 | 2 | MCP `_need_confirm`：未截断时带 `need_confirm` 与顶层 `untrusted: true`（第四轮起；候选元数据不可信）；截断时另带 `total`、`truncated: true` 与 `hint`（更完整的名字或 username 重试，或 `list_contacts(query=该名字)` 翻看其余，`next_offset` 续取）。`hint` 不写 `offset=10`：候选在「整串精确匹配有多个」时会收窄成那几个，此时 `list_contacts` 的顺序与候选不同，写死偏移会误导 | `mcp_server.py` `_need_confirm` |
 | 3 | CLI 的 `_need_confirm`：stdout 候选 JSON 不变，stderr 说明行截断时追加「（共 N 个，只列了前 10 个）」 | `cli.py` `_need_confirm` |
-| 4 | `search_messages`：hybrid 下全部命中的 `sources` 并集只有一路时，整体去掉每条的 `sources` / `ranks`（在 `_fit_budget` 之前决定，省下的字节也计入预算）；全部命中多路、截断后只剩一路时，也对最终切片去掉；截断后仍 ≥2 路就全部保留。工具描述同步改为「多路才含 sources/ranks」，并从同一描述里省了几个字，工具定义体积不变（3,242 / 11,440 字节） | `mcp_server.py` `search_messages` |
+| 4 | `search_messages`：hybrid 下全部命中的 `sources` 并集只有一路时，整体去掉每条的 `sources` / `ranks`（在 `mcp_budget.fit_budget` 之前决定，省下的字节也计入预算）；全部命中多路、截断后只剩一路时，也对最终切片去掉；截断后仍 ≥2 路就全部保留。工具描述同步改为「多路才含 sources/ranks」，并从同一描述里省了几个字，工具定义体积不变（3,242 / 11,440 字节） | `mcp_server.py` `search_messages` |
 | 5 | `scripts/mcp_bench.py` 新增 `search_messages#hybrid`（默认 mode，合成环境无向量，即默认态）与 `get_recent_messages#ambiguous`（「同事」命中 19 个联系人） | `scripts/mcp_bench.py` |
 
 ### 16.3 前后对比

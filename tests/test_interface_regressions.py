@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from agent_wechat import (account, cli, decrypt, errors, keys, mcp_server, messages, private,
+from agent_wechat import (account, cli, decrypt, errors, keys, mcp_budget, mcp_server, messages, private,
                           store, usecases, webui)
 from agent_wechat.usecases import _core, media, retrieve
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
@@ -130,7 +130,7 @@ def _stub_semantic(monkeypatch, n=10):
             for _ in range(n)]
     monkeypatch.setattr(usecases, "semantic_search",
                         lambda *a, **k: {"hits": [dict(h) for h in hits]})
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
 
 
 def test_semantic_search_truncation_at_the_offset_ceiling_gives_no_next_offset(monkeypatch):
@@ -156,10 +156,10 @@ def test_semantic_search_truncation_below_the_ceiling_still_gives_next_offset(mo
 
 def test_for_agent_survives_an_out_of_range_timestamp():
     """修前：`time.localtime(2**62)` 抛 OSError，而 `_for_agent` 在 `_guard` 之外。"""
-    out = mcp_server._for_agent({"msg_key": "wxid_a:1:2", "ts": 2**62, "content": "x"})
+    out = mcp_budget.for_agent({"msg_key": "wxid_a:1:2", "ts": 2**62, "content": "x"})
     assert out["ts"] == 2**62 and "when" not in out
-    assert mcp_server._when(2**62) == ""
-    assert mcp_server._for_agent({"msg_key": "wxid_a:1:2", "ts": 1700000000})["when"]
+    assert mcp_budget.when(2**62) == ""
+    assert mcp_budget.for_agent({"msg_key": "wxid_a:1:2", "ts": 1700000000})["when"]
 
 
 def test_call_tool_survives_an_out_of_range_timestamp(monkeypatch):
@@ -171,7 +171,7 @@ def test_call_tool_survives_an_out_of_range_timestamp(monkeypatch):
 
 
 def test_slim_message_survives_an_out_of_range_timestamp():
-    out = mcp_server._slim_message({"msg_key": "k", "time": 2**62, "sender": "a", "content": "x"})
+    out = mcp_budget.slim_message({"msg_key": "k", "time": 2**62, "sender": "a", "content": "x"})
     assert "when" not in out and "time" not in out
 
 

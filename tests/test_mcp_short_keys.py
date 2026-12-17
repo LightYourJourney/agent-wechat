@@ -9,6 +9,7 @@ import zlib
 
 import pytest
 
+from agent_wechat import mcp_budget
 from agent_wechat import errors, exclusions, export, mcp_server, messages, retrieval, store
 from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, T0, con, md5, wx  # noqa: F401  （夹具）
@@ -127,7 +128,7 @@ def test_recent_messages_pages_with_before_ts(wx):
 
 def test_recent_messages_over_budget_keeps_the_newest_and_says_where_to_continue(wx, monkeypatch):
     wx([(i, T0 + i * 60, _body(T0 + i * 60)) for i in range(1, 11)])
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
     res = _call("get_recent_messages", {"contact": "张三", "limit": 10})
     got = [_ts(m) for m in flat_days(res["messages"])]
     assert res["truncated"] is True and 0 < len(got) < 10
@@ -143,7 +144,7 @@ def test_next_before_ts_stops_on_a_whole_second_boundary(wx, monkeypatch):
     下一页既不重复也不漏（以前只能给「该秒 + 1」，这一页的同秒消息会在下一页重复）。"""
     wx([(1, T0, _body(T0)), (2, T0 + 60, _body(T0 + 60)), (3, T0 + 60, _body(T0 + 60)),
         (4, T0 + 120, _body(T0 + 120))])
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1100)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1100)
     res = _call("get_recent_messages", {"contact": "张三", "limit": 4})
     assert [_ts(m) for m in flat_days(res["messages"])] == [T0 + 60, T0 + 60, T0 + 120]
     assert res["next_before_ts"] == T0 + 60
@@ -166,7 +167,7 @@ def test_pages_never_repeat_when_the_boundary_is_a_whole_second(wx):
 
 def test_a_single_message_larger_than_the_budget_is_still_returned(wx, monkeypatch):
     wx([(1, T0, "长" * 400)])
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 10)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 10)
     res = _call("get_recent_messages", {"contact": "张三"})
     assert len(flat_days(res["messages"])) == 1 and res["truncated"] is False
 

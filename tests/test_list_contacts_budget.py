@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from agent_wechat import mcp_server, usecases
+from agent_wechat import mcp_budget, mcp_server, usecases
 
 N = 3000
 
@@ -28,7 +28,7 @@ def _call(**args) -> tuple[dict, str]:
 def test_huge_limit_is_cut_to_the_budget_and_pages_on(monkeypatch):
     _fake(monkeypatch)
     res, text = _call(limit=N)
-    assert len(text) <= mcp_server.OUTPUT_CHAR_BUDGET + 200
+    assert len(text) <= mcp_budget.OUTPUT_CHAR_BUDGET + 200
     got = res["contacts"]
     assert res["truncated"] is True and 0 < len(got) < N
     assert res["next_offset"] == len(got) and "query" in res["hint"]

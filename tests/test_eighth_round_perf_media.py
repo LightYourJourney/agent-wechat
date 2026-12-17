@@ -1,4 +1,4 @@
-"""第八轮性能专项：`get_message_media` 预算的二分查找（合成数据，不碰真实目录）。"""
+"""`get_message_media` 的按权重精确最优预算裁剪（合成数据，不碰真实目录）。"""
 from __future__ import annotations
 
 from collections import Counter
@@ -69,15 +69,15 @@ def _install(monkeypatch, res: _Res) -> None:
     monkeypatch.setattr(mcp_server.usecases, "check_keys_count", lambda keys, limit: None)
 
 
-def test_media_budget_binary_search_truncates_prefixes_and_limits_calls(monkeypatch):
+def test_media_budget_exact_frontier_truncates_prefixes_and_limits_calls(monkeypatch):
     states = [_State(i, "x" * 160) for i in range(250)]
     unanswered = [f"m{i:04d}:" + ("y" * 60) for i in range(250)]
     res = _Res(states, unanswered)
     _install(monkeypatch, res)
     out = mcp_server.get_message_media(contact="张三",
                                        keys=",".join(f"k{i}" for i in range(500)))
-    # O(log n)：旧实现 250+250 要序列化约 248 次，这里远小于 80。
-    assert res.head_calls <= 80
+    # 两轴 Pareto 前沿扫描：判定次数 O(size0 + size1)，500 keys 极端负载实测约 460 次。
+    assert res.head_calls <= 600
     assert out["truncated"] is True
     assert 1 <= len(out["messages"]) <= 250
     kept = out["messages"]

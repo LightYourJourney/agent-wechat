@@ -10,14 +10,14 @@ import json
 
 import pytest
 
-from agent_wechat import (errors, exclusions, export, mcp_server, messages, private, retrieval,
+from agent_wechat import (errors, exclusions, export, mcp_budget, mcp_server, messages, private, retrieval,
                           store, usecases)
 from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, SELF, T0, md5, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import build_shard
 
 BASE = T0 - T0 % 60 + 3600 * 5           # 某一分钟的整点起始（本机时间的分钟边界）
-AT = mcp_server._when(BASE)
+AT = mcp_budget.when(BASE)
 OTHER_ACCT = "wxid_otheracct"
 
 
@@ -109,7 +109,7 @@ def test_msg_key_path_marks_the_target_and_drops_text_keys_elsewhere(minute):
 # ---------- 错误 ----------
 
 def test_no_message_in_the_minute_is_data_not_found_with_a_hint(minute):
-    res = _ctx(at=mcp_server._when(BASE + 3600))
+    res = _ctx(at=mcp_budget.when(BASE + 3600))
     assert "没有消息" in res["error"]
     assert "export_full_history" in res["hint"] and "分钟" in res["hint"]
 
@@ -181,7 +181,7 @@ def test_another_accounts_messages_are_not_visible(wx):
     assert [m["content"] for m in res["messages"]] == ["前一", "我的", "后一"]
     # 只有别的账号在那一分钟有消息：本账号看不到
     _index([mk_row(OTHER_ACCT, FRIEND, 3, "仅别人", ts=BASE + 7200)])
-    assert "没有消息" in _ctx(at=mcp_server._when(BASE + 7200))["error"]
+    assert "没有消息" in _ctx(at=mcp_budget.when(BASE + 7200))["error"]
 
 
 def test_at_only_searches_the_given_chat(wx):
@@ -209,7 +209,7 @@ def test_budget_trimming_keeps_every_anchor(wx, monkeypatch):
     _index(_chat({-300: pad, -240: pad, -180: pad, -120: pad, -60: pad,
                   5: "目标甲", 25: "目标乙", 45: "目标丙",
                   70: pad, 130: pad, 190: pad, 250: pad, 310: pad}))
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 400)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 400)
     res = _ctx(at=AT, before=5, after=5)
     assert res["truncated"] is True and "缩小 before/after" in res["hint"]
     targets = [m["content"] for m in res["messages"] if m.get("target")]

@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from agent_wechat import errors, export, mcp_server, reader, store, tasks, usecases
+from agent_wechat import errors, export, mcp_budget, mcp_server, reader, store, tasks, usecases
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import T0
 
@@ -26,25 +26,25 @@ def _call(name, args):
 def test_slim_contact_drops_nulls_duplicates_and_direct_kind():
     row = {"username": "u_1", "display": "老李", "remark": "老李", "nick_name": "Leo",
            "alias": None, "kind": "direct"}
-    assert mcp_server._slim_contact(row) == {"username": "u_1", "display": "老李", "remark": "老李",
+    assert mcp_budget.slim_contact(row) == {"username": "u_1", "display": "老李", "remark": "老李",
                                              "nick_name": "Leo"}      # 备注非空就保留，哪怕与 display 相同
     # 昵称就是展示名（没有备注）：昵称省略；备注为空串也省略
     row = {"username": "u_2", "display": "Leo", "remark": "", "nick_name": "Leo",
            "alias": "leo_a", "kind": "direct"}
-    assert mcp_server._slim_contact(row) == {"username": "u_2", "display": "Leo", "alias": "leo_a"}
+    assert mcp_budget.slim_contact(row) == {"username": "u_2", "display": "Leo", "alias": "leo_a"}
     # 备注与昵称都等于展示名：备注留、昵称省（昵称是可推导的那个）
     row = {"username": "u_3", "display": "同名", "remark": "同名", "nick_name": "同名",
            "alias": None, "kind": "direct"}
-    assert mcp_server._slim_contact(row) == {"username": "u_3", "display": "同名", "remark": "同名"}
+    assert mcp_budget.slim_contact(row) == {"username": "u_3", "display": "同名", "remark": "同名"}
     # username / display 恒在：display 为空串也不被过滤
-    assert mcp_server._slim_contact({"username": "u_4", "display": "", "remark": ""}) == {
+    assert mcp_budget.slim_contact({"username": "u_4", "display": "", "remark": ""}) == {
         "username": "u_4", "display": ""}
     # 群与公众号保留 kind；备注与展示名不同时照给
     row = {"username": "1@chatroom", "display": "项目群", "remark": "项目", "nick_name": None,
            "alias": None, "kind": "group"}
-    assert mcp_server._slim_contact(row) == {"username": "1@chatroom", "display": "项目群",
+    assert mcp_budget.slim_contact(row) == {"username": "1@chatroom", "display": "项目群",
                                              "remark": "项目", "kind": "group"}
-    assert mcp_server._slim_contact(
+    assert mcp_budget.slim_contact(
         {"username": "gh_x", "display": "号", "kind": "official"})["kind"] == "official"
 
 

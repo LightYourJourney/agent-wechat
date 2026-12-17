@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_wechat import mcp_budget
 from agent_wechat import (cli, errors, exclusions, mcp_server, messages, private, purge,
                           retrieval, store, tasks, usecases, vector)
 
@@ -254,7 +255,7 @@ def test_mcp_next_offset_respects_the_candidate_window(monkeypatch, tmp_path):
              "content": "长" * 4000, "msg_key": f"k{i}", "distance": 0.1} for i in range(10)]
     monkeypatch.setattr(usecases, "semantic_search",
                         lambda *a, **k: {"hits": [dict(h) for h in hits], "degraded": []})
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
     near = mcp_server.semantic_search(query="q", offset=vector.K_MAX - 10, account=ACCT)
     assert near["truncated"] is True and "next_offset" not in near
     low = mcp_server.semantic_search(query="q", offset=0, account=ACCT)

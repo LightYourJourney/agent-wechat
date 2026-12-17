@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 
-from agent_wechat import export, mcp_server, store, usecases
+from agent_wechat import export, mcp_budget, mcp_server, store, usecases
 from helpers import flat_days
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import T0
@@ -111,7 +111,7 @@ def test_wait_against_a_real_export_task(wx):
 def test_search_history_over_budget_keeps_the_newest_hits_and_pages_with_before_ts(wx, monkeypatch):
     wx([(i, T0 + i * 60, "预算" + "长" * 400) for i in range(1, 11)])
     export.run_export(ACCT)
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1500)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
     seen, before, pages = [], None, 0
     for _ in range(10):
         pages += 1
@@ -140,7 +140,7 @@ def test_semantic_search_over_budget_says_how_many_were_left_out(monkeypatch):
             for i in range(8)]
     monkeypatch.setattr(usecases, "semantic_search",
                         lambda *a, **k: {"hits": [dict(h) for h in hits], "total": 8, "degraded": []})
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 1000)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1000)
     res = _call("semantic_search", {"query": "x"})
     kept = len(res["hits"])
     assert res["truncated"] is True and 0 < kept < 8 and res["omitted"] == 8 - kept
@@ -193,7 +193,7 @@ def test_get_message_media_lists_keys_not_in_the_index(wx):
 
 def test_token_estimate_weights_by_character_class():
     """标定见 MCP_EFFICIENCY.md §9.4：中文 ≈1.1、英文 ≈0.4、数字 0.75、emoji 2.6 token/字符。"""
-    est = mcp_server._est_tokens
+    est = mcp_budget.est_tokens
     assert est("") == 0 and est("a") == 1                     # 不足 1 个也按 1 个（向上取整）
     assert est("会议" * 100) == 220
     assert est("ab" * 100) == 80 and est("12" * 100) == 150
@@ -203,9 +203,9 @@ def test_token_estimate_weights_by_character_class():
 def test_budget_also_caps_characters(monkeypatch):
     """纯 ASCII 正文按 token 算还没到预算，字符数先到：照样截断（Claude Code 另有 5 万字符上限）。"""
     items = [{"content": "a" * 1000} for _ in range(10)]
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 10**6)
-    monkeypatch.setattr(mcp_server, "OUTPUT_CHAR_BUDGET", 3500)
-    assert mcp_server._fit_budget(items, newest_first=True) == 3
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 10**6)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_CHAR_BUDGET", 3500)
+    assert mcp_budget.fit_budget(items, newest_first=True) == 3
 
 
 def test_key_warm_up_leaves_nothing_to_derive_on_the_first_call(wx, monkeypatch):

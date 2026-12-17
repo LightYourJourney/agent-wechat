@@ -168,7 +168,7 @@ def _result_sizes(r) -> dict:
              if isinstance(data, dict) else {})
     structured = (json.dumps(r.structured_content, ensure_ascii=False)
                   if r.structured_content is not None else "")
-    from agent_wechat.mcp_server import _est_tokens   # 按字符类别标定过的估算（服务端预算用的那个）
+    from agent_wechat.mcp_budget import est_tokens as _est_tokens   # 按字符类别标定过的估算（服务端预算用的那个）
     return {"blocks": len(r.content), "text_chars": len(text), "text_est_tokens": est_tokens(text),
             "text_tokens": _est_tokens(text),
             "text_bytes": len(text.encode()), "structured_chars": len(structured), **extra}

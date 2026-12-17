@@ -13,6 +13,7 @@ import threading
 
 import pytest
 
+from agent_wechat import mcp_budget
 from agent_wechat import (errors, media, messages, mcp_server, msgextra, private, purge,
                           store, sync, usecases, vector, webui)
 
@@ -198,8 +199,8 @@ def test_get_message_parts_budget_covers_unanswered(tmp_path, monkeypatch):
         parts=(), unparsed=0, rejected=0, dropped_blobs=0, backfilled=True,
         extras=(), unanswered=keys)
     monkeypatch.setattr(usecases, "message_parts", lambda *a, **k: fake)
-    monkeypatch.setattr(mcp_server, "OUTPUT_CHAR_BUDGET", 1500)
-    monkeypatch.setattr(mcp_server, "OUTPUT_TOKEN_BUDGET", 10**6)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_CHAR_BUDGET", 1500)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 10**6)
     r = asyncio.run(mcp_server.server.call_tool(
         "get_message_parts", {"contact": "张三", "keys": "k", "account": ACCT}))
     text = r.content[0].text

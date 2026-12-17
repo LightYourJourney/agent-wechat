@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (account, decrypt, export, mcp_server, private, reader, roster, store,
+from agent_wechat import (account, decrypt, export, mcp_budget, mcp_server, private, reader, roster, store,
                           usecases, vector)
 from helpers import flat_days
 from test_msg_key_v10 import wx  # noqa: F401  （夹具）
@@ -266,7 +266,7 @@ def test_message_items_drop_derivable_fields(wx):
 
 
 def test_a_contact_literally_named_me_keeps_is_self_false():
-    d = mcp_server._slim_message({"msg_key": "k", "time": T0, "sender": "我", "is_self": False,
+    d = mcp_budget.slim_message({"msg_key": "k", "time": T0, "sender": "我", "is_self": False,
                                   "type": "text", "content": "x"})
-    assert d == {"msg_key": "k", "when": mcp_server._when(T0), "sender": "我",
+    assert d == {"msg_key": "k", "when": mcp_budget.when(T0), "sender": "我",
                  "content": "x", "is_self": False}

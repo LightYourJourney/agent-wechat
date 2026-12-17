@@ -3,7 +3,8 @@
 用 250 条命中状态 + 250 条未命中长键（`keys` 合法上限内的极端组合）构造接近/超出预算的
 信封，统计 `get_message_media` 做预算判断时构造负载前缀（`res.head` + 序列化）的次数与耗时。
 旧实现逐条递减 `keep` / `u_keep`，每一步都序列化整份负载（O(n²)，500 keys 约 248 次）；
-当前实现二分查找最大可容纳前缀（O(log n)）。
+当前实现按价值权重（messages 3 / unanswered 1）在多轴连续前缀间做精确最优裁剪，两轴
+Pareto 前沿扫描的判定次数 O(size0 + size1)（500 keys 约 460 次）。
 
 用法：
 
@@ -114,7 +115,7 @@ def _args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="get_message_media 预算基准")
     ap.add_argument("--repeat", type=int, default=3, help="计时次数（默认 3）")
     ap.add_argument("--check", action="store_true",
-                    help="断言输出形状合理且 序列化次数 <= 80；失败退出码非 0")
+                    help="断言输出形状合理且 序列化次数 <= 600；失败退出码非 0")
     return ap.parse_args()
 
 
@@ -137,7 +138,7 @@ def main() -> int:
     calls = min(calls_list)
     ms = statistics.median(times) * 1000
     print("合成负载：250 命中状态 + 250 未命中长键（500 keys，合法上限）")
-    print(f"预算判断调用 head（序列化整份负载）次数: {calls}（旧实现约 248 次，O(n²)）")
+    print(f"预算判断调用 head（序列化整份负载）次数: {calls}（逐条二分/递减旧实现约 248 次；前沿扫描上界 O(size0+size1)）")
     print(f"单次调用耗时中位数: {ms:.2f} ms")
     print("结果形状: "
           f"messages={len(out.get('messages', []))}, "
@@ -146,8 +147,8 @@ def main() -> int:
           f"omitted_unanswered={out.get('omitted_unanswered')}")
     if args.check:
         ok = True
-        if calls > 80:
-            print(f"失败：序列化 {calls} 次，超过门槛 80", file=sys.stderr)
+        if calls > 600:
+            print(f"失败：序列化 {calls} 次，超过门槛 600", file=sys.stderr)
             ok = False
         if not out.get("truncated") or "messages" not in out:
             print("失败：超预算负载应截断并保留 messages 前缀", file=sys.stderr)
