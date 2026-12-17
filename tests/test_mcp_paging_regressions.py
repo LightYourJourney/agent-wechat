@@ -182,12 +182,18 @@ def test_the_cli_path_is_not_scoped_by_the_deny_list(wx, monkeypatch):
 # ---------- 6. semantic_search 的命中也省略空值 ----------
 
 def test_semantic_hits_omit_null_fields(wx, monkeypatch):
-    _index([])
-    monkeypatch.setattr(usecases, "semantic_search", lambda *a, **k: {
-        "hits": [{"msg_key": f"a|b|c|1|{T0}", "ts": T0, "content": "x",
-                  "media_hint": None, "distance": 0.1}], "total": 1, "degraded": []})
-    hit = _call("semantic_search", {"query": "x"})["hits"][0]
-    assert "media_hint" not in hit and hit["content"] == "x"
+    from test_vector import FakeEmbedder, vec
+    with store.open() as c:
+        store.upsert_batch(c, [mk_row(ACCT, FRIEND, 1, "正文", ts=T0, sender_id=FRIEND)])
+        c.commit()
+    con = vector.connect()
+    try:
+        vector.build_index(accounts=[ACCT], embedder=FakeEmbedder(default=vec(1.0)))
+    finally:
+        con.close()
+    monkeypatch.setattr(vector, "default_embedder", lambda: FakeEmbedder(default=vec(1.0)))
+    hit = _call("semantic_search", {"query": "正文"})["hits"][0]
+    assert "media_hint" not in hit and hit["content"] == "正文"
 
 
 # ---------- 7. get_recent_messages 的 before_ts 值域 ----------

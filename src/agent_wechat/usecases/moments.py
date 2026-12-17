@@ -5,7 +5,8 @@ import dataclasses
 from typing import TYPE_CHECKING
 
 from .. import errors, private
-from ._core import NeedConfirm, in_flight, pkg_clamp_limit, pkg_context, validate_months
+from . import _core
+from ._core import NeedConfirm, in_flight, validate_months
 from .media import _resolve_out
 
 if TYPE_CHECKING:
@@ -41,14 +42,14 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     # 建出整棵树（EA-003 的后果换了个入口）。同 `store.connect` / `keys.save_cached_hex` 的立场。
     private.ensure_home_dirs()
     from .. import messages, moments, moments_html, retrieval, sns_media
-    ctx = pkg_context(account)
+    ctx = _core.ChatContext(account)
     author = ctx.resolve_optional(contact, deny=deny)
     if isinstance(author, NeedConfirm):
         return author
     retrieval.ensure_allowed(author, deny, shown=contact)
     denied_md5 = {messages.chat_md5(c) for c in deny}
     validate_months(months)
-    cap = pkg_clamp_limit(limit)          # 不再硬卡 2000
+    cap = _core.clamp_limit(limit)          # 不再硬卡 2000
     do_fetch = fetch if fetch is not None else sns_media.fetch
 
     out_root = private.ensure_tree(

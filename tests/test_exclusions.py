@@ -1,7 +1,22 @@
 """exclusions 模块的单元测试。**不得指向真实 ~/.agent-wechat**（红线同 test_purge.py）。"""
 import pytest
 
-from agent_wechat import exclusions, private
+from agent_wechat import exclusions, keys, messages, private, usecases
+from test_reader_export_pipeline import PW, build_shard
+
+ACCT = "acct_ab12"
+CHAT = "c"
+
+
+def _wx_appmsg(tmp_path, monkeypatch, rows):
+    """合成加密微信树：rows 为 [(local_id, ts, raw_xml)] 的 49 类型消息。"""
+    wx = tmp_path / "xwechat_files"
+    build_shard(wx, ACCT, "message_0.db",
+                {CHAT: [(lid, messages.TYPE_APPMSG, 1, ts, raw, 0)
+                        for lid, ts, raw in rows]}, [CHAT])
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    return wx
 
 
 @pytest.fixture(autouse=True)
@@ -329,20 +344,15 @@ def test_appmsg_rebuild_reports_rows_actually_written(tmp_path, monkeypatch):
 
     **判别性**：把返回值改回缓冲计数（`return {"parts": parts, …}`）即红。
     """
-    from agent_wechat import store, usecases
+    from agent_wechat import store
 
-    key = "acct|aaaa|message_0.db|1"
     raw = "<msg><appmsg><title>标题</title><type>5</type></appmsg></msg>"
-
-    class _FakeReader:
-        def iter_parts_input(self):
-            yield 1001, key, raw
-
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "acct", "reader": _FakeReader()})())
+    _wx_appmsg(tmp_path, monkeypatch, [(1, 100, raw)])
+    md5 = messages.chat_md5(CHAT)
+    key = messages.row_key(ACCT, md5, "message_0.db", 1, 100)
     with store.open() as con:                     # 先落墓碑：这批载荷整批都该被挡下
-        exclusions.add(con, [(key, "acct", "aaaa")])
-    res = usecases.appmsg_rebuild_parts(account="acct")
+        exclusions.add(con, [(key, ACCT, md5)])
+    res = usecases.appmsg_rebuild_parts(account=ACCT)
     assert res["skipped"] == 1, f"前提：那条载荷应当被墓碑挡下：{res}"
     assert res["parts"] == 0, f"落库 0 条就得报 0：{res}"
     with store.open() as con:
@@ -363,23 +373,17 @@ def test_appmsg_rebuild_progress_reports_written_rows(tmp_path, monkeypatch):
 
     **判别性**：`progress(parts)` → `[2, 4]`；改成增量 → `[1, 2]`。两者都红。
     """
-    from agent_wechat import store, usecases
+    from agent_wechat import store
     monkeypatch.setattr(store, "BATCH", 2)          # 攒满 2 条即 flush，好让回调跑起来
-    rows = [(f"acct|aaaa|message_0.db|{i}",
-             f"<msg><appmsg><title>t{i}</title><type>5</type></appmsg></msg>")
+    rows = [(i, 100 + i, f"<msg><appmsg><title>t{i}</title><type>5</type></appmsg></msg>")
             for i in (1, 2, 3, 4, 5)]
-
-    class _FakeReader:
-        def iter_parts_input(self):
-            for i, (key, raw) in enumerate(rows, start=1001):
-                yield i, key, raw
-
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "acct", "reader": _FakeReader()})())
+    _wx_appmsg(tmp_path, monkeypatch, rows)
+    md5 = messages.chat_md5(CHAT)
+    keys_ = [messages.row_key(ACCT, md5, "message_0.db", lid, ts) for lid, ts, _ in rows]
     with store.open() as con:               # 挡住第一条：那一批就是「缓冲 2 − 落库 1」
-        exclusions.add(con, [(rows[0][0], "acct", "aaaa")])
+        exclusions.add(con, [(keys_[0], ACCT, md5)])
     seen: list[int] = []
-    res = usecases.appmsg_rebuild_parts(account="acct", progress=seen.append)
+    res = usecases.appmsg_rebuild_parts(account=ACCT, progress=seen.append)
     # 两次回调：第 1 批后落库 1（2 缓冲 − 1 被挡）、第 2 批后落库 3（4 − 1）。
     assert seen == [1, 3], (
         f"两次回调都该报**累计**落库数（第 1 批 2−1=1，第 2 批 4−1=3）——"
@@ -401,17 +405,12 @@ def test_parts_write_after_the_temp_table_write_is_still_locked(tmp_path, monkey
     （实测：墓碑提交成功、`msg_parts` 里那行载荷被写回来）。
     """
     import sqlite3
-    from agent_wechat import store, usecases
+    from agent_wechat import store
 
-    key = "acct|aaaa|message_0.db|1"
     raw = "<msg><appmsg><title>标题</title><type>5</type></appmsg></msg>"
-
-    class _FakeReader:
-        def iter_parts_input(self):
-            yield 1001, key, raw
-
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "acct", "reader": _FakeReader()})())
+    _wx_appmsg(tmp_path, monkeypatch, [(1, 100, raw)])
+    md5 = messages.chat_md5(CHAT)
+    key = messages.row_key(ACCT, md5, "message_0.db", 1, 100)
 
     real = store._filter_excluded
     seen: dict = {}
@@ -422,7 +421,7 @@ def test_parts_write_after_the_temp_table_write_is_still_locked(tmp_path, monkey
         try:
             other = store.connect()
             other.execute("PRAGMA busy_timeout=0")
-            exclusions.add(other, [(key, "acct", "aaaa")])          # 阶段 1：墓碑
+            exclusions.add(other, [(key, ACCT, md5)])          # 阶段 1：墓碑
             other.execute("DELETE FROM msg_parts WHERE msg_key=?", (key,))   # 阶段 2：删
             other.commit()
             seen["blocked"] = False
@@ -435,7 +434,7 @@ def test_parts_write_after_the_temp_table_write_is_still_locked(tmp_path, monkey
         return out
 
     monkeypatch.setattr(store, "_filter_excluded", purge_in_the_window)
-    res = usecases.appmsg_rebuild_parts(account="acct")
+    res = usecases.appmsg_rebuild_parts(account=ACCT)
     # `parts == 1` 在这里**不是**「多报」：本测试挡住的正是那次墓碑写入，所以这一批
     # `skipped == 0`、那一条载荷真的落库了（`parts` 自终审 I-3 起是**实际落库**数，
     # 见 `test_appmsg_rebuild_reports_rows_actually_written`）。两句一起断言，把

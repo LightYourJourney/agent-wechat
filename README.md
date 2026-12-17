@@ -178,6 +178,7 @@ agent-wechat/
     ├── schema-4.1.13.md   微信库结构实测记录
     ├── audit/             Phase 00–03 审计与验收报告
     ├── adr/               架构决策记录（ADR）
+    ├── RELEASE_NOTES_0.6.0.md  0.6.0 发布说明
     ├── RELEASE_NOTES_0.5.0.md  0.5.0 发布说明
     ├── RELEASE_NOTES_0.4.0.md  0.4.0 发布说明
     ├── RELEASE_NOTES_0.3.0.md  0.3.0 发布说明
@@ -214,4 +215,4 @@ Copyright (C) 2026 Yanjin Li
 > 包括但不限于账号受限。开发者不对任何人因使用本项目而遭受的损失负责。请勿用于
 > 读取他人账号数据或任何商业用途。
 
-版本：`0.5.0`。
+版本：`0.6.0`。

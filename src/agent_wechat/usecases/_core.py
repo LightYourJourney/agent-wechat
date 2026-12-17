@@ -85,38 +85,6 @@ def clamp_limit(n: int, bounds: tuple[int, int | None] = LIMIT_UNBOUNDED) -> int
     return max(lo, min(n, _UNBOUNDED_CEIL if hi is None else hi))
 
 
-def pkg_call(name: str, *args, **kwargs):
-    """经包查名调用本层的一个函数（理由见 `pkg_clamp_limit` 的 docstring）。
-
-    拆包带来的固有变化：包级 patch（`monkeypatch.setattr(usecases, "message_media", …)`）
-    改的是包的属性，而子模块里的局部名是 import 时绑定的那个对象。凡是**同一个包里
-    互调、且测试会从包上替换**的函数，调用点走这里。
-    """
-    import agent_wechat.usecases as _pkg      # 包级查名，见 docstring
-    return getattr(_pkg, name)(*args, **kwargs)
-
-
-def pkg_context(account: str | None = None) -> ChatContext:
-    """`ChatContext` 的**包级查名**版本，供兄弟子模块使用（理由同 `pkg_clamp_limit`）。
-
-    测试用 `monkeypatch.setattr(usecases, "ChatContext", …)` 换掉会话解析；子模块里
-    直接构造局部名拿到的是 import 时那个类，那次替换对它无效。
-    """
-    from . import ChatContext as _impl      # 包级查名，见 docstring
-    return _impl(account)
-
-
-def pkg_clamp_limit(n: int, bounds: tuple[int, int | None] = LIMIT_UNBOUNDED) -> int:
-    """`clamp_limit` 的**包级查名**版本，供兄弟子模块调用。
-
-    为什么需要它：拆包后，测试（与将来的替换）打在 `usecases.clamp_limit` 上，而子模块
-    里直接用局部名 `clamp_limit(...)` 调的是 import 时绑定的那个函数对象——那次替换对
-    它无效。拆包前两者是同一个名字，拆包后不是了，所以互调一律走这里。
-    """
-    from . import clamp_limit as _impl      # 包级查名，见 docstring
-    return _impl(n, bounds)
-
-
 def to_accounts(account: str | None) -> list[str] | None:
     """wire 层的单数 `account` → core 层的复数 `accounts`（None = 全部，[] = 一个都不索引）。
 
@@ -239,9 +207,7 @@ class ChatContext:
         """
         if self._reader is None:
             return ()
-        # **经包查名**：测试与将来的替换打在 `usecases.collect_degradations` 上，而本模块里
-        # 直接用局部名拿到的是 import 时那个函数对象——拆包前两者是同一个名字，拆包后不是。
-        return pkg_call("collect_degradations", self._reader)
+        return collect_degradations(self._reader)
 
     def degradations(self) -> list[dict]:
         """同 `drift`，信封形状（search/semantic 的出口，Ruling 13）。"""

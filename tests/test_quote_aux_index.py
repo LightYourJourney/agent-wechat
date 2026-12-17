@@ -155,10 +155,8 @@ def test_message_parts_flags_history_exported_before_parts_were_written(env):
     assert "appmsg rebuild" in env_["hint"] and "回填之后才到" not in str(env_)
 
 
-def test_chat_export_degrades_per_row_not_per_account(env, tmp_path, monkeypatch):
+def test_chat_export_degrades_per_row_not_per_account(env, tmp_path):
     """账号级的「回填过没有」不再说明问题：导出写了新 appmsg，表就非空了。按这批行数缺的。"""
-    monkeypatch.setattr(usecases, "message_media", lambda *a, **k: usecases.MessageMediaResult(
-        chat_id=FRIEND, out_dir=str(tmp_path), states=[], counts={}))
     out = tmp_path / "out"
     res = usecases.chat_export(FRIEND, out_dir=str(out), account=ACCT)
     assert not any(d.capability == "msg_parts" for d in res.degraded)

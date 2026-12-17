@@ -8,10 +8,11 @@ import json
 import os
 import pathlib
 import sqlite3
+import zlib
 
 import pytest
 
-from agent_wechat import (appmsg, derived, errors, exclusions, mcp_budget, mcp_server, messages, msgextra,
+from agent_wechat import (appmsg, derived, errors, exclusions, mcp_budget, mcp_server, messages,
                           private, purge, store, sync, tasks, usecases, vector, webui)
 from agent_wechat.usecases import foreground
 from helpers import mk_row, patch_atomic_failure
@@ -173,19 +174,21 @@ def test_webui_get_does_not_create_exclusions_or_missing_tables(srv):
 # ================================================================ 4. get_message_parts 预算/untrusted
 
 def test_get_message_parts_budget_truncates_extras_separately(wx, monkeypatch):
-    with store.open():
-        pass
-    keys = [f"{ACCT}|{'b' * 32}|message_0.db|{i}|{T0 + i}" for i in range(1, 16)]
-
-    def _extra(key):
-        return usecases.ExtraPart(key, msgextra.Extra(48, (("poiname", "长" * 300),)))
-
-    fake = usecases.MessagePartsResult(
-        parts=(), unparsed=0, rejected=0, dropped_blobs=0, backfilled=True,
-        extras=tuple(_extra(k) for k in keys), unanswered=())
-    monkeypatch.setattr(usecases, "message_parts", lambda *a, **k: fake)
+    cm = md5(FRIEND)
+    keys = [f"{ACCT}|{cm}|message_0.db|{i}|{T0 + i}" for i in range(1, 16)]
+    loc_xml = f'<msg><location poiname="{"长" * 300}" /></msg>'
+    payload = zlib.compress(loc_xml.encode(), 6)
+    appmsg_xml = ('<msg><appmsg><title>t</title><type>5</type>'
+                  '<url>https://e.invalid</url></appmsg></msg>')
+    with store.open() as con:
+        assert store.upsert_extras(con, [(k, 48, payload) for k in keys]) == 0
+        # 另种一条 msg_parts：让 backfilled=True、不附带「未回填」降级（与原夹具同形）
+        store.upsert_msg_parts(con, [(
+            f"{ACCT}|{cm}|message_0.db|999|{T0 + 999}", 5, None, None,
+            zlib.compress(appmsg_xml.encode(), 6))])
+        con.commit()
     monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 700)
-    res = _mcp("get_message_parts", {"contact": "张三", "keys": "k"})
+    res = _mcp("get_message_parts", {"contact": "张三", "keys": ",".join(keys)})
     assert res["untrusted"] is True
     assert res["truncated"] is True
     assert 0 < len(res["extras"]) < len(keys)
@@ -208,8 +211,6 @@ def test_message_context_rejects_explicit_empty_contact():
 
 def test_build_vector_index_without_account_requires_an_existing_index(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "missing" / "index.db")
-    monkeypatch.setattr(usecases, "start_vector_build",
-                        lambda *a, **k: pytest.fail("不应登记任务"))
     with pytest.raises(errors.IndexMissing):
         usecases.build_vector_index(account=None)
     assert not store.DB_PATH.exists()

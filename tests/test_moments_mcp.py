@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import keys, mcp_server, private, sns_media, usecases
+from agent_wechat import mcp_server, private, sns_media
 from moments_fixtures import ACCT, _passthrough, env  # noqa: F401  (EA-117 共享夹具)
 
 # 媒体**带 url + token + md5**：这样 with_media=True 时 fetch 才会真的被调用
@@ -92,11 +92,19 @@ def test_envelope_reports_remaining_when_truncated(env):
     assert d["counts"]["remaining"] == 1         # 夹具共 2 条，留下最新的 1 条
 
 
-def test_need_confirm_passthrough(env, monkeypatch):
+def test_need_confirm_passthrough(env):
     """作者名歧义走 need_confirm 信封（与其它工具同形），不是 error、也不许猜。"""
-    nc = usecases.NeedConfirm(candidates=[
-        usecases.Candidate(username="wxid_a", display="老王", kind="direct")])
-    monkeypatch.setattr(usecases, "moments_export", lambda *a, **k: nc)
+    db = private.db_storage(ACCT) / "contact" / "contact.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                "nick_name TEXT, delete_flag INTEGER)")
+    con.executemany("INSERT INTO contact VALUES (?,?,?,?,?)", [
+        ("wxid_a", None, "老王", "a", None),
+        ("wxid_b", None, "老王", "b", None)])
+    con.commit()
+    con.close()
     d = mcp_server.export_moments(contact="老王", account=ACCT)
     assert list(d) == ["need_confirm", "untrusted"]
-    assert d["need_confirm"] == [{"username": "wxid_a", "display": "老王"}]   # 省略 kind=direct
+    assert d["need_confirm"] == [{"username": "wxid_a", "display": "老王"},
+                                 {"username": "wxid_b", "display": "老王"}]   # 省略 kind=direct

@@ -8,8 +8,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from .. import errors, messages, retrieval, search, store, tasks, vector
+from . import _core
 from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm,
-                    _refresh_roster, pkg_clamp_limit, pkg_context, to_accounts)
+                    _refresh_roster, to_accounts)
 
 # 返回完整正文的工具要有上界：只夹下界时 `limit=10**8` 会在体积预算之前把全部命中的正文读进内存。
 # 整秒补全那次内部查询（`1 << 31`）是有意不设限的，见 search_history。
@@ -104,13 +105,13 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     `with_chats`（MCP 用，CLI 不传）：不限会话时顶层补 `chats`（见 `_add_chat_names`）；第一页
     （`before_ts` 为空）另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`）；限定会话时
     补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
-    ctx = pkg_context(account)
+    ctx = _core.ChatContext(account)
     chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny, shown=contact)
     _refresh_roster(ctx)
-    lim = pkg_clamp_limit(limit, LIMIT_HISTORY)
+    lim = _core.clamp_limit(limit, LIMIT_HISTORY)
     res = search.search(query, chat_id=chat_id, limit=lim + 1 if whole_second else lim,
                         account=ctx.account, before_ts=before_ts, exclude_chats=deny)
     hits = res.get("hits", [])
@@ -120,7 +121,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
             t = hits[lim]["ts"]           # 页尾那一秒被 limit 切开：整秒取全
             res["hits"] = ([h for h in hits if (h.get("ts") or 0) > t]
                            + search.search(query, chat_id=chat_id,
-                                           limit=pkg_clamp_limit(1 << 31),
+                                           limit=_core.clamp_limit(1 << 31),
                                            account=ctx.account, after_ts=t, before_ts=t + 1,
                                            exclude_chats=deny)["hits"])
             # 补全 t 秒后重新判断是否真有 < t 的更早命中，避免末尾多吐一次虚假 next_before_ts
@@ -165,7 +166,7 @@ def semantic_after_truncation(*, offset: int, shown: int, limit: int) -> Semanti
     取：`offset + shown + limit` 越过窗口就会被向量层拒掉，那时不给 `next_offset`，提示换路。
     截断本身（留几条）是入口的渲染决定，这里只答截断之后的业务问题。"""
     nxt = offset + shown
-    if nxt + pkg_clamp_limit(limit, LIMIT_SEMANTIC) <= SEMANTIC_WINDOW:
+    if nxt + _core.clamp_limit(limit, LIMIT_SEMANTIC) <= SEMANTIC_WINDOW:
         return SemanticPage(nxt, "结果过大，已截断：传 offset=next_offset 续读，或调小 limit")
     return SemanticPage(None, "结果过大，已截断：已到语义检索可翻页的上限，调小 limit 或用 search_history 穷举")
 
@@ -181,7 +182,7 @@ def search_messages(query: str, *, contact: str | None = None,
     `with_chats`（MCP 用，CLI 不传）：顶层补 `chats`（见 `_add_chat_names`）；`keyword` / `hybrid`
     且不限会话时另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`，按时间窗；`semantic`
     没有「全部命中」的概念，不补）。"""
-    ctx = pkg_context(account)
+    ctx = _core.ChatContext(account)
     # retrieval.search_messages 自己按 AGENT_WECHAT_DENY 过滤/拒读；这里同步用来过滤歧义候选。
     denied = retrieval.denied_chat_ids()
     chat_id = ctx.resolve_optional(contact, deny=denied)
@@ -194,7 +195,7 @@ def search_messages(query: str, *, contact: str | None = None,
     res = retrieval.search_messages(
         query, account=ctx.account, chat_id=chat_id,
         after_ts=after_ts, before_ts=before_ts,
-        limit=pkg_clamp_limit(limit, LIMIT_RETRIEVAL), mode=mode)
+        limit=_core.clamp_limit(limit, LIMIT_RETRIEVAL), mode=mode)
     fell_back = False
     if with_chats:
         if not chat_id and mode in ("keyword", "hybrid"):
@@ -226,7 +227,7 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
             hint="按 msg_key 查时 contact 用来校验归属；按 at 查时用来限定会话")
     if not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-    ctx = pkg_context(account)
+    ctx = _core.ChatContext(account)
     # retrieval.get_context / get_context_at 自己按 AGENT_WECHAT_DENY 拒读；候选同步过滤。
     chat_id = (ctx.resolve(contact, deny=retrieval.denied_chat_ids())
                if contact is not None else None)
@@ -270,14 +271,14 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     """同 search_history：hits 的 `display` 也由名册富化（Ruling 13）；`deny` 同 search_history
     （不限会话时下推进 KNN）。`offset + limit` 的上限与 `max_distance` 的校验在
     `vector.semantic_search`（与 sqlite-vec 的 k 上限同处）。"""
-    ctx = pkg_context(account)
+    ctx = _core.ChatContext(account)
     chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny, shown=contact)
     _refresh_roster(ctx)
     res = vector.semantic_search(query, chat_id=chat_id,
-                                 limit=pkg_clamp_limit(limit, LIMIT_SEMANTIC),
+                                 limit=_core.clamp_limit(limit, LIMIT_SEMANTIC),
                                  account=ctx.account, offset=offset, exclude_chats=deny,
                                  max_distance=max_distance)
     hits = res.get("hits", [])
@@ -338,11 +339,8 @@ def build_vector_index(account: str | None = None, rebuild: bool = False) -> dic
     翻译边界：wire 层的 `account`（单数，None = 全部）经 `to_accounts` 翻成 core 的
     `accounts`（复数列表，None = 全部，[] = 一个都不索引）。wire 语义一字不动。
 
-    **经包查 `start_vector_build`**（而不是用本模块的局部名）：它是这一层对外的接缝，
-    测试与将来的替换都打在 `usecases.start_vector_build` 上；直接引用局部名会让那次
-    替换对这里无效——拆包前两者是同一个名字，拆包后不是了。
+    调用同模块的 `start_vector_build`：任务登记是本体，入口只负责参数翻译与校验。
     """
-    from . import start_vector_build  # 包级查名，见 docstring
     if account:
         # 显式账号先校验（与其它工具一致：不存在就报错）——否则 `account="typo"` 会登记一条
         # 什么都不嵌的任务正常结束，调用方以为建好了。

@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
+import sqlite3
 
 import pytest
 
 from agent_wechat import mcp_budget
-from agent_wechat import (derived, errors, messages, private, purge, retrieval, store, sync,
-                          tasks, usecases, webui)
+from agent_wechat import (derived, errors, keys, messages, private, purge, retrieval, store,
+                          sync, tasks, usecases, webui)
 from agent_wechat.usecases import retrieve as uc_retrieve
+from test_reader_export_pipeline import PW, build_shard, enc_db
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -92,44 +94,41 @@ def test_keys_cache_lock_context_enforces_0600(tmp_path, monkeypatch):
 
 # ================================================================ 3. DENY 脱敏与归属
 
-def test_search_messages_denied_explicit_username_echoes_only_user_input(monkeypatch):
-    class _Ctx:
-        account = ACCT
+def _wx_contacts(tmp_path, monkeypatch, contacts):
+    """合成 contact.db；contacts: [(username, remark)]。"""
+    wx = tmp_path / "xwechat_files"
+    enc_db(wx / ACCT / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)",
+                    [(u,) for u, _ in contacts]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [(u, None, remark, None, None) for u, remark in contacts]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)", [])})
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    return wx
 
-        def resolve_optional(self, contact, *, deny=None):
-            return "ZhangSan"
 
-    refreshed: list[bool] = []
-    searched: list[bool] = []
-    monkeypatch.setattr(uc_retrieve, "pkg_context", lambda a=None: _Ctx())
-    monkeypatch.setattr(retrieval, "denied_chat_ids", lambda: frozenset({"ZhangSan"}))
-    monkeypatch.setattr(uc_retrieve, "_refresh_roster", lambda ctx: refreshed.append(True))
-    monkeypatch.setattr(retrieval, "search_messages",
-                        lambda *a, **k: searched.append(True) or {})
+def test_search_messages_denied_explicit_username_echoes_only_user_input(tmp_path, monkeypatch):
+    _wx_contacts(tmp_path, monkeypatch, [("ZhangSan", "张三")])
+    monkeypatch.setenv("AGENT_WECHAT_DENY", "ZhangSan")
     with pytest.raises(errors.ScopeDenied) as ei:
-        uc_retrieve.search_messages("x", contact="ZHANGSAN")
+        uc_retrieve.search_messages("x", contact="ZHANGSAN", account=ACCT)
     msg = str(ei.value)
     assert "ZHANGSAN" in msg and "ZhangSan" not in msg
-    assert not refreshed and not searched
+    assert not store.DB_PATH.exists(), "入口拒读后不得再刷新名册或查索引"
 
 
 def test_message_context_cross_denied_chat_does_not_leak_chat_id(tmp_path, monkeypatch):
-    store.DB_PATH.touch()
-
-    class _Ctx:
-        account = ACCT
-
-        def resolve(self, contact, *, deny=None):
-            return CHAT
-
-    monkeypatch.setattr(uc_retrieve, "pkg_context", lambda a=None: _Ctx())
-    monkeypatch.setattr(retrieval, "denied_chat_ids", lambda: frozenset({BLOCKED}))
-
-    def refuse(*a, **k):
-        raise errors.ScopeDenied(f"会话 {BLOCKED} 不在读取范围内（AGENT_WECHAT_DENY）")
-
-    monkeypatch.setattr(retrieval, "get_context", refuse)
-    key = f"{ACCT}|{_md5(CHAT)}|message_0.db|1|1700000000"
+    _wx_contacts(tmp_path, monkeypatch, [(CHAT, "张三")])
+    monkeypatch.setenv("AGENT_WECHAT_DENY", BLOCKED)
+    key = messages.row_key(ACCT, _md5(BLOCKED), "message_0.db", 1, 1700000000)
+    with store.open() as con:
+        store.upsert_batch(con, [messages.make_row(
+            account=ACCT, chat_md5=_md5(BLOCKED), chat_id=BLOCKED, shard="message_0.db",
+            local_id=1, ts=1700000000, msg_type=1, sender_id=None, sender_name=None,
+            is_self=0, content="被拒会话正文", media_hint=None)])
     with pytest.raises(errors.DataNotFound) as ei:
         uc_retrieve.message_context(key, contact="张三", account=ACCT)
     assert BLOCKED not in str(ei.value)
@@ -305,68 +304,51 @@ def test_semantic_search_wraps_embed_query_error(tmp_path, monkeypatch):
 
 # ================================================================ 9. 回填分批提交释放写锁
 
+def _wx_messages(tmp_path, monkeypatch, rows):
+    wx = tmp_path / "xwechat_files"
+    build_shard(wx, ACCT, "message_0.db", {CHAT: rows}, [CHAT])
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    return wx
+
+
+def _observe_count(table):
+    def probe(_n):
+        other = sqlite3.connect(store.DB_PATH, timeout=0.5)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            probe.counts.append(
+                other.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+            other.rollback()
+        finally:
+            other.close()
+    probe.counts = []
+    return probe
+
+
 def test_msgextra_rebuild_commits_each_batch(tmp_path, monkeypatch):
-    import sqlite3
-    import zlib
     monkeypatch.setattr(store, "BATCH", 1)
     with store.open():
         pass
-    rows = [(f"{ACCT}|{_md5(CHAT)}|message_0.db|{i}", 48,
-             zlib.compress(b"<msg><other/></msg>")) for i in (1, 2)]
-    observed: list[int] = []
-
-    class _Reader:
-        def iter_extras_input(self):
-            yield rows[0]
-            other = sqlite3.connect(store.DB_PATH, timeout=0.5)
-            try:
-                other.execute("BEGIN IMMEDIATE")
-                observed.append(
-                    other.execute("SELECT count(*) FROM msg_extras").fetchone()[0])
-                other.rollback()
-            finally:
-                other.close()
-            yield rows[1]
-
-    class _Ctx:
-        account = ACCT
-        reader = _Reader()
-
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: _Ctx())
-    usecases.msgextra_rebuild(account=ACCT)
-    assert observed == [1], "第一批提交后其他写者应立刻能拿写锁并看见已提交行"
+    _wx_messages(tmp_path, monkeypatch, [
+        (i, 48, 1, 100 + i, "<msg><other/></msg>", 0) for i in (1, 2)])
+    probe = _observe_count("msg_extras")
+    usecases.msgextra_rebuild(account=ACCT, progress=probe)
+    assert probe.counts == [1, 2], "第一批提交后其他写者应立刻能拿写锁并看见已提交行"
 
 
 def test_appmsg_rebuild_parts_commits_each_batch(tmp_path, monkeypatch):
-    import sqlite3
     monkeypatch.setattr(store, "BATCH", 1)
     with store.open():
         pass
     raw = "<msg><appmsg><title>标题</title><type>5</type></appmsg></msg>"
-    rows = [(1001 + i, f"{ACCT}|{_md5(CHAT)}|message_0.db|{i}", raw) for i in (1, 2)]
-    observed: list[int] = []
-
-    class _Reader:
-        def iter_parts_input(self):
-            yield rows[0]
-            other = sqlite3.connect(store.DB_PATH, timeout=0.5)
-            try:
-                other.execute("BEGIN IMMEDIATE")
-                observed.append(
-                    other.execute("SELECT count(*) FROM msg_parts").fetchone()[0])
-                other.rollback()
-            finally:
-                other.close()
-            yield rows[1]
-
-    class _Ctx:
-        account = ACCT
-        reader = _Reader()
-
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: _Ctx())
-    res = usecases.appmsg_rebuild_parts(account=ACCT)
+    _wx_messages(tmp_path, monkeypatch, [
+        (i, messages.TYPE_APPMSG, 1, 100 + i, raw, 0, None, 1000 + i)
+        for i in (1, 2)])
+    probe = _observe_count("msg_parts")
+    res = usecases.appmsg_rebuild_parts(account=ACCT, progress=probe)
     assert res["parts"] == 2
-    assert observed == [1], "第一批提交后其他写者应立刻能拿写锁并看见已提交行"
+    assert probe.counts == [1, 2], "第一批提交后其他写者应立刻能拿写锁并看见已提交行"
 
 
 # ================================================================ 10. MCP 媒体预算与 unanswered
@@ -375,19 +357,18 @@ def test_mcp_get_message_media_budget_covers_unanswered(tmp_path, monkeypatch):
     import asyncio
     import json
     from agent_wechat import mcp_server
-    store.DB_PATH.touch()
-    keys = [messages.row_key(ACCT, _md5(CHAT), "message_0.db", i, 1700000000 + i)
-            for i in range(500)]
-    keys = [k + "a" * 120 for k in keys]          # 单个 key 很长：不能整串反射回去
-    states = [usecases.MediaRefState(
-        messages.row_key(ACCT, _md5(CHAT), "message_0.db", i, 1700000000 + i),
-        1700000000 + i, "image", "gone", None) for i in range(3)]
-    fake = usecases.MessageMediaResult(
-        chat_id=CHAT, out_dir="/tmp/out", states=states,
-        counts={"none": 0, "exported": 0, "exportable": 0, "gone": 3},
-        by_kind={"image": {"gone": 3}}, truncated=False, degraded=(),
-        unanswered=tuple(keys))
-    monkeypatch.setattr(usecases, "message_media", lambda *a, **k: fake)
+    _wx_contacts(tmp_path, monkeypatch, [(CHAT, "张三")])
+    valid = [messages.row_key(ACCT, _md5(CHAT), "message_0.db", i, 1700000000 + i)
+             for i in range(1, 4)]
+    with store.open() as con:
+        store.upsert_batch(con, [messages.make_row(
+            account=ACCT, chat_md5=_md5(CHAT), chat_id=CHAT, shard="message_0.db",
+            local_id=i, ts=1700000000 + i, msg_type=messages.TYPE_IMAGE,
+            sender_id=None, sender_name=None, is_self=0, content="[图片]",
+            media_hint="image") for i in range(1, 4)])
+    # 单个未答 key 很长：不能整串反射回去；总数 ≤ MAX_MEDIA_KEYS(500)
+    keys = valid + [messages.row_key(ACCT, _md5(CHAT), "message_0.db", i, 1700000000 + i)
+                    + "a" * 120 for i in range(10, 10 + 497)]
     monkeypatch.setattr(mcp_budget, "OUTPUT_CHAR_BUDGET", 1500)
     monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 10**6)
     r = asyncio.run(mcp_server.server.call_tool(

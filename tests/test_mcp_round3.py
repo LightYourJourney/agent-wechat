@@ -211,17 +211,15 @@ def test_warm_up_loads_the_model_offline_only(monkeypatch):
     assert seen["local_files_only"] is True and seen["queried"]
 
 
-def test_a_failing_warm_up_is_swallowed(monkeypatch):
+def test_a_failing_warm_up_is_swallowed(probes, monkeypatch):
     def boom(*_a):
         raise RuntimeError("模型坏了")
     monkeypatch.setattr(vector, "warm_up_if_ready", boom)
-    monkeypatch.setattr(usecases, "warm_up", boom)
-    mcp_server._warm_up()                                       # 不抛
+    mcp_server._warm_up()                                       # 不抛（用例预热取钥失败 + 向量预热失败）
 
 
-def test_key_warm_up_failing_does_not_skip_the_model(monkeypatch):
+def test_key_warm_up_failing_does_not_skip_the_model(probes, monkeypatch):
     seen = []
-    monkeypatch.setattr(usecases, "warm_up", lambda: 1 / 0)
     monkeypatch.setattr(vector, "warm_up_if_ready", lambda: seen.append(1))
     mcp_server._warm_up()
     assert seen == [1]

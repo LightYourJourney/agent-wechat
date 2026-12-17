@@ -3,11 +3,12 @@
 inputSchema 精简。只改 MCP 形态，CLI 输出不变。全部用合成数据（docs/MCP_EFFICIENCY.md §11）。"""
 import asyncio
 import json
+import threading
 import time
 
 import pytest
 
-from agent_wechat import export, mcp_budget, mcp_server, messages, private, retrieval, store, usecases
+from agent_wechat import export, mcp_budget, mcp_server, messages, private, retrieval, store, tasks, usecases
 from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, SELF, T0, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import build_shard
@@ -287,26 +288,49 @@ def test_export_full_history_wait_returns_the_final_status(wx):
     assert res["kind"] == "export" and "hint" not in res
 
 
+def _blocking_export_task():
+    release = threading.Event()
+    tid = tasks.start("export", lambda _tid: (release.wait(10), 0)[1],
+                      account=ACCT, chat_id=FRIEND, full=False)
+    return tid, release
+
+
+def _wait_done(tid, timeout=10.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        st = tasks.status(tid)
+        if st["status"] != "running":
+            return st
+        time.sleep(0.01)
+    return tasks.status(tid)
+
+
 def test_export_full_history_wait_reports_a_task_that_is_still_running(wx, monkeypatch):
     wx([(1, T0, "x")])
-    monkeypatch.setattr(usecases, "export_history",
-                        lambda **k: {"task_id": "abc123", "status": "running"})
-    monkeypatch.setattr(usecases, "task_status", lambda tid=None: {"id": tid, "status": "running"})
+    tid, release = _blocking_export_task()
     monkeypatch.setattr(mcp_server, "TASK_POLL_INTERVAL", 0.05)
-    res = _call("export_full_history", {"wait": 1})
-    assert res["task_id"] == "abc123" and res["status"] == "running"
-    assert "get_task_status" in res["hint"] and "wait=60" in res["hint"]
+    try:
+        res = _call("export_full_history", {"contact": "张三", "wait": 1})
+        assert res["task_id"] == tid and res["status"] == "running"
+        assert "get_task_status" in res["hint"] and "wait=60" in res["hint"]
+    finally:
+        release.set()
+        _wait_done(tid)
 
 
 def test_export_full_history_wait_is_capped_like_get_task_status(wx, monkeypatch):
     wx([(1, T0, "x")])
-    waited = []
-    monkeypatch.setattr(usecases, "export_history",
-                        lambda **k: {"task_id": "abc123", "status": "running"})
-    monkeypatch.setattr(mcp_server, "_await_task", lambda tid, wait: waited.append(wait) or
-                        {"id": tid, "status": "done"})
-    _call("export_full_history", {"wait": 9999})
-    assert waited == [9999]                                  # 夹取在共用的等待实现里（同 get_task_status）
+    tid, release = _blocking_export_task()
+    monkeypatch.setattr(mcp_server, "TASK_POLL_INTERVAL", 0.05)
+    monkeypatch.setattr(mcp_server, "TASK_WAIT_MAX", 0.1)
+    try:
+        t = time.monotonic()
+        res = _call("export_full_history", {"contact": "张三", "wait": 9999})
+        assert res["task_id"] == tid and res["status"] == "running"
+        assert time.monotonic() - t < 2                      # wait 被夹到 TASK_WAIT_MAX，不等满 9999
+    finally:
+        release.set()
+        _wait_done(tid)
     assert mcp_server._wait_seconds(9999) == mcp_server.TASK_WAIT_MAX
     assert mcp_server._wait_seconds(-5) == 0
 

@@ -15,7 +15,7 @@ import test_moments_usecases as tmu
 import test_appmsg_media_regressions as r3
 import test_usecases_media_link as tml
 from agent_wechat import errors, media, messages, private, usecases
-from agent_wechat.usecases.media import _resolve_out
+from agent_wechat.usecases.media import _resolve_out, _state_of
 from moments_fixtures import ACCT, env  # noqa: F401  (共享夹具)
 
 XML = tmu.XML          # `env` 夹具按调用方模块的 XML 取数据
@@ -177,5 +177,5 @@ def test_voice_same_local_id_other_shard_is_not_exportable(tmp_path):
                  shard="message_1.db")
     keys = frozenset({(tml.CM, 5, tml.TS)})
     kw = {"out_root": tmp_path / "media", "account": tml.ACCT, "voice_keys": keys}
-    assert usecases._state_of(have, None, **kw).status == "exportable"
-    assert usecases._state_of(other, None, **kw).status == "gone"
+    assert _state_of(have, None, **kw).status == "exportable"
+    assert _state_of(other, None, **kw).status == "gone"

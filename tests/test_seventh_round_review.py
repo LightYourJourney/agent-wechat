@@ -14,8 +14,9 @@ import threading
 import pytest
 
 from agent_wechat import mcp_budget
-from agent_wechat import (errors, media, messages, mcp_server, msgextra, private, purge,
+from agent_wechat import (errors, keys, media, messages, mcp_server, msgextra, private, purge,
                           store, sync, usecases, vector, webui)
+from test_reader_export_pipeline import PW, enc_db
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -68,17 +69,26 @@ def test_msgextra_drops_secret_marker_and_opaque_values():
 
 # ================================================================ 3. 会话导出目录名单段校验
 
+def _wx_contact(tmp_path, monkeypatch, contacts):
+    wx = tmp_path / "xwechat_files"
+    enc_db(wx / ACCT / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)",
+                    [(u,) for u, _ in contacts]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [(u, None, remark, None, None) for u, remark in contacts]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)", [])})
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    return wx
+
+
 def _chat_env(tmp_path, monkeypatch):
     db = tmp_path / "index.db"
     monkeypatch.setattr(store, "DB_PATH", db)
     c = store.connect(db)
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "acct", "reader": type(
-            "R", (), {"_drift": [], "display_name": lambda self, cid: cid})(),
-            "resolve": lambda self, contact, *, deny=frozenset(): contact,
-            "degradations": lambda self: ()})())
-    monkeypatch.setattr(usecases, "message_media", lambda *a, **k: usecases.MessageMediaResult(
-        chat_id="wxid_friend01", out_dir=str(tmp_path), states=[], counts={}))
+    _wx_contact(tmp_path, monkeypatch, [(CHAT, "好友")])
     return c, tmp_path / "media"
 
 
@@ -88,15 +98,15 @@ def test_chat_export_keeps_a_malformed_chat_md5_inside_the_out_root(tmp_path, mo
         c.execute(
             "INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, local_id,"
             " ts, msg_type, is_self, content, exported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            ("acct|../escape|message_0.db|1", "acct", "../escape", "wxid_friend01",
+            (f"{ACCT}|../escape|message_0.db|1", ACCT, "../escape", CHAT,
              "message_0.db", 1, 101, 1, 0, "正文", 0))
         c.commit()
-        res = usecases.chat_export("wxid_friend01", out_dir=str(out), account="acct")
+        res = usecases.chat_export(CHAT, out_dir=str(out), account=ACCT)
         for f in res.files:
             p = pathlib.Path(f)
             assert p.is_relative_to(out.resolve())
         assert not (tmp_path / "escape").exists()
-        assert (out / _md5("wxid_friend01") / "chat" / "index.html").exists()
+        assert (out / _md5(CHAT) / "chat" / "index.html").exists()
     finally:
         c.close()
 
@@ -192,17 +202,22 @@ class _GoodEmbedder:
 # ================================================================ 7. get_message_parts 的 unanswered 预算
 
 def test_get_message_parts_budget_covers_unanswered(tmp_path, monkeypatch):
-    store.DB_PATH.touch()
-    keys = tuple(messages.row_key(ACCT, _md5(CHAT), "message_0.db", i, 1700000000 + i)
-                 + "a" * 120 for i in range(50))
-    fake = usecases.MessagePartsResult(
-        parts=(), unparsed=0, rejected=0, dropped_blobs=0, backfilled=True,
-        extras=(), unanswered=keys)
-    monkeypatch.setattr(usecases, "message_parts", lambda *a, **k: fake)
+    import zlib
+    _wx_contact(tmp_path, monkeypatch, [(CHAT, "张三")])
+    valid = messages.row_key(ACCT, _md5(CHAT), "message_0.db", 1, 1700000000)
+    with store.open() as con:
+        store.upsert_msg_parts(con, [(valid, 5, None, None, zlib.compress(
+            b'<msg><appmsg><title>x</title><type>5</type>'
+            b'<url>http://x</url></appmsg></msg>', 6))])
+    # 50 = MAX_PART_KEYS：1 条真实 part + 49 条长未答 key
+    keys = [valid] + [messages.row_key(ACCT, _md5(CHAT), "message_0.db", i,
+                                       1700000000 + i) + "a" * 120
+                      for i in range(10, 59)]
     monkeypatch.setattr(mcp_budget, "OUTPUT_CHAR_BUDGET", 1500)
     monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 10**6)
     r = asyncio.run(mcp_server.server.call_tool(
-        "get_message_parts", {"contact": "张三", "keys": "k", "account": ACCT}))
+        "get_message_parts",
+        {"contact": "张三", "keys": ",".join(keys), "account": ACCT}))
     text = r.content[0].text
     data = json.loads(text)
     assert len(text) <= 1500, len(text)
@@ -314,8 +329,7 @@ def test_plan_chat_does_not_create_the_missing_exclusions_db(tmp_path, monkeypat
 def test_purge_chat_targets_does_not_create_the_missing_exclusions_db(tmp_path, monkeypatch):
     from agent_wechat.usecases import memory
     home, ex = _purge_ro_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(memory, "pkg_context", lambda account=None: type(
-        "C", (), {"account": ACCT, "resolve": lambda self, c, *, prefer_exact: CHAT})())
-    targets = memory.purge_chat_targets("小李")
+    _wx_contact(tmp_path, monkeypatch, [(CHAT, "小李")])
+    targets = memory.purge_chat_targets("小李", account=ACCT)
     assert targets == [{"account": ACCT, "chat_id": CHAT}]
     assert not ex.exists(), "解析销毁目标不许补建 exclusions.db"

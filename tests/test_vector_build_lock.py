@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from agent_wechat import errors, private, store, usecases, vector
+from agent_wechat import errors, private, store, tasks, usecases, vector
 
 from test_vector import FakeEmbedder
 from test_vector_dirty import ACCT, ACCT_B, CHAT, _key, _row, _seed, _texts, _vec_count
@@ -100,18 +100,32 @@ def test_rebuild_with_account_refused_when_index_has_foreign_model(con):
     assert _vec_count(con) == 1, "被拒时不许先清表"
 
 
-def test_build_vector_index_rejects_unknown_account(con, monkeypatch):
-    store.upsert_batch(con, [_row("wxid_testacct01_ab12", CHAT, 1, "第一句正文")])
+def _wait_done(tid, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        st = tasks.status(tid)
+        if st["status"] != "running":
+            return st
+        time.sleep(0.01)
+    raise AssertionError(f"任务 {tid} 未在 {timeout}s 内结束")
+
+
+def test_build_vector_index_rejects_unknown_account(con):
+    # 不可嵌入的图片行：账号校验看索引有行，但任务执行不碰嵌入模型
+    store.upsert_batch(con, [_row("wxid_testacct01_ab12", CHAT, 1, "[image]", msg_type=3)])
     con.commit()
-    started: list = []
-    monkeypatch.setattr(usecases, "start_vector_build",
-                        lambda accounts, rebuild: started.append(accounts) or "tid")
     with pytest.raises(errors.AccountNotFound):
         usecases.build_vector_index(account="typo", rebuild=True)
-    assert started == []
-    assert usecases.build_vector_index(account="wxid_testacct01_ab12")["task_id"] == "tid"
-    assert usecases.build_vector_index(account=None)["task_id"] == "tid"
-    assert started == [["wxid_testacct01_ab12"], None]
+    assert tasks.status() == []
+    seen = []
+    for kwargs in ({"account": "wxid_testacct01_ab12"}, {}):
+        res = usecases.build_vector_index(**kwargs)
+        assert res["status"] == "running" and res["task_id"]
+        st = _wait_done(res["task_id"])
+        assert st["status"] == "done", st
+        assert st["kind"] == "vector" and st["rebuild"] is False
+        seen.append(st["account"])
+    assert seen == ["wxid_testacct01_ab12", None]
 
 
 # ---------------------------------------------------------------- 3. 首试加载的其它异常

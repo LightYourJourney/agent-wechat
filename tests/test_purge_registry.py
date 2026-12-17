@@ -14,7 +14,7 @@ import pytest
 from agent_wechat import (cli, errors, exclusions, keys, messages, private, purge, reader, store,
                           sync, tasks, vector)
 
-from test_cli import _isolate, _stub_resolution
+from test_cli import ACCT, _contact_tree, _isolate
 
 
 def _redirect(home: pathlib.Path, monkeypatch) -> pathlib.Path:
@@ -226,10 +226,10 @@ def test_purge_chat_without_index_or_exports_still_forgets_traces(tmp_path, monk
                "started_at": now, "finished_at": now}}))
     reader.hints_path().write_text(json.dumps({"version": 1, "entries": [
         ["/x/message_0.db", md5, "d", 1], ["/x/message_0.db", "b" * 32, "d", 1]]}))
-    _stub_resolution(monkeypatch, "victim")
+    _contact_tree(tmp_path, monkeypatch)
 
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
 
     assert ei.value.code == 0
     assert set(json.loads(tasks.TASKS_FILE.read_text())) == {"t2"}

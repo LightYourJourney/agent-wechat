@@ -12,6 +12,7 @@ import hashlib
 import html
 import json
 import sqlite3
+import sys
 
 import pytest
 
@@ -362,22 +363,45 @@ def test_image_missing_honours_suffixed_and_adjacent_month_artifacts(tmp_path, m
 
 # ---------------------------------------------------------------- 10. 语音库只开一次
 
-def test_chat_export_reads_the_voice_db_once_across_media_batches(con, chat_env, monkeypatch):
-    from agent_wechat.usecases import chat as chat_mod
-    from agent_wechat.usecases import media as media_uc
-    monkeypatch.setattr(usecases, "message_media", media_uc.message_media)
-    monkeypatch.setattr(chat_mod, "LIMIT_MEDIA", (1, 2))            # 5 条 → 三批
-    calls: list[str] = []
-    monkeypatch.setattr(usecases, "_voice_keys_for",
-                        lambda acct: calls.append(acct) or frozenset())
-    chat = "wxid_testacct02"
+_VOICE_OPENS = {"active": False, "count": 0}
+
+
+def _voice_open_audit(event, args):
+    if _VOICE_OPENS["active"] and event == "sqlite3.connect":
+        db = str(args[0]) if args else ""
+        if "media_0.db" in db:
+            _VOICE_OPENS["count"] += 1
+
+
+sys.addaudithook(_voice_open_audit)
+
+
+def test_chat_export_reads_the_voice_db_once_across_media_batches(tmp_path, monkeypatch):
+    """501 条语音 → 500 + 1 两批媒体查询；语音库（media_0.db）只该打开一次。"""
+    root, account, chat = tm.make_voice_tree(tmp_path, monkeypatch)
     cm = messages.chat_md5(chat)
-    con.executemany(_MSG_SQL, [
-        (messages.row_key("acct", cm, "message_0.db", i, 100 + i), "acct", cm, chat,
-         "message_0.db", i, 100 + i, messages.TYPE_VOICE, 0, "[voice]", 0) for i in range(1, 6)])
-    con.commit()
-    res = usecases.chat_export(chat, out_dir=str(chat_env), account="acct")
-    assert res.counts and calls == ["acct"]
+    ts0 = 1_700_000_000
+    db = private.db_storage(account) / "message" / "media_0.db"
+    c = sqlite3.connect(db)
+    c.execute("DELETE FROM VoiceInfo")
+    c.executemany("INSERT INTO VoiceInfo VALUES (?, ?, ?, 0, ?, 'x')",
+                  [(1, ts0 + i, i, b"\x02#!SILK_V3" + b"\x00" * 32)
+                   for i in range(1, 502)])
+    c.commit()
+    c.close()
+    with store.open() as con:
+        store.upsert_batch(con, [messages.make_row(
+            account=account, chat_md5=cm, chat_id=chat, shard="message_0.db",
+            local_id=i, ts=ts0 + i, msg_type=messages.TYPE_VOICE,
+            sender_id=None, sender_name=None, is_self=0, content="[voice]",
+            media_hint=None) for i in range(1, 502)])
+    _VOICE_OPENS.update(active=True, count=0)
+    try:
+        res = usecases.chat_export(chat, out_dir=str(tmp_path / "out"), account=account,
+                                   limit=1000)
+    finally:
+        _VOICE_OPENS["active"] = False
+    assert res.counts and _VOICE_OPENS["count"] == 1
 
 
 # ---------------------------------------------------------------- 12. 评论表情一次导出只取一次件

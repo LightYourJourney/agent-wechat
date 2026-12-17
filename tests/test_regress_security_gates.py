@@ -395,13 +395,6 @@ def test_webui_origin_80_and_mcp_annotations_and_media_empty_kinds(tmp_path, mon
     home.mkdir(mode=0o700)
     monkeypatch.setattr(private, "HOME_DIR", home)
 
-    class _FakeCtx:
-        account = "acct"
-
-        def resolve(self, contact, *, deny=frozenset()):
-            return "bob"
-
-    monkeypatch.setattr("agent_wechat.usecases.media.pkg_context", lambda _a=None: _FakeCtx())
     with pytest.raises(errors.SearchInputError, match="媒体类型"):
         usecases.media_export("bob", kinds=[])
 

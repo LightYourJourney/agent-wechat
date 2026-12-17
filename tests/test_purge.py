@@ -1523,16 +1523,29 @@ def test_targets_find_an_account_whose_rows_are_all_degraded(tmp_path, monkeypat
     而 5 条正文原样留在索引里。判据必须与 `ChatIdentity.messages_where` 同源。
     """
     from agent_wechat import usecases
-    from agent_wechat.usecases import memory
+    from test_reader_export_pipeline import PW as WX_PW, enc_db
+
+    acct = "wxid_testacct01_ab12"
+    wx = tmp_path / "wx"
+    (wx / acct / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    (tmp_path / "home").mkdir(mode=0o700, exist_ok=True)
+    keys.save_cached_hex(private.bare_wxid(acct), WX_PW.encode().hex())
+    enc_db(wx / acct / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)", [(VICTIM,)]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [(VICTIM, None, VICTIM, None, None)]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)", []),
+    })
 
     deg = messages.degraded_chat_id(VICTIM_MD5)
     with store.open() as con:
         store.upsert_batch(con, [_row(deg, VICTIM_MD5, n) for n in range(1, 6)]
                            + [_row(VICTIM, VICTIM_MD5, 9, account="b")])
-    monkeypatch.setattr(memory, "pkg_context", lambda account=None: type(
-        "C", (), {"resolve": staticmethod(lambda c, *, prefer_exact: VICTIM)})())
 
-    targets = usecases.purge_chat_targets("victim")
+    targets = usecases.purge_chat_targets("victim", account=acct)
     assert sorted(t["account"] for t in targets) == ["a", "b"], \
         "只有退化行的账号 a 被漏掉了"
     plan = purge.plan_chat(targets)
@@ -1553,32 +1566,34 @@ def test_media_rebuild_refs_cannot_revive_a_purged_chat(tmp_path, monkeypatch):
 
     判别性：摘掉 `store.upsert_media_refs` 里的 `_filter_excluded`，下面两条断言即时红。
     """
-    from agent_wechat import usecases
+    from agent_wechat import export, usecases
+    from test_reader_export_pipeline import PW as WX_PW, SELF as WX_SELF, build_shard
 
-    ref = (f"a|{VICTIM_MD5}|message_0.db|1", "image", "f" * 32, None)
-    with store.open() as con:
-        store.upsert_batch(con, [_victim_row(1)])
-        store.upsert_media_refs(con, [ref])
+    acct = "wxid_testacct01_ab12"
+    wx = tmp_path / "wx"
+    (wx / acct / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    (tmp_path / "home").mkdir(mode=0o700, exist_ok=True)
+    keys.save_cached_hex(private.bare_wxid(acct), WX_PW.encode().hex())
+    img_xml = '<msg><img md5="0123456789abcdef0123456789abcdef" /></msg>'
+    build_shard(wx, acct, "message_0.db",
+                {VICTIM: [(1, 3, 1, 100001, img_xml, 0, b"E" * 32)]}, [VICTIM, WX_SELF])
+
+    assert export.run_export(acct) == 1
     with store.open() as con:                       # 前提：先有一条，否则「仍是 0」是空话
-        assert store.chat_row_counts(con, "a", VICTIM)["refs"] == 1
+        assert store.chat_row_counts(con, acct, VICTIM)["refs"] == 1
 
     purge.execute_chat(purge.plan_chat(
-        [{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}]))
+        [{"account": acct, "chat_id": VICTIM, "chat_md5": VICTIM_MD5}]))
     with store.open() as con:
-        assert store.chat_row_counts(con, "a", VICTIM)["refs"] == 0, "前提：已被删干净"
+        assert store.chat_row_counts(con, acct, VICTIM)["refs"] == 0, "前提：已被删干净"
 
-    class _Reader:
-        def iter_all(self, **_kw):
-            yield [], [ref], []    # 微信库里那条还在——这正是这条路要拦的东西
-
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "a", "reader": _Reader()})())
     on_skipped: list[int] = []
-    n = usecases.media_rebuild_refs("a", on_skipped=on_skipped.append)
+    n = usecases.media_rebuild_refs(acct, on_skipped=on_skipped.append)
     assert on_skipped == [1], "挡下了就要走「成功但有保留」那条出口"
     assert n == 0, "被墓碑挡下的行不许计入「已回填」的条数（计数契约）"
     with store.open() as con:
-        assert store.chat_row_counts(con, "a", VICTIM)["refs"] == 0, \
+        assert store.chat_row_counts(con, acct, VICTIM)["refs"] == 0, \
             "media rebuild-refs 把已删会话的媒体引用写回来了"
         assert con.execute("SELECT count(*) FROM media_refs").fetchone()[0] == 0
 

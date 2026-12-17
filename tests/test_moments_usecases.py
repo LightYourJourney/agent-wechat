@@ -228,23 +228,26 @@ def test_export_capped_posts_are_counted_not_fetched(env):
     assert res.report.media_downloaded == 1
 
 
-def test_moments_export_limit_is_not_capped(env, monkeypatch):
+def test_moments_export_limit_is_not_capped(env):
     """`--limit 5000` 不被压成 2000（硬顶已放开）。
 
-    变异：把 `clamp_limit(limit)` 改回 `clamp_limit(limit, (1, 2000))` → 捕获到的返回值
-    为 2000 → 红。断言的是 `clamp_limit` 的**实参**与**返回值**两样，缺一样都拦不住。
+    变异：把 `clamp_limit(limit)` 改回 `clamp_limit(limit, (1, 2000))` → 2001 条只导出
+    2000 条且标截断 → 红。
     """
-    caps = []
-    real = usecases.clamp_limit
+    con = sqlite3.connect(private.db_storage(ACCT) / "sns" / "sns.db")
+    con.executemany(
+        "INSERT INTO SnsTimeLine(tid, user_name, content) VALUES (?,'u',?)",
+        [(tid, f"""<SnsDataItem><TimelineObject>
+ <id>P{tid}</id><username>wxid_friend</username><createTime>{1735689600 + tid}</createTime>
+ <contentDesc>正文{tid}</contentDesc>
+</TimelineObject></SnsDataItem>""") for tid in range(2, 2002)])
+    con.commit()
+    con.close()
 
-    def spy(n, bounds=usecases.LIMIT_UNBOUNDED):
-        got = real(n, bounds)
-        caps.append((n, bounds, got))
-        return got
-
-    monkeypatch.setattr(usecases, "clamp_limit", spy)
-    usecases.moments_export(account=ACCT, limit=5000)
-    assert caps == [(5000, usecases.LIMIT_UNBOUNDED, 5000)]
+    res = usecases.moments_export(account=ACCT, limit=5000)
+    assert res.report.posts == 2001
+    assert res.report.truncated is False
+    assert res.report.remaining == 0
 
 
 def test_export_rejects_bad_month(env):

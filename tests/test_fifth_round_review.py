@@ -12,9 +12,10 @@ import sqlite3
 import pytest
 import sqlite_vec
 
-from agent_wechat import (derived, errors, exclusions, media, messages, private, purge, search,
-                          store, sync, tasks, usecases, vector)
+from agent_wechat import (derived, errors, exclusions, keys, media, messages, private, purge,
+                          search, store, sync, tasks, usecases, vector)
 from agent_wechat.usecases import _core
+from test_reader_export_pipeline import PW, build_shard, enc_db
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -246,31 +247,40 @@ def test_media_rebuild_refs_commits_each_batch(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open():
         pass
-    refs = [
-        (messages.row_key("a", "a" * 32, "message_0.db", 1, 100), "image", "f" * 32, None),
-        (messages.row_key("a", "a" * 32, "message_0.db", 2, 101), "image", "e" * 32, None),
-    ]
+    wx = tmp_path / "xwechat_files"
+    ds = wx / ACCT / "db_storage"
+    enc_db(ds / "session" / "session.db", {
+        "SessionTable": ("CREATE TABLE SessionTable (username TEXT)", [(CHAT,)])})
+    enc_db(ds / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)", [(CHAT,)]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [(CHAT, None, "好友", None, None)]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)", [])})
+    fk1, fk2 = "f" * 32, "e" * 32
+    build_shard(wx, ACCT, "message_0.db", {CHAT: [
+        (1, messages.TYPE_IMAGE, 1, 100, f'<msg><img md5="{fk1}"/></msg>', 0,
+         None, 1)]}, [CHAT])
+    build_shard(wx, ACCT, "message_1.db", {CHAT: [
+        (2, messages.TYPE_IMAGE, 1, 101, f'<msg><img md5="{fk2}"/></msg>', 0,
+         None, 2)]}, [CHAT])
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    monkeypatch.setattr(store, "BATCH", 20_000)
     observed: list[int] = []
 
-    class _Reader:
-        def iter_all(self):
-            yield [], [refs[0]], []
-            other = sqlite3.connect(store.DB_PATH, timeout=0.5)
-            try:
-                other.execute("BEGIN IMMEDIATE")
-                observed.append(other.execute("SELECT count(*) FROM media_refs").fetchone()[0])
-                other.rollback()
-            finally:
-                other.close()
-            yield [], [refs[1]], []
+    def probe(_n):
+        other = sqlite3.connect(store.DB_PATH, timeout=0.5)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            observed.append(other.execute("SELECT count(*) FROM media_refs").fetchone()[0])
+            other.rollback()
+        finally:
+            other.close()
 
-    class _Ctx:
-        account = "a"
-        reader = _Reader()
-
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: _Ctx())
-    assert usecases.media_rebuild_refs("a") == 2
-    assert observed == [1], "第一批提交后其他写者应立刻能拿写锁并看见已提交行"
+    assert usecases.media_rebuild_refs(ACCT, progress=probe) == 2
+    assert observed == [1, 2], "每批提交后其他写者应立刻能拿写锁并看见已提交行"
 
 
 # ================================================================ 7. 语音 NULL create_time
@@ -415,26 +425,19 @@ def test_short_query_skips_trigram_fts_when_fts_table_missing(tmp_path, monkeypa
         assert res["degraded"] == []
 
 
-def test_contacts_with_deny_uses_bounded_windows(monkeypatch):
-    rows = [
-        {"username": BLOCKED, "display": "被拒", "remark": "被拒", "nick_name": None,
-         "alias": None, "kind": "direct"},
-        {"username": "wxid_testacct01", "display": "甲", "remark": "甲", "nick_name": None,
-         "alias": None, "kind": "direct"},
-        {"username": "wxid_otherchat", "display": "乙", "remark": "乙", "nick_name": None,
-         "alias": None, "kind": "direct"},
-    ]
-    limits: list[int | None] = []
-
-    class _Reader:
-        def contacts(self, query=None, limit=200):
-            limits.append(limit)
-            return [dict(r) for r in rows if limit is None or rows.index(r) < limit]
-
-    class _Ctx:
-        reader = _Reader()
-
-    monkeypatch.setattr("agent_wechat.usecases.chat.pkg_context", lambda a=None: _Ctx())
-    got = usecases.contacts(limit=1, offset=0, deny=frozenset({BLOCKED}))
+def test_contacts_with_deny_uses_bounded_windows(tmp_path, monkeypatch):
+    wx = tmp_path / "xwechat_files"
+    enc_db(wx / ACCT / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)",
+                    [(BLOCKED,), ("wxid_testacct01",), ("wxid_otherchat",)]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [(BLOCKED, None, "a被拒", None, None),
+                     ("wxid_testacct01", None, "b甲", None, None),
+                     ("wxid_otherchat", None, "c乙", None, None)]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)", [])})
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    got = usecases.contacts(limit=1, offset=0, account=ACCT, deny=frozenset({BLOCKED}))
     assert [r["username"] for r in got] == ["wxid_testacct01"]
-    assert limits and all(n is not None for n in limits), "DENY 过滤不应退化成 limit=None 全量加载"

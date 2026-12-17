@@ -8,10 +8,11 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import time
 
 import pytest
 
-from agent_wechat import errors, messages, private, store, usecases, vector
+from agent_wechat import errors, messages, private, store, tasks, usecases, vector
 
 from test_vector import FakeEmbedder, vec
 
@@ -175,26 +176,38 @@ def test_rebuild_keeps_partial_path_when_another_account_is_anywhere(con, traced
 
 # ---------------------------------------------------------------- 4. 账号校验看索引
 
+def _wait_done(tid, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        st = tasks.status(tid)
+        if st["status"] != "running":
+            return st
+        time.sleep(0.01)
+    raise AssertionError(f"任务 {tid} 未在 {timeout}s 内结束")
+
+
 def test_build_vector_index_validates_account_against_index(con, monkeypatch):
-    store.upsert_batch(con, [_row(1, "甲的第一句")])
+    # 不可嵌入的图片行：账号校验看索引有行，但任务执行不碰嵌入模型
+    store.upsert_batch(con, [_row(1, "[image]", msg_type=3)])
     con.commit()
     monkeypatch.setattr(private, "account_dirs", lambda: [])     # 微信账号目录一个都没有
-    started: list = []
-    monkeypatch.setattr(usecases, "start_vector_build",
-                        lambda accounts, rebuild: started.append(accounts) or "tid")
-    assert usecases.build_vector_index(account=ACCT)["task_id"] == "tid"
+    res = usecases.build_vector_index(account=ACCT)
+    assert res["status"] == "running" and res["task_id"]
+    st = _wait_done(res["task_id"])
+    assert st["status"] == "done", st
+    assert (st["kind"], st["account"], st["rebuild"]) == ("vector", ACCT, False)
     with pytest.raises(errors.AccountNotFound, match="索引里没有"):
         usecases.build_vector_index(account=ACCT_B)
-    assert started == [[ACCT]]
+    assert [r.get("account") for r in tasks.status()] == [ACCT]
 
 
 def test_build_vector_index_without_index_reports_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     monkeypatch.setattr(private, "HOME_DIR", tmp_path)
-    monkeypatch.setattr(usecases, "start_vector_build", lambda *a: pytest.fail("不该登记任务"))
     with pytest.raises(errors.IndexMissing):
         usecases.build_vector_index(account=ACCT)
     assert not store.DB_PATH.exists(), "校验不许凭空建库"
+    assert tasks.status() == []
 
 
 def test_cli_vector_build_validates_account_against_index(con, monkeypatch):

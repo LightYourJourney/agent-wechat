@@ -25,6 +25,11 @@
 **这一层是重导出面**：外部（`cli.py` / `mcp_server.py` / 测试）继续写
 `usecases.xxx`，不必知道某个函数落在哪个子模块。新增用例请加在对应子模块，
 再在这里补一行导入。
+
+**内部调用约定（0.6.0）**：子模块之间互调一律经**定义模块的属性**
+（`_core.ChatContext` / `_core.clamp_limit` / `_core.collect_degradations` /
+`uc_media.message_media` 等），同模块内直接调用；不提供也不使用包级查名（`pkg_*`）。
+测试用合成数据走真实 core + 用例，不再从包上替换用例函数。
 """
 from __future__ import annotations
 
@@ -48,11 +53,6 @@ from .retrieve import (LIMIT_RETRIEVAL, SEMANTIC_WINDOW, SemanticPage, build_vec
                        index_ready, message_context, search_history, search_messages,
                        semantic_after_truncation, semantic_search, start_vector_build,
                        task_status, trim_chat_names)
-
-# 测试会直接调这几个私有判据（它们是真身的唯一一份，测试要钉住同一份实现）。
-# 对外仍算私有，只是让 `usecases._xxx` 这条路继续可用。
-# （`_decode_part` / `_refresh_roster` 不在此列：只有 docstring 提到它们，没有调用点。）
-from .media import _decode_extra, _state_of, _voice_keys_for  # noqa: E402
 
 # 这几个 core 模块对象继续挂在 `usecases` 名下：测试用 `monkeypatch.setattr(usecases.tasks,
 # "start", …)` 钉住真身（不是替身），拆包后必须仍然可达，否则那些用例会静默 patch 到

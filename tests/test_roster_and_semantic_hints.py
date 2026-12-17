@@ -13,16 +13,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (chat_text, cli, errors, mcp_server, messages, search, store,
+from agent_wechat import (chat_text, cli, errors, mcp_server, messages, private, search, store,
                           usecases, vector)
 from agent_wechat.usecases import _core
 
-from test_chat_export import _Ctx, con  # noqa: F401  （夹具）
+from test_chat_export import con  # noqa: F401  （夹具）
 from test_mcp_server import LINK_XML, _backfill
 from test_vector import FakeEmbedder
 
 T0 = 1700000000
-ACCT = "wxid_testacct01"
+ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
 OTHER = "wxid_friend02"
 
@@ -111,14 +111,25 @@ def test_semantic_search_on_a_chat_without_vectors_says_so(vcon):
     assert hit["total"] > 0 and "hint" not in hit
 
 
-def test_cli_semantic_prints_the_hint(monkeypatch, capsys):
-    from agent_wechat import store
-    store.DB_PATH.touch()
-    monkeypatch.setattr(usecases, "semantic_search", lambda *a, **k: {
-        "mode": "semantic", "total": 0, "hits": [], "degraded": [], "hint": "示例提示"})
-    args = argparse.Namespace(query="q", contact=OTHER, n=10, account=None, max_distance=None)
+def test_cli_semantic_prints_the_hint(monkeypatch, capsys, tmp_path):
+    from test_vector import FakeEmbedder, vec
+    root = tmp_path / "wx"
+    (root / ACCT / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
+    with store.open() as c:
+        store.upsert_batch(c, [_row(1, "周末去爬山")])
+        c.commit()
+    vcon = vector.connect()
+    try:
+        vector.build_index(accounts=[ACCT], embedder=FakeEmbedder(default=vec(1.0)))
+    finally:
+        vcon.close()
+    query_embedder = FakeEmbedder(default=vec(0.0, 1.0))
+    monkeypatch.setattr(vector, "default_embedder", lambda: query_embedder)
+    args = argparse.Namespace(query="q", contact=None, n=10, account=ACCT, max_distance=None)
     assert cli.cmd_semantic(args) == 0
-    assert "示例提示" in capsys.readouterr().err
+    assert "没有足够相近" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------- 3. 上文 / 后继回查无上限
@@ -165,12 +176,12 @@ def _parts_env(monkeypatch):
     cm = messages.chat_md5("wxid_friend")
 
     def key(i):
-        return messages.row_key("acct", cm, "message_0.db", i, T0 + i)
+        return messages.row_key(ACCT, cm, "message_0.db", i, T0 + i)
 
-    _backfill([(None, key(1), LINK_XML)], monkeypatch)
+    _backfill([(None, key(1), LINK_XML)], monkeypatch, account=ACCT)
     with store.open() as c:
         store.upsert_batch(c, [
-            messages.make_row(account="acct", chat_md5=cm, chat_id="wxid_friend",
+            messages.make_row(account=ACCT, chat_md5=cm, chat_id="wxid_friend",
                               shard="message_0.db", local_id=i, ts=T0 + i, msg_type=t,
                               sender_id=None, sender_name=None, is_self=0, content=body,
                               media_hint=None)
@@ -182,7 +193,7 @@ def _parts_env(monkeypatch):
 
 def test_message_parts_flags_appmsg_missing_from_msg_parts(monkeypatch):
     key = _parts_env(monkeypatch)
-    res = usecases.message_parts("张三", keys=[key(1), key(2), key(3)], account="acct")
+    res = usecases.message_parts("张三", keys=[key(1), key(2), key(3)], account=ACCT)
     assert [p.msg_key for p in res.parts] == [key(1)]
     assert res.unanswered == (key(2), key(3))
     assert res.not_backfilled == (key(2),), "是 appmsg 却不在 msg_parts 里的只有第 2 条"
@@ -190,11 +201,11 @@ def test_message_parts_flags_appmsg_missing_from_msg_parts(monkeypatch):
 
 def test_mcp_parts_gives_degraded_and_hint_for_late_appmsg(monkeypatch):
     key = _parts_env(monkeypatch)
-    late = mcp_server.get_message_parts(contact="张三", keys=key(2))
+    late = mcp_server.get_message_parts(contact="张三", keys=key(2), account=ACCT)
     assert late["parts"] == [] and late["unanswered"] == [key(2)]
     assert [d["capability"] for d in late["degraded"]] == ["msg_parts"]
     assert "appmsg rebuild" in late["hint"]
-    text = mcp_server.get_message_parts(contact="张三", keys=key(3))
+    text = mcp_server.get_message_parts(contact="张三", keys=key(3), account=ACCT)
     assert text["degraded"] == [] and "hint" not in text, "不是 appmsg 的不该提示重跑回填"
 
 
@@ -203,8 +214,8 @@ def test_mcp_parts_late_appmsg_signal_ignores_tombstoned(monkeypatch):
     from agent_wechat import exclusions
     key = _parts_env(monkeypatch)
     with store.open() as c:
-        exclusions.add(c, [(key(2), "acct", messages.chat_md5("wxid_friend"))])
-    res = mcp_server.get_message_parts(contact="张三", keys=key(2))
+        exclusions.add(c, [(key(2), ACCT, messages.chat_md5("wxid_friend"))])
+    res = mcp_server.get_message_parts(contact="张三", keys=key(2), account=ACCT)
     assert res["degraded"] == [] and "hint" not in res
 
 
@@ -247,13 +258,15 @@ def test_chat_export_answers_media_state_for_more_than_500_messages(con, monkeyp
     con.executemany(
         "INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, local_id,"
         " ts, msg_type, is_self, content, exported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        [(messages.row_key("acct", cm, "message_0.db", i, 100 + i), "acct", cm,
+        [(messages.row_key(ACCT, cm, "message_0.db", i, 100 + i), ACCT, cm,
           "wxid_testacct02", "message_0.db", i, 100 + i, messages.TYPE_IMAGE, 0, "[图片]", 0)
          for i in range(1, n + 1)])
     con.commit()
-    monkeypatch.setattr(usecases, "ChatContext", _Ctx)
+    root = tmp_path / "wx"
+    (root / ACCT / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     res = usecases.chat_export("wxid_testacct02", limit=n, out_dir=str(tmp_path / "media"),
-                               account="acct")
+                               account=ACCT)
     assert res.truncated is False
     assert not any(d.capability == "msg_media" for d in res.degraded)
     html = pathlib.Path(next(f for f in res.files if f.endswith(".html"))).read_text(

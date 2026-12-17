@@ -10,10 +10,11 @@ import types
 
 import pytest
 
-from agent_wechat import (account, cli, decrypt, derived, errors, exclusions, mcp_server,
-                          media, messages, moments, private, purge, retrieval, search,
+from agent_wechat import (account, cli, decrypt, derived, errors, exclusions, keys, mcp_server,
+                          media, messages, moments, private, purge, search,
                           sns_media, store, sync, tasks, usecases)
 from agent_wechat.usecases import _core
+from test_reader_export_pipeline import PW as WX_PW, SELF as WX_SELF, enc_db
 
 ACCT = "wxid_t_a1b2"
 CHAT = "wxid_friend01"
@@ -203,41 +204,44 @@ def test_resolve_filters_denied_candidates_and_hides_all_denied(monkeypatch):
         ctx.resolve("张三", deny=frozenset({"wxid_testacct01", BLOCKED}))
 
 
-def test_contacts_filter_deny_before_pagination(monkeypatch):
-    rows = [
-        {"username": BLOCKED, "display": "被拒", "remark": "被拒", "nick_name": None,
-         "alias": None, "kind": "direct"},
-        {"username": "wxid_testacct01", "display": "甲", "remark": "甲", "nick_name": None,
-         "alias": None, "kind": "direct"},
-        {"username": "wxid_other", "display": "乙", "remark": "乙", "nick_name": None,
-         "alias": None, "kind": "direct"},
-    ]
+def _contact_wx(tmp_path, monkeypatch, rows):
+    wx = tmp_path / "wx"
+    (wx / ACCT / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700, exist_ok=True)
+    keys.save_cached_hex(WX_SELF, WX_PW.encode().hex())
+    enc_db(wx / ACCT / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)", [(r[0],) for r in rows]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)", rows),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)", []),
+    })
+    return wx
 
-    class _Reader:
-        def contacts(self, query=None, limit=200):
-            return [dict(r) for r in rows if limit is None or rows.index(r) < limit]
 
-    class _Ctx:
-        reader = _Reader()
-
-    monkeypatch.setattr("agent_wechat.usecases.chat.pkg_context", lambda a=None: _Ctx())
-    first = usecases.contacts(limit=1, offset=0, deny=frozenset({BLOCKED}))
-    second = usecases.contacts(limit=1, offset=1, deny=frozenset({BLOCKED}))
+def test_contacts_filter_deny_before_pagination(tmp_path, monkeypatch):
+    _contact_wx(tmp_path, monkeypatch, [
+        (BLOCKED, None, "1 被拒", None, None),
+        ("wxid_testacct01", None, "2 甲", None, None),
+        ("wxid_other", None, "3 乙", None, None),
+    ])
+    first = usecases.contacts(limit=1, offset=0, deny=frozenset({BLOCKED}), account=ACCT)
+    second = usecases.contacts(limit=1, offset=1, deny=frozenset({BLOCKED}), account=ACCT)
     assert [r["username"] for r in first] == ["wxid_testacct01"]
     assert [r["username"] for r in second] == ["wxid_other"]
 
 
-def test_mcp_list_contacts_and_need_confirm_mark_untrusted(monkeypatch):
-    seen = {}
-
-    def fake_contacts(**kw):
-        seen.update(kw)
-        return [{"username": "wxid_testacct01", "display": "甲", "remark": None,
-                 "nick_name": None, "alias": None, "kind": "direct"}]
-    monkeypatch.setattr(usecases, "contacts", fake_contacts)
-    monkeypatch.setattr(retrieval, "denied_chat_ids", lambda: frozenset({BLOCKED}))
-    out = mcp_server.list_contacts(query="甲")
-    assert out["untrusted"] is True and seen["deny"] == frozenset({BLOCKED})
+def test_mcp_list_contacts_and_need_confirm_mark_untrusted(tmp_path, monkeypatch):
+    _contact_wx(tmp_path, monkeypatch, [
+        ("wxid_testacct01", None, "甲", None, None),
+        (BLOCKED, None, "甲（被拒）", None, None),
+    ])
+    monkeypatch.setenv("AGENT_WECHAT_DENY", BLOCKED)
+    out = mcp_server.list_contacts(query="甲", account=ACCT)
+    assert out["untrusted"] is True
+    assert [c["username"] for c in out["contacts"]] == ["wxid_testacct01"]
     nc = usecases.NeedConfirm([usecases.Candidate("wxid_testacct01", "甲", "direct")])
     assert mcp_server._need_confirm(nc)["untrusted"] is True
 
@@ -331,26 +335,17 @@ def test_derived_write_refuses_while_purge_is_running(tmp_path, monkeypatch):
 
 def test_appmsg_rebuild_translates_raw_sqlite_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
+    wx = tmp_path / "wx"
+    (wx / ACCT / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
     with store.open():
         pass
-
-    class _Reader:
-        _drift = []
-
-        def iter_parts_input(self):
-            return iter(())
-
-    class _Ctx:
-        account = "acct"
-        reader = _Reader()
-
-    monkeypatch.setattr("agent_wechat.usecases.memory.pkg_context", lambda a=None: _Ctx())
 
     def boom(*a, **k):
         raise sqlite3.OperationalError("disk I/O error")
     monkeypatch.setattr(store, "begin_immediate", boom)
     with pytest.raises(errors.IndexUnavailable, match="appmsg 回填"):
-        usecases.appmsg_rebuild_parts(account="acct")
+        usecases.appmsg_rebuild_parts(account=ACCT)
 
 
 # ================================================================ 8. ensure_tree / drop_aux_vectors

@@ -417,12 +417,12 @@ from types import SimpleNamespace
 import pytest
 import sqlite_vec
 
-from agent_wechat import (bootstrap, errors, messages, private, purge, store, tasks, usecases,
-                          vector)
+from agent_wechat import (bootstrap, errors, keys, messages, private, purge, store, tasks,
+                          usecases, vector)
 from agent_wechat.usecases import memory
 from helpers import mk_row
-from test_reader_export_pipeline import (ACCT, FRIEND, T0, build_shard, env,  # noqa: F401
-                                         wechat)
+from test_reader_export_pipeline import (ACCT, FRIEND, PW, T0, build_shard, enc_db,
+                                         env, wechat)  # noqa: F401
 
 
 # ================================================================ 1. contact.db 缺失时的回落
@@ -454,14 +454,16 @@ def _isolated_index(tmp_path, monkeypatch):
     home.mkdir(mode=0o700)
     monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
-
-    class _Ctx:
-        account = ACCT
-
-        def resolve(self, contact, *, prefer_exact):
-            return FRIEND
-
-    monkeypatch.setattr(memory, "pkg_context", lambda account=None: _Ctx())
+    wx = tmp_path / "xwechat_files"
+    enc_db(wx / ACCT / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)", [(FRIEND,)]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [(FRIEND, None, "小李", None, None)]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)", [])})
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
     return home
 
 
@@ -483,7 +485,7 @@ def test_purge_chat_targets_finds_a_vector_only_orphan(tmp_path, monkeypatch):
     _isolated_index(tmp_path, monkeypatch)
     _insert_vector_orphan()
 
-    targets = memory.purge_chat_targets("小李")
+    targets = memory.purge_chat_targets("小李", account=ACCT)
     assert targets == [{"account": ACCT, "chat_id": FRIEND}]
 
     plan = purge.plan_chat(targets)
@@ -500,7 +502,7 @@ def test_purge_chat_targets_refuses_when_vec_tables_exist_but_extension_fails(
     monkeypatch.setattr(vector, "load", lambda con: False)
 
     with pytest.raises(errors.PurgeRefused) as ei:
-        memory.purge_chat_targets("小李")
+        memory.purge_chat_targets("小李", account=ACCT)
     assert "sqlite-vec" in (ei.value.hint or "")
 
 
@@ -580,7 +582,7 @@ def test_plan_chat_and_verify_chat_refuse_an_old_schema_with_actionable_hint(
 def test_purge_chat_targets_refuses_an_old_schema_with_actionable_hint(tmp_path, monkeypatch):
     _stale_index(tmp_path, monkeypatch)
     with pytest.raises(errors.PurgeRefused) as ei:
-        memory.purge_chat_targets("小李")
+        memory.purge_chat_targets("小李", account=ACCT)
     assert "schema 较旧" in str(ei.value)
     assert "export --full" in (ei.value.hint or "")
     # 只读路径：没有迁移、没有把版本写回。

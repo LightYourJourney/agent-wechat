@@ -8,9 +8,10 @@ import time
 
 import pytest
 
-from agent_wechat import errors, export, mcp_budget, mcp_server, reader, store, tasks, usecases
+from agent_wechat import (errors, export, keys, mcp_budget, mcp_server, private, reader, store,
+                          tasks, usecases)
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
-from test_reader_export_pipeline import T0
+from test_reader_export_pipeline import FRIEND, PW, T0, enc_db
 
 
 def _call_raw(name, args):
@@ -19,6 +20,35 @@ def _call_raw(name, args):
 
 def _call(name, args):
     return json.loads(_call_raw(name, args).content[0].text)
+
+
+def _seed_contacts(monkeypatch, contacts):
+    """合成加密 contact.db/name2id（contacts: [(username, remark, nick_name)]）。"""
+    root = store.DB_PATH.parent / "xwechat_files"
+    (root / ACCT / "db_storage").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(private, "CONTAINER", root.parent)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    enc_db(root / ACCT / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)",
+                    [(u,) for u, _r, _n in contacts]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [(u, None, r, n, None) for u, r, n in contacts]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)", []),
+    })
+    return root
+
+
+def _wait_task(task_id, timeout=10.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        st = tasks.status(task_id)
+        if st["status"] != "running":
+            return st
+        time.sleep(0.01)
+    return tasks.status(task_id)
 
 
 # ---------- 1. list_contacts / need_confirm 瘦身 ----------
@@ -49,21 +79,13 @@ def test_slim_contact_drops_nulls_duplicates_and_direct_kind():
 
 
 def test_list_contacts_output_is_slim_but_cli_usecase_is_unchanged(monkeypatch):
-    class _Reader:
-        def contacts(self, query=None, limit=200):
-            return [{"username": "user_a", "display": "同事1", "remark": "同事1",
-                     "nick_name": "nick1", "alias": None, "kind": "direct"},
-                    {"username": "7@chatroom", "display": "群7", "remark": "群7",
-                     "nick_name": None, "alias": None, "kind": "group"}][:limit]
-
-    monkeypatch.setattr(usecases, "ChatContext",
-                        lambda acct=None: type("C", (), {"reader": _Reader()})())
-    res = _call("list_contacts", {})
+    _seed_contacts(monkeypatch, [("user_a", "同事1", "nick1"), ("7@chatroom", "群7", None)])
+    res = _call("list_contacts", {"account": ACCT})
     assert res["contacts"] == [{"username": "user_a", "display": "同事1", "remark": "同事1",
                                 "nick_name": "nick1"},
                                {"username": "7@chatroom", "display": "群7", "remark": "群7",
                                 "kind": "group"}]
-    full = usecases.contacts()                       # CLI 走的用例：键与 kind 一个不少
+    full = usecases.contacts(account=ACCT)          # CLI 走的用例：键与 kind 一个不少
     assert set(full[0]) == {"username", "display", "remark", "nick_name", "alias", "kind"}
 
 
@@ -82,18 +104,20 @@ def test_get_task_status_has_no_output_schema_or_structured_content(monkeypatch)
     tool = next(t for t in asyncio.run(mcp_server.server.list_tools())
                 if t.name == "get_task_status")
     assert tool.output_schema is None
-    rec = {"id": "t1", "kind": "export", "status": "done", "rows": 3}
-    monkeypatch.setattr(usecases, "task_status", lambda task_id=None: rec)
-    res = _call_raw("get_task_status", {"task_id": "t1"})
+    t1 = tasks.start("export", lambda _tid: 3, account=ACCT, chat_id=None, full=False)
+    _wait_task(t1)
+    rec = tasks.status(t1)
+    res = _call_raw("get_task_status", {"task_id": t1})
     assert res.structured_content is None and json.loads(res.content[0].text) == rec
-    monkeypatch.setattr(usecases, "task_status", lambda task_id=None: [rec, {**rec, "id": "t2"}])
+    t2 = tasks.start("export", lambda _tid: 5, account=ACCT, chat_id="chat2", full=False)
+    _wait_task(t2)
     res = _call_raw("get_task_status", {})
     assert res.structured_content is None
-    assert [json.loads(c.text)["id"] for c in res.content] == ["t1", "t2"]   # 列表仍按条目逐个给
+    assert [json.loads(c.text)["id"] for c in res.content] == [
+        r["id"] for r in tasks.status()]          # 列表仍按条目逐个给
 
 
 def test_get_task_status_with_no_tasks_still_returns_one_text_block(monkeypatch):
-    monkeypatch.setattr(usecases, "task_status", lambda task_id=None: [])
     res = _call_raw("get_task_status", {})
     assert [c.text for c in res.content] == ["[]"] and res.structured_content is None
 
@@ -345,42 +369,39 @@ def test_shared_connection_is_per_thread_and_per_database(tmp_path):
 
 def test_await_task_wakes_when_the_task_finishes_not_on_the_next_poll(monkeypatch):
     monkeypatch.setattr(mcp_server, "TASK_POLL_INTERVAL", 30)    # 轮询间隔极长：只能靠唤醒
-    state = {"status": "running"}
-    monkeypatch.setattr(usecases, "task_status", lambda task_id=None: dict(state))
-
-    def finish():
-        time.sleep(0.2)
-        state["status"] = "done"
-        tasks._announce_finished()
-
-    threading.Thread(target=finish, daemon=True).start()
+    tid = tasks.start("noop", lambda _tid: (time.sleep(0.2), 0)[1])
     t = time.monotonic()
-    res = mcp_server._await_task("t1", 20)
+    res = mcp_server._await_task(tid, 20)
     assert res["status"] == "done" and time.monotonic() - t < 5
 
 
 def test_await_task_does_not_lose_a_finish_between_the_status_read_and_the_wait(monkeypatch):
+    """先取计数、再等：计数与释放之间完成的任务不会丢唤醒（真实任务登记表）。"""
     monkeypatch.setattr(mcp_server, "TASK_POLL_INTERVAL", 30)
-    reads = []
-
-    def status(task_id=None):
-        reads.append(1)
-        if len(reads) == 1:                    # 第一次读完状态（仍在跑）、开始等之前，任务恰好结束
-            tasks._announce_finished()
-            return {"status": "running"}
-        return {"status": "done"}
-
-    monkeypatch.setattr(usecases, "task_status", status)
+    release = threading.Event()
+    tid = tasks.start("noop", lambda _tid: (release.wait(10), 0)[1])
+    seen = tasks.finished_count()
+    release.set()
     t = time.monotonic()
-    assert mcp_server._await_task("t1", 20)["status"] == "done" and time.monotonic() - t < 5
+    tasks.wait_finished(seen, 20)
+    assert time.monotonic() - t < 5
+    assert mcp_server._await_task(tid, 20)["status"] == "done"
 
 
 def test_await_task_falls_back_to_polling_for_other_processes(monkeypatch):
+    """别的进程写的终态没有本进程通知：按 TASK_POLL_INTERVAL 轮询到 done。"""
     monkeypatch.setattr(mcp_server, "TASK_POLL_INTERVAL", 0.05)
-    t0 = time.monotonic()
-    monkeypatch.setattr(usecases, "task_status", lambda task_id=None: {
-        "status": "done" if time.monotonic() - t0 > 0.3 else "running"})   # 没有任何通知
-    assert mcp_server._await_task("t1", 20)["status"] == "done"
+    with tasks.claim("otherproc") as tid:
+        def finish():
+            time.sleep(0.3)
+            recs = json.loads(tasks.TASKS_FILE.read_text())
+            recs[tid].update(status="done", finished_at=int(time.time()),
+                             updated_at=int(time.time()))
+            tasks.TASKS_FILE.write_text(json.dumps(recs))
+        threading.Thread(target=finish, daemon=True).start()
+        t = time.monotonic()
+        res = mcp_server._await_task(tid, 20)
+        assert res["status"] == "done" and 0.2 < time.monotonic() - t < 5
 
 
 def test_real_background_task_announces_its_finish(wx):

@@ -14,7 +14,7 @@ import pytest
 from agent_wechat import errors, exclusions, messages, retrieval, search, store, usecases, vector
 from agent_wechat.usecases import chat as uc_chat
 
-from test_chat_export import _seed as export_seed, chat_env, con  # noqa: F401  （夹具）
+from test_chat_export import ACCT as EXPORT_ACCT, _seed as export_seed, chat_env, con  # noqa: F401
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -87,9 +87,9 @@ def test_chat_export_with_an_old_tombstone_is_not_misjudged_as_purged_meanwhile(
     """修前：`messages_in_range` 把已立碑的行读进 keys，`_discard_if_purged_meanwhile` 随即判成
     「导出期间被 purge」并拒绝——该会话永远导不出。"""
     export_seed(con, 3)
-    exclusions.add(con, [("acct|aaaa|message_0.db|1", "acct", "aaaa")])
+    exclusions.add(con, [(f"{EXPORT_ACCT}|aaaa|message_0.db|1", EXPORT_ACCT, "aaaa")])
     con.commit()
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account=EXPORT_ACCT)
     html = next(f for f in res.files if f.endswith(".html"))
     text = open(html, encoding="utf-8").read()
     assert "第2条" in text and "第3条" in text and "第1条" not in text

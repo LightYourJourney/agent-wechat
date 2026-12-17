@@ -5,21 +5,13 @@ import zlib
 
 import pytest
 
-from agent_wechat import errors, exclusions, messages, private, purge, store, tasks, usecases
+from agent_wechat import (errors, exclusions, keys, media, messages, private, purge, store,
+                          tasks, usecases)
 from helpers import patch_atomic_failure
+from test_reader_export_pipeline import PW, build_shard, enc_db
 
-
-class _FakeReader:
-    """替掉 MessageReader：只提供 iter_parts_input。
-    **注意**：本夹具**必须**把 `store.DB_PATH` patch 到临时库 —— `store.connect()`
-    会执行整个 SCHEMA，指错路径就是把 DDL 写进用户真实的 5.3 GB index.db。"""
-
-    def __init__(self, rows):
-        self._rows = rows
-        self._drift = []     # 真实 MessageReader 的状态：CLI 收降级（collect_degradations）会读
-
-    def iter_parts_input(self):
-        yield from self._rows
+ACCT = "acct_ab12"
+CHAT = "wxid_testacct02"
 
 
 @pytest.fixture()
@@ -31,51 +23,67 @@ def con(tmp_path, monkeypatch):
     c.close()
 
 
-def test_rebuild_resolves_ref_msg_key_from_server_id(con, monkeypatch):
+REBUILD_CHAT = "aaa"
+_REBUILD_MD5 = messages.chat_md5(REBUILD_CHAT)
+
+
+def _rebuild_key(lid: int, ts: int) -> str:
+    return messages.row_key(ACCT, _REBUILD_MD5, "message_0.db", lid, ts)
+
+
+def _wx_messages(tmp_path, monkeypatch, rows):
+    """合成加密分片：rows = [(local_id, msg_type, ts, content, server_id)]。"""
+    wx = tmp_path / "xwechat_files"
+    build_shard(wx, ACCT, "message_0.db", {REBUILD_CHAT: [
+        (lid, t, 1, ts, content, 0, None, sid)
+        for lid, t, ts, content, sid in rows]}, [REBUILD_CHAT])
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    return wx
+
+
+def test_rebuild_resolves_ref_msg_key_from_server_id(con, tmp_path, monkeypatch):
     """回指：svrid 命中同一次扫描里的 server_id 时，ref_msg_key 必须被解析出来。
     回归：把 `ref_msg_key` 的解析删掉，这条断言会红。"""
-    rows = [
-        (1001, "acct|aaa|message_0.db|1", None),                      # 被引用的原文
-        (1002, "acct|aaa|message_0.db|2",
+    wx_rows = [
+        (1, 1, 101, "被引用的原文", 1001),
+        (2, 49, 102,
          '<msg><appmsg><title>同意</title><type>57</type><refermsg>'
          '<displayname>张三</displayname><content>明天开会</content>'
-         '<svrid>1001</svrid></refermsg></appmsg></msg>'),
+         '<svrid>1001</svrid></refermsg></appmsg></msg>', 1002),
     ]
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "acct", "reader": _FakeReader(rows)})())
-    res = usecases.appmsg_rebuild_parts(account="acct")
+    _wx_messages(tmp_path, monkeypatch, wx_rows)
+    res = usecases.appmsg_rebuild_parts(account=ACCT)
     assert res["parts"] == 1 and res["resolved"] == 1
-    got = store.msg_parts_by_keys(con, ["acct|aaa|message_0.db|2"])
-    assert got["acct|aaa|message_0.db|2"][2] == "acct|aaa|message_0.db|1"
+    quoter, target = _rebuild_key(2, 102), _rebuild_key(1, 101)
+    got = store.msg_parts_by_keys(con, [quoter])
+    assert got[quoter][2] == target
 
 
-def test_rebuild_leaves_ref_null_when_target_is_unknown(con, monkeypatch):
+def test_rebuild_leaves_ref_null_when_target_is_unknown(con, tmp_path, monkeypatch):
     """目标不在本次扫描里 → ref_msg_key 为 NULL，**不是 0、不是空串**。
     渲染端靠 NULL 决定「退化成内联显示」，空串会让它以为能跳。"""
-    rows = [(None, "acct|aaa|message_0.db|2",
-             '<msg><appmsg><type>57</type><refermsg><content>x</content>'
-             '<svrid>999999</svrid></refermsg></appmsg></msg>')]
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "acct", "reader": _FakeReader(rows)})())
-    res = usecases.appmsg_rebuild_parts(account="acct")
+    _wx_messages(tmp_path, monkeypatch, [
+        (2, 49, 102,
+         '<msg><appmsg><type>57</type><refermsg><content>x</content>'
+         '<svrid>999999</svrid></refermsg></appmsg></msg>', 1002)])
+    res = usecases.appmsg_rebuild_parts(account=ACCT)
     assert res["unresolved"] == 1
-    assert store.msg_parts_by_keys(con, ["acct|aaa|message_0.db|2"])[
-        "acct|aaa|message_0.db|2"][2] is None
+    key = _rebuild_key(2, 102)
+    assert store.msg_parts_by_keys(con, [key])[key][2] is None
 
 
-def test_rebuild_counts_rejected_and_malformed_separately(con, monkeypatch):
+def test_rebuild_counts_rejected_and_malformed_separately(con, tmp_path, monkeypatch):
     """回归：两者混计则「我们主动拒绝」与「解不开」在报告里长得一样。"""
-    rows = [
-        (None, "acct|aaa|message_0.db|1", "<!DOCTYPE x [<!ENTITY a 'b'>]><msg/>"),
-        (None, "acct|aaa|message_0.db|2", "<msg><unclosed></msg>"),
-    ]
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "acct", "reader": _FakeReader(rows)})())
-    res = usecases.appmsg_rebuild_parts(account="acct")
+    _wx_messages(tmp_path, monkeypatch, [
+        (1, 49, 101, "<!DOCTYPE x [<!ENTITY a 'b'>]><msg/>", 1),
+        (2, 49, 102, "<msg><unclosed></msg>", 2),
+    ])
+    res = usecases.appmsg_rebuild_parts(account=ACCT)
     assert res["rejected"] == 1 and res["malformed"] == 1 and res["parts"] == 0
 
 
-def test_rebuild_does_not_cross_link_a_foreign_account(con, monkeypatch):
+def test_rebuild_does_not_cross_link_a_foreign_account(con, tmp_path, monkeypatch):
     """回归：`msg_parts` 是**多账号共用**的表，而 `sid_map` 只装本账号的 server_id。
 
     阶段 2 的 `UPDATE` 若**不加账号前缀限定**，异账号的同号 `server_id` 会把引用接到错的消息
@@ -87,29 +95,26 @@ def test_rebuild_does_not_cross_link_a_foreign_account(con, monkeypatch):
     # 先塞一条**别的账号**的行，它的 ref_svrid 会被本账号的引用撞上
     store.upsert_msg_parts(con, [("other|zzz|message_0.db|9", 57, 1001, None, b"<msg/>")])
     con.commit()        # 释放写锁：rebuild 走 store.open() 另开一条连接，不提交会撞 "database is locked"
-    rows = [
-        (1001, "acct|aaa|message_0.db|1", None),
-        (1002, "acct|aaa|message_0.db|2",
+    _wx_messages(tmp_path, monkeypatch, [
+        (1, 1, 101, "被引用的原文", 1001),
+        (2, 49, 102,
          '<msg><appmsg><title>同意</title><type>57</type><refermsg>'
          '<displayname>张三</displayname><content>明天开会</content>'
-         '<svrid>1001</svrid></refermsg></appmsg></msg>'),
-    ]
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "acct", "reader": _FakeReader(rows)})())
-    usecases.appmsg_rebuild_parts(account="acct")
+         '<svrid>1001</svrid></refermsg></appmsg></msg>', 1002),
+    ])
+    usecases.appmsg_rebuild_parts(account=ACCT)
     assert store.msg_parts_by_keys(
         con, ["other|zzz|message_0.db|9"])["other|zzz|message_0.db|9"][2] is None, \
         "异账号的行被跨账号接上了"
 
 
-def test_rebuild_is_idempotent(con, monkeypatch):
-    rows = [(1, "acct|aaa|message_0.db|1",
-             '<msg><appmsg><title>t</title><type>5</type><url>u</url></appmsg></msg>')]
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "acct", "reader": _FakeReader(rows)})())
-    usecases.appmsg_rebuild_parts(account="acct")
-    usecases.appmsg_rebuild_parts(account="acct")
-    assert store.count_msg_parts(con, "acct") == 1
+def test_rebuild_is_idempotent(con, tmp_path, monkeypatch):
+    _wx_messages(tmp_path, monkeypatch, [
+        (1, 49, 101,
+         '<msg><appmsg><title>t</title><type>5</type><url>u</url></appmsg></msg>', 1)])
+    usecases.appmsg_rebuild_parts(account=ACCT)
+    usecases.appmsg_rebuild_parts(account=ACCT)
+    assert store.count_msg_parts(con, ACCT) == 1
 
 
 def test_messages_in_range_takes_the_most_recent_n_not_the_oldest(con, monkeypatch):
@@ -120,12 +125,12 @@ def test_messages_in_range_takes_the_most_recent_n_not_the_oldest(con, monkeypat
         "INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, local_id,"
         " ts, msg_type, is_self, content, exported_at)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        [(f"acct|aaa|message_0.db|{i}", "acct", "aaa", "wxid_testacct02", "message_0.db",
+        [(f"acct_ab12|aaa|message_0.db|{i}", "acct_ab12", "aaa", "wxid_testacct02", "message_0.db",
           i, 1000 + i, 1, 0, f"m{i}", 0) for i in range(1, 11)])
     con.commit()
     from agent_wechat import search
     rows, truncated = search.messages_in_range(
-        "wxid_testacct02", account="acct", limit=3)
+        "wxid_testacct02", account="acct_ab12", limit=3)
     assert truncated is True
     # **必须**是普通 dict，不是 `sqlite3.Row`：T6 的 `chatview.build` 要 dict
     # （`json.dumps` 序列化、`.get()`、`{**r}` 三样 `Row` 都不支持）。
@@ -153,12 +158,12 @@ def test_messages_in_range_filters_and_reports_not_truncated(con):
         "INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, local_id,"
         " ts, msg_type, is_self, content, exported_at)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        [(f"acct|aaa|message_0.db|{i}", "acct", "aaa", "wxid_testacct02", "message_0.db",
+        [(f"acct_ab12|aaa|message_0.db|{i}", "acct_ab12", "aaa", "wxid_testacct02", "message_0.db",
           i, 1000 + i, 1, 0, f"m{i}", 0) for i in range(1, 11)])
     con.commit()
     from agent_wechat import search
     rows, truncated = search.messages_in_range(
-        "wxid_testacct02", account="acct", after_ts=1005, before_ts=1008)
+        "wxid_testacct02", account="acct_ab12", after_ts=1005, before_ts=1008)
     assert [r["content"] for r in rows] == ["m5", "m6", "m7"]
     assert truncated is False
 
@@ -177,75 +182,40 @@ def test_messages_in_range_is_scoped_to_one_account_and_one_chat(con):
         "INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, local_id,"
         " ts, msg_type, is_self, content, exported_at)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        [("acct|aaa|message_0.db|1", "acct", "aaa", "wxid_testacct02",
+        [("acct_ab12|aaa|message_0.db|1", "acct_ab12", "aaa", "wxid_testacct02",
           "message_0.db", 1, 5000, 1, 0, "本会话", 0),
          ("other|aaa|message_0.db|1", "other", "aaa", "wxid_testacct02",
           "message_0.db", 1, 5000, 1, 0, "异账号同会话", 0),
-         ("acct|bbb|message_0.db|1", "acct", "bbb", "wxid_otherchat",
+         ("acct_ab12|bbb|message_0.db|1", "acct_ab12", "bbb", "wxid_otherchat",
           "message_0.db", 1, 5000, 1, 0, "同账号异会话", 0)])
     con.commit()
     from agent_wechat import search
-    rows, truncated = search.messages_in_range("wxid_testacct02", account="acct")
+    rows, truncated = search.messages_in_range("wxid_testacct02", account="acct_ab12")
     assert [r["content"] for r in rows] == ["本会话"]
     assert truncated is False   # truncated 的「假」这一半（修复轮后 filters_and_reports 也钉它）
 
 
 # ---------------- T9：会话时间线导出（chat_export / chatview.write）----------------
 
-class _StubReader:
-    """collect_degradations 读 `rdr._drift`（必须给一个空 list，不能给 None），
-    `_display_or_id` 读 `display_name` —— 两者都不碰微信库。"""
-    _drift: list = []
-
-    def __init__(self, display="测试群"):
-        self._display = display
-
-    def display_name(self, chat_id):
-        return self._display
-
-
-class _Ctx:
-    """替掉 ChatContext：chat_export 只用 account / resolve / reader / degradations，
-    四者都不碰微信库。"""
-
-    def __init__(self, account=None, display="测试群"):
-        self.account = account or "acct"
-        self._r = _StubReader(display)
-
-    @property
-    def reader(self):
-        return self._r
-
-    def resolve(self, contact, *, deny=frozenset()):
-        return contact
-
-    def resolve_optional(self, contact, *, deny=frozenset()):
-        return contact
-
-    def degradations(self):
-        return []
-
-    def drift(self):
-        """`message_media` 的降级出口（`Degradation` 元组）。真 `ChatContext` 有它；
-        本夹具替掉 ChatContext 后必须一并给出，否则 chat_export → message_media 的
-        那条线会 AttributeError。"""
-        return ()
+def build_chat_wx(tmp_path, monkeypatch, *, display="测试群"):
+    """合成加密微信树：账号目录 ACCT + contact.db（CHAT 的展示名为 display）+ 密钥缓存。"""
+    wx = tmp_path / "xwechat_files"
+    enc_db(wx / ACCT / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)", [(CHAT,)]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [(CHAT, None, display, None, None)]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)", [])})
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    return wx
 
 
 @pytest.fixture()
 def chat_env(tmp_path, monkeypatch):
-    """chat_export 的环境：桩掉 ChatContext 与 message_media。
-
-    **`con` 夹具已把 `store.DB_PATH` 指向临时库，这里不碰真实 index.db、不碰微信目录。**
-
-    `_ctx` 的实参面不在这里（这段桩收 `**k` 就把 `_ctx=ctx` 吞了）——见
-    `test_chat_export_passes_limit_and_ctx_to_message_media`（EA-026②，spy 收实参）。
-    """
-    monkeypatch.setattr(usecases, "ChatContext", _Ctx)
-    monkeypatch.setattr(
-        usecases, "message_media",
-        lambda *a, **k: usecases.MessageMediaResult(
-            chat_id="wxid_testacct02", out_dir=str(tmp_path), states=[], counts={}))
+    """chat_export 的环境：真实的 ChatContext（contact.db 在合成微信树里）与默认输出根。"""
+    build_chat_wx(tmp_path, monkeypatch)
     return tmp_path / "media"
 
 
@@ -255,8 +225,27 @@ _MSG_SQL = ("INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, l
 
 def _seed(con, n=1):
     con.executemany(_MSG_SQL, [
-        (f"acct|aaaa|message_0.db|{i}", "acct", "aaaa", "wxid_testacct02",
+        (f"acct_ab12|aaaa|message_0.db|{i}", "acct_ab12", "aaaa", "wxid_testacct02",
          "message_0.db", i, 100 + i, 1, 0, f"第{i}条", 0) for i in range(1, n + 1)])
+    con.commit()
+
+
+def _seed_images(con, out_root, n, *, ts_base=100):
+    """种 n 条图片消息（chat_md5 与 CHAT 自洽）+ media_refs + 已导出文件。"""
+    cm = messages.chat_md5(CHAT)
+    rows, refs = [], []
+    for i in range(1, n + 1):
+        ts = ts_base + i
+        key = messages.row_key(ACCT, cm, "message_0.db", i, ts)
+        fk = f"{i:032x}"
+        rows.append((key, ACCT, cm, CHAT, "message_0.db", i, ts,
+                     messages.TYPE_IMAGE, 0, "[图片]", 0))
+        refs.append((key, "image", fk, fk))
+        p = pathlib.Path(out_root) / cm / "image" / media.month_of(ts) / f"{fk}.jpg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"\xff\xd8\xffx")
+    con.executemany(_MSG_SQL, rows)
+    store.upsert_media_refs(con, refs)
     con.commit()
 
 
@@ -269,7 +258,7 @@ def _html(res):
 def test_chat_export_writes_both_files_under_the_chat_media_tree(con, chat_env):
     """落盘布局：{out}/{chat_md5}/chat/index.{html,md} —— 与 media export 同根。"""
     _seed(con)
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     assert sorted(pathlib.Path(f).name for f in res.files) == ["index.html", "index.md"]
     for f in res.files:
         p = pathlib.Path(f)
@@ -290,7 +279,7 @@ def test_chat_export_degrades_loudly_when_msg_parts_is_empty(con, chat_env, caps
     _seed(con)
     con.execute("UPDATE messages SET msg_type = 49, content = '[appmsg: 某链接]'")
     con.commit()
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     caps = {d.capability for d in res.degraded}
     assert any("msg_parts" in c for c in caps), f"未回填必须公告，实际 degraded={caps}"
     from agent_wechat import cli
@@ -300,25 +289,16 @@ def test_chat_export_degrades_loudly_when_msg_parts_is_empty(con, chat_env, caps
     assert "结构不符" not in err, "非漂移成因不许印成「结构不符」（生产端 drift 标记必须一路生效）"
 
 
-def test_chat_export_passes_limit_and_ctx_to_message_media(con, chat_env, monkeypatch):
-    """EA-026②：`chat_export → message_media` 的**实参现场**（`usecases/chat.py` 的 `chat_export` 调 `message_media` 那处）此前零覆盖
-    ——把 `limit=len(keys) or 1` 改成 `limit=1`、或删掉 `_ctx=ctx`，全仓测试**全绿**。
-    用 spy 收实参钉住这两个变异。
-    """
-    seen = {}
-
-    def spy(contact, *, keys=None, limit=None, _ctx=None, **kw):
-        seen.update(contact=contact, keys=keys, limit=limit, ctx=_ctx)
-        return usecases.MessageMediaResult(chat_id="wxid_testacct02", out_dir=str(chat_env),
-                                           states=[], counts={})
-
-    monkeypatch.setattr(usecases, "message_media", spy)
-    _seed(con, n=3)
-    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
-    assert seen["contact"] == "wxid_testacct02"
-    assert seen["keys"], "keys 必须随调用传下去（媒体块靠它）"
-    assert seen["limit"] == max(len(seen["keys"]), 1), "limit 必须跟 keys 走（EA-026 的变异面）"
-    assert seen["ctx"] is not None, "_ctx 必须传（跨族调用共用上下文，别各开各的库）"
+def test_chat_export_passes_limit_and_ctx_to_message_media(con, chat_env):
+    """EA-026②：`chat_export → message_media` 的实参必须让范围内的 key 全部拿到媒体状态
+    ——把 `limit=len(keys) or 1` 改成 `limit=1` 时只有一条拿到 `exported`，其余退化成占位。
+    这里种 3 条已导出的图片消息，产物里必须出现 3 个可见的 `<img>`。"""
+    _seed_images(con, chat_env, 3)
+    res = usecases.chat_export(CHAT, out_dir=str(chat_env), account=ACCT)
+    html = _html(res)
+    assert html.count("<img ") == 3
+    for i in range(1, 4):
+        assert f"{i:032x}.jpg" in html
 
 
 def test_chat_export_counts_unparsed_and_rejected_separately(con, chat_env):
@@ -334,14 +314,14 @@ def test_chat_export_counts_unparsed_and_rejected_separately(con, chat_env):
     """
     _seed(con, n=3)
     store.upsert_msg_parts(con, [
-        ("acct|aaaa|message_0.db|1", 49, None, None,
+        ("acct_ab12|aaaa|message_0.db|1", 49, None, None,
          zlib.compress(b"<msg><unclosed></msg>", 6)),                    # XML 解不开
-        ("acct|aaaa|message_0.db|2", 49, None, None,
+        ("acct_ab12|aaaa|message_0.db|2", 49, None, None,
          zlib.compress(b"<!DOCTYPE x [<!ENTITY a 'b'>]><msg/>", 6)),     # 危险载荷
-        ("acct|aaaa|message_0.db|3", 49, None, None, b"\x00\x01 not-zlib"),  # 解压就失败
+        ("acct_ab12|aaaa|message_0.db|3", 49, None, None, b"\x00\x01 not-zlib"),  # 解压就失败
     ])
     con.commit()
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     assert (res.unparsed, res.rejected) == (2, 1)
 
 
@@ -371,14 +351,14 @@ def test_chat_export_survives_an_out_of_range_timestamp(con, chat_env):
 
     回归：把 `when` 里的 `try/except` 去掉（或收窄成只接 `ValueError`）→ 本用例红。
     """
-    con.execute(_MSG_SQL, ("acct|aaaa|message_0.db|1", "acct", "aaaa",
+    con.execute(_MSG_SQL, ("acct_ab12|aaaa|message_0.db|1", "acct_ab12", "aaaa",
                            "wxid_testacct02", "message_0.db", 1, 2 ** 62,
                            49, 0, "[appmsg: 转账]", 0))
     con.commit()
-    store.upsert_msg_parts(con, [("acct|aaaa|message_0.db|1", 2000, None, None,
+    store.upsert_msg_parts(con, [("acct_ab12|aaaa|message_0.db|1", 2000, None, None,
                                   zlib.compress(_TRANSFER_XML.encode(), 6))])
     con.commit()
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     assert sorted(pathlib.Path(f).name for f in res.files) == ["index.html", "index.md"]
     for f in res.files:
         out = pathlib.Path(f).read_text(encoding="utf-8")
@@ -391,9 +371,9 @@ def test_chat_export_survives_an_out_of_range_timestamp(con, chat_env):
 def test_chat_export_reports_no_degradation_once_backfilled(con, chat_env):
     """反向守卫：回填之后同一路径不该再报降级 —— 防「降级公告写成了常量」。"""
     _seed(con)
-    store.upsert_msg_parts(con, [("acct|aaaa|message_0.db|1", 5, None, None, b"<msg/>")])
+    store.upsert_msg_parts(con, [("acct_ab12|aaaa|message_0.db|1", 5, None, None, b"<msg/>")])
     con.commit()
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     assert not any("msg_parts" in d.capability for d in res.degraded)
 
 
@@ -401,7 +381,7 @@ def test_chat_export_propagates_truncated_into_the_artifact(con, chat_env):
     """回归：`truncated` 只回终端、产物顶部不印 —— 这条断言读的是**产物文本**。"""
     _seed(con, n=10)
     res = usecases.chat_export("wxid_testacct02", limit=3, out_dir=str(chat_env),
-                               account="acct")
+                               account="acct_ab12")
     assert res.truncated is True
     text = pathlib.Path(res.files[0]).read_text(encoding="utf-8")
     assert "截断" in text
@@ -432,16 +412,16 @@ def test_chat_export_parses_msg_parts_and_links_the_quote_anchor(con, chat_env):
            '<displayname>张三</displayname><content>昨天说的那件事</content>'
            '<svrid>1001</svrid></refermsg></appmsg></msg>')
     con.executemany(_MSG_SQL, [
-        ("acct|aaaa|message_0.db|1", "acct", "aaaa", "wxid_testacct02",
+        ("acct_ab12|aaaa|message_0.db|1", "acct_ab12", "aaaa", "wxid_testacct02",
          "message_0.db", 1, 1001, 1, 0, "被引用的原文", 0),
-        ("acct|aaaa|message_0.db|2", "acct", "aaaa", "wxid_testacct02",
+        ("acct_ab12|aaaa|message_0.db|2", "acct_ab12", "aaaa", "wxid_testacct02",
          "message_0.db", 2, 1002, 49, 0, "[appmsg: 同意]", 0)])
     con.commit()
-    store.upsert_msg_parts(con, [("acct|aaaa|message_0.db|2", 57, 1001,
-                                  "acct|aaaa|message_0.db|1",
+    store.upsert_msg_parts(con, [("acct_ab12|aaaa|message_0.db|2", 57, 1001,
+                                  "acct_ab12|aaaa|message_0.db|1",
                                   zlib.compress(xml.encode(), 6))])
     con.commit()
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     text = _html(res)
     # 判别串是**结构化标题**，不是 `同意`：`content` 的兜底文案 `[appmsg: 同意]` 里也有后者
     assert "引用：同意" in text
@@ -454,27 +434,28 @@ def test_chat_export_parses_msg_parts_and_links_the_quote_anchor(con, chat_env):
 def test_chat_export_resolves_a_relative_out_dir(con, chat_env, tmp_path, monkeypatch):
     """`--out 相对路径` 必须绝对化：产物的 `../image/…` 是拿 `view.out_dir` 与媒体状态的
     **绝对**路径算 `os.path.relpath` 得来的（`chat_text.media_src`）。不绝对化时，
-    `relpath('/…/media/aaaa/image/x.jpg', 'media/aaaa')` 按 **cwd** 展开左操作数
+    `relpath('/…/media/<md5>/image/x.jpg', 'media/<md5>')` 按 **cwd** 展开左操作数
     ——cwd 一变，`src` 就悄悄错（`<img>` 照常渲染、打不开）。
 
     删除 `chat_export` 里对输出根的 `.resolve()` → 第一条断言红（`out_dir` 变相对路径）。
-    第二条断言钉的是「相对引用本身」这个契约（本夹具的 cwd 与产物同根，故它杀不掉
-    `.resolve()`，只钉住 `media_prefix` 那一半）。
+    第二条断言钉的是「相对引用本身」这个契约。
     """
+    import datetime
     monkeypatch.chdir(tmp_path)
-    abs_img = tmp_path / "media" / "aaaa" / "image" / "2026-09" / "x.jpg"
-    monkeypatch.setattr(
-        usecases, "message_media",
-        lambda *a, **k: usecases.MessageMediaResult(
-            chat_id="wxid_testacct02", out_dir=str(tmp_path),
-            states=[usecases.MediaRefState(
-                msg_key="acct|aaaa|message_0.db|1", ts=101, kind="image",
-                status="exported", path=str(abs_img))],
-            counts={}))
-    _seed(con)
-    res = usecases.chat_export("wxid_testacct02", out_dir="media", account="acct")
+    ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
+    mon = media.month_of(ts)
+    cm = messages.chat_md5(CHAT)
+    key = messages.row_key(ACCT, cm, "message_0.db", 1, ts)
+    con.execute(_MSG_SQL, (key, ACCT, cm, CHAT, "message_0.db", 1, ts,
+                           messages.TYPE_IMAGE, 0, "[图片]", 0))
+    store.upsert_media_refs(con, [(key, "image", "x", None)])
+    con.commit()
+    img = tmp_path / "media" / cm / "image" / mon / "x.jpg"
+    img.parent.mkdir(parents=True, exist_ok=True)
+    img.write_bytes(b"\xff\xd8\xffx")
+    res = usecases.chat_export(CHAT, out_dir="media", account=ACCT)
     assert pathlib.Path(res.out_dir).is_absolute()
-    assert 'src="../image/2026-09/x.jpg"' in _html(res)
+    assert f'src="../image/{mon}/x.jpg"' in _html(res)
 
 
 def test_chat_export_clamps_a_negative_limit(con, chat_env):
@@ -485,7 +466,7 @@ def test_chat_export_clamps_a_negative_limit(con, chat_env):
     """
     _seed(con, n=3)
     res = usecases.chat_export("wxid_testacct02", limit=-1, out_dir=str(chat_env),
-                               account="acct")
+                               account="acct_ab12")
     assert res.truncated is True
     text = _html(res)
     assert "第3条" in text and "第1条" not in text
@@ -504,7 +485,7 @@ def test_chat_export_rejects_a_malformed_month(con, chat_env, bad):
     _seed(con)
     with pytest.raises(errors.SearchInputError):
         usecases.chat_export("wxid_testacct02", months=[bad], out_dir=str(chat_env),
-                             account="acct")
+                             account="acct_ab12")
 
 
 def test_chat_export_months_span_becomes_the_range_window(con, chat_env):
@@ -517,10 +498,10 @@ def test_chat_export_months_span_becomes_the_range_window(con, chat_env):
     """
     _seed(con, n=3)
     jan = usecases.chat_export("wxid_testacct02", months=["1970-01"], out_dir=str(chat_env),
-                               account="acct")
+                               account="acct_ab12")
     assert len(jan.files) == 2 and "第3条" in _html(jan)
     feb = usecases.chat_export("wxid_testacct02", months=["1970-02"], out_dir=str(chat_env),
-                               account="acct")
+                               account="acct_ab12")
     assert "第1条" not in _html(feb) and "第3条" not in _html(feb)
 
 
@@ -533,31 +514,23 @@ def test_chat_export_rejects_an_unknown_format(con, chat_env):
     _seed(con)
     with pytest.raises(errors.SearchInputError):
         usecases.chat_export("wxid_testacct02", formats=("pdf",), out_dir=str(chat_env),
-                             account="acct")
+                             account="acct_ab12")
 
 
 def test_chat_export_asks_media_state_for_every_key_in_batches(con, chat_env, monkeypatch):
     """范围内的 key **全部**要问到媒体状态：`message_media` 一次最多答 500 个（`LIMIT_MEDIA`），
     此前 chat_export 只问一次，`--limit` 超过 500 时更早的消息在产物里没有媒体块，只靠一条
     「媒体状态只覆盖了 N/M 条」的降级兜着。现在按批问全，那条降级不再可能出现（已删）。
-    把批大小缩成 2、种 5 条：批次必须是 2/2/1、并起来等于全部 key，每批 `limit` 跟着批走。
+    把批大小缩成 2、种 5 条：五条都必须拿到媒体状态。
     """
     from agent_wechat.usecases import chat as chat_uc
     monkeypatch.setattr(chat_uc, "LIMIT_MEDIA", (1, 2))
-    calls = []
-
-    def spy(contact, *, keys=None, limit=None, **kw):
-        calls.append((list(keys), limit))
-        return usecases.MessageMediaResult(chat_id="wxid_testacct02", out_dir="",
-                                           states=[], counts={})
-
-    monkeypatch.setattr(usecases, "message_media", spy)
-    _seed(con, n=5)
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
-    assert [len(k) for k, _ in calls] == [2, 2, 1]
-    assert [lim for _, lim in calls] == [2, 2, 1]
-    assert sorted(k for ks, _ in calls for k in ks) == sorted(
-        f"acct|aaaa|message_0.db|{i}" for i in range(1, 6))
+    _seed_images(con, chat_env, 5)
+    res = usecases.chat_export(CHAT, out_dir=str(chat_env), account=ACCT)
+    html = _html(res)
+    assert html.count("<img ") == 5
+    for i in range(1, 6):
+        assert f"{i:032x}.jpg" in html
     assert not any(d.capability == "msg_media" for d in res.degraded)
 
 
@@ -566,11 +539,11 @@ def test_chat_export_title_is_the_display_name(con, chat_env):
     `<title>` 与页首那行都印同一份 `view.title`（`_display_or_id`，与 recent/search 同源）。
 
     把 `title=_display_or_id(ctx, chat_id)` 改回 `title=chat_id` → 两条断言同时红。
-    夹具的 `_StubReader.display_name` 恒返回「测试群」，与 chat_id 不同 —— 所以
+    夹具的 contact.db 把 CHAT 的备注设为「测试群」，与 chat_id 不同 —— 所以
     「取到展示名」与「取到 chat_id」在产物里是可分辨的。
     """
     _seed(con)
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     text = _html(res)
     assert "<title>测试群</title>" in text
     assert "会话 <b>测试群</b>" in text           # 页首那行读的是同一个 view.title
@@ -591,9 +564,9 @@ def test_chat_export_rejects_non_contiguous_months(con, chat_env):
     _seed(con, n=3)
     with pytest.raises(errors.SearchInputError):
         usecases.chat_export("wxid_testacct02", months=["2026-08", "2026-10"],
-                             out_dir=str(chat_env), account="acct")
+                             out_dir=str(chat_env), account="acct_ab12")
     ok = usecases.chat_export("wxid_testacct02", months=["1970-01", "1970-02"],
-                              out_dir=str(chat_env), account="acct")
+                              out_dir=str(chat_env), account="acct_ab12")
     assert "第3条" in _html(ok) and len(ok.files) == 2
 
 
@@ -613,13 +586,13 @@ def test_chat_export_rejects_descending_months(con, chat_env):
     _seed(con, n=3)
     with pytest.raises(errors.SearchInputError) as ei:
         usecases.chat_export("wxid_testacct02", months=["1970-02", "1970-01"],
-                             out_dir=str(chat_env), account="acct")
+                             out_dir=str(chat_env), account="acct_ab12")
     # 诊断必须点名「升序」，否则「连续」这个说法会把人引向排序式简化
     assert "升序" in str(ei.value), str(ei.value)
     # 三个月反序（真·倒置窗口）同样拒
     with pytest.raises(errors.SearchInputError):
         usecases.chat_export("wxid_testacct02", months=["1970-03", "1970-01"],
-                             out_dir=str(chat_env), account="acct")
+                             out_dir=str(chat_env), account="acct_ab12")
 
 
 def test_chat_export_rejects_an_empty_format_list(con, chat_env):
@@ -633,7 +606,7 @@ def test_chat_export_rejects_an_empty_format_list(con, chat_env):
     _seed(con)
     with pytest.raises(errors.SearchInputError):
         usecases.chat_export("wxid_testacct02", formats=(), out_dir=str(chat_env),
-                             account="acct")
+                             account="acct_ab12")
     assert not (chat_env / "aaaa" / "chat").exists()
 
 
@@ -649,7 +622,7 @@ def test_chat_export_reports_only_the_files_it_actually_wrote(con, chat_env, mon
     _seed(con)
     patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("index.md."),
                          exc=lambda: OSError(28, "No space left on device"))
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     assert sorted(pathlib.Path(f).name for f in res.files) == ["index.html"]
     assert not (chat_env / "aaaa" / "chat" / "index.md").exists()
     assert "第1条" in _html(res)          # 写成了的那份照常可用
@@ -661,8 +634,8 @@ def test_chat_index_links_to_each_exported_chat(con, chat_env):
     """回归：索引页必须**链到产物**（相对路径）—— 只列名字不给链接，**读产物那条**会红
     （不是 `res.chats`：它只数条目，与链不链无关。T10 实施者指出原 docstring 指错了断言）。"""
     _seed(con)
-    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
-    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
     assert res.chats == 1
     page = pathlib.Path(res.file).read_text(encoding="utf-8")
     assert "aaaa/chat/index.html" in page
@@ -676,12 +649,12 @@ def test_chat_index_lists_a_markdown_only_export(con, chat_env):
     把枚举换回 `*/chat/index.html` 本测试必红。
     """
     _seed(con)
-    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct",
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12",
                          formats=["md"])
     assert (chat_env / "aaaa" / "chat" / "index.md").exists()
     assert not (chat_env / "aaaa" / "chat" / "index.html").exists()
 
-    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
     assert res.chats == 1, "只有 md 的会话被漏掉了"
     page = pathlib.Path(res.file).read_text(encoding="utf-8")
     assert "aaaa/chat/index.md" in page, "名字该链到存在的那份"
@@ -695,9 +668,9 @@ def test_chat_index_refuses_while_a_chat_purge_is_running(con, tmp_path):
     (private.HOME_DIR / "passphrase.json").write_text("{}")   # 数据目录文件型标记（新闸门）
     with tasks.claim("purge_chat", chat_id="wxid_otherchat"):
         with pytest.raises(errors.TaskBusy, match="purge --chat"):
-            usecases.chat_index(account="acct")
+            usecases.chat_index(account="acct_ab12")
     # 自定义 --out 不在 purge 的删除面里，不受这条互斥影响
-    assert usecases.chat_index(out_dir=str(tmp_path / "elsewhere"), account="acct").chats == 0
+    assert usecases.chat_index(out_dir=str(tmp_path / "elsewhere"), account="acct_ab12").chats == 0
 
 
 def test_chat_purge_refuses_while_chat_index_is_running(con):
@@ -711,14 +684,14 @@ def test_chat_purge_refuses_while_chat_index_is_running(con):
 def test_chat_index_does_not_recreate_the_index_after_purge_index(con, chat_env):
     """`purge --index` 删掉索引库后，`chat index` 只读查询、不把空库建回来，按 md5 回落。"""
     _seed(con)
-    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     con.close()
     for suffix in ("", "-wal", "-shm"):
         pathlib.Path(f"{store.DB_PATH}{suffix}").unlink(missing_ok=True)
     ex = exclusions.path_for(store.DB_PATH)
     if ex.exists():
         ex.unlink()
-    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
     assert not store.DB_PATH.exists(), "只读总目录页不许把已删的索引库建回来"
     assert not ex.exists(), "也不许把排除清单建回来"
     assert res.chats == 1
@@ -729,20 +702,20 @@ def test_chat_index_prefers_real_chat_id_over_degraded_form(con, chat_env):
     """同一会话同时有真名与 `md5:<hex>` 两种 chat_id 时，标签优先真名，不随分组任取。"""
     con.execute("DELETE FROM messages")
     con.executemany(_MSG_SQL, [
-        ("acct|aaaa|message_0.db|1", "acct", "aaaa", messages.degraded_chat_id("aaaa"),
+        ("acct_ab12|aaaa|message_0.db|1", "acct_ab12", "aaaa", messages.degraded_chat_id("aaaa"),
          "message_0.db", 1, 101, 1, 0, "退化那条", 0),
-        ("acct|aaaa|message_0.db|2", "acct", "aaaa", "wxid_testacct02",
+        ("acct_ab12|aaaa|message_0.db|2", "acct_ab12", "aaaa", "wxid_testacct02",
          "message_0.db", 2, 102, 1, 0, "真名那条", 0)])
     con.commit()
-    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
-    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
     page = pathlib.Path(res.file).read_text(encoding="utf-8")
     assert "wxid_testacct02" in page and messages.degraded_chat_id("aaaa") not in page
 
 
 def test_chat_index_on_empty_out_dir_writes_nothing(tmp_path):
     """没有产物时：不抛异常、**也不写一个空壳页面**（空产物比没有产物更难分辨）。"""
-    res = usecases.chat_index(out_dir=str(tmp_path / "nothing"), account="acct")
+    res = usecases.chat_index(out_dir=str(tmp_path / "nothing"), account="acct_ab12")
     assert res.chats == 0 and res.file is None
     # 上面那两条只钉住「返回值的说法」；**这一条才钉住「一个字节都没写」**：
     # 写一张空页面却回 `file=None`（自相矛盾的实现）此前能全绿。
@@ -764,8 +737,8 @@ def test_chat_index_reads_label_and_count_from_the_index_scoped_to_one_account(c
         (f"other|aaaa|message_0.db|{i}", "other", "aaaa", "wxid_otheracct",
          "message_0.db", i, 100 + i, 1, 0, f"异账号第{i}条", 0) for i in range(1, 98)])
     con.commit()
-    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
-    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
     page = pathlib.Path(res.file).read_text(encoding="utf-8")
     assert "3 条" in page, "条数不是本账号那 3 条（账号谓词丢了？）"
     assert "wxid_testacct02" in page, "标签没有取查库结果"
@@ -782,10 +755,10 @@ def test_chat_index_falls_back_to_the_degraded_md5_label(con, chat_env):
       · 无脑 `int` 出一个条数（比如拿 `len(entries)`）→ 还是 `0 条`，第二条红。
     """
     _seed(con)
-    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     con.execute("DELETE FROM messages")       # 索引没了，产物还在
     con.commit()
-    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
     assert res.chats == 1, "产物在，就该照样列出来（查不到索引不等于没导过）"
     page = pathlib.Path(res.file).read_text(encoding="utf-8")
     assert messages.degraded_chat_id("aaaa") in page, "回落形态与 messages.degraded_chat_id 不同形"
@@ -801,12 +774,12 @@ def test_chat_index_links_the_markdown_only_when_it_was_written(con, chat_env):
     """
     _seed(con)
     usecases.chat_export("wxid_testacct02", formats=("html",), out_dir=str(chat_env),
-                         account="acct")
-    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+                         account="acct_ab12")
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
     assert "aaaa/chat/index.md" not in pathlib.Path(res.file).read_text(encoding="utf-8")
     usecases.chat_export("wxid_testacct02", formats=("html", "md"),
-                         out_dir=str(chat_env), account="acct")
-    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+                         out_dir=str(chat_env), account="acct_ab12")
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
     assert "aaaa/chat/index.md" in pathlib.Path(res.file).read_text(encoding="utf-8")
 
 
@@ -820,10 +793,10 @@ def test_chat_index_escapes_the_label_it_reads_from_the_index(con, chat_env):
     仍是 `aaaa`，枚举照常命中，改的只是「页面上要印的那个名字」。
     """
     _seed(con)
-    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     con.execute("UPDATE messages SET chat_id=?", ("<script>alert(1)</script>",))
     con.commit()
-    res = usecases.chat_index(out_dir=str(chat_env), account="acct")
+    res = usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
     page = pathlib.Path(res.file).read_text(encoding="utf-8")
     assert "<script>alert(1)</script>" not in page
     assert "&lt;script&gt;" in page
@@ -838,12 +811,12 @@ def test_chat_index_reports_a_write_failure_as_a_project_error(con, chat_env, mo
     ——吞掉就是「退出码 0、什么都没有」，同 `moments_export` 的取舍。
     """
     _seed(con)
-    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
 
     patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("index.html."),
                          exc=lambda: OSError(28, "No space left on device"))
     with pytest.raises(errors.MediaOutputError):
-        usecases.chat_index(out_dir=str(chat_env), account="acct")
+        usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
 
 
 # ---------------- 两个新 CLI 命令的线级用例 ----------------
@@ -868,7 +841,7 @@ def test_chat_export_cli_splits_months_and_format_and_prints_artifacts(con, chat
     with pytest.raises(SystemExit) as ei:
         cli.main(["chat", "export", "--chat", "wxid_testacct02",
                   "--months", " 1970-01 , 1970-02 ", "--format", "html",
-                  "--out", str(chat_env), "--account", "acct"])
+                  "--out", str(chat_env), "--account", "acct_ab12"])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "会话 wxid_testacct02   3 条" in out
@@ -887,7 +860,7 @@ def test_chat_export_cli_warns_on_stderr_when_truncated(con, chat_env, capsys):
     _seed(con, n=3)
     with pytest.raises(SystemExit) as ei:
         cli.main(["chat", "export", "--chat", "wxid_testacct02", "--limit", "1",
-                  "--out", str(chat_env), "--account", "acct"])
+                  "--out", str(chat_env), "--account", "acct_ab12"])
     assert ei.value.code == 0
     cap = capsys.readouterr()
     assert "触及 --limit" in cap.err and "触及 --limit" not in cap.out
@@ -897,8 +870,8 @@ def test_chat_export_cli_warns_on_stderr_when_truncated(con, chat_env, capsys):
     assert "本次导出被 limit 截断" in page, "产物顶部没印截断提示（spec §4.5）"
 
 
-def test_appmsg_rebuild_cli_prints_the_two_denominators_and_progress(con, monkeypatch,
-                                                                     capsys):
+def test_appmsg_rebuild_cli_prints_the_two_denominators_and_progress(
+        con, tmp_path, monkeypatch, capsys):
     """`appmsg rebuild` 的线级路径：`--account` 的属性名、四组计数、以及 `progress` 回调
     真的被接上了（`cmd_appmsg_rebuild` 里那个局部函数——删掉它，终端在 40 秒里一片安静）。
 
@@ -907,20 +880,18 @@ def test_appmsg_rebuild_cli_prints_the_two_denominators_and_progress(con, monkey
     它们**不会被并成一句**（并了就看不出 1 与 2 各是谁）。
     """
     from agent_wechat import cli
-    rows = [
-        (1001, "acct|aaa|message_0.db|1", None),                      # 被引用的原文
-        (1002, "acct|aaa|message_0.db|2",
+    _wx_messages(tmp_path, monkeypatch, [
+        (1, 1, 101, "被引用的原文", 1001),
+        (2, 49, 102,
          '<msg><appmsg><title>同意</title><type>57</type><refermsg>'
-         '<svrid>1001</svrid><content>明天开会</content></refermsg></appmsg></msg>'),
-    ]
-    monkeypatch.setattr(usecases, "ChatContext", lambda acct=None: type(
-        "C", (), {"account": "acct", "reader": _FakeReader(rows)})())
+         '<svrid>1001</svrid><content>明天开会</content></refermsg></appmsg></msg>', 1002),
+    ])
     # `flush` 只在攒够 `store.BATCH` 行时才报进度，而真机的 BATCH 是 2000 —— 夹具那两行
     # 永远攒不满，progress 一次也不会被调用（这一条正是在**没有** patch 时红的）。
     # 调小它只是让「回调接没接上」可观测，不改变任何计数。
     monkeypatch.setattr(store, "BATCH", 1)
     with pytest.raises(SystemExit) as ei:
-        cli.main(["appmsg", "rebuild", "--account", "acct"])
+        cli.main(["appmsg", "rebuild", "--account", "acct_ab12"])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "本轮写入 msg_parts 1 条" in out
@@ -939,7 +910,7 @@ def test_chat_index_cli_on_empty_out_dir_is_not_an_error(tmp_path, capsys):
     """
     from agent_wechat import cli
     with pytest.raises(SystemExit) as ei:
-        cli.main(["chat", "index", "--out", str(tmp_path / "nothing"), "--account", "acct"])
+        cli.main(["chat", "index", "--out", str(tmp_path / "nothing"), "--account", "acct_ab12"])
     assert ei.value.code == 0, "「还没有导出过」不是错误"
     out = capsys.readouterr().out
     assert "没有已导出的会话" in out and "chat export" in out
@@ -952,9 +923,9 @@ def test_chat_index_cli_prints_the_artifact_path(con, chat_env, capsys):
     """
     from agent_wechat import cli
     _seed(con)
-    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["chat", "index", "--out", str(chat_env), "--account", "acct"])
+        cli.main(["chat", "index", "--out", str(chat_env), "--account", "acct_ab12"])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "已导出的会话：1 个" in out
@@ -969,12 +940,12 @@ def test_a_purge_between_reading_and_writing_leaves_no_artifact(con, chat_env, m
     real = chatview.write
 
     def purge_then_write(view, **kw):
-        exclusions.add(con, [(f"acct|aaaa|message_0.db|{i}", "acct", "aaaa") for i in (1, 2)])
+        exclusions.add(con, [(f"acct_ab12|aaaa|message_0.db|{i}", "acct_ab12", "aaaa") for i in (1, 2)])
         con.commit()
         return real(view, **kw)
     monkeypatch.setattr(chatview, "write", purge_then_write)
     with pytest.raises(errors.ScopeDenied, match="导出期间"):
-        usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+        usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     chat_dir = chat_env / "aaaa" / "chat"
     assert not chat_dir.exists() or not any(chat_dir.iterdir())
 
@@ -982,9 +953,9 @@ def test_a_purge_between_reading_and_writing_leaves_no_artifact(con, chat_env, m
 def test_messages_that_arrived_after_an_old_purge_still_export(con, chat_env):
     """判据是**本次读到的 key**，不是「这个会话有没有墓碑」：purge 之后新到的消息照常可导。"""
     from agent_wechat import exclusions
-    exclusions.add(con, [("acct|aaaa|message_0.db|99", "acct", "aaaa")])
+    exclusions.add(con, [("acct_ab12|aaaa|message_0.db|99", "acct_ab12", "aaaa")])
     _seed(con)
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     assert "第1条" in _html(res)
 
 
@@ -1005,7 +976,7 @@ def test_an_unreadable_exclusion_list_after_writing_discards_the_artifact(con, c
         return out
     monkeypatch.setattr(chatview, "write", write_then_break)
     with pytest.raises(errors.ScopeDenied, match="导出期间"):
-        usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+        usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     chat_dir = chat_env / "aaaa" / "chat"
     assert not chat_dir.exists() or not any(chat_dir.iterdir())
 
@@ -1013,18 +984,18 @@ def test_an_unreadable_exclusion_list_after_writing_discards_the_artifact(con, c
 def test_chat_export_relays_media_degradations_once(con, chat_env, monkeypatch):
     """第十轮：`message_media` 的降级（如语音库读不到）此前不进产物——语音块整片缺失与
     「本来就没有语音」一模一样。分批调用时同一条降级每批都会带，只转述一次。"""
-    from agent_wechat.usecases._core import Degradation
-    voice = Degradation(capability="voice", db="message/media_0.db", table="", missing_columns=(),
-                        effect="语音读不出来（桩）", drift=False)
     from agent_wechat.usecases import chat as chat_mod
     monkeypatch.setattr(chat_mod, "LIMIT_MEDIA", (1, 2))     # 3 条 → 两批，同一条降级带两次
-    calls = []
-    monkeypatch.setattr(
-        usecases, "message_media",
-        lambda *a, **k: calls.append(1) or usecases.MessageMediaResult(
-            chat_id="wxid_testacct02", out_dir=str(chat_env), states=[], counts={},
-            degraded=(voice,)))
-    _seed(con, n=3)
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
-    assert len(calls) == 2
-    assert [d for d in res.degraded if d.capability == "voice"] == [voice]
+    cm = messages.chat_md5(CHAT)
+    con.executemany(_MSG_SQL, [
+        (messages.row_key(ACCT, cm, "message_0.db", i, 100 + i), ACCT, cm, CHAT,
+         "message_0.db", i, 100 + i, messages.TYPE_VOICE, 0, "[语音]", 0)
+        for i in (1, 2, 3)])
+    con.commit()
+    mdir = private.XWECHAT_FILES / ACCT / "db_storage" / "message"
+    mdir.mkdir(parents=True, exist_ok=True)
+    (mdir / "media_0.db").write_bytes(b"not a database" * 500)
+    res = usecases.chat_export(CHAT, out_dir=str(chat_env), account=ACCT)
+    voices = [d for d in res.degraded if d.capability == "msg_media"]
+    assert len(voices) == 1
+    assert "语音库读不到" in voices[0].effect

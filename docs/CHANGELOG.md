@@ -3,6 +3,14 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 0.6.0：架构深化·收起 usecases 包级查名 seam（2026-12-18）
+
+- 版本号 `0.5.0` → `0.6.0`，发布说明见 [RELEASE_NOTES_0.6.0.md](RELEASE_NOTES_0.6.0.md)。
+
+- **接口**：删除 `usecases._core` 的 `pkg_call` / `pkg_context` / `pkg_clamp_limit`；子模块互调改经定义模块属性（`_core.ChatContext` / `_core.clamp_limit` / `_core.collect_degradations` / `uc_media.message_media`），`build_vector_index` 直呼同模块 `start_vector_build`；`usecases/__init__.py` 保留公开重导出面，删除 `_decode_extra` / `_state_of` / `_voice_keys_for` 测试私有导出；删除 `usecases.media._voice_keys_for` 包装，`message_media` 直呼 core `media.voice_body_keys`。
+- **测试**：移除 154 处包级 `monkeypatch.setattr(usecases, ...)` 与字符串/子模块形式，改搭合成数据（真实加密库 / `index.db` / 合成媒体文件）跑真实 core + usecases；不引入新的 core 行为替身（原故障注入保留）；删除两条纯包级查名机制测试。`scripts/bench_media_budget.py` 改合成索引 + `cProfile` 统计 `MessageMediaResult.head` 调用（门槛 ≤600，实测约 457 次）。
+- 文档与版本：新增 `docs/adr/0003-usecases-module-seam.md` 与 `docs/RELEASE_NOTES_0.6.0.md`；更新 `CONTEXT.md`「入口用例」与 `ARCHITECTURE` / `README` / `CHANGELOG`；版本 `0.5.0` → `0.6.0`。
+
 ### 0.5.0：架构深化·MCP 响应预算与传输形态深 module（2026-12-18）
 
 - **模块**：新增 `mcp_budget.py`，收拢预算常量 `OUTPUT_TOKEN_BUDGET` / `OUTPUT_CHAR_BUDGET`、估算 `token_centi` / `est_tokens`、裁剪 `fit_budget` / `whole_second` / `fit_axes` + `Axis` / `truncation_hint`，以及响应形态助手 `for_agent` / `when` / `compact_text` / `group_days` / `slim_message` / `slim_hit` / `slim_contact` / `fold_self`；`mcp_server.py` 不留旧名转发，调用点、测试与 `scripts/mcp_bench.py` 改向 `mcp_budget`。详见 [ADR-0002](adr/0002-response-budget-module.md) 与 [RELEASE_NOTES_0.5.0.md](RELEASE_NOTES_0.5.0.md)。

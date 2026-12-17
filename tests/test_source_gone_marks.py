@@ -19,7 +19,7 @@ import pytest
 
 from agent_wechat import (chat_html, chat_md, cli, errors, export, mcp_server, messages,
                           migrations, reader, retrieval, search, store, usecases, vector, webui)
-from test_chat_export import _html, chat_env, con  # noqa: F401  （夹具）
+from test_chat_export import ACCT as EXPORT_ACCT, _html, chat_env, con  # noqa: F401
 from test_msg_key_v10 import wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import ACCT, FRIEND, T0, build_shard, md5
 from test_sync_audit import SHARD, _base, _key, _rows
@@ -343,11 +343,11 @@ def test_chat_export_products_label_the_deleted_message(con, chat_env):  # noqa:
     con.executemany(
         "INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, local_id,"
         " ts, msg_type, is_self, content, exported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        [(f"acct|aaaa|message_0.db|{i}|{100 + i}", "acct", "aaaa", "wxid_testacct02",
-          "message_0.db", i, 100 + i, 1, 0, f"第{i}条", 0) for i in (1, 2)])
+        [(f"{EXPORT_ACCT}|aaaa|message_0.db|{i}|{100 + i}", EXPORT_ACCT, "aaaa",
+          "wxid_testacct02", "message_0.db", i, 100 + i, 1, 0, f"第{i}条", 0) for i in (1, 2)])
     con.execute("UPDATE messages SET source_gone_at = 1 WHERE local_id = 2")
     con.commit()
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account=EXPORT_ACCT)
     html = _html(res)
     assert html.count(GONE_LABEL) == 1
     assert html.index("第1条") < html.index("第2条")

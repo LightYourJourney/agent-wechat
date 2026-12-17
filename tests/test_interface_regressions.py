@@ -15,9 +15,10 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest
+import sqlite_vec
 
 from agent_wechat import (account, cli, decrypt, errors, keys, mcp_budget, mcp_server, messages, private,
-                          store, usecases, webui)
+                          store, tasks, usecases, vector, webui)
 from agent_wechat.usecases import _core, media, retrieve
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
 from test_webui import ACCT as WEB_ACCT
@@ -125,28 +126,62 @@ def test_inspect_on_a_corrupt_db_is_one_line(tmp_path, monkeypatch, capsys):
 
 # ---------- 3. semantic_search：next_offset 不超过用例允许的上限 ----------
 
-def _stub_semantic(monkeypatch, n=10):
-    hits = [{"chat_id": "c", "ts": 1, "sender": "x", "content": "长" * 400, "distance": 0.1}
-            for _ in range(n)]
-    monkeypatch.setattr(usecases, "semantic_search",
-                        lambda *a, **k: {"hits": [dict(h) for h in hits]})
+def _seed_semantic_hits(monkeypatch, tmp_path):
+    """合成 4096 条向量：首尾各 10 条正文超长（触发预算截断），其余短正文。
+    向量全等距（距离 0），KNN 按 rowid 排序，于是 offset=0 与窗口末尾两页都是长正文。"""
+    wx = tmp_path / "wx"
+    (wx / ACCT / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    chat = "wxid_friend01"
+    cm = hashlib.md5(chat.encode()).hexdigest()
+    ts0 = 1_700_000_000
+    rows = [messages.make_row(
+        account=ACCT, chat_md5=cm, chat_id=chat, shard="message_0.db", local_id=i,
+        ts=ts0 + i, msg_type=messages.TYPE_TEXT, sender_id=None, sender_name=None,
+        is_self=0, content=("长" * 400 if i <= 10 or i >= 4087 else "x"),
+        media_hint=None) for i in range(1, 4097)]
+    con = vector.connect()
+    try:
+        store.upsert_batch(con, rows)
+        con.commit()
+        ids = [r[0] for r in con.execute(
+            "SELECT id FROM messages WHERE account=? ORDER BY id", (ACCT,))]
+        blob = sqlite_vec.serialize_float32([1.0] + [0.0] * (vector.DIM - 1))
+        con.executemany(
+            "INSERT INTO vec_messages(msg_rowid, embedding, acct_chat, account, ts, preview)"
+            " VALUES (?,?,?,?,?,?)",
+            [(rid, blob, messages.acct_chat(ACCT, cm), ACCT, ts0 + i, "")
+             for i, rid in enumerate(ids, 1)])
+        con.execute("INSERT INTO vector_meta(model_id, dim, built_at, embedded, skipped)"
+                    " VALUES (?,?,?,?,0)", (vector.MODEL_ID, vector.DIM, 0, len(ids)))
+        con.execute("INSERT INTO vector_state(account, token, vectors) VALUES (?,?,?)",
+                    (ACCT, "tok", len(ids)))
+        con.commit()
+    finally:
+        con.close()
+
+    class _Emb:
+        def embed_query(self, _text):
+            return [1.0] + [0.0] * (vector.DIM - 1)
+
+    monkeypatch.setattr(vector, "default_embedder", lambda: _Emb())
     monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
 
 
-def test_semantic_search_truncation_at_the_offset_ceiling_gives_no_next_offset(monkeypatch):
+def test_semantic_search_truncation_at_the_offset_ceiling_gives_no_next_offset(
+        monkeypatch, tmp_path):
     """修前：offset 到顶时截断仍给 next_offset=offset+keep，照做会因 offset + limit 越过可翻页的窗口
     （第十轮起是 sqlite-vec 的 k 上限 4096）被拒掉。"""
-    _touch_index()
-    _stub_semantic(monkeypatch)
+    _seed_semantic_hits(monkeypatch, tmp_path)
     res = _call("semantic_search", {"query": "q", "offset": retrieve.SEMANTIC_WINDOW - 10})
     assert res["truncated"] is True
     assert "next_offset" not in res
     assert "search_history" in res["hint"] and "上限" in res["hint"]
 
 
-def test_semantic_search_truncation_below_the_ceiling_still_gives_next_offset(monkeypatch):
-    _touch_index()
-    _stub_semantic(monkeypatch)
+def test_semantic_search_truncation_below_the_ceiling_still_gives_next_offset(
+        monkeypatch, tmp_path):
+    _seed_semantic_hits(monkeypatch, tmp_path)
     res = _call("semantic_search", {"query": "q", "offset": 0})
     assert res["truncated"] is True and res["next_offset"] == res["total"]
     assert "next_offset" in res["hint"]
@@ -162,11 +197,14 @@ def test_for_agent_survives_an_out_of_range_timestamp():
     assert mcp_budget.for_agent({"msg_key": "wxid_a:1:2", "ts": 1700000000})["when"]
 
 
-def test_call_tool_survives_an_out_of_range_timestamp(monkeypatch):
+def test_call_tool_survives_an_out_of_range_timestamp():
     """修前：经 `server.call_tool` 的紧凑化后处理抛 OSError，变成 SDK 的通用工具错误。"""
-    monkeypatch.setattr(usecases, "task_status",
-                        lambda task_id=None: [{"msg_key": "wxid_a:1:2", "ts": 2**62}])
-    res = _call("get_task_status", {}, acct=False)       # 列表结果按条目逐个给出
+    tasks.TASKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tasks.TASKS_FILE.write_text(json.dumps({"t1": {
+        "id": "t1", "kind": "export", "status": "done", "rows": 1,
+        "started_at": 1, "updated_at": 1, "error": None,
+        "msg_key": "wxid_a:1:2", "ts": 2**62}}), encoding="utf-8")
+    res = _call("get_task_status", {"task_id": "t1"}, acct=False)
     assert res["ts"] == 2**62 and "when" not in res
 
 
@@ -261,33 +299,26 @@ def test_media_use_cases_reject_a_fullwidth_month(wx):  # noqa: F811
 
 # ---------- 9. search_history 的 limit 上界 ----------
 
-def test_search_history_clamps_limit_to_a_ceiling(monkeypatch):
+def test_search_history_clamps_limit_to_a_ceiling(tmp_path, monkeypatch):
     """修前：只夹下界，`limit=100000000` 会在体积预算之前把全部命中的完整正文读进内存。"""
-    seen = []
+    wx = tmp_path / "wx"
+    (wx / ACCT / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    chat = "wxid_friend01"
+    cm = hashlib.md5(chat.encode()).hexdigest()
+    with store.open() as con:
+        store.upsert_batch(con, [messages.make_row(
+            account=ACCT, chat_md5=cm, chat_id=chat, shard="message_0.db",
+            local_id=i, ts=1_700_000_000 + i, msg_type=messages.TYPE_TEXT,
+            sender_id=None, sender_name=None, is_self=0, content=f"hello {i}",
+            media_hint=None) for i in range(1, 1006)])
 
-    class _Ctx:
-        account = ACCT
-
-        def resolve_optional(self, contact, *, deny=frozenset()):
-            return None
-
-        def degradations(self):
-            return []
-
-    def _search(query, **kw):
-        seen.append(kw["limit"])
-        return {"hits": []}
-
-    monkeypatch.setattr(retrieve, "pkg_context", lambda a=None: _Ctx())
-    monkeypatch.setattr(retrieve, "_refresh_roster", lambda ctx: None)
-    monkeypatch.setattr(retrieve.search, "search", _search)
-    usecases.search_history("x", limit=10**8)
-    assert seen == [retrieve.LIMIT_HISTORY[1]] == [1000]
-    seen.clear()
-    usecases.search_history("x", limit=10**8, whole_second=True)
-    assert seen == [1001]
-    usecases.search_history("x", limit=0)
-    assert seen[-1] == 1
+    res = usecases.search_history("hello", limit=10**8, account=ACCT)
+    assert len(res["hits"]) == retrieve.LIMIT_HISTORY[1] == 1000
+    res = usecases.search_history("hello", limit=10**8, whole_second=True, account=ACCT)
+    assert len(res["hits"]) == 1000 and res["more"] is True
+    res = usecases.search_history("hello", limit=0, account=ACCT)
+    assert len(res["hits"]) == 1
 
 
 # ---------- 10. 工作台 ----------

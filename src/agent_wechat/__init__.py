@@ -8,4 +8,4 @@ def main(argv: list[str] | None = None) -> None:
 
 
 __all__ = ["main"]
-__version__ = "0.5.0"
+__version__ = "0.6.0"

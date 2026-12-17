@@ -10,8 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (account, cli, errors, keys, mcp_server, messages, private, reader,
-                          search, sns_media, store, tasks, usecases, vector)
+from agent_wechat import (account, appmsg, cli, errors, export, keys, mcp_server, messages,
+                          private, reader, retrieval, search, sns_media, store, tasks, usecases,
+                          vector)
 # 合成微信目录（真实 sqlcipher 解密链路；路径全部指向 tmp_path，绝不碰真实数据）
 from test_reader_export_pipeline import ACCT, FRIEND, env, wechat  # noqa: F401
 
@@ -261,8 +262,8 @@ def test_cli_four_commands_render_ambiguity_identically(name, run, stub, capsys,
     _ambiguous(stub)
     monkeypatch.setattr(search, "search", _boom)
     monkeypatch.setattr(vector, "semantic_search", _boom)
-    monkeypatch.setattr(usecases.tasks, "start", _boom)   # 任务登记归用例层
-    monkeypatch.setattr(usecases.export, "run_export", _boom)
+    monkeypatch.setattr(tasks, "start", _boom)   # 任务登记归用例层
+    monkeypatch.setattr(export, "run_export", _boom)
 
     assert run(None) == 1
     out, err = capsys.readouterr()
@@ -317,7 +318,7 @@ def test_export_ambiguity_returns_need_confirm_not_not_found(stub, monkeypatch):
     """回归（C2 前必失败）：`export_full_history` 自己调 resolve_one 并把候选丢进
     `_cands`，于是歧义输入返回「找不到联系人「张三」」——候选丢失，agent 拿到死胡同。"""
     _ambiguous(stub)
-    monkeypatch.setattr(usecases.tasks, "start", _boom)
+    monkeypatch.setattr(tasks, "start", _boom)
     res = mcp_server.export_full_history(contact="张三")
     assert "error" not in res, res
     assert res == {"need_confirm": MCP_EXPECTED, "untrusted": True}
@@ -325,7 +326,7 @@ def test_export_ambiguity_returns_need_confirm_not_not_found(stub, monkeypatch):
 
 def test_cli_export_ambiguity_lists_candidates(stub, monkeypatch, capsys):
     _ambiguous(stub)
-    monkeypatch.setattr(usecases.export, "run_export", _boom)
+    monkeypatch.setattr(export, "run_export", _boom)
     assert cli.cmd_export(SimpleNamespace(account=None, contact="张三", full=False)) == 1
     out, err = capsys.readouterr()
     assert json.loads(out) == EXPECTED
@@ -511,8 +512,6 @@ def test_account_status_reports_the_data_dir_diagnosis(tmp_path, monkeypatch):
     """issue #1：MCP 也要拿得到「数据目录在不在、哪些子目录没认成账号」（只给形状）。"""
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path)
     monkeypatch.setattr(account, "wechat_pid", lambda: None)
-    from agent_wechat.usecases import chat as uc_chat
-    monkeypatch.setattr(uc_chat, "index_snapshot", lambda: ({}, []))
     (tmp_path / "Zhang3_ab12").mkdir()
     (tmp_path / "WMPF").mkdir()
     res = usecases.account_status()
@@ -674,21 +673,27 @@ def test_build_vector_index_translates_account_to_accounts(monkeypatch, tmp_path
     wire 的 `account` 保持单数（None = 全部）。任务登记归用例层所有，接缝也在这里
     （core 的 vector 模块已无 start_build_task）。
     """
-    seen: list[tuple] = []
-    monkeypatch.setattr(usecases, "start_vector_build",
-                        lambda accounts, rebuild: seen.append((accounts, rebuild)) or "tid")
     # 显式账号要先过存在性校验（看本地索引里有没有该账号的消息）
     from helpers import mk_row
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     with store.open() as con:
-        store.upsert_batch(con, [mk_row("acct", "chatA", 1, "明天开评审会")])
+        # 一条不可嵌入的图片消息：账号校验看索引有行，但任务执行不碰嵌入模型
+        store.upsert_batch(con, [mk_row("acct", "chatA", 1, "[image]", msg_type=3)])
 
-    assert usecases.build_vector_index(account=None) == {"task_id": "tid", "status": "running"}
-    assert usecases.build_vector_index(account="acct") == {"task_id": "tid", "status": "running"}
-    assert usecases.build_vector_index(account=None, rebuild=True) == {
-        "task_id": "tid", "status": "running"}
+    seen: list[tuple] = []
+    for kwargs, want_account, want_rebuild in (
+            ({}, None, False),
+            ({"account": "acct"}, "acct", False),
+            ({"rebuild": True}, None, True)):
+        res = usecases.build_vector_index(**kwargs)
+        assert res["status"] == "running" and isinstance(res["task_id"], str) and res["task_id"]
+        st = _wait_done(res["task_id"])
+        assert st["status"] == "done", st
+        assert (st["kind"], st["account"], st["rebuild"]) == (
+            "vector", want_account, want_rebuild)
+        seen.append((st["account"], st["rebuild"]))
 
-    assert seen == [(None, False), (["acct"], False), (None, True)]
+    assert seen == [(None, False), ("acct", False), (None, True)]
 
 
 # ---------- 合成库全链路（真实解密链路，路径全在临时目录） ----------
@@ -808,15 +813,6 @@ def test_every_entry_point_hands_back_the_ambiguity_instead_of_guessing(stub):
     assert isinstance(usecases.moments_export("张三"), usecases.NeedConfirm)
 
 
-def test_voice_keys_for_is_the_documented_seam(monkeypatch):
-    """`_voice_keys_for` 是**测试接缝**：写成函数而不是模块级别名，替换它才能生效。
-    删掉 `return` 会让它变成 None（= 「读不到」），调用方随之降级。"""
-    sentinel = frozenset({("chat-md5", 1)})
-    from agent_wechat import media as media_core
-    monkeypatch.setattr(media_core, "voice_body_keys", lambda a: sentinel)
-    assert usecases._voice_keys_for("acct") is sentinel
-
-
 def test_start_vector_build_only_names_a_single_account(monkeypatch):
     """任务元数据沿用单数 `account` 字段：**恰好一个**账号才写它，多账号与空列表都写
     None。把 `and`/`== 1`/`accounts[0]` 中任何一处改掉，多账号任务会被挂到某个账号名下
@@ -846,7 +842,7 @@ def test_start_vector_build_reports_skipped_and_final_rows(monkeypatch):
             progress(7)
         return {"skipped_this_run": 3, "embedded_this_run": 9}
 
-    monkeypatch.setattr(usecases.vector, "build_index", fake_build)
+    monkeypatch.setattr(vector, "build_index", fake_build)
     monkeypatch.setattr(tasks, "update", lambda tid, **kw: updates.append((tid, kw)))
     holders = []
     monkeypatch.setattr(tasks, "start",
@@ -888,8 +884,8 @@ def test_appmsg_rebuild_parts_reports_skipped_rows(stub, monkeypatch):
     stub["iter_parts"] = [(1, "acct|md5|message_0.db|1", b"<msg/>")]
     # 第十轮：解析 / 压缩 / 辅助文本合进 `appmsg.to_part`（导出与回填共用），桩打在它上面；
     # `upsert_msg_parts` 多了 `aux` 关键字参数
-    monkeypatch.setattr(usecases.appmsg, "to_part", lambda key, raw: (
-        None, usecases.appmsg.Part(key, 1, None, b"x", None)))
+    monkeypatch.setattr(appmsg, "to_part", lambda key, raw: (
+        None, appmsg.Part(key, 1, None, b"x", None)))
     monkeypatch.setattr(store, "upsert_msg_parts", lambda con, rows, **kw: len(rows))
     seen = []
     usecases.appmsg_rebuild_parts(on_skipped=seen.append)
@@ -904,7 +900,7 @@ def test_search_messages_usecase_clamps_and_merges_degradations(stub, monkeypatc
         seen.update(kw)
         return {"hits": [], "degraded": [{"capability": "semantic", "effect": "x"}]}
 
-    monkeypatch.setattr(usecases.retrieval, "search_messages", fake)
+    monkeypatch.setattr(retrieval, "search_messages", fake)
     res = usecases.search_messages("爬山", contact="张三", account=ACCT,
                                    limit=9999)
     assert seen["limit"] == usecases.LIMIT_RETRIEVAL[1]
@@ -914,7 +910,7 @@ def test_search_messages_usecase_clamps_and_merges_degradations(stub, monkeypatc
 
 def test_message_context_usecase_checks_chat_ownership(stub, monkeypatch):
     _unique(stub)
-    monkeypatch.setattr(usecases.retrieval, "get_context",
+    monkeypatch.setattr(retrieval, "get_context",
                         lambda *a, **k: {"chat_id": "some_other_chat"})
     with pytest.raises(errors.DataNotFound, match="不属于"):
         usecases.message_context("acct|md5|message_0.db|1", contact="张三")

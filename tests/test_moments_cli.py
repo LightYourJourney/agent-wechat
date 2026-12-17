@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import cli, keys, private, usecases
+from agent_wechat import cli, private
 from moments_fixtures import ACCT, _passthrough, env  # noqa: F401  (EA-117 共享夹具)
 
 XML = """<SnsDataItem><TimelineObject><id>P1</id><username>u</username>
@@ -106,13 +106,13 @@ def test_truncated_run_tells_how_many_are_left(env, capsys):
 def test_with_media_flag_defaults_off(env, monkeypatch):
     """默认关：CLI 解析出的 with_media 必须是 False。"""
     seen = {}
-    real = usecases.moments_export
 
-    def spy(*a, **kw):
-        seen.update(kw)
-        return real(*a, **kw)
+    def spy(args):
+        seen.update(vars(args))
+        return 0
 
-    monkeypatch.setattr(usecases, "moments_export", spy)
-    with pytest.raises(SystemExit):
+    monkeypatch.setattr(cli, "cmd_moments_export", spy)
+    with pytest.raises(SystemExit) as ei:
         cli.main(["moments", "export", "--account", ACCT])
+    assert ei.value.code == 0
     assert seen.get("with_media") is False

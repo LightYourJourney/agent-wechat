@@ -10,8 +10,8 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import (cli, errors, exclusions, export, mcp_server, messages, retrieval,
-                          search, store, usecases)
+from agent_wechat import (cli, errors, exclusions, export, mcp_server, messages, private,
+                          retrieval, search, store, usecases)
 
 from test_mcp_server import LINK_XML, FILE_XML, _backfill  # noqa: F401  （夹具）
 
@@ -83,21 +83,19 @@ def test_needs_index_raises_index_missing_through_guard():
     assert not store.DB_PATH.exists()
 
 
-@pytest.mark.parametrize("exc,suffixed", [
-    (store.index_unavailable(sqlite3.OperationalError("database is locked")), False),
-    (errors.IndexUnavailable("本地检索库不可用：database disk image is malformed",
-                             hint="索引库可能损坏；删除 index.db 后重跑一次导出即可重建"), False),
-    (errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出"), True),
+@pytest.mark.parametrize("condition,suffixed", [
+    ("missing", True),      # 索引还不存在：提示去跑 export
+    ("corrupt", False),     # 库损坏/锁冲突：不追加导出命令（会诱导再起写入者）
 ])
-def test_cli_appends_export_command_only_for_index_missing(monkeypatch, capsys, exc, suffixed):
-    from agent_wechat import account
-    monkeypatch.setattr(account, "resolve_account", lambda a: "acct")
-
-    def boom(*a, **k):
-        raise exc
-    monkeypatch.setattr(usecases, "message_media", boom)
+def test_cli_appends_export_command_only_for_index_missing(monkeypatch, capsys, condition,
+                                                           suffixed):
+    root = store.DB_PATH.parent / "xwechat_files"
+    (root / ACCT / "db_storage").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    if condition == "corrupt":
+        store.DB_PATH.write_bytes(b"not a sqlite database")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["media", "locate", "--chat", WXID])
+        cli.main(["media", "locate", "--chat", WXID, "--account", ACCT])
     assert ei.value.code == 1
     err = capsys.readouterr().err
     assert ("agent-wechat export" in err) is suffixed
@@ -108,11 +106,12 @@ def test_cli_appends_export_command_only_for_index_missing(monkeypatch, capsys, 
 
 def test_message_parts_skips_tombstoned_keys(monkeypatch):
     cm = messages.chat_md5("wxid_friend")
-    key = lambda i: messages.row_key("acct", cm, "message_0.db", i, None)  # noqa: E731
-    _backfill([(None, key(1), LINK_XML), (None, key(2), FILE_XML)], monkeypatch)
+    key = lambda i: messages.row_key(ACCT, cm, "message_0.db", i, 0)  # noqa: E731
+    _backfill([(None, key(1), LINK_XML), (None, key(2), FILE_XML)], monkeypatch,
+              account=ACCT)
     with store.open() as c:
-        exclusions.add(c, [(key(1), "acct", cm)])
-    res = usecases.message_parts("张三", keys=[key(1), key(2)], account="acct")
+        exclusions.add(c, [(key(1), ACCT, cm)])
+    res = usecases.message_parts("张三", keys=[key(1), key(2)], account=ACCT)
     assert [p.msg_key for p in res.parts] == [key(2)]
     assert res.unanswered == (key(1),)
 

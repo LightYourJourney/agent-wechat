@@ -59,7 +59,10 @@
 
 ## 入口用例（usecases）
 MCP 与 CLI 两个入口共享的一层：参数归一化、账号/会话解析、结果形状只在此实现一次。
-出处：`usecases/__init__.py`（重导出面）。
+`usecases/__init__.py` 是**对外重导出面**（`usecases.xxx`）；子模块之间互调经定义模块的属性
+（`_core.ChatContext` / `uc_media.message_media` 等），没有包级查名 seam，测试用合成数据走真实
+core + 用例而不从包上替换用例函数。出处：`usecases/__init__.py`、
+[docs/adr/0003-usecases-module-seam.md](docs/adr/0003-usecases-module-seam.md)。
 
 ## 篇幅预算（response budget）
 MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类别估算）且 ≤4 万字符，按最终序列化

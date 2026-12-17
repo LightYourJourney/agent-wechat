@@ -2,12 +2,14 @@
 search_history 的 before_ts 续搜。全部用合成数据（docs/MCP_EFFICIENCY.md §9）。"""
 import asyncio
 import json
+import threading
 import time
 
-from agent_wechat import export, mcp_budget, mcp_server, store, usecases
+from agent_wechat import export, mcp_budget, mcp_server, messages, store, tasks, usecases, vector
 from helpers import flat_days
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
-from test_reader_export_pipeline import T0
+from test_reader_export_pipeline import FRIEND, T0
+from test_vector import FakeEmbedder, vec
 
 
 def _touch_index():
@@ -44,58 +46,83 @@ def test_every_tool_says_whether_it_is_read_only():
 
 # ---------- get_task_status(wait) ----------
 
-def _fake_task(monkeypatch, finish_after: float):
-    t0 = time.monotonic()
-    calls = []
+def _blocking_task():
+    """真实任务登记：runner 停在 Event 上，测试自己释放。返回 (task_id, event)。"""
+    release = threading.Event()
 
-    def status(task_id=None):
-        calls.append(1)
-        done = time.monotonic() - t0 >= finish_after
-        return {"id": task_id, "status": "done" if done else "running", "rows": len(calls)}
+    def runner(_tid):
+        release.wait(10)
+        return 0
 
-    monkeypatch.setattr(usecases, "task_status", status)
-    monkeypatch.setattr(mcp_server, "TASK_POLL_INTERVAL", 0.05)
-    return calls
+    return tasks.start("noop", runner), release
+
+
+def _wait_done(task_id, timeout=10.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        st = tasks.status(task_id)
+        if st["status"] != "running":
+            return st
+        time.sleep(0.01)
+    return tasks.status(task_id)
 
 
 def test_wait_returns_as_soon_as_the_task_finishes(monkeypatch):
-    _fake_task(monkeypatch, finish_after=0.3)
+    tid = tasks.start("noop", lambda _tid: (time.sleep(0.3), 0)[1])
+    monkeypatch.setattr(mcp_server, "TASK_POLL_INTERVAL", 0.05)
     t = time.monotonic()
-    res = _call("get_task_status", {"task_id": "t1", "wait": 30})
+    res = _call("get_task_status", {"task_id": tid, "wait": 30})
     assert res["status"] == "done" and time.monotonic() - t < 5
 
 
 def test_wait_gives_up_at_the_deadline_with_the_current_progress(monkeypatch):
-    _fake_task(monkeypatch, finish_after=999)
+    tid, release = _blocking_task()
+    monkeypatch.setattr(mcp_server, "TASK_POLL_INTERVAL", 0.05)
     monkeypatch.setattr(mcp_server, "TASK_WAIT_MAX", 0.3)       # wait 被夹到上限
-    t = time.monotonic()
-    res = _call("get_task_status", {"task_id": "t1", "wait": 60})
-    assert res["status"] == "running" and 0.25 < time.monotonic() - t < 5
+    try:
+        t = time.monotonic()
+        res = _call("get_task_status", {"task_id": tid, "wait": 60})
+        assert res["status"] == "running" and 0.25 < time.monotonic() - t < 5
+    finally:
+        release.set()
+        _wait_done(tid)
 
 
 def test_no_wait_and_no_task_id_do_not_poll(monkeypatch):
-    calls = _fake_task(monkeypatch, finish_after=999)
-    _call("get_task_status", {"task_id": "t1"})
-    assert len(calls) == 1                                      # 默认 wait=0：老行为
-    monkeypatch.setattr(usecases, "task_status", lambda task_id=None: [])
+    t = time.monotonic()
     res = asyncio.run(mcp_server.server.call_tool("get_task_status", {"wait": 5}))
     assert [c.text for c in res.content] == ["[]"]              # 空列表也要有一个文本块
+    assert time.monotonic() - t < 1
+    tid, release = _blocking_task()
+    try:
+        t = time.monotonic()
+        out = _call("get_task_status", {"task_id": tid})        # 默认 wait=0：不等待
+        assert out["status"] == "running" and time.monotonic() - t < 1
+    finally:
+        release.set()
+        _wait_done(tid)
 
 
 def test_a_waiting_call_does_not_block_other_tools(monkeypatch):
-    _fake_task(monkeypatch, finish_after=1.0)
+    tid, release = _blocking_task()
+    monkeypatch.setattr(mcp_server, "TASK_POLL_INTERVAL", 0.05)
 
     async def both():
         t = time.monotonic()
         slow = asyncio.create_task(mcp_server.server.call_tool(
-            "get_task_status", {"task_id": "t1", "wait": 30}))
+            "get_task_status", {"task_id": tid, "wait": 30}))
         await asyncio.sleep(0.05)
         await mcp_server.server.call_tool("get_task_status", {"task_id": "t2"})
         quick = time.monotonic() - t
+        release.set()
         await slow
         return quick
 
-    assert asyncio.run(both()) < 0.8
+    try:
+        assert asyncio.run(both()) < 0.8
+    finally:
+        release.set()
+        _wait_done(tid)
 
 
 def test_wait_against_a_real_export_task(wx):
@@ -134,31 +161,48 @@ def test_search_history_before_ts_alone_filters(wx):
     assert [_hit_ts(h) for h in res["hits"]] == [T0 + 120, T0 + 60] and res["truncated"] is False
 
 
-def test_semantic_search_over_budget_says_how_many_were_left_out(monkeypatch):
-    _touch_index()
-    hits = [{"msg_key": f"a|b|c|{i}|{T0}", "ts": T0, "content": "长" * 400, "distance": i / 10}
-            for i in range(8)]
-    monkeypatch.setattr(usecases, "semantic_search",
-                        lambda *a, **k: {"hits": [dict(h) for h in hits], "total": 8, "degraded": []})
+def _semantic_index(wx, n=8, content="长" * 400):
+    """合成索引 + 向量索引（确定性假 embedder，向量相同、距离全 0）。"""
+    cm = messages.chat_md5(FRIEND)
+    rows = [messages.make_row(
+        account=ACCT, chat_md5=cm, chat_id=FRIEND, shard="message_0.db", local_id=i + 1,
+        ts=T0 + i, msg_type=messages.TYPE_TEXT, sender_id=FRIEND, sender_name="张三",
+        is_self=0, content=f"{i:02d}{content}", media_hint=None) for i in range(n)]
+    with store.open() as con:
+        store.upsert_batch(con, rows)
+        con.commit()
+    con = vector.connect()
+    try:
+        vector.build_index(accounts=[ACCT], embedder=FakeEmbedder(default=vec(1.0)))
+    finally:
+        con.close()
+
+
+def test_semantic_search_over_budget_says_how_many_were_left_out(wx, monkeypatch):
+    _semantic_index(wx)
+    monkeypatch.setattr(vector, "default_embedder", lambda: FakeEmbedder(default=vec(1.0)))
     monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1000)
-    res = _call("semantic_search", {"query": "x"})
+    res = _call("semantic_search", {"query": "x", "account": ACCT})
     kept = len(res["hits"])
     assert res["truncated"] is True and 0 < kept < 8 and res["omitted"] == 8 - kept
-    assert [h["distance"] for h in res["hits"]] == [i / 10 for i in range(kept)]   # 最相近的留下
+    assert [h["distance"] for h in res["hits"]] == sorted(
+        h["distance"] for h in res["hits"])                 # 最相近的留下（距离升序）
     assert res["next_offset"] == kept and res["total"] == kept and "offset=next_offset" in res["hint"]
-    assert _call("semantic_search", {"query": "x", "offset": 30})["next_offset"] == 30 + kept
+    cont = _call("semantic_search", {"query": "x", "account": ACCT, "offset": 2})
+    assert cont["truncated"] is True
+    assert cont["next_offset"] == 2 + len(cont["hits"])
 
 
 def test_semantic_offset_is_passed_through_and_bounded(wx, monkeypatch):
-    _touch_index()
-    seen, real = {}, usecases.semantic_search
-    monkeypatch.setattr(usecases, "semantic_search",
-                        lambda *a, **k: seen.update(k) or {"hits": [], "total": 0, "degraded": []})
-    _call("semantic_search", {"query": "x", "offset": 20})
-    assert seen["offset"] == 20
-    monkeypatch.setattr(usecases, "semantic_search", real)     # 别用 undo()：会连 conftest 的隔离一起撤掉
+    _semantic_index(wx, n=3, content="短句")
+    monkeypatch.setattr(vector, "default_embedder", lambda: FakeEmbedder(default=vec(1.0)))
+    allhits = _call("semantic_search", {"query": "x", "account": ACCT})
+    assert len(allhits["hits"]) == 3
+    shifted = _call("semantic_search", {"query": "x", "account": ACCT, "offset": 1})
+    assert len(shifted["hits"]) == 2                        # offset 确实传下去了
     res = _call("semantic_search", {"query": "x", "offset": 5000, "account": ACCT})
     assert "offset" in res["error"]                             # 超出 KNN 能取到的范围：明说，不静默夹取
+
 
 
 def test_full_text_tools_mark_their_results_untrusted(wx, monkeypatch):
@@ -167,9 +211,13 @@ def test_full_text_tools_mark_their_results_untrusted(wx, monkeypatch):
     export.run_export(ACCT)
     assert _call("get_recent_messages", {"contact": "张三", "account": ACCT})["untrusted"] is True
     assert _call("search_history", {"query": "标记", "account": ACCT})["untrusted"] is True
-    monkeypatch.setattr(usecases, "semantic_search",
-                        lambda *a, **k: {"hits": [], "total": 0, "degraded": []})
-    assert _call("semantic_search", {"query": "x"})["untrusted"] is True
+    con = vector.connect()
+    try:
+        vector.build_index(accounts=[ACCT], embedder=FakeEmbedder(default=vec(1.0)))
+    finally:
+        con.close()
+    monkeypatch.setattr(vector, "default_embedder", lambda: FakeEmbedder(default=vec(1.0)))
+    assert _call("semantic_search", {"query": "标记", "account": ACCT})["untrusted"] is True
 
 
 def test_wait_on_an_unknown_task_errors_at_once():

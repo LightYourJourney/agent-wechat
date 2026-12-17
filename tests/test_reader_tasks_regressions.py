@@ -14,6 +14,7 @@ import pytest
 from agent_wechat import (decrypt, errors, export, keys, mcp_server, private, purge, reader,
                           store, sync, tasks, usecases)
 from helpers import patch_atomic_failure
+from test_chat_export import ACCT as EXPORT_ACCT
 from test_msg_key_v10 import ACCT, T0, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import FRIEND, md5
 
@@ -300,11 +301,9 @@ def test_chat_index_turns_an_unreadable_tree_into_a_project_error(tmp_path, monk
 # ---------- 10. 会话导出：写失败不许是成功 ----------
 
 def _export_env(monkeypatch, tmp_path):
-    """最小的会话导出环境：索引里一条消息，桩掉名字解析与媒体探测（同 test_chat_export）。"""
+    """最小的会话导出环境：合成 contact.db + 索引里一条消息（同 test_chat_export）。"""
     import test_chat_export as tce
-    monkeypatch.setattr(usecases, "ChatContext", tce._Ctx)
-    monkeypatch.setattr(usecases, "message_media", lambda *a, **k: usecases.MessageMediaResult(
-        chat_id="wxid_testacct02", out_dir=str(tmp_path), states=[], counts={}))
+    tce.build_chat_wx(tmp_path, monkeypatch)
     with store.open() as con:
         tce._seed(con)
     return tmp_path / "media"
@@ -320,7 +319,7 @@ def _fail_writes(monkeypatch, suffixes):
 def test_chat_export_reports_the_formats_it_could_not_write(monkeypatch, tmp_path):
     out = _export_env(monkeypatch, tmp_path)
     _fail_writes(monkeypatch, ["md"])
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(out), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(out), account=EXPORT_ACCT)
     assert res.missing == ("md",) and len(res.files) == 1
 
 
@@ -330,7 +329,8 @@ def test_mcp_export_chat_is_an_error_when_nothing_was_written(monkeypatch, tmp_p
     monkeypatch.setattr(private, "HOME_DIR", tmp_path)          # out 在数据目录之下：过 MCP 的放行
     _fail_writes(monkeypatch, ["html", "md"])
     r = asyncio.run(mcp_server.server.call_tool(
-        "export_chat", {"contact": "wxid_testacct02", "out_dir": str(out), "account": "acct"}))
+        "export_chat", {"contact": "wxid_testacct02", "out_dir": str(out),
+                        "account": EXPORT_ACCT}))
     res = json.loads(r.content[0].text)
     assert "index.html" in res["error"] and "index.md" in res["error"]
     assert "磁盘空间" in res["hint"] and "files" not in res
@@ -341,7 +341,8 @@ def test_mcp_export_chat_names_a_partially_failed_format(monkeypatch, tmp_path):
     monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     _fail_writes(monkeypatch, ["md"])
     r = asyncio.run(mcp_server.server.call_tool(
-        "export_chat", {"contact": "wxid_testacct02", "out_dir": str(out), "account": "acct"}))
+        "export_chat", {"contact": "wxid_testacct02", "out_dir": str(out),
+                        "account": EXPORT_ACCT}))
     res = json.loads(r.content[0].text)
     assert res["missing"] == ["md"] and len(res["files"]) == 1 and "index.md" in res["hint"]
 

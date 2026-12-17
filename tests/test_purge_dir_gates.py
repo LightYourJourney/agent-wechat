@@ -17,7 +17,7 @@ import pytest
 from agent_wechat import (cli, errors, exclusions, messages, private, purge, reader, store, sync,
                           tasks)
 
-from test_cli import _isolate, _stub_resolution
+from test_cli import ACCT, _contact_tree, _isolate
 from test_purge_registry import _redirect
 
 
@@ -146,7 +146,7 @@ def _seed_no_index(tmp_path, monkeypatch) -> tuple[pathlib.Path, str]:
     with store.open() as con:
         exclusions.add(con, [(f"a|{md5}|message_0.db|1", "a", md5)])
     (home / "index.db").unlink()                   # 模拟 purge --index
-    _stub_resolution(monkeypatch, "victim")
+    _contact_tree(tmp_path, monkeypatch)
     return home, md5
 
 
@@ -158,7 +158,7 @@ def test_purge_chat_without_index_replaces_an_unreadable_registry(tmp_path, monk
     tasks.TASKS_FILE.write_text("{ not json victim")
 
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
 
     assert ei.value.code == 0
     reg = json.loads(tasks.TASKS_FILE.read_text())
@@ -175,7 +175,7 @@ def test_purge_chat_without_index_refuses_while_a_task_is_running(
                "pid": os.getpid(), "started_at": now, "updated_at": now}}))
 
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
 
     assert ei.value.code == 1
     assert "有长任务正在运行（chat_export）" in capsys.readouterr().err
@@ -187,7 +187,7 @@ def test_purge_chat_without_index_and_clean_traces_still_exits_0(tmp_path, monke
     reader.hints_path().write_text(json.dumps({"version": 1, "entries": [
         ["/x/message_0.db", md5, "d", 1]]}))
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
     assert ei.value.code == 0
 
 

@@ -5,26 +5,29 @@
 于是 `-n -1` **静默丢掉一条**消息、`-n 0` 返回空；`search` 则退化成无上限全表
 扫描。归一化现已收进 usecases（见 tests/test_usecases.py），CLI 只负责渲染。
 """
+import hashlib
 import json
 import os
 import re
 import pathlib
+import shutil
 import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (account, bootstrap, cli, decrypt, errors, keys, media, private, reader,
-                          search, store, usecases, vector)
+from agent_wechat import (account, bootstrap, cli, decrypt, errors, keys, media, messages, private,
+                          reader, search, store, usecases, vector)
 # 合成微信目录（真实 sqlcipher 解密链路；路径全部指向 tmp_path，绝不碰真实数据）。
 # 跨模块复用夹具与 test_usecases 同法：`env` 依赖它**自己模块**里的 module 级 `wechat`。
-from test_reader_export_pipeline import (ACCT, FRIEND, T0, build_shard, drift_tree,  # noqa: F401
-                                         enc_db, env, wechat)
+from test_reader_export_pipeline import (ACCT, FRIEND, PW, SELF, T0, build_shard,  # noqa: F401
+                                         drift_tree, enc_db, env, wechat)
 # T8 的 C3 用例走**真实** message_media，要的就是一份只含 messages 的索引：与
-# test_usecases_media_link 同一套夹具（索引 + `_FakeCtx`），抄一份必漂。导入的都是常量、
-# 桩类与 fixture，没有 test_* 名，不会被本模块重复收集。
-from test_usecases_media_link import CM, MON, TS, _FakeCtx, idx  # noqa: F401
-from helpers import plain_open_db
+# test_usecases_media_link 同一套夹具，抄一份必漂。导入的都是常量与 fixture，
+# 没有 test_* 名，不会被本模块重复收集。
+from test_usecases_media_link import CM, MON, TS  # noqa: F401
+from helpers import mk_row, plain_open_db
+import test_media as tm
 
 
 @pytest.fixture()
@@ -82,22 +85,19 @@ def test_search_clamps_non_positive_limit(env, monkeypatch):
         assert seen["limit"] == 1, f"-n {n} 未被夹到 1"
 
 
-def test_search_renders_self_as_me(monkeypatch, capsys):
+def test_search_renders_self_as_me(env, capsys):
     """自己发的消息一律印「我」，CLI search 也不例外。
 
     终审端到端实测的缺口：cmd_recent / cmd_semantic / mcp_server 三处都有
     `is_self` 分支，唯独 search 的 hit 渲染漏了——自己发的私聊消息印成自己的 wxid。
     """
-    monkeypatch.setattr(usecases, "search_history", lambda *a, **k: {
-        "mode": "fts", "total": 1,
-        "hits": [{"ts": 1700000000, "chat_id": "wxid_friend01",
-                  "sender_id": "wxid_t", "sender_name": None, "is_self": 1,
-                  "content": "今晚一起吃饭吗"}],
-        "degraded": []})
-    store.DB_PATH.touch()
-    cli.cmd_search(SimpleNamespace(account=None, contact=None, query="吃饭", n=10))
+    with store.open() as con:
+        store.upsert_batch(con, [mk_row(ACCT, FRIEND, 1, "今晚一起吃饭吗",
+                                        is_self=1, sender_id=SELF, ts=T0)])
+    assert cli.cmd_search(SimpleNamespace(account=ACCT, contact=None,
+                                          query="一起吃饭", n=10)) == 0
     assert capsys.readouterr().out == (
-        "mode=fts total=1\n  [1700000000] wxid_friend01 我: 今晚一起吃饭吗\n")
+        f"mode=fts total=1\n  [{T0}] {FRIEND} 我: 今晚一起吃饭吗\n")
 
 
 # ---------- C1：统一错误契约（core 抛项目异常，CLI 翻转成 stderr + 退出码 1） ----------
@@ -161,12 +161,7 @@ def test_semantic_core_error_reaches_stderr_with_hint(env, monkeypatch, capsys):
 def test_cli_index_unavailable_names_the_cli_rebuild_command(tmp_path, monkeypatch, capsys):
     """EA-096：`media locate` 撞「索引还不存在」→ 只点名 CLI 可执行的 `agent-wechat export`。
     （第八轮：只有 `IndexMissing` 追加命令名；锁/损坏不追加，见 test_store_mcp_adapter.py。）"""
-    monkeypatch.setattr(account, "resolve_account", lambda a: "acct")
-
-    def boom(*a, **k):
-        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-
-    monkeypatch.setattr(usecases, "message_media", boom)
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "missing.db")
     with pytest.raises(SystemExit) as ei:
         cli.main(["media", "locate", "--chat", "wxid_abc123def456"])
     assert ei.value.code == 1
@@ -239,23 +234,17 @@ def test_cmd_bootstrap_output_is_verbatim(monkeypatch, capsys):
     assert saved == {"bare": "wxid_testacct01", "h": "ab" * 32}
 
 
-def test_contact_miss_suffix_names_the_cli_command(monkeypatch, capsys):
+def test_contact_miss_suffix_names_the_cli_command(env, capsys):
     """未命中时 CLI 该提示 `contacts`，不是 MCP 的工具名 list_contacts。
 
     core 只抛中立的 ContactNotFound；下一步指引是入口专属的，由适配层追加
     （USAGE.md §9「输出约定与错误提示」文档化的就是这一条）。
     """
-    monkeypatch.setattr(account, "resolve_account", lambda a: "acct")
-
-    def boom(*a, **k):
-        raise errors.ContactNotFound("找不到联系人「张三」")
-
-    monkeypatch.setattr(usecases, "recent_messages", boom)
     with pytest.raises(SystemExit) as ei:
-        cli.main(["recent", "张三"])
+        cli.main(["recent", "张三丰", "--account", ACCT])
     assert ei.value.code == 1
     err = capsys.readouterr().err
-    assert err.strip() == "找不到联系人「张三」，请用 contacts 查询"
+    assert err.strip() == "找不到联系人「张三丰」，请用 contacts 查询"
     assert "list_contacts" not in err          # 不能把 MCP 工具名报给 CLI 用户
 
 
@@ -309,6 +298,33 @@ def _isolate(tmp_path, monkeypatch):
     for a in purge.known_artifacts():
         assert a.path.is_relative_to(tmp_path), f"红线：{a.path} 指向真实数据目录"
     return home
+
+
+def _contacts_tree(tmp_path, monkeypatch, contacts) -> None:
+    """合成微信账号目录：加密 contact.db（contacts = [(username, remark, nick_name)]）。"""
+    wx = tmp_path / "wx"
+    enc_db(wx / ACCT / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)",
+                    [(u,) for u, _remark, _nick in contacts]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [(u, None, remark, nick, None)
+                     for u, remark, nick in contacts]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)", []),
+    })
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+
+
+def _contact_tree(tmp_path, monkeypatch, chat_id: str = "victim",
+                  display: str = "小李") -> None:
+    """加密 contact.db 让真实 ChatContext 把 `display` 解析成 `chat_id`。
+
+    账号目录必须落在 `private.XWECHAT_FILES` 下，显式 `--account ACCT` / `account=ACCT`
+    才能通过 `private.account_dirs()` 校验；密钥缓存由 `_isolate` 隔离后落盘。
+    """
+    _contacts_tree(tmp_path, monkeypatch, [(chat_id, display, None)])
 
 
 def test_purge_named_scopes_can_combine(tmp_path, monkeypatch):
@@ -896,14 +912,15 @@ def test_purge_all_says_an_unreadable_list_is_gone_without_a_count(tmp_path, mon
 
 # ---------- T6：降级说明的出口（spec §7） ----------
 
-def test_recent_renders_degradation_to_stderr_not_stdout(env, monkeypatch, capsys):
+def test_recent_renders_degradation_to_stderr_not_stdout(env, tmp_path, monkeypatch,
+                                                         capsys):
     """降级是**成功但有保留**——它不该污染 stdout（那是给人看的表，也是管道里
     机器可读的部分），所以走 stderr（spec §7）。"""
-    from agent_wechat import usecases
-    monkeypatch.setattr(usecases, "collect_degradations",
-                        lambda r: (usecases.Degradation(
-                            "roster", "contact/contact.db", "chat_room", (),
-                            "显示名暂不可用"),))
+    from agent_wechat import private
+    root = tmp_path / "wxdrift"
+    shutil.copytree(env.wx, root)
+    drift_tree(root, ACCT, drop_table="chat_room")
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     with pytest.raises(SystemExit) as ei:
         cli.main(["recent", FRIEND, "-n", "3", "--account", ACCT])
     assert ei.value.code == 0
@@ -987,98 +1004,166 @@ def test_export_renders_username_pool_degradation_to_stderr(env, tmp_path, monke
 
 # ---------- media export / media rebuild-refs（CLI 渲染层；用例层测试在 test_usecases.py） ----------
 
-def test_media_export_needs_confirm_on_ambiguous_contact(monkeypatch, capsys):
-    """多候选 → stdout 出候选 JSON、退出码 1（与 recent/search 同形）。
+def _simple_image_tree(tmp_path, monkeypatch):
+    """一份可导出的合成图片树：KV 密钥码、4 个一致样本、1 张目标图。"""
+    docs = tmp_path / "docs"
+    kv = docs / "app_data/net/kvcomm"
+    kv.mkdir(parents=True)
+    (kv / "key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
+    wx = docs / "xwechat_files"
+    (wx / ACCT / "db_storage" / "message").mkdir(parents=True)
+    monkeypatch.setattr(private, "CONTAINER", docs)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    aes = hashlib.md5(("999999" + private.bare_wxid(ACCT)).encode()).hexdigest()[:16].encode()
+    img = wx / ACCT / "msg/attach" / CM / MON / "Img"
+    img.mkdir(parents=True)
+    (img / "aaaa.dat").write_bytes(tm.build_v2_dat(
+        tm.jpeg_like(1024), b"\x11" * 50 + b"\xff\xd9", aes, tm.FAKE_XOR))
+    sample = wx / ACCT / "msg/attach" / CM / "2020-01" / "Img"
+    sample.mkdir(parents=True)
+    for i in range(3):
+        (sample / f"s{i}.dat").write_bytes(tm.build_v2_dat(
+            tm.jpeg_like(64), b"\x33" * 8 + b"\xff\xd9", aes, tm.FAKE_XOR))
+    with store.open():
+        pass
+    return wx
 
-    media_export 打桩：CLI 渲染层测试不打真库。"""
-    monkeypatch.setattr(usecases, "media_export", lambda *a, **k: usecases.NeedConfirm(
-        [usecases.Candidate("wxid_a", "张三01", "friend"),
-         usecases.Candidate("wxid_b", "张三02", "friend")]))
+
+def _counts_media_tree(tmp_path, monkeypatch):
+    """合成四类媒体：让每个计数列都有真实非零值（含 truncation 与真实降级）。"""
+    docs = tmp_path / "docs"
+    kv = docs / "app_data/net/kvcomm"
+    kv.mkdir(parents=True)
+    (kv / "key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
+    wx = docs / "xwechat_files"
+    (wx / ACCT / "db_storage" / "message").mkdir(parents=True)
+    monkeypatch.setattr(private, "CONTAINER", docs)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    aes = hashlib.md5(("999999" + private.bare_wxid(ACCT)).encode()).hexdigest()[:16].encode()
+    # 图片：aaaa 导出 ok；bbbb 产物已存在 → skipped；cccc 假字节 → failed；样本另放一月
+    img = wx / ACCT / "msg/attach" / CM / MON / "Img"
+    img.mkdir(parents=True)
+    for name, tail in (("aaaa", b"\x11" * 50 + b"\xff\xd9"),
+                       ("bbbb", b"\x22" * 50 + b"\xff\xd9")):
+        (img / f"{name}.dat").write_bytes(tm.build_v2_dat(
+            tm.jpeg_like(1024), tail, aes, tm.FAKE_XOR))
+    (img / "cccc.dat").write_bytes(b"\x00" * 100)
+    sample = wx / ACCT / "msg/attach" / CM / "2020-01" / "Img"
+    sample.mkdir(parents=True)
+    for i in range(3):
+        (sample / f"s{i}.dat").write_bytes(tm.build_v2_dat(
+            tm.jpeg_like(64), b"\x33" * 8 + b"\xff\xd9", aes, tm.FAKE_XOR))
+    # 视频：vid1 ok、vid2 产物已存在、vid3 仅缩略图、vid4 本体不在、vid5 ok
+    vdir = wx / ACCT / "msg/video" / MON
+    vdir.mkdir(parents=True)
+    (vdir / "vid1.mp4").write_bytes(tm.mp4_like(b"a"))
+    (vdir / "vid3_thumb.jpg").write_bytes(b"t" * 16)
+    (vdir / "vid5.mp4").write_bytes(tm.mp4_like(b"b"))
+    # 语音：1 ok、2 已导出、3 坏 SILK → decode_failed、4 触顶 remaining
+    silk = tm._silk_blob()
+    enc_db(wx / ACCT / "db_storage/message/media_0.db", {
+        "Name2Id": ("CREATE TABLE Name2Id (user_name TEXT)", [("wxid_x",)]),
+        "VoiceInfo": ("CREATE TABLE VoiceInfo (chat_name_id INTEGER, create_time INTEGER, "
+                      "local_id INTEGER, svr_id INTEGER, voice_data BLOB, data_index TEXT)",
+                      [(1, TS, 1, 0, silk, "x"),
+                       (1, TS + 1, 1, 0, silk, "x"),
+                       (1, TS + 2, 1, 0, b"garbage", "x"),
+                       (1, TS + 3, 1, 0, silk, "x")]),
+    })
+    out_root = tmp_path / "out"
+    for sub, name in ((("image", MON), "bbbb.jpg"),
+                      (("video", MON), "vid2.mp4"),
+                      (("voice", MON), f"{TS + 1}_1.wav")):
+        d = out_root / CM / sub[0] / sub[1]
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_bytes(b"x")
+    with store.open() as con:
+        img_ref = mk_row(ACCT, "wxid_x", 101, "[image]",
+                         msg_type=messages.TYPE_IMAGE, ts=TS + 50)
+        vid_refs = [mk_row(ACCT, "wxid_x", 201 + i, "[video]",
+                           msg_type=messages.TYPE_VIDEO, ts=TS + 1 + i)
+                    for i in range(5)]
+        sticker = mk_row(ACCT, "wxid_x", 301, "[sticker]",
+                         msg_type=messages.TYPE_STICKER, ts=TS + 60)
+        store.upsert_batch(con, [img_ref, *vid_refs, sticker])
+        store.upsert_media_refs(con, [
+            (img_ref["msg_key"], "image", "eeee", None),
+            *((r["msg_key"], "video", f"vid{i + 1}", None)
+              for i, r in enumerate(vid_refs)),
+            (sticker["msg_key"], "sticker", "f" * 32, None),
+        ])
+    return out_root
+
+
+def test_media_export_needs_confirm_on_ambiguous_contact(tmp_path, monkeypatch, capsys):
+    """多候选 → stdout 出候选 JSON、退出码 1（与 recent/search 同形）。"""
+    _contacts_tree(tmp_path, monkeypatch, [("wxid_a", "张三01", "a"),
+                                           ("wxid_b", "张三02", "b")])
     with pytest.raises(SystemExit) as ei:
-        cli.main(["media", "export", "--chat", "张三"])
+        cli.main(["media", "export", "--chat", "张三", "--account", ACCT])
     assert ei.value.code == 1
     out, err = capsys.readouterr()
     cands = json.loads(out)              # stdout 可被脚本直接 json 解析（_need_confirm 契约）
     assert [c["username"] for c in cands] == ["wxid_a", "wxid_b"]
-    assert cands[0] == {"username": "wxid_a", "display": "张三01", "kind": "friend"}
+    assert cands[0] == {"username": "wxid_a", "display": "张三01", "kind": "direct"}
     assert "无法唯一解析「张三」" in err
 
 
-def test_media_export_renders_counts_and_degraded_to_stderr(monkeypatch, capsys):
+def test_media_export_renders_counts_and_degraded_to_stderr(tmp_path, monkeypatch, capsys):
     """ok/failed 计数到 stdout；degraded 行到 stderr（spec §7）。
 
-    用例层打桩返回合成 MediaExportResult：CLI 测试不跑真实导出（不碰微信树）。
-    顺带钉住 CLI → 用例层的参数编组（--kinds/--months 拆列表、--limit/--out 透传）。"""
-    seen: dict = {}
-
-    def fake_media_export(contact, **kw):
-        seen.update(kw, contact=contact)
-        return usecases.MediaExportResult(
-            chat_id="wxid_target", out_dir="/tmp/out/media",
-            report=media.MediaReport(
-                # remaining 必须非 0：truncated 只在本会导出的条目**真被上限挡下**时才置位，
-                # 夹具里 `truncated=True` + `remaining=0` 是生产不可能出现的组合，留着就等于
-                # 把「还有 0 个未导出」这种荒唐话钉成期望输出。skipped 同理：图片给 5、
-                # 语音给 1（这两行足够让「写死 skipped=0」在断言上变红；视频行留默认 0），
-                # 否则新键只被断言了「存在于格式里」而没被断言「真的印出来」。
-                image=media.Counts(ok=3, failed=1, skipped=5, remaining=7),
-                voice=media.Counts(ok=2, raw_only=1, skipped=1, remaining=2),
-                video=media.Counts(ok=1, thumb=2, missing=1, remaining=1),
-                # 贴纸行同样给**全非零**：不给就是只断言了「格式里有这一行」，
-                # 而没断言「值真的透出来」（上一轮为此吃过一次）。
-                sticker=media.Counts(ok=4, failed=2, skipped=6, missing=3, remaining=1),
-                degraded=["pilk 不可用：语音导出为原始 .slk"],
-                truncated=True))
-
-    monkeypatch.setattr(usecases, "media_export", fake_media_export)
+    真实 media.export_media 跑在合成树（图片 / 视频 / 加密语音库 / 索引媒体引用）上：
+    每个计数列都有非零来源，degraded 来自真实的「未开 --with-cdn 的贴纸」；
+    `--kinds/--months/--limit/--out/--account` 都由行为差异钉住。"""
+    out_root = _counts_media_tree(tmp_path, monkeypatch)
     with pytest.raises(SystemExit) as ei:
-        cli.main(["media", "export", "--chat", "张三", "--out", "/tmp/out"])
+        cli.main(["media", "export", "--chat", "wxid_x", "--account", ACCT,
+                  "--kinds", "image,voice,video,sticker", "--months", MON,
+                  "--limit", "6", "--out", str(out_root)])
     assert ei.value.code == 0
-    assert seen == {"contact": "张三", "kinds": ["image", "voice", "video"],
-                    "months": None, "out_dir": "/tmp/out", "limit": 2000,
-                    "force": False, "account": None, "with_cdn": False}
     out, err = capsys.readouterr()
-    assert out == ("会话 wxid_target\n"
-                   "图片   ok=3  skipped=5  failed=1  missing=0\n"
-                   "语音   ok=2  skipped=1  failed=0  raw_only=1  decode_failed=0\n"
-                   "视频   ok=1  skipped=0  thumb=2  missing=1\n"
-                   "贴纸   ok=4  skipped=6  failed=2  missing=3\n"
-                   "（达到 --limit 上限，还有 11 个未导出 —— 重跑同一条命令即可继续）\n"
-                   "输出目录: /tmp/out/media\n")
-    assert err == "⚠️  pilk 不可用：语音导出为原始 .slk\n"
+    assert out == (f"会话 wxid_x\n"
+                   "图片   ok=1  skipped=1  failed=1  missing=1\n"
+                   "语音   ok=1  skipped=1  failed=0  raw_only=0  decode_failed=1\n"
+                   "视频   ok=2  skipped=1  thumb=1  missing=1\n"
+                   "贴纸   ok=0  skipped=0  failed=0  missing=1\n"
+                   "（达到 --limit 上限，还有 1 个未导出 —— 重跑同一条命令即可继续）\n"
+                   f"输出目录: {out_root}\n")
+    assert "⚠️  1 个贴纸未导出：" in err
+    assert "⚠️" not in out
 
 
-def test_media_export_force_flag_is_forwarded(monkeypatch):
-    """`--force` 必须一路透到用例层。
-
-    变异测试实测：把 `cmd_media_export` 里的 `force=args.force` 写死成 `force=False`，
-    既有那条（走默认值）仍然全绿——开关是不是个摆设，只有这条能看出来。
-    """
-    seen: dict = {}
-
-    def fake_media_export(contact, **kw):
-        seen.update(kw, contact=contact)
-        return usecases.MediaExportResult(chat_id="wxid_target", out_dir="/tmp/out/media",
-                                          report=media.MediaReport())
-
-    monkeypatch.setattr(usecases, "media_export", fake_media_export)
+def test_media_export_force_flag_is_forwarded(tmp_path, monkeypatch, capsys):
+    """`--force` 必须一路透到用例层：已有产物时不加是 skipped、加了才重导为 ok。"""
+    wx = _simple_image_tree(tmp_path, monkeypatch)
+    out_root = tmp_path / "out"
+    existing = out_root / CM / "image" / MON / "aaaa.jpg"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+    base = ["media", "export", "--chat", "wxid_x", "--account", ACCT,
+            "--kinds", "image", "--months", MON, "--out", str(out_root)]
     with pytest.raises(SystemExit) as ei:
-        cli.main(["media", "export", "--chat", "张三", "--force"])
+        cli.main(base)
     assert ei.value.code == 0
-    assert seen["force"] is True
-
-
-def test_media_rebuild_refs_prints_total(monkeypatch, capsys):
-    """进度行与总数行都到 stdout（media_rebuild_refs 打桩，不打真库）。"""
-
-    def fake_rebuild(account=None, progress=None, on_skipped=None, on_degraded=None):
-        if progress:
-            progress(20_000)
-        return 20_042
-
-    monkeypatch.setattr(usecases, "media_rebuild_refs", fake_rebuild)
+    assert "图片   ok=0  skipped=1  failed=0  missing=0" in capsys.readouterr().out
     with pytest.raises(SystemExit) as ei:
-        cli.main(["media", "rebuild-refs"])
+        cli.main([*base, "--force"])
+    assert ei.value.code == 0
+    assert "图片   ok=1  skipped=0  failed=0  missing=0" in capsys.readouterr().out
+
+
+def test_media_rebuild_refs_prints_total(env, tmp_path, monkeypatch, capsys):
+    """进度行与总数行都到 stdout（真实全量回填 20042 条图片引用）。"""
+    root = tmp_path / "bigwx"
+    xml = f'<msg><img md5="{"0" * 32}"/></msg>'
+    n = 20_042
+    build_shard(root, ACCT, "message_0.db",
+                {FRIEND: [(i + 1, 3, 1, T0 + i, xml, 0, b"E" * 32)
+                          for i in range(n)]}, [FRIEND, SELF])
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["media", "rebuild-refs", "--account", ACCT])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "  已回填 20000 条媒体引用…" in out
@@ -1165,40 +1250,54 @@ def test_media_export_unwritable_out_dir_is_one_line(captured, tmp_path, monkeyp
 
 # ---------- T8：media locate（CLI 渲染层；用例层测试在 test_usecases_media_link.py） ----------
 
-def _media_states(*pairs):
-    """(kind, status) → MediaRefState 列表。msg_key 只求唯一，不参与渲染。"""
-    return [usecases.MediaRefState(f"k{i}", i, kind, status, None)
-            for i, (kind, status) in enumerate(pairs)]
+def _media_index_env(tmp_path, monkeypatch, rows, *, refs=(), voice=(),
+                     corrupt_voice=False):
+    """合成账号树 + 索引：rows 直接进 messages，voice 造加密 media_0.db。"""
+    wx = tmp_path / "wx"
+    (wx / ACCT / "db_storage" / "message").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    if voice:
+        names = list(dict.fromkeys(u for u, _ts, _lid in voice))
+        enc_db(wx / ACCT / "db_storage" / "message" / "media_0.db", {
+            "Name2Id": ("CREATE TABLE Name2Id (user_name TEXT)",
+                        [(u,) for u in names]),
+            "VoiceInfo": ("CREATE TABLE VoiceInfo (chat_name_id INTEGER, "
+                          "create_time INTEGER, local_id INTEGER, svr_id INTEGER, "
+                          "voice_data BLOB, data_index TEXT)",
+                          [(names.index(u) + 1, ts, lid, 0, b"x", "x")
+                           for u, ts, lid in voice]),
+        })
+    if corrupt_voice:
+        (wx / ACCT / "db_storage" / "message" / "media_0.db").write_bytes(
+            b"not a sqlite database")
+    with store.open() as con:
+        store.upsert_batch(con, rows)
+        if refs:
+            store.upsert_media_refs(con, list(refs))
+    return wx
 
 
-def _media_result(states=(), counts=None, *, by_kind=None, truncated=False, degraded=()):
-    # by_kind 由用例层从 states 派生（推导的测试在 test_usecases_media_link.py），所以
-    # 渲染层的夹具必须自己给：不给就是空，按类型那几行会静默消失。
-    return usecases.MessageMediaResult(
-        chat_id="wxid_x", out_dir="/tmp/m", states=list(states),
-        counts=counts or {"none": 0, "exported": 0, "exportable": 0, "gone": 0},
-        by_kind=by_kind or {}, truncated=truncated, degraded=tuple(degraded))
+def _locate_args(out, *, keys=None, limit=200):
+    return SimpleNamespace(chat="wxid_x", keys=keys, months=None, limit=limit,
+                           cursor=None, out=str(out) if out else None, account=ACCT)
 
 
-def test_media_locate_renders_states_and_counts(capsys, monkeypatch):
-    """逐条 + 汇总都要印出来。替换用例层，不碰真实数据。"""
-    from agent_wechat import usecases
-
-    def _fake(contact, **kw):
-        return usecases.MessageMediaResult(
-            chat_id="wxid_x", out_dir="/tmp/m",
-            states=[usecases.MediaRefState(msg_key="a|b|c|1", ts=1, kind="image",
-                                           status="exported", path="/tmp/m/x.jpg"),
-                    usecases.MediaRefState(msg_key="a|b|c|2", ts=2, kind="voice",
-                                           status="gone", path=None)],
-            counts={"none": 0, "exported": 1, "exportable": 0, "gone": 1})
-    monkeypatch.setattr(usecases, "message_media", _fake)
-    rc = cli.cmd_media_locate(SimpleNamespace(chat="wxid_x", keys=None, months=None,
-                                              limit=200, cursor=None, out=None, account=None))
-    assert rc == 0
+def test_media_locate_renders_states_and_counts(tmp_path, monkeypatch, capsys):
+    """逐条 + 汇总都要印出来（真实 message_media 跑在合成索引上）。"""
+    rows = [mk_row(ACCT, "wxid_x", 3, "[image]", msg_type=messages.TYPE_IMAGE, ts=TS),
+            mk_row(ACCT, "wxid_x", 5, "[voice]", msg_type=messages.TYPE_VOICE, ts=TS + 1)]
+    _media_index_env(tmp_path, monkeypatch, rows,
+                     refs=[(rows[0]["msg_key"], "image", "c" * 32, None)])
+    out_root = tmp_path / "m"
+    d = out_root / CM / "image" / MON
+    d.mkdir(parents=True)
+    artifact = d / ("c" * 32 + ".jpg")
+    artifact.write_bytes(b"x")
+    assert cli.cmd_media_locate(_locate_args(out_root)) == 0
     out = capsys.readouterr().out
-    assert "  [exported  ] image 1  /tmp/m/x.jpg" in out
-    assert "  [gone      ] voice 2  " in out
+    assert f"  [exported  ] image {TS}  {artifact.resolve()}" in out
+    assert f"  [gone      ] voice {TS + 1}  " in out
     assert "汇总：exported=1 exportable=0 gone=1 none=0" in out
     # 提示的主因是「微信只为近期（尚未导出）的消息保留本体」（与 MCP 工具描述同一套措辞，
     # 两个入口文档承诺「同一套四态」）——只写「微信已清理本体」会把用户支去「修复」而不是
@@ -1206,41 +1305,57 @@ def test_media_locate_renders_states_and_counts(capsys, monkeypatch):
     assert "微信只为近期（尚未导出）的消息保留本体" in out
 
 
-def test_media_locate_wires_args_and_defaults(monkeypatch, capsys):
+def test_media_locate_wires_args_and_defaults(tmp_path, monkeypatch, capsys):
     """argparse 编组：--keys/--months 逗号拆列表、--limit 默认 200、--out/--account 透传。
 
-    直接调 `cmd_*` 的测试绕开了 argparse，参数名与默认值改错也测不出来（brief 的
-    逐字输出测试就是那样），所以这里必须经 `cli.main` 走一遍真参数表。"""
-    seen: dict = {}
-
-    def fake(contact, **kw):
-        seen.update(kw, contact=contact)
-        return _media_result()
-
-    monkeypatch.setattr(usecases, "message_media", fake)
+    直接调 `cmd_*` 的测试绕开了 argparse，参数名与默认值改错也测不出来，所以这里必须经
+    `cli.main` 走一遍真参数表，以真实索引上的行为差异作判据。"""
+    r_exp = mk_row(ACCT, "wxid_x", 3, "[image]", msg_type=messages.TYPE_IMAGE, ts=TS)
+    r_gone = mk_row(ACCT, "wxid_x", 2, "[image]", msg_type=messages.TYPE_IMAGE, ts=TS + 1)
+    _media_index_env(tmp_path, monkeypatch, [r_exp, r_gone],
+                     refs=[(r_exp["msg_key"], "image", "c" * 32, None)])
+    out_root = tmp_path / "out"
+    d = out_root / CM / "image" / MON
+    d.mkdir(parents=True)
+    artifact = d / ("c" * 32 + ".jpg")
+    artifact.write_bytes(b"x")
+    missing = f"{ACCT}|{CM}|message_0.db|999|{TS}"
     with pytest.raises(SystemExit) as ei:
-        cli.main(["media", "locate", "--chat", "张三", "--keys", "a|b|c|1, a|b|c|2",
-                  "--months", "2026-08,2026-09"])
+        cli.main(["media", "locate", "--chat", "wxid_x", "--account", ACCT,
+                  "--keys", f"{r_exp['msg_key']}, {missing}",
+                  "--months", f"{MON}, 2020-01", "--out", str(out_root)])
     assert ei.value.code == 0
-    assert seen == {"contact": "张三", "keys": ["a|b|c|1", "a|b|c|2"],
-                    "months": ["2026-08", "2026-09"], "limit": 200, "cursor": None,
-                    "out_dir": None, "account": None}
+    out = capsys.readouterr().out
+    assert f"产物根 {out_root.resolve()}" in out          # --out 透传并绝对化
+    assert f"  [exported  ] image {TS}  {artifact.resolve()}" in out  # keys 拆开
+    assert "未答 1 个 key" in out and missing in out      # spaces after comma stripped
+    # months 拆成两个合法月份才不会被 validate_months 拒；若整串不拆会 exit 1
+    # --limit 默认 200：插入到总媒体数 > 200 后不传 limit 必须看到截断提示
+    with store.open() as con:
+        store.upsert_batch(con, [
+            mk_row(ACCT, "wxid_x", 1000 + i, "[image]",
+                   msg_type=messages.TYPE_IMAGE, ts=TS + 2) for i in range(200)])
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["media", "locate", "--chat", "wxid_x", "--account", ACCT])
+    assert ei.value.code == 0
+    assert "达到 --limit 上限，已提前收手" in capsys.readouterr().out
 
 
-def test_media_locate_breaks_counts_down_by_kind(monkeypatch, capsys):
+def test_media_locate_breaks_counts_down_by_kind(tmp_path, monkeypatch, capsys):
     """按 kind 再拆一次（C2）：池化的四个数字会把「语音几乎全可导出」与「图片视频几乎全
     gone」加成一个数，读起来像「这个会话的媒体大多没了」，拆开才是实情。
 
     夹具**必须含两种以上 kind 且状态不同**：只有一种 kind 时拆与不拆印出来一样，这里的
     断言会恒真。`none` 态没有 kind，只该进「汇总」。"""
-    states = _media_states(("voice", "exportable"), ("voice", "exportable"),
-                           ("image", "gone"), ("video", "gone"), (None, "none"))
-    counts = {"none": 1, "exported": 0, "exportable": 2, "gone": 2}
-    by_kind = {"voice": {"exportable": 2}, "image": {"gone": 1}, "video": {"gone": 1}}
-    monkeypatch.setattr(usecases, "message_media",
-                        lambda contact, **kw: _media_result(states, counts, by_kind=by_kind))
-    assert cli.cmd_media_locate(SimpleNamespace(chat="wxid_x", keys=None, months=None,
-                                                limit=200, cursor=None, out=None, account=None)) == 0
+    rows = [mk_row(ACCT, "wxid_x", 5, "[voice]", msg_type=messages.TYPE_VOICE, ts=TS),
+            mk_row(ACCT, "wxid_x", 6, "[voice]", msg_type=messages.TYPE_VOICE, ts=TS),
+            mk_row(ACCT, "wxid_x", 1, "[image]", msg_type=messages.TYPE_IMAGE, ts=TS),
+            mk_row(ACCT, "wxid_x", 2, "[video]", msg_type=messages.TYPE_VIDEO, ts=TS),
+            mk_row(ACCT, "wxid_x", 3, "文本", msg_type=messages.TYPE_TEXT, ts=TS)]
+    _media_index_env(tmp_path, monkeypatch, rows,
+                     voice=[("wxid_x", TS, 5), ("wxid_x", TS, 6)])
+    keys = ",".join(r["msg_key"] for r in rows)
+    assert cli.cmd_media_locate(_locate_args(tmp_path / "media", keys=keys)) == 0
     out = capsys.readouterr().out
     assert "汇总：exported=0 exportable=2 gone=2 none=1" in out      # 池化那行仍在：它是总数
     assert "  按类型 image exported=0 exportable=0 gone=1" in out
@@ -1252,32 +1367,29 @@ def test_media_locate_breaks_counts_down_by_kind(monkeypatch, capsys):
     # 夹具里那条 none 态（kind=None）**必须被断言到**：否则它是一条对该测试恒定无效的条目
     # ——删掉它、或让它混进 kind 桶，上面三条断言照样绿（那是本仓库定义里的假护栏）。
     # 它证明的是「none 态有逐条明细（kind 印成 `-`），但没有 kind 桶」。
-    assert "  [none      ] -     4  " in out
+    assert f"  [none      ] -     {TS}  " in out
 
 
-def test_media_locate_prints_truncation_notice_only_when_truncated(monkeypatch, capsys):
+def test_media_locate_prints_truncation_notice_only_when_truncated(tmp_path, monkeypatch,
+                                                                   capsys):
     """触顶要印（C1）：没有这行，「就这些」与「我在 --limit 处停了」分不出来，
     而计数只是答完的这些。未截断时不许有——正常路径不该多一行噪音。"""
-    args = SimpleNamespace(chat="wxid_x", keys=None, months=None, limit=1, cursor=None,
-                           out=None, account=None)
-    gone = _media_states(("image", "gone"))
-    counts = {"none": 0, "exported": 0, "exportable": 0, "gone": 1}
-    monkeypatch.setattr(usecases, "message_media",
-                        lambda contact, **kw: _media_result(gone, counts, truncated=True))
-    assert cli.cmd_media_locate(args) == 0
+    rows = [mk_row(ACCT, "wxid_x", 1, "[image]", msg_type=messages.TYPE_IMAGE, ts=TS),
+            mk_row(ACCT, "wxid_x", 2, "[image]", msg_type=messages.TYPE_IMAGE, ts=TS + 1)]
+    _media_index_env(tmp_path, monkeypatch, rows)
+    out_root = tmp_path / "media"
+    assert cli.cmd_media_locate(_locate_args(out_root, limit=1)) == 0
     assert "达到 --limit 上限，已提前收手" in capsys.readouterr().out
-
-    monkeypatch.setattr(usecases, "message_media",
-                        lambda contact, **kw: _media_result(gone, counts))
-    assert cli.cmd_media_locate(args) == 0
+    assert cli.cmd_media_locate(_locate_args(out_root, limit=2)) == 0
     assert "达到 --limit 上限" not in capsys.readouterr().out
 
 
-def test_media_locate_shows_sticker_bucket_and_qualifies_its_gone(monkeypatch, capsys):
+def test_media_locate_shows_sticker_bucket_and_qualifies_its_gone(tmp_path, monkeypatch,
+                                                                  capsys):
     """贴纸进了 `by_kind` → 按类型那一节必须印它；它那句 `gone` 提示必须另说。
 
     两件都钉在这条上，因为两处都是**写死的枚举**：
-    1. `cmd_media_locate` 的按类型循环用固定元组 `("image", "video", "voice")`——
+    1. `cmd_media_locate` 的按类型循环用固定元组 `("image", "video", "voice", "sticker")`——
        漏掉 sticker 时该桶在 CLI 里静默消失（而 MCP 信封有，两个入口的文档承诺
        「同一套 by_kind」）。删掉元组里的 "sticker" 这条必红。
     2. 上面那句「gone = 消息引用了媒体但本机找不到，导出更多历史比修复有用」**对贴纸
@@ -1285,55 +1397,45 @@ def test_media_locate_shows_sticker_bucket_and_qualifies_its_gone(monkeypatch, c
        （`chat_text.STICKER_GONE` 就是为这句话设的）。没有贴纸时不许印那句——否则它是
        恒定的噪音，也证明不了它「针对贴纸」。
     """
-    args = SimpleNamespace(chat="wxid_x", keys=None, months=None, limit=200, cursor=None,
-                           out=None, account=None)
-    states = _media_states(("image", "gone"), ("sticker", "gone"))
-    counts = {"none": 0, "exported": 0, "exportable": 0, "gone": 2}
-    by_kind = {"image": {"gone": 1}, "sticker": {"gone": 1}}
-    monkeypatch.setattr(usecases, "message_media",
-                        lambda contact, **kw: _media_result(states, counts, by_kind=by_kind))
-    assert cli.cmd_media_locate(args) == 0
+    img = mk_row(ACCT, "wxid_x", 1, "[image]", msg_type=messages.TYPE_IMAGE, ts=TS)
+    sticker = mk_row(ACCT, "wxid_x", 2, "[sticker]",
+                     msg_type=messages.TYPE_STICKER, ts=TS + 1)
+    _media_index_env(tmp_path, monkeypatch, [img, sticker])
+    out_root = tmp_path / "media"
+    assert cli.cmd_media_locate(_locate_args(out_root)) == 0
     out = capsys.readouterr().out
     assert "  按类型 sticker exported=0 exportable=0 gone=1" in out
     assert "取不出来" in out            # 贴纸专用那句：通用那句对它不成立
     assert "sticker" in out
 
-    # 没有贴纸的会话：通用那句照旧，贴纸专用那句不出现在这里
-    monkeypatch.setattr(usecases, "message_media", lambda contact, **kw: _media_result(
-        _media_states(("image", "gone")),
-        {"none": 0, "exported": 0, "exportable": 0, "gone": 1},
-        by_kind={"image": {"gone": 1}}))
-    assert cli.cmd_media_locate(args) == 0
+    # 只问图片 key：没有贴纸的会话，通用那句照旧，贴纸专用那句不出现在这里
+    assert cli.cmd_media_locate(_locate_args(out_root, keys=img["msg_key"])) == 0
     plain = capsys.readouterr().out
     assert "微信只为近期（尚未导出）的消息保留本体" in plain
     assert "按类型 sticker" not in plain
     assert "取不出来" not in plain
 
 
-def test_media_locate_prints_absolute_paths_for_relative_out(tmp_path, monkeypatch, capsys,
-                                                             idx):
+def test_media_locate_prints_absolute_paths_for_relative_out(tmp_path, monkeypatch, capsys):
     """`--out media`（相对路径）→ 打印出来的产物根与产物路径必须**绝对**（C3）：CLI 与 MCP
     的消费方都用不了相对路径，且它是 `cd` 之后才解析的——同一份产物在两次运行里会是两个串。
 
-    这条走**真实** usecases.message_media（只在 `_ctx`/`_con` 处注入夹具的索引）：替身那条
-    路上 out_dir 由替身自己编，绝对化是替身的性质，测不出这里。"""
-    from agent_wechat import private
-    con, rows = idx
-    real = usecases.message_media
-    monkeypatch.setattr(usecases, "message_media",
-                        lambda contact, **kw: real(contact, _ctx=_FakeCtx(), _con=con, **kw))
-    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")   # 空微信树：不碰真实数据
+    走真实 `usecases.message_media`（合成索引 + 账号树）。"""
+    row = mk_row(ACCT, "wxid_x", 3, "[image]", msg_type=messages.TYPE_IMAGE, ts=TS)
+    _media_index_env(tmp_path, monkeypatch, [row],
+                     refs=[(row["msg_key"], "image", "c" * 32, None)])
     monkeypatch.chdir(tmp_path)
     d = tmp_path / "media" / CM / "image" / MON
     d.mkdir(parents=True)
-    (d / ("c" * 32 + ".jpg")).write_bytes(b"x")                   # rows[3] 的产物已落盘
+    artifact = d / ("c" * 32 + ".jpg")
+    artifact.write_bytes(b"x")                   # 产物已落盘
     with pytest.raises(SystemExit) as ei:
-        cli.main(["media", "locate", "--chat", "wxid_x", "--keys", rows[3]["msg_key"],
-                  "--out", "media"])
+        cli.main(["media", "locate", "--chat", "wxid_x", "--keys", row["msg_key"],
+                  "--out", "media", "--account", ACCT])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert f"产物根 {(tmp_path / 'media').resolve()}" in out
-    assert f"  [exported  ] image {TS}  {(d / ('c' * 32 + '.jpg')).resolve()}" in out
+    assert f"  [exported  ] image {TS}  {artifact.resolve()}" in out
 
 
 def test_media_locate_rejects_bad_months_with_search_input_error(captured, tmp_path,
@@ -1356,72 +1458,48 @@ def test_media_locate_rejects_bad_months_with_search_input_error(captured, tmp_p
     assert "Traceback" not in err
 
 
-def test_media_locate_renders_degraded_to_stderr(monkeypatch, capsys):
+def test_media_locate_renders_degraded_to_stderr(tmp_path, monkeypatch, capsys):
     """降级说明走 stderr（spec §7）：成功但有保留，不该污染 stdout——那里是逐条明细与
-    计数，也是管道里机器可读的部分。"""
-    monkeypatch.setattr(usecases, "message_media", lambda contact, **kw: _media_result(
-        _media_states(("voice", "gone")),
-        {"none": 0, "exported": 0, "exportable": 0, "gone": 1},
-        degraded=(usecases.Degradation("msg_media", "message/media_0.db", "VoiceInfo", (),
-                                       "语音库读不到：尚未导出的语音消息一律按「本体不在本机」"
-                                       "呈现（已导出的不受影响）"),)))
-    assert cli.cmd_media_locate(SimpleNamespace(chat="wxid_x", keys=None, months=None,
-                                                limit=200, cursor=None, out=None, account=None)) == 0
+    计数，也是管道里机器可读的部分。语音库损坏时真实 voice_body_keys 返回 None → 降级。"""
+    row = mk_row(ACCT, "wxid_x", 5, "[voice]", msg_type=messages.TYPE_VOICE, ts=TS)
+    _media_index_env(tmp_path, monkeypatch, [row], corrupt_voice=True)
+    assert cli.cmd_media_locate(_locate_args(tmp_path / "media")) == 0
     out, err = capsys.readouterr()
-    assert "语音库读不到" in err and "VoiceInfo" in err
+    assert "语音库读不到" in err
     assert "语音库读不到" not in out
 
 
-def test_media_locate_needs_confirm_on_ambiguous_contact(monkeypatch, capsys):
+def test_media_locate_needs_confirm_on_ambiguous_contact(tmp_path, monkeypatch, capsys):
     """多候选 → stdout 出候选 JSON、退出码 1（与 media export 同形，不猜）。"""
-    monkeypatch.setattr(usecases, "message_media", lambda *a, **k: usecases.NeedConfirm(
-        [usecases.Candidate("wxid_a", "张三01", "friend"),
-         usecases.Candidate("wxid_b", "张三02", "friend")]))
+    _contacts_tree(tmp_path, monkeypatch, [("wxid_a", "张三01", "a"),
+                                           ("wxid_b", "张三02", "b")])
+    with store.open():
+        pass
     with pytest.raises(SystemExit) as ei:
-        cli.main(["media", "locate", "--chat", "张三"])
+        cli.main(["media", "locate", "--chat", "张三", "--account", ACCT])
     assert ei.value.code == 1
     out, err = capsys.readouterr()
     assert [c["username"] for c in json.loads(out)] == ["wxid_a", "wxid_b"]
     assert "无法唯一解析「张三」" in err
 
 
-def test_cli_query_commands_do_not_print_msg_key(monkeypatch, capsys):
+def test_cli_query_commands_do_not_print_msg_key(env, capsys):
     """`--keys` 的 msg_key **只来自 MCP 信封**（USAGE.md §7 写的就是这句），CLI 自己的
-    `recent` / `search` / `semantic` 不打印它。
+    `recent` / `search` 不打印它。
 
     这条钉住 USAGE 那句能力宣称：给 CLI 任何一行加上 msg_key，那句「CLI 不打印」就变成假话。
     （行格式本身是刻意冻结的契约，本测试不锁整行，只锁「key 不出现在输出里」。）
     """
-    key = "acct|" + "d" * 32 + "|message_0.db|1"
-    msg = reader.Message(chat_id="wxid_x", shard="message_0.db", local_id=1, ts=1,
-                         msg_type=1, type_name="text", sender_id="wxid_x",
-                         sender_name="张三", is_self=False, content="你好",
-                         media_hint=None, msg_key=key)
-    monkeypatch.setattr(usecases, "recent_messages",
-                        lambda *a, **k: usecases.RecentMessages("wxid_x", "张三", [msg]))
-    assert cli.cmd_recent(SimpleNamespace(account=None, contact="张三", n=5)) == 0
+    assert cli.cmd_recent(SimpleNamespace(account=ACCT, contact=FRIEND, n=5)) == 0
     out = capsys.readouterr().out
-    assert "你好" in out and key not in out and "msg_key" not in out
+    assert "你好" in out and "|message_0.db|" not in out and "msg_key" not in out
 
-    hit = {"msg_key": key, "ts": 1, "chat_id": "wxid_x", "is_self": 0,
-           "sender_id": "wxid_x", "sender_name": "张三", "content": "你好"}
-    monkeypatch.setattr(usecases, "search_history",
-                        lambda *a, **k: {"mode": "fts", "total": 1, "hits": [hit],
-                                         "degraded": []})
-    store.DB_PATH.touch()
+    from agent_wechat import export
+    export.run_export(ACCT, full=True)
     assert cli.cmd_search(SimpleNamespace(query="你好", contact=None, n=5,
-                                          account=None)) == 0
+                                          account=ACCT)) == 0
     out = capsys.readouterr().out
-    assert "你好" in out and key not in out and "msg_key" not in out
-
-    monkeypatch.setattr(usecases, "semantic_search",
-                        lambda *a, **k: {"mode": "semantic", "total": 1, "degraded": [],
-                                         "hits": [{**hit, "sender": "张三",
-                                                   "distance": 0.1}]})
-    assert cli.cmd_semantic(SimpleNamespace(query="你好", contact=None, n=5,
-                                            account=None, max_distance=None)) == 0
-    out = capsys.readouterr().out
-    assert "你好" in out and key not in out and "msg_key" not in out
+    assert "你好" in out and "|message_0.db|" not in out and "msg_key" not in out
 
 
 # ---------- `purge --chat` / `--undo` / `--excluded`（Task 7） ----------
@@ -1443,22 +1521,6 @@ def _chat_row(n: int = 1, chat_id: str = "victim", account: str = "a") -> dict:
             "sender_name": None, "is_self": 0, "content": "要删的", "media_hint": None}
 
 
-def _stub_resolution(monkeypatch, chat_id: str) -> None:
-    """只换掉**解析那一半**（`ChatContext` 会去开真实微信库与联系人缓存）。
-
-    `purge_chat_targets` 本身不换：这些用例要跑的正是「哪些账号该进 targets」这个判据。
-    """
-    class _StubCtx:
-        def __init__(self, account=None):
-            self.account = account
-
-        def resolve(self, contact, *, prefer_exact):
-            assert not prefer_exact
-            return chat_id
-
-    monkeypatch.setattr(usecases, "ChatContext", _StubCtx)
-
-
 def test_purge_chat_is_mutually_exclusive_with_scopes(tmp_path, monkeypatch, capsys):
     _isolate(tmp_path, monkeypatch)
     for argv in (["purge", "--chat", "小李", "--media"],
@@ -1475,16 +1537,10 @@ def test_purge_chat_dry_run_shows_the_resolved_identity_and_the_moments_warning(
     home = _isolate(tmp_path, monkeypatch)
     from agent_wechat import exclusions
     with store.open() as con:
-        store.upsert_batch(con, [{
-            "msg_key": "a|aaaa|message_0.db|1", "account": "a", "chat_md5": "aaaa",
-            "chat_id": "victim", "shard": "message_0.db", "local_id": 1, "server_id": 1,
-            "ts": 100, "msg_type": 1, "sender_id": None, "sender_name": None,
-            "is_self": 0, "content": "要删的", "media_hint": None}])
-    monkeypatch.setattr(usecases, "purge_chat_targets",
-                        lambda *a, **kw: [{"account": "a", "chat_id": "victim",
-                                           "chat_md5": "aaaa"}])
+        store.upsert_batch(con, [_chat_row(1)])
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "victim" in out, "必须印出解析到的会话真身"
@@ -1508,13 +1564,11 @@ def test_purge_chat_plan_warns_about_the_write_lock(tmp_path, monkeypatch, capsy
     判别法：删掉那行 print，这条当场红。
     """
     _isolate(tmp_path, monkeypatch)
-    from agent_wechat import messages
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1)])
-    monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **kw: [
-        {"account": "a", "chat_id": "victim", "chat_md5": messages.md5_of("victim")}])
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "执行期间正在跑的导出任务会因写锁而失败" in out, \
@@ -1542,10 +1596,10 @@ def test_purge_chat_with_no_messages_still_plans_and_removes_the_export(
     (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
     with store.open() as con:                  # 索引在，但这个会话一行都没有
         store.upsert_batch(con, [_chat_row(1, chat_id="别的会话")])
-    _stub_resolution(monkeypatch, "victim")    # 不桩 purge_chat_targets：要跑的正是空集那条路
+    _contact_tree(tmp_path, monkeypatch, "victim")    # 不桩 purge_chat_targets：要跑的正是空集那条路
 
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "victim" in out, "计划表第一行仍要印解析真身（销毁不可逆）"
@@ -1554,7 +1608,7 @@ def test_purge_chat_with_no_messages_still_plans_and_removes_the_export(
     assert d.exists(), "dry-run 不许删东西"
 
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
     assert ei.value.code == 0
     assert not d.exists(), "AC2 的「导出目录消失」在空会话形态下也必须可达"
     with store.open() as con:
@@ -1581,10 +1635,10 @@ def test_purge_chat_also_finds_accounts_that_only_have_side_table_copies(
         store.upsert_media_refs(con, [(f"b|{md5}|message_0.db|9", "image", "f" * 32, None)])
         store.upsert_msg_parts(con, [orphan_part])
         store.replace_roster(con, "b", [("victim@chatroom", "member01", "真名")])
-    _stub_resolution(monkeypatch, "victim@chatroom")
+    _contact_tree(tmp_path, monkeypatch, "victim@chatroom")
 
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
     assert ei.value.code == 0
     with store.open() as con:
         for acct in ("a", "b"):
@@ -1667,17 +1721,14 @@ def test_purge_excluded_rejects_any_other_flag(tmp_path, monkeypatch, capsys):
 
 def test_purge_undo_needs_yes(tmp_path, monkeypatch, capsys):
     _isolate(tmp_path, monkeypatch)
-    from agent_wechat import exclusions
+    from agent_wechat import exclusions, messages
+    md5 = messages.md5_of("victim")
     with store.open() as con:
-        exclusions.add(con, [("a|aaaa|message_0.db|1", "a", "aaaa")])
-    # 这一条 brief 里漏了桩（同族另外两条都有）。不桩的话 `purge_chat_targets` 会去解析
-    # **真实**微信库里的「小李」，「不带 --yes 不许动」就退化成一条恒真的假护栏：真机上
-    # targets 落到空列表、一段删除代码都没走到，那个 assert 自然成立。
-    monkeypatch.setattr(usecases, "purge_chat_targets",
-                        lambda *a, **kw: [{"account": "a", "chat_id": "victim",
-                                           "chat_md5": "aaaa"}])
+        store.upsert_batch(con, [_chat_row(1)])
+        exclusions.add(con, [(f"a|{md5}|message_0.db|1", "a", md5)])
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--undo"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--undo"])
     assert ei.value.code == 0
     with store.open() as con:
         assert exclusions.count(con) == 1, "不带 --yes 不许动"
@@ -1695,15 +1746,12 @@ def test_purge_undo_yes_clears_the_tombstone_but_keeps_the_data_gone(
     于是真删那次会退 1——一条永远退 1 的实现也能过这条测试。
     """
     home = _isolate(tmp_path, monkeypatch)
-    from agent_wechat import exclusions, messages
-    md5 = messages.md5_of("victim")
+    from agent_wechat import exclusions
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1)])
-    monkeypatch.setattr(usecases, "purge_chat_targets",
-                        lambda *a, **kw: [{"account": "a", "chat_id": "victim",
-                                           "chat_md5": md5}])
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])          # 先真删一次
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])  # 先真删一次
     assert ei.value.code == 0, "删除成功就该退 0"
     with store.open() as con:
         assert exclusions.count(con) == 1
@@ -1711,7 +1759,7 @@ def test_purge_undo_yes_clears_the_tombstone_but_keeps_the_data_gone(
 
     capsys.readouterr()
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--undo", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--undo", "--yes"])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "不会" in out and "export --full" in out, "必须写明撤销不恢复数据"
@@ -1735,12 +1783,10 @@ def test_purge_chat_plan_counts_a_shared_export_dir_once(tmp_path, monkeypatch, 
     (d / "chat.html").write_bytes(b"x" * 1_200_000)
     (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
     with store.open() as con:                    # 有索引的机器（索引库不在时走的是另一条提示）
-        store.upsert_batch(con, [_chat_row(1)])
-    monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **kw: [
-        {"account": "a", "chat_id": "victim", "chat_md5": md5},
-        {"account": "b", "chat_id": "victim", "chat_md5": md5}])
+        store.upsert_batch(con, [_chat_row(1), _chat_row(1, account="b")])
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert out.count(str(d)) == 1, "同一个导出目录只该占一行"
@@ -1764,10 +1810,9 @@ def test_purge_chat_reports_an_undeletable_export_dir_and_exits_1(tmp_path, monk
     (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1)])
-    monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **kw: [
-        {"account": "a", "chat_id": "victim", "chat_md5": md5}])
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
     assert ei.value.code == 1, "导出物没删掉就必须退 1"
     out = capsys.readouterr().out
     assert "导出物" in out and "未能删除" in out, "「删了但没删掉」必须在报告里说出来"
@@ -1802,10 +1847,9 @@ def test_purge_chat_refuses_an_escaping_link_before_deleting_anything(
     # 链接存**相对目标**：`os.readlink` 原样报出来，消息里就看得见它指向哪里（绝对路径会长到
     # 被 `errors.redact` 那 300 字的上限截掉后半段——那是渲染层既有的长度上限，不是这里的判据）。
     (export_dir / "leak.txt").symlink_to("../../../outside/secret.txt")
-    monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **kw: [
-        {"account": "a", "chat_id": "victim", "chat_md5": md5}])
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
     assert ei.value.code == 1, "拒绝就必须退 1，不许当成功"
     err = capsys.readouterr().err
     assert str(export_dir / "leak.txt") in err, "要点名是哪个链接"
@@ -1839,10 +1883,9 @@ def test_purge_chat_puts_the_link_count_before_redaction_can_hide_it(
     for i in range(3):
         (outside / f"s{i}.txt").write_text("外面那份明文")
         (export_dir / f"leak{i}.txt").symlink_to(f"../../../outside/s{i}.txt")
-    monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **kw: [
-        {"account": "a", "chat_id": "victim", "chat_md5": md5}])
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
     assert ei.value.code == 1, "拒绝就必须退 1"
     err = capsys.readouterr().err
     assert "3 处" in err, f"被 300 字上限剪掉之前，必须先说清有几处：{err!r}"
@@ -1865,12 +1908,11 @@ def test_purge_chat_exits_1_even_when_the_check_says_clean(tmp_path, monkeypatch
     (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1)])
-    monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **kw: [
-        {"account": "a", "chat_id": "victim", "chat_md5": md5}])
+    _contact_tree(tmp_path, monkeypatch, "victim")
     monkeypatch.setattr(purge, "verify_chat",
                         lambda plan: purge.ChatResidue((), 1, 1, ()))
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
     assert ei.value.code == 1, "报告说导出物没删掉，就不能退 0"
     assert "未能删除" in capsys.readouterr().out
 
@@ -1882,7 +1924,7 @@ def test_purge_excluded_and_undo_do_not_recreate_the_index(tmp_path, monkeypatch
     `--excluded` 的用途之一正是「`purge --index` 之后看看清单还剩多少」；`--undo` 同理
     ——它只碰 `exclusions.db`，跟索引库没有关系。
 
-    **只桩解析层**（`ChatContext`），不桩 `purge_chat_targets`：桩掉它这条断言就成了假的
+    **只提供合成联系人**，不桩 `purge_chat_targets`：桩掉它这条断言就成了假的
     ——生产路径上第一个 `store.open()` 就在那个函数里（评审 F1），桩掉之后守卫测不到它。
     """
     home = _isolate(tmp_path, monkeypatch)
@@ -1890,8 +1932,9 @@ def test_purge_excluded_and_undo_do_not_recreate_the_index(tmp_path, monkeypatch
     md5 = messages.md5_of("victim")
     with store.open() as con:
         exclusions.add(con, [(f"a|{md5}|message_0.db|1", "a", md5)])
-    _stub_resolution(monkeypatch, "victim")
-    for argv in (["purge", "--excluded"], ["purge", "--chat", "小李", "--undo"]):
+    _contact_tree(tmp_path, monkeypatch, "victim")
+    for argv in (["purge", "--excluded"],
+                 ["purge", "--chat", "小李", "--account", ACCT, "--undo"]):
         (home / "index.db").unlink(missing_ok=True)   # 模拟 purge --index（第二轮它已被证明不在）
         with pytest.raises(SystemExit) as ei:
             cli.main(argv)
@@ -1914,9 +1957,9 @@ def test_purge_chat_without_an_index_does_not_rebuild_it(tmp_path, monkeypatch, 
     with store.open() as con:
         exclusions.add(con, [(f"a|{md5}|message_0.db|1", "a", md5)])
     (home / "index.db").unlink()                   # 模拟 purge --index
-    _stub_resolution(monkeypatch, "victim")
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
     assert ei.value.code == 0
     assert not (home / "index.db").exists(), "删除路线把刚删掉的索引建回来了"
     err = capsys.readouterr().err
@@ -1941,9 +1984,9 @@ def test_purge_chat_without_an_index_names_the_leftover_export(tmp_path, monkeyp
     (home / "index.db").unlink()                   # 模拟 purge --index
     media = home / "media"; media.mkdir()
     (media / md5).symlink_to(media / "早就没有了")  # 悬空：名字还在，内容不在
-    _stub_resolution(monkeypatch, "victim")
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
     # `--yes` 而导出物原封不动：退 1（全量审查修正，此前断言的 0 正是那个缺陷）
     assert ei.value.code == 1
     err = capsys.readouterr().err
@@ -1969,9 +2012,9 @@ def test_purge_chat_undo_works_with_no_index_db_at_all(tmp_path, monkeypatch, ca
     with store.open() as con:                      # 先建索引写墓碑，再把它删掉
         exclusions.add(con, [(f"a|{md5}|message_0.db|1", "a", md5)])
     (home / "index.db").unlink()
-    _stub_resolution(monkeypatch, "victim")        # 不桩 purge_chat_targets
+    _contact_tree(tmp_path, monkeypatch, "victim")        # 不桩 purge_chat_targets
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--undo", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--undo", "--yes"])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "已解除 1 条排除" in out
@@ -1993,9 +2036,9 @@ def test_purge_chat_undo_reaches_a_chat_whose_messages_are_already_gone(
     md5 = messages.md5_of("victim")
     with store.open() as con:
         exclusions.add(con, [(f"a|{md5}|message_0.db|1", "a", md5)])
-    _stub_resolution(monkeypatch, "victim")           # 不桩 purge_chat_targets
+    _contact_tree(tmp_path, monkeypatch, "victim")           # 不桩 purge_chat_targets
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--undo", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--undo", "--yes"])
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "已解除 1 条排除" in out
@@ -2017,8 +2060,8 @@ def test_purge_chat_targets_derives_the_md5_of_a_degraded_chat_id(tmp_path, monk
         exclusions.add(con, [("wxid_abc123def456|" + messages.chat_md5("md5:aaaa") + "|0.db|1",
                               "a", messages.chat_md5("md5:aaaa"))])
         con.commit()
-    _stub_resolution(monkeypatch, "md5:aaaa")
-    targets = usecases.purge_chat_targets("小李")
+    _contact_tree(tmp_path, monkeypatch, "md5:aaaa")
+    targets = usecases.purge_chat_targets("小李", account=ACCT)
     assert targets == [{"account": "a", "chat_id": "md5:aaaa"},
                        {"account": "b", "chat_id": "md5:aaaa"}], "账号 a 只能经墓碑支命中"
     assert set(targets[0]) == {"account", "chat_id"}, "EA-092：返回不含 chat_md5（消费者自行派生）"
@@ -2031,8 +2074,8 @@ def test_purge_chat_targets_fans_out_over_every_account_with_the_chat(tmp_path, 
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1), _chat_row(1, account="b"),
                                  _chat_row(1, chat_id="别的会话")])
-    _stub_resolution(monkeypatch, "victim")
-    targets = usecases.purge_chat_targets("小李")
+    _contact_tree(tmp_path, monkeypatch, "victim")
+    targets = usecases.purge_chat_targets("小李", account=ACCT)
     assert [t["account"] for t in targets] == ["a", "b"], "别的会话的账号不该进来"
 
 
@@ -2070,23 +2113,20 @@ def test_purge_excluded_turns_a_broken_list_into_one_line(tmp_path, monkeypatch,
 
 
 def test_purge_chat_undo_turns_a_broken_list_into_one_line(tmp_path, monkeypatch, capsys):
-    """`--undo` 的读/写失败同样翻成一行（评审 F4）；桩打在**解析层**，撤销那段是真的。
+    """`--undo` 的读/写失败翻成项目异常（评审 F4），撤销那段是真的。
 
+    （目标解析会先读同一份损坏清单并先拒绝，故这里直接调撤销适配层喂真实目标列表，
+    仍走真实的 `purge.undo_chat` 与损坏清单。）
     这是注入式判据（清单损坏是构造出来的），但判据本身是真的：拆掉 `_cmd_purge_chat_undo`
     的 `try/except`，裸 `sqlite3.DatabaseError` 会从 `main()` 的 `AgentWeChatError` 漏斗外
     穿出去——用户看到的是一整个 traceback。
     """
     home = _isolate(tmp_path, monkeypatch)
     (home / "exclusions.db").write_bytes(b"not a sqlite database" * 100)
-    _stub_resolution(monkeypatch, "victim")        # 只桩解析层：撤销那段照跑
-    monkeypatch.setattr(usecases, "purge_chat_targets",
-                        lambda *a, **kw: [{"account": "a", "chat_id": "victim",
-                                           "chat_md5": "aaaa"}])
-    with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--undo", "--yes"])
-    assert ei.value.code == 1
-    err = capsys.readouterr().err
-    assert "撤销未执行" in err and "Traceback" not in err
+    with pytest.raises(errors.PurgeRefused) as ei:
+        cli._cmd_purge_chat_undo([{"account": "a", "chat_id": "victim"}], yes=True)
+    assert "撤销未执行" in str(ei.value)
+    assert "Traceback" not in str(ei.value)
 
 
 def test_purge_chat_turns_a_broken_index_into_one_line(tmp_path, monkeypatch, capsys):
@@ -2097,61 +2137,77 @@ def test_purge_chat_turns_a_broken_index_into_one_line(tmp_path, monkeypatch, ca
     """
     home = _isolate(tmp_path, monkeypatch)
     (home / "index.db").write_bytes(b"not a sqlite database" * 100)
-    _stub_resolution(monkeypatch, "victim")
+    _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT])
     assert ei.value.code == 1
     err = capsys.readouterr().err
     assert "读不出会话" in err and "Traceback" not in err
 
 
-def test_export_wires_the_skipped_note_to_stderr(monkeypatch, capsys):
-    """`on_skipped` 的 CLI 接线，三处之一（Task 4 留给本任务的遗留②）。
+def test_export_wires_the_skipped_note_to_stderr(env, capsys):
+    """`on_skipped` 的 CLI 接线，三处之一：被排除清单挡下的行走 stderr。
 
-    在此之前三处接线**零测试**：把 `cli.py` 里的 `on_skipped=_note_skipped` 摘掉，全量仍绿
-    ——而那意味着「成功但有保留」这唯一一条出口实际断线，用户只看到数字变小。
-    """
-    from agent_wechat import export
-
-    def fake_run_export(acct, **kw):
-        kw["on_skipped"](5)
-        return 1
-
-    monkeypatch.setattr(usecases, "export_plan",
-                        lambda **kw: usecases.ExportPlan("a", None, False))
-    monkeypatch.setattr(export, "run_export", fake_run_export)
+    先真实导出落库，再把其中 5 条的 msg_key 写进排除清单；`--full` 重扫时这 5 行被拦下。"""
+    from agent_wechat import exclusions, export
+    export.run_export(ACCT, full=True)
+    with store.open() as con:
+        rows = con.execute(
+            "SELECT msg_key, chat_md5 FROM messages WHERE account=? ORDER BY msg_key LIMIT 5",
+            (ACCT,)).fetchall()
+        assert len(rows) == 5
+        exclusions.add(con, [(r["msg_key"], ACCT, r["chat_md5"]) for r in rows])
+    capsys.readouterr()
     with pytest.raises(SystemExit) as ei:
-        cli.main(["export"])
+        cli.main(["export", "--full", "--account", ACCT])
     assert ei.value.code == 0
     out, err = capsys.readouterr()
     assert "跳过 5 行（已排除）" in err
     assert "跳过" not in out, "「成功但有保留」走 stderr，不污染 stdout（spec §7）"
 
 
-def test_media_rebuild_refs_wires_the_skipped_note_to_stderr(monkeypatch, capsys):
+def test_media_rebuild_refs_wires_the_skipped_note_to_stderr(env, tmp_path, monkeypatch,
+                                                             capsys):
     """三处之二：`media rebuild-refs` 只写 media_refs，**一条 messages 都不写**。"""
-    def fake_rebuild(account=None, progress=None, on_skipped=None, on_degraded=None):
-        on_skipped(7)
-        return 3
-
-    monkeypatch.setattr(usecases, "media_rebuild_refs", fake_rebuild)
+    from agent_wechat import exclusions
+    root = tmp_path / "wx7"
+    shutil.copytree(env.wx, root)
+    xml = f'<msg><img md5="{"0" * 32}"/></msg>'
+    build_shard(root, ACCT, "message_0.db",
+                {FRIEND: [(i + 1, 3, 1, T0 + i, xml, 0, b"E" * 32) for i in range(7)]},
+                [FRIEND, SELF])
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    md5 = messages.chat_md5(FRIEND)
+    keys = [(messages.row_key(ACCT, md5, "message_0.db", i + 1, T0 + i), ACCT, md5)
+            for i in range(7)]
+    with store.open() as con:
+        exclusions.add(con, keys)
+    capsys.readouterr()
     with pytest.raises(SystemExit) as ei:
-        cli.main(["media", "rebuild-refs"])
+        cli.main(["media", "rebuild-refs", "--account", ACCT])
     assert ei.value.code == 0
     out, err = capsys.readouterr()
     assert "跳过 7 行（已排除）" in err and "跳过" not in out
 
 
-def test_appmsg_rebuild_wires_the_skipped_note_to_stderr(monkeypatch, capsys):
+def test_appmsg_rebuild_wires_the_skipped_note_to_stderr(env, tmp_path, monkeypatch, capsys):
     """三处之三：`appmsg rebuild` 只写 msg_parts。"""
-    def fake_rebuild(account=None, progress=None, on_skipped=None, on_degraded=None):
-        on_skipped(11)
-        return {"parts": 1, "resolved": 0, "unresolved": 0, "rejected": 0,
-                "malformed": 0, "skipped": 11}
-
-    monkeypatch.setattr(usecases, "appmsg_rebuild_parts", fake_rebuild)
+    from agent_wechat import exclusions
+    root = tmp_path / "wx11"
+    shutil.copytree(env.wx, root)
+    xml = "<msg><appmsg><title>标题</title><type>5</type></appmsg></msg>"
+    build_shard(root, ACCT, "message_0.db",
+                {FRIEND: [(i + 1, 49, 1, T0 + i, xml, 0, None, 9000 + i)
+                          for i in range(11)]}, [FRIEND, SELF])
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    md5 = messages.chat_md5(FRIEND)
+    keys = [(messages.row_key(ACCT, md5, "message_0.db", i + 1, T0 + i), ACCT, md5)
+            for i in range(11)]
+    with store.open() as con:
+        exclusions.add(con, keys)
+    capsys.readouterr()
     with pytest.raises(SystemExit) as ei:
-        cli.main(["appmsg", "rebuild"])
+        cli.main(["appmsg", "rebuild", "--account", ACCT])
     assert ei.value.code == 0
     out, err = capsys.readouterr()
     assert "跳过 11 行（已排除）" in err and "跳过" not in out

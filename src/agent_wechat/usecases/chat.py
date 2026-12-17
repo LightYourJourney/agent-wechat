@@ -11,9 +11,10 @@ from .. import (appmsg, chatview, errors, exclusions, export, keys, media, messa
                 migrations, msgextra, private, reader, retrieval, search, store, tasks)
 from .. import account as acc_mod
 from .. import chat_index as index_html
+from . import _core
+from . import media as uc_media
 from ._core import (LIMIT_RECENT, Degradation, ExportPlan,
-                    NeedConfirm, RecentMessages, _display_or_id, pkg_call,
-                    pkg_clamp_limit, pkg_context, validate_months)
+                    NeedConfirm, RecentMessages, _display_or_id, validate_months)
 from .media import LIMIT_MEDIA, MediaRefState, _decode_extra, _decode_part, _resolve_out
 
 # ---------- 工具用例（每个工具一个函数） ----------
@@ -154,9 +155,9 @@ def contacts(query: str = "", limit: int = 200,
     `deny`（`AGENT_WECHAT_DENY`）：排除命中的联系人（按 `chat_md5` 判，覆盖真名 / 退化 id），
     在分页之前过滤——否则被拒联系人会占满一页、让 `next_offset` 把后面的人挤掉。
     """
-    off = pkg_clamp_limit(offset, (0, None))
-    lim = pkg_clamp_limit(limit)
-    reader_ = pkg_context(account).reader
+    off = _core.clamp_limit(offset, (0, None))
+    lim = _core.clamp_limit(limit)
+    reader_ = _core.ChatContext(account).reader
     if not deny:
         rows = reader_.contacts(query=query or None, limit=off + lim)
         return rows[off:]
@@ -185,7 +186,7 @@ def timeline(chat_id: str, *, account: str | None = None,
             return store.message_page(con, acct, chat_id, before_ts=before_ts,
                                       before_local_id=before_local_id,
                                       before_msg_key=before_msg_key,
-                                      limit=pkg_clamp_limit(limit, (1, 100)))
+                                      limit=_core.clamp_limit(limit, (1, 100)))
     except sqlite3.DatabaseError as exc:      # 库损坏不许裸穿 core（MCP 会报「内部错误」）
         raise store.index_unavailable(exc) from exc
 
@@ -197,7 +198,7 @@ def chats(account: str | None = None, query: str = "", limit: int = 50, *,
     try:
         with store.open() as con:
             return store.chats_in_index(con, acct, query=query, deny=deny,
-                                        limit=pkg_clamp_limit(limit, (1, 100)))
+                                        limit=_core.clamp_limit(limit, (1, 100)))
     except sqlite3.DatabaseError as exc:      # 同 timeline
         raise store.index_unavailable(exc) from exc
 
@@ -206,7 +207,7 @@ def warm_up(account: str | None = None) -> None:
     """MCP 后台预热：把首个读微信库的调用要做的一次性工作提前做掉（真机首调约 0.6 s → 0.2 s）。
     常用库的密钥预派生（`MessageReader.prewarm_keys`）、home 目录与 Time Machine 排除检查、
     联系人表进跨调用缓存（按名字解析会话要扫它）。"""
-    r = pkg_context(account).reader
+    r = _core.ChatContext(account).reader
     r.prewarm_keys()
     private.ensure_home_dirs()
     r.contacts(limit=None)
@@ -225,12 +226,12 @@ def recent_messages(contact: str, limit: int = 50,
     「本页最早一条的秒」既不重复也不漏（边界落在半秒时只能给「该秒 + 1」，下一页会重复一两条）。
     """
     search.check_ts("before_ts", before_ts)      # 超出 int64 的值绑定进 SQL 时抛裸 OverflowError
-    ctx = pkg_context(account)
+    ctx = _core.ChatContext(account)
     chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny, shown=contact)
-    lim = pkg_clamp_limit(limit, LIMIT_RECENT)
+    lim = _core.clamp_limit(limit, LIMIT_RECENT)
     # 多取一条：只为看出页尾那一秒是不是被 limit 切开了（见 `_whole_second_page`）
     msgs = ctx.reader.recent(chat_id, limit=lim + 1 if whole_second else lim,
                              before_ts=before_ts)
@@ -239,7 +240,7 @@ def recent_messages(contact: str, limit: int = 50,
         earlier, msgs = _whole_second_page(ctx, chat_id, before_ts, msgs, lim)
     return RecentMessages(chat_id=chat_id, display=_display_or_id(ctx, chat_id),
                           messages=msgs,
-                          degraded=pkg_call("collect_degradations", ctx.reader),
+                          degraded=_core.collect_degradations(ctx.reader),
                           earlier=earlier)
 
 
@@ -274,7 +275,7 @@ def export_plan(contact: str | None = None, full: bool = False,
                 deny: frozenset[str] = frozenset()) -> ExportPlan | NeedConfirm:
     """导出目标解析：歧义/未命中和其它工具同一策略（不再自成一派）。
     `deny` 只用于过滤歧义候选；`export_full_history` 本身按文档不受 DENY 约束。"""
-    ctx = pkg_context(account)
+    ctx = _core.ChatContext(account)
     chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
@@ -289,7 +290,7 @@ def export_history(contact: str | None = None, full: bool = False,
     任务登记归本层所有：core 模块只提供管道（export.run_export / vector.build_index），
     不带任务注册表。
     """
-    plan = pkg_call("export_plan", contact=contact, full=full, account=account, deny=deny)
+    plan = export_plan(contact=contact, full=full, account=account, deny=deny)
     if isinstance(plan, NeedConfirm):
         return plan
 
@@ -297,7 +298,7 @@ def export_history(contact: str | None = None, full: bool = False,
         def note_reader(r: reader.MessageReader) -> None:
             # 与 CLI `export` 同一份降级：漂移记在导出用的那个 reader 上（spec §6 的
             # `username_pool`）。此前只有 CLI 接了它，MCP 任务记录里没有这一条。
-            found = [d.envelope() for d in pkg_call("collect_degradations", r)]
+            found = [d.envelope() for d in _core.collect_degradations(r)]
             if found:
                 tasks.update(tid, degraded=found)
 
@@ -373,7 +374,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
     """
     if out_dir:
         private.refuse_container_out(out_dir)
-    ctx = pkg_context(account)
+    ctx = _core.ChatContext(account)
     chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
@@ -416,7 +417,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
         try:
             rows, truncated = search.messages_in_range(
                 chat_id, account=ctx.account, after_ts=after_ts, before_ts=before_ts,
-                limit=pkg_clamp_limit(limit))
+                limit=_core.clamp_limit(limit))
             keys = [r["msg_key"] for r in rows]
             with store.open() as con:
                 got = store.msg_parts_by_keys(con, keys)
@@ -445,9 +446,11 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
         voice_memo: dict = {}     # 语音本体集合整次导出只取一次（每批重开全部 media_*.db 是白付的）
         for i in range(0, len(keys), batch):
             chunk = keys[i:i + batch]
-            mm = pkg_call("message_media", contact, keys=chunk, out_dir=str(out_root),
-                          limit=len(chunk), _ctx=ctx, _voice_memo=voice_memo,
-                          _chat_id=chat_id)
+            mm = uc_media.message_media(
+                contact, keys=chunk, out_dir=str(out_root), limit=len(chunk),
+                _ctx=ctx, _voice_memo=voice_memo, _chat_id=chat_id)
+            if isinstance(mm, NeedConfirm):            # 已解析 _chat_id，正常不会到这一支
+                raise errors.ContactNotFound(f"找不到联系人「{contact}」")
             states.update((s.msg_key, s) for s in mm.states)
             media_degraded.update(dict.fromkeys(mm.degraded))
 
@@ -513,7 +516,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
             # SchemaDrift 记在 `ctx.reader._drift` 上，这个顺序才让它随 degraded 出去
             # （`_display_or_id` 的注释把这条顺序写成约定）。
             degraded=tuple(dict.fromkeys(
-                (*degraded, *media_degraded, *pkg_call("collect_degradations", ctx.reader)))),
+                (*degraded, *media_degraded, *_core.collect_degradations(ctx.reader)))),
             refs=refs,
             extras=extras)
         files = chatview.write(view, formats=formats)
@@ -662,7 +665,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     """
     if not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-    ctx = pkg_context(account)
+    ctx = _core.ChatContext(account)
     chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
@@ -809,12 +812,12 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
 def _index_account(account: str | None, con: sqlite3.Connection) -> str | None:
     """`chat index` 查名字 / 条数时用哪个账号。
 
-    显式 `--account` 照常经 `pkg_context`（`resolve_account`）校验目录存在；省略时先按
+    显式 `--account` 照常经 `_core.ChatContext`（`resolve_account`）校验目录存在；省略时先按
     当前登录账号解析；微信未运行（`AccountNotFound`）时回落到**索引里已有的账号**——只有
     唯一一个就直接用，一个都没有返回 None（按 md5 标签回落），多个账号无法代替用户选择，
     报账号错误并列出候选。这样在没有微信运行态的环境里重建索引页也能成功。"""
     try:
-        return pkg_context(account).account
+        return _core.ChatContext(account).account
     except errors.AccountNotFound:
         if account is not None:
             raise

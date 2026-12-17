@@ -13,8 +13,9 @@ import pathlib
 
 from agent_wechat import appmsg, mcp_server, messages, search, store, usecases
 
-from test_chat_export import _html, chat_env, con  # noqa: F401  （夹具）
+from test_chat_export import ACCT as EXPORT_ACCT, _html, chat_env, con  # noqa: F401
 from test_mcp_server import _backfill
+from test_reader_export_pipeline import ACCT as WX_ACCT
 
 SECRET = "QZXFWDSECRETKEY"
 
@@ -161,12 +162,13 @@ def test_forwarded_children_are_searchable_as_matched_in_forwarded(con):
 
 def test_get_message_parts_returns_children_and_omits_empty_ones(monkeypatch):
     cm = messages.chat_md5("wxid_friend")
-    fwd = messages.row_key("acct", cm, "message_0.db", 1, 100)
-    link = messages.row_key("acct", cm, "message_0.db", 2, 101)
+    fwd = messages.row_key(WX_ACCT, cm, "message_0.db", 1, 100)
+    link = messages.row_key(WX_ACCT, cm, "message_0.db", 2, 101)
     _backfill([(None, fwd, BASIC),
                (None, link, '<msg><appmsg><title>t</title><type>5</type></appmsg></msg>')],
               monkeypatch)
-    env = mcp_server.get_message_parts(contact="张三", keys=f"{fwd},{link}")
+    env = mcp_server.get_message_parts(contact="张三", keys=f"{fwd},{link}",
+                                       account=WX_ACCT)
     by_key = {p["msg_key"]: p for p in env["parts"]}
     assert by_key[fwd]["children"][0] == {"sender": "王五", "time": "2026-11-30 10:00",
                                           "datatype": 1, "text": "周五下午团建"}
@@ -177,24 +179,24 @@ def test_get_message_parts_returns_children_and_omits_empty_ones(monkeypatch):
 
 def test_get_message_parts_reports_truncation_counts(monkeypatch):
     cm = messages.chat_md5("wxid_friend")
-    key = messages.row_key("acct", cm, "message_0.db", 1, 100)
+    key = messages.row_key(WX_ACCT, cm, "message_0.db", 1, 100)
     xml = forward_xml([item(1, "长" * 900)] + [item(1, "x")] * (appmsg._FORWARD_MAX_ITEMS + 2))
     _backfill([(None, key, xml)], monkeypatch)
-    (p,) = mcp_server.get_message_parts(contact="张三", keys=key)["parts"]
+    (p,) = mcp_server.get_message_parts(contact="张三", keys=key, account=WX_ACCT)["parts"]
     assert p["children_omitted"] == 3 and p["children_clipped"] == 1
 
 
 def test_chat_export_renders_children_in_html_and_markdown(con, chat_env):
-    key = "acct|aaaa|message_0.db|1|101"
+    key = f"{EXPORT_ACCT}|aaaa|message_0.db|1|101"
     con.execute("INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, local_id, ts,"
                 " msg_type, is_self, content, exported_at) VALUES (?,?,?,?,?,?,?,?,?,?,0)",
-                (key, "acct", "aaaa", "wxid_testacct02", "message_0.db", 1, 101, 49, 0,
+                (key, EXPORT_ACCT, "aaaa", "wxid_testacct02", "message_0.db", 1, 101, 49, 0,
                  "[appmsg: 群聊的聊天记录]"))
     _, part = appmsg.to_part(key, forward_xml([item(1, "周五下午团建"), item(2, sender="")]
                                               + [item(1, "y")] * appmsg._FORWARD_MAX_ITEMS))
     store.upsert_msg_parts(con, [part.row()], aux={key: part.aux})
     con.commit()
-    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct")
+    res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account=EXPORT_ACCT)
     page = _html(res)
     md = pathlib.Path(next(f for f in res.files if f.endswith(".md"))).read_text(encoding="utf-8")
     for text in (page, md):

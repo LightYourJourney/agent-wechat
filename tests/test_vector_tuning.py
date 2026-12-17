@@ -9,7 +9,7 @@ import argparse
 
 import pytest
 
-from agent_wechat import cli, messages, retrieval, store, usecases, vector
+from agent_wechat import cli, messages, private, retrieval, store, usecases, vector
 
 from helpers import mk_row
 from test_semantic_search_ann import ACCT, CHAT_A, E0, T0, MapEmbedder, env, unit  # noqa: F401
@@ -142,13 +142,21 @@ def test_search_messages_drops_the_threshold_hint_when_keyword_hits_exist(env, m
     assert [h["snippet"] for h in res["hits"]] == ["很远"] and "hint" not in res
 
 
-def test_cli_semantic_prints_the_threshold_hint_without_the_export_advice(env, monkeypatch, capsys):
-    emb = _spread(env)
-    # 用例层（账号 / 名册解析）不是这里要测的：直通向量层
-    monkeypatch.setattr(usecases, "semantic_search", lambda q, **kw: {
-        **vector.semantic_search(q, account=ACCT, embedder=emb, limit=kw["limit"],
-                                 max_distance=kw["max_distance"]), "degraded": []})
-    args = argparse.Namespace(query="无关", contact=None, n=10, account=ACCT, max_distance=None)
+def test_cli_semantic_prints_the_threshold_hint_without_the_export_advice(
+        env, tmp_path, monkeypatch, capsys):
+    acct = "wxid_testacct01_ab12"
+    wx = tmp_path / "wx"
+    (wx / acct / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    store.upsert_batch(env, [mk_row(acct, chat, lid, text, ts=ts) for chat, lid, text, ts in
+                             [(CHAT_A, 1, "很近", T0), (CHAT_A, 2, "还算近", T0 + 1),
+                              (CHAT_A, 3, "刚过线", T0 + 2), (CHAT_A, 4, "很远", T0 + 3)]])
+    emb = MapEmbedder({"很近": unit(0.9, 1), "还算近": unit(0.6, 2),
+                       "刚过线": unit(0.5, 3), "很远": unit(0.1, 4),
+                       "问": E0, "无关": unit(0.0, 9)})
+    vector.build_index(accounts=[acct], embedder=emb)
+    monkeypatch.setattr(vector, "default_embedder", lambda: emb)
+    args = argparse.Namespace(query="无关", contact=None, n=10, account=acct, max_distance=None)
     assert cli.cmd_semantic(args) == 0
     err = capsys.readouterr().err
     assert "max-distance 2" in err and "export" not in err

@@ -13,8 +13,8 @@ import sys
 
 import pytest
 
-from agent_wechat import cli, derived, usecases
-from test_cli import _isolate, _stub_resolution
+from agent_wechat import cli, derived, messages, private, store
+from test_cli import ACCT, _contact_tree, _isolate
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -32,7 +32,7 @@ def _no_index_with_export(tmp_path, monkeypatch) -> pathlib.Path:
     d = home / "media" / md5 / "chat"
     d.mkdir(parents=True)
     (d / "index.html").write_text("解密出的明文", encoding="utf-8")
-    _stub_resolution(monkeypatch, "victim")
+    _contact_tree(tmp_path, monkeypatch, "victim")
     return home / "media" / md5
 
 
@@ -41,7 +41,7 @@ def test_purge_chat_yes_without_index_fails_when_export_is_left(tmp_path, monkey
     这一支删不了它（删除路线要开索引，会把刚删掉的 index.db 建回来），所以明确失败。"""
     left = _no_index_with_export(tmp_path, monkeypatch)
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--yes"])
+        cli.main(["purge", "--chat", "小李", "--yes", "--account", ACCT])
     assert ei.value.code == 1
     err = capsys.readouterr().err
     assert "导出物仍在盘上" in err and str(left) in err
@@ -54,43 +54,52 @@ def test_purge_chat_preview_without_index_still_exits_zero(tmp_path, monkeypatch
     """不带 `--yes` 是预览：点名残留、退 0（与有索引时的预览同一口径）。"""
     left = _no_index_with_export(tmp_path, monkeypatch)
     with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李"])
+        cli.main(["purge", "--chat", "小李", "--account", ACCT])
     assert ei.value.code == 0
     assert str(left) in capsys.readouterr().err
 
 
 # ---------- 2. chat export：请求的格式没写成 ----------
 
-def _fake_export(files: tuple[str, ...]):
-    def fake(contact, *, formats=("html", "md"), **kw):
-        # 「少了哪种」由用例算（`ChatExportResult.missing`，CLI 与 MCP 共用同一笔账）
-        written = {f.rsplit(".", 1)[-1] for f in files}
-        return usecases.ChatExportResult(
-            chat_id="wxid_otherchat", out_dir="/tmp/x", files=files,
-            counts={"text": 1}, truncated=False, unparsed=0, rejected=0,
-            missing=tuple(f for f in formats if f not in written))
-    return fake
+def _chat_export_env(tmp_path, monkeypatch) -> pathlib.Path:
+    """合成空索引 + 账号目录：真实 `chat_export` 会写出两种格式的产物。"""
+    _isolate(tmp_path, monkeypatch)
+    wx = tmp_path / "wx"
+    (wx / ACCT / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    with store.open():
+        pass
+    return tmp_path / "out"
 
 
-@pytest.mark.parametrize("files", [(), ("/tmp/x/chat/index.html",)])
-def test_chat_export_fails_when_a_requested_format_was_not_written(monkeypatch, capsys, files):
-    monkeypatch.setattr(usecases, "chat_export", _fake_export(files))
+@pytest.mark.parametrize("blocked,expect", [(("html", "md"), ("html", "md")), (("md",), ("md",))])
+def test_chat_export_fails_when_a_requested_format_was_not_written(
+        tmp_path, monkeypatch, capsys, blocked, expect):
+    """写失败（例：目标名被目录占住 → atomic_write 替换失败）→ 点名没写成的格式并退 1。"""
+    out = _chat_export_env(tmp_path, monkeypatch)
+    root = out / messages.chat_md5("wxid_otherchat") / "chat"
+    for fmt in blocked:
+        (root / f"index.{fmt}").mkdir(parents=True)
     with pytest.raises(SystemExit) as ei:
-        cli.main(["chat", "export", "--chat", "wxid_otherchat", "--format", "html,md"])
+        cli.main(["chat", "export", "--chat", "wxid_otherchat", "--format", "html,md",
+                  "--out", str(out), "--account", ACCT])
     assert ei.value.code == 1
     err = capsys.readouterr().err
-    assert "md" in err and "没写成" in err
-    if not files:
-        assert "html" in err
+    assert "没写成" in err
+    for fmt in expect:
+        assert fmt in err
 
 
-def test_chat_export_all_written_exits_zero(monkeypatch, capsys):
-    monkeypatch.setattr(usecases, "chat_export", _fake_export(
-        ("/tmp/x/chat/index.html", "/tmp/x/chat/index.md")))
+def test_chat_export_all_written_exits_zero(tmp_path, monkeypatch, capsys):
+    out = _chat_export_env(tmp_path, monkeypatch)
     with pytest.raises(SystemExit) as ei:
-        cli.main(["chat", "export", "--chat", "wxid_otherchat", "--format", "html,md"])
+        cli.main(["chat", "export", "--chat", "wxid_otherchat", "--format", "html,md",
+                  "--out", str(out), "--account", ACCT])
     assert ei.value.code == 0
-    assert "没写成" not in capsys.readouterr().err
+    cap = capsys.readouterr()
+    assert "没写成" not in cap.err
+    root = out / messages.chat_md5("wxid_otherchat") / "chat"
+    assert (root / "index.html").is_file() and (root / "index.md").is_file()
 
 
 # ---------- 3. memory delete：id 不存在 ----------

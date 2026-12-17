@@ -3,11 +3,12 @@
 cursor / next_cursor 续取，翻完与不截断时的全集一致。keys 条数有上限。全部用合成数据。"""
 import asyncio
 import json
+import zlib
 
 import pytest
 
 from agent_wechat import mcp_budget
-from agent_wechat import appmsg, export, mcp_server, messages, store, usecases
+from agent_wechat import export, mcp_server, messages, store
 from helpers import mk_row
 from test_msg_key_v10 import ACCT, FRIEND, T0, wx  # noqa: F401  （夹具）
 
@@ -89,21 +90,23 @@ def test_media_rejects_too_many_keys_and_a_bad_cursor(images):
     assert "cursor" in res["error"]
 
 
-def _part(key, title):
-    return usecases.MessagePart(key, appmsg.AppMsg(kind=5, title=title, fields=(), quote=None,
-                                                   link=None, file=None, transfer=None), None)
-
-
 def test_parts_over_budget_name_the_omitted_keys(wx, monkeypatch):
     wx([(1, T0, "x")])
     export.run_export(ACCT)
-    keys = [f"{ACCT}|{'a' * 32}|message_0.db|{i}|{T0}" for i in range(6)]
-    fake = usecases.MessagePartsResult(parts=tuple(_part(k, "长" * 600) for k in keys),
-                                       unparsed=0, rejected=0, dropped_blobs=0, backfilled=True)
-    monkeypatch.setattr(usecases, "message_parts", lambda *a, **k: fake)
-    assert _call("get_message_parts", {"contact": "张三", "keys": "x"})["truncated"] is False
+    rows = [mk_row(ACCT, FRIEND, i, "[appmsg]", msg_type=messages.TYPE_APPMSG, ts=T0 + i)
+            for i in range(6)]
+    title = "长" * 600
+    xml = f"<msg><appmsg><title>{title}</title><type>5</type></appmsg></msg>"
+    _index(rows)
+    with store.open() as c:
+        store.upsert_msg_parts(c, [(r["msg_key"], 5, None, None,
+                                    zlib.compress(xml.encode(), 6)) for r in rows])
+        c.commit()
+    keys = [r["msg_key"] for r in rows]
+    keys_arg = ",".join(keys)
+    assert _call("get_message_parts", {"contact": "张三", "keys": keys_arg})["truncated"] is False
     monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
-    res = _call("get_message_parts", {"contact": "张三", "keys": "x"})
+    res = _call("get_message_parts", {"contact": "张三", "keys": keys_arg})
     n = len(res["parts"])
     assert 0 < n < 6 and res["truncated"] is True
     assert res["omitted_keys"] == [messages.short_key(k) for k in keys[n:]]

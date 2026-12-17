@@ -246,19 +246,42 @@ def test_hybrid_semantic_leg_relays_vector_degradations(monkeypatch):
     assert hits == [] and notes == [note]
 
 
-def test_mcp_next_offset_respects_the_candidate_window(monkeypatch, tmp_path):
+def test_mcp_next_offset_respects_the_candidate_window(env, tmp_path, monkeypatch):
     """截断时给的 next_offset 照做必须不越过 offset + limit ≤ K_MAX。"""
-    monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
-    store.DB_PATH.touch()
-    hits = [{"chat_id": "c", "ts": 1, "sender": "s", "is_self": False,
-             "content": "长" * 4000, "msg_key": f"k{i}", "distance": 0.1} for i in range(10)]
-    monkeypatch.setattr(usecases, "semantic_search",
-                        lambda *a, **k: {"hits": [dict(h) for h in hits], "degraded": []})
+    import sqlite_vec
+    acct = "wxid_testacct01_ab12"
+    wx = tmp_path / "wx"
+    (wx / acct / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    cm = messages.chat_md5(CHAT_A)
+    # 4096 条等距向量：首尾各 10 条正文超长（触发预算截断），按 rowid 排序
+    store.upsert_batch(env, [
+        mk_row(acct, CHAT_A, i, ("长" * 400 if i <= 10 or i >= 4087 else "x"), ts=T0 + i)
+        for i in range(1, 4097)])
+    env.commit()
+    ids = [r[0] for r in env.execute(
+        "SELECT id FROM messages WHERE account=? ORDER BY id", (acct,))]
+    blob = sqlite_vec.serialize_float32([1.0] + [0.0] * (vector.DIM - 1))
+    env.executemany(
+        "INSERT INTO vec_messages(msg_rowid, embedding, acct_chat, account, ts, preview)"
+        " VALUES (?,?,?,?,?,?)",
+        [(rid, blob, messages.acct_chat(acct, cm), acct, T0 + i, "")
+         for i, rid in enumerate(ids, 1)])
+    env.execute("INSERT INTO vector_meta(model_id, dim, built_at, embedded, skipped)"
+                " VALUES (?,?,?,?,0)", (vector.MODEL_ID, vector.DIM, 0, len(ids)))
+    env.execute("INSERT INTO vector_state(account, token, vectors) VALUES (?,?,?)",
+                (acct, "tok", len(ids)))
+    env.commit()
+
+    class _Emb:
+        def embed_query(self, _text):
+            return [1.0] + [0.0] * (vector.DIM - 1)
+
+    monkeypatch.setattr(vector, "default_embedder", lambda: _Emb())
     monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
-    near = mcp_server.semantic_search(query="q", offset=vector.K_MAX - 10, account=ACCT)
+    near = mcp_server.semantic_search(query="q", offset=vector.K_MAX - 10, account=acct)
     assert near["truncated"] is True and "next_offset" not in near
-    low = mcp_server.semantic_search(query="q", offset=0, account=ACCT)
+    low = mcp_server.semantic_search(query="q", offset=0, account=acct)
     assert low["next_offset"] == low["total"]
 
 

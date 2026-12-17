@@ -12,11 +12,13 @@ import pathlib
 
 import pytest
 
-from agent_wechat import errors, media, messages, private, store, usecases
+from agent_wechat import errors, keys, media, messages, private, store, usecases
+from agent_wechat.usecases.media import _state_of
+from test_reader_export_pipeline import PW, drift_tree, enc_db
 
 TS = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
 MON = datetime.datetime.fromtimestamp(TS).strftime("%Y-%m")
-CM = messages.md5_of("wxid_x")     # 与 _FakeCtx.resolve 的 chat_id 同源：生产里 chat_md5 就是它的 md5
+CM = messages.md5_of("wxid_x")     # 合成会话 id 的 md5：生产里 chat_md5 就是它的 md5
 ACCT = "wxid_testacct01_ab12"
 
 
@@ -28,51 +30,46 @@ def _row(local_id, msg_type, ts=TS):
             "sender_name": None, "is_self": 0, "content": None, "media_hint": None}
 
 
-class _FakeReader:
-    """只实现 collect_degradations 用到的那一样：真实 `MessageReader._drift` 的状态。"""
+def _write_voice_db(entries, *, shard: int = 0):
+    """合成加密 media_{shard}.db：entries = [(会话 username, create_time, local_id)]。"""
+    names = list(dict.fromkeys(u for u, _ts, _lid in entries))
+    rows = [(names.index(u) + 1, ts, lid, 0, b"x", "x") for u, ts, lid in entries]
+    enc_db(private.db_storage(ACCT) / "message" / f"media_{shard}.db", {
+        "Name2Id": ("CREATE TABLE Name2Id (user_name TEXT)", [(u,) for u in names]),
+        "VoiceInfo": ("CREATE TABLE VoiceInfo (chat_name_id INTEGER, create_time INTEGER, "
+                      "local_id INTEGER, svr_id INTEGER, voice_data BLOB, data_index TEXT)",
+                      rows),
+    })
 
-    def __init__(self, drift=()):
-        self._drift = list(drift)
 
-
-class _FakeCtx:
-    """只实现 message_media 用到的那几样：account / resolve / reader。"""
-
-    def __init__(self, chat_id="wxid_x", account=ACCT, drift=()):
-        self.account, self._chat = account, chat_id
-        self.reader = _FakeReader(drift)
-
-    def resolve(self, contact, *, deny=frozenset()):
-        return self._chat
-
-    def drift(self):
-        """真实 `ChatContext.drift()` 的形状：`Degradation` 元组（reader 已构造的那一支）。"""
-        return usecases.collect_degradations(self.reader)
-
-    def degradations(self):
-        """真实 `ChatContext.degradations()` 的形状：**信封 dict**，不是 `Degradation`。
-
-        生产路径已经不走它了（走 `ctx.drift()`）；留着是为了让「用错
-        出口」这个回归在变异时表现为真缺陷（dict 流进声明为 Degradation 的字段），
-        而不是「夹具缺个方法」。
-        """
-        return [{"capability": d.capability,
-                 "effect": usecases.DEGRADE_EFFECT.get(d.capability, "部分功能降级")}
-                for d in self.reader._drift]
+def _break_voice_db(*, shard: int = 0):
+    """让 media_{shard}.db 变成读不出来的坏库（voice_body_keys 应返回 None 并降级）。"""
+    db = private.db_storage(ACCT) / "message" / f"media_{shard}.db"
+    for suf in ("", "-wal", "-shm"):
+        pathlib.Path(str(db) + suf).unlink(missing_ok=True)
+    db.write_bytes(b"not a sqlite database")
 
 
 @pytest.fixture
 def idx(tmp_path, monkeypatch):
-    """建一个只有 messages 的索引；返回 (con, 行列表)。
+    """建一个只有 messages 的索引与合成账号树；返回 (con, 行列表)。
 
-    必须隔离 `HOME_DIR`：`store.connect` 会调 `private.ensure_home_dirs()`，不隔离就会在
-    真实 `~/.agent-wechat` 下建目录（本仓库有夹具写到真实数据上的前科）。
+    路径与密钥缓存全部隔离到 tmp_path：真实 `ChatContext` 解析显式账号时要校验
+    `private.account_dirs()`，`voice_body_keys` 要读密钥缓存，`store.open()` 走 `DB_PATH`。
 
     连接的生命周期由本夹具持有（与 test_store.py 的 `con` 夹具同一个口径）：不 close 会把
     文件句柄与 `-wal`/`-shm` 留给下一个测试。
     """
-    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
-    con = store.connect(tmp_path / "index.db")
+    home = tmp_path / "home"
+    home.mkdir()
+    wx = tmp_path / "wx"
+    (wx / ACCT / "db_storage" / "message").mkdir(parents=True)
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
+    keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
+    con = store.connect(store.DB_PATH)
     rows = [_row(1, messages.TYPE_TEXT),          # → none
             _row(2, messages.TYPE_IMAGE),         # 无 ref → gone
             _row(3, messages.TYPE_IMAGE),         # 有 ref，未导出，本体在 → exportable
@@ -103,13 +100,11 @@ def test_four_states_are_all_reachable(tmp_path, monkeypatch, idx):
     img = wx / ACCT / "msg/attach" / CM / MON / "Img"
     img.mkdir(parents=True)
     (img / ("b" * 32 + ".dat")).write_bytes(b"x")
-    # 语音：5 号有本体
-    monkeypatch.setattr(usecases, "_voice_keys_for",
-                        lambda acct: frozenset({(CM, 5, TS)}), raising=False)
+    _write_voice_db([("wxid_x", TS, 5)])          # 5 号语音有本体
 
     res = usecases.message_media(
         "wxid_x", keys=[r["msg_key"] for r in rows],
-        out_dir=str(out_root), account=ACCT, _ctx=_FakeCtx(), _con=con)
+        out_dir=str(out_root), account=ACCT)
     # 按 msg_key 取，**不依赖返回顺序**：六条的 ts 相同，按 ts 排序对它们没有意义
     assert {s.msg_key: s.status for s in res.states} == {
         rows[0]["msg_key"]: "none",        # 纯文本 → 没有媒体
@@ -140,12 +135,11 @@ def test_by_kind_breakdown_excludes_none_state(tmp_path, monkeypatch, idx):
     img = wx / ACCT / "msg/attach" / CM / MON / "Img"
     img.mkdir(parents=True)
     (img / ("b" * 32 + ".dat")).write_bytes(b"x")         # 3 号：本体在，未导出
-    monkeypatch.setattr(usecases, "_voice_keys_for",
-                        lambda acct: frozenset({(CM, 5, TS)}))   # 5 号语音有本体
+    _write_voice_db([("wxid_x", TS, 5)])                   # 5 号语音有本体
 
     res = usecases.message_media(
         "wxid_x", keys=[r["msg_key"] for r in rows],
-        out_dir=str(out_root), account=ACCT, _ctx=_FakeCtx(), _con=con)
+        out_dir=str(out_root), account=ACCT)
     assert res.by_kind == {"image": {"exported": 1, "exportable": 1, "gone": 1},
                            "voice": {"exportable": 1, "gone": 1}}
     # kind=None 混进桶里会多出一个 None 键（'none' 态本来只该进池化的 counts）
@@ -159,10 +153,10 @@ def test_by_kind_breakdown_excludes_none_state(tmp_path, monkeypatch, idx):
 def test_voice_keys_none_degrades_not_lies(tmp_path, monkeypatch, idx):
     """语音库读不到时必须出 degraded，且语音不得被判成 exportable。"""
     con, rows = idx
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: None)
+    _break_voice_db()
     res = usecases.message_media(
         "wxid_x", keys=[r["msg_key"] for r in rows if r["msg_type"] == 34],
-        out_dir=str(tmp_path / "media"), account=ACCT, _ctx=_FakeCtx(), _con=con)
+        out_dir=str(tmp_path / "media"), account=ACCT)
     assert [s.status for s in res.states] == ["gone", "gone"]
     # 断言打在稳定键上：`effect` 是给人看的人话，改一次文案不该让这条变红
     assert any(d.capability == "msg_media" for d in res.degraded)
@@ -175,10 +169,9 @@ def test_media_type_without_ref_is_gone_not_none(tmp_path, monkeypatch, idx):
     若把 none 判据写成「有没有 ref」，这条会红。
     """
     con, rows = idx
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     res = usecases.message_media(
         "wxid_x", keys=[rows[1]["msg_key"]],       # TYPE_IMAGE，无 ref
-        out_dir=str(tmp_path / "media"), account=ACCT, _ctx=_FakeCtx(), _con=con)
+        out_dir=str(tmp_path / "media"), account=ACCT)
     assert res.states[0].status == "gone"
     assert res.states[0].kind == "image"
 
@@ -191,10 +184,8 @@ def test_default_keys_answers_the_chat_media_types(tmp_path, monkeypatch, idx):
     """
     con, rows = idx
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")   # 空树：本体一律不在
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     res = usecases.message_media(
-        "wxid_x", out_dir=str(tmp_path / "media"), account=ACCT,
-        _ctx=_FakeCtx(), _con=con)
+        "wxid_x", out_dir=str(tmp_path / "media"), account=ACCT)
     assert res.counts == {"none": 0, "exported": 0, "exportable": 0, "gone": 5}
     got = {s.msg_key for s in res.states}
     assert rows[1]["msg_key"] in got          # 无 ref 的图片
@@ -209,8 +200,7 @@ def test_default_keys_does_not_leak_other_chats(tmp_path, monkeypatch, idx):
     con, _rows = idx
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
     res = usecases.message_media(
-        "wxid_other", out_dir=str(tmp_path / "media"), account=ACCT,
-        _ctx=_FakeCtx(chat_id="wxid_other"), _con=con)
+        "wxid_other", out_dir=str(tmp_path / "media"), account=ACCT)
     assert res.states == []
 
 
@@ -222,16 +212,19 @@ def test_reader_drift_reaches_degraded_as_typed_values(tmp_path, monkeypatch, id
     可读错误、最需要这条降级说明的 schema 漂移时刻。`_drift` 为空时两种写法没区别，
     所以夹具**必须灌一条真漂移**，否则下面的循环恒真。
     """
-    con, rows = idx
-    drift = errors.SchemaDrift("messages", "message_0.db", "Msg_deadbeef", ("local_id",))
-    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
+    _con, rows = idx
+    root = tmp_path / "drift"
+    drift_tree(root, ACCT, drop_table="chat_room")
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    ctx = usecases.ChatContext(ACCT)
+    ctx.reader.roster()          # 真读 contact.db：缺 chat_room → 漂移记进 reader._drift
     res = usecases.message_media(
         "wxid_x", keys=[rows[0]["msg_key"]], out_dir=str(tmp_path / "media"),
-        account=ACCT, _ctx=_FakeCtx(drift=(drift,)), _con=con)
+        account=ACCT, _ctx=ctx)
     assert res.degraded, "漂移没有被收集，下面的断言将恒真"
     assert all(isinstance(d, usecases.Degradation) for d in res.degraded), res.degraded
-    assert res.degraded[0].capability == "messages"
-    assert res.degraded[0].effect          # 人话由 DEGRADE_EFFECT 查出来，不是空串
+    assert any(d.capability == "roster" for d in res.degraded), res.degraded
+    assert all(d.effect for d in res.degraded)   # 人话由 DEGRADE_EFFECT 查出来，不是空串
 
 
 def test_bad_month_is_rejected_not_silently_empty(tmp_path, monkeypatch, idx):
@@ -240,11 +233,9 @@ def test_bad_month_is_rejected_not_silently_empty(tmp_path, monkeypatch, idx):
     `2026-9` 一并列出：格式必须逐字符同形（两位月），否则它比不中任何目录。
     """
     con, _rows = idx
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     with pytest.raises(errors.SearchInputError) as ei:
         usecases.message_media("wxid_x", months=["2026-13", "2026-9"],
-                               out_dir=str(tmp_path / "media"), account=ACCT,
-                               _ctx=_FakeCtx(), _con=con)
+                               out_dir=str(tmp_path / "media"), account=ACCT)
     assert "2026-13" in str(ei.value) and "2026-9" in str(ei.value)
 
 
@@ -262,10 +253,9 @@ def test_month_outside_the_datetime_range_is_rejected_too(tmp_path, monkeypatch,
     所以本用例只放形状合规、越界的那两个。
     """
     con, _rows = idx
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     with pytest.raises(errors.SearchInputError) as ei:
         usecases.message_media("wxid_x", months=[bad], out_dir=str(tmp_path / "media"),
-                               account=ACCT, _ctx=_FakeCtx(), _con=con)
+                               account=ACCT)
     assert bad in str(ei.value)
 
 
@@ -278,14 +268,13 @@ def test_months_filter_applies_before_limit(tmp_path, monkeypatch, idx):
     """
     con, _rows = idx
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     ts_new = TS + 32 * 86400
     assert media.month_of(ts_new) != media.month_of(TS)      # 夹具自证：两条确实跨月
     store.upsert_batch(con, [_row(11, messages.TYPE_IMAGE, ts=ts_new),
                              _row(12, messages.TYPE_IMAGE, ts=ts_new)])
     res = usecases.message_media(
         "wxid_x", months=[media.month_of(TS)], limit=2, out_dir=str(tmp_path / "media"),
-        account=ACCT, _ctx=_FakeCtx(), _con=con)
+        account=ACCT)
     assert len(res.states) == 2
     assert {media.month_of(s.ts) for s in res.states} == {media.month_of(TS)}
     assert res.truncated is True
@@ -295,18 +284,16 @@ def test_truncated_flags_early_stop_in_both_branches(tmp_path, monkeypatch, idx)
     """limit 截断了答案要如实上报：`keys` 分支与整会话分支都置位，没截断则不置位。"""
     con, rows = idx
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     one = usecases.message_media(
         "wxid_x", keys=[rows[0]["msg_key"]], out_dir=str(tmp_path / "media"),
-        account=ACCT, _ctx=_FakeCtx(), _con=con)
+        account=ACCT)
     assert one.truncated is False                       # 一条就答完，没有截断
     by_keys = usecases.message_media(
         "wxid_x", keys=[r["msg_key"] for r in rows], limit=2,
-        out_dir=str(tmp_path / "media"), account=ACCT, _ctx=_FakeCtx(), _con=con)
+        out_dir=str(tmp_path / "media"), account=ACCT)
     assert (len(by_keys.states), by_keys.truncated) == (2, True)
     whole = usecases.message_media(
-        "wxid_x", limit=2, out_dir=str(tmp_path / "media"), account=ACCT,
-        _ctx=_FakeCtx(), _con=con)
+        "wxid_x", limit=2, out_dir=str(tmp_path / "media"), account=ACCT)
     assert (len(whole.states), whole.truncated) == (2, True)
 
 
@@ -315,14 +302,13 @@ def test_keys_from_another_chat_are_dropped(tmp_path, monkeypatch, idx):
     chat_id 报出去（agent 常常是拿一个未加过滤的 keys 列表来问的）。"""
     con, rows = idx
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     foreign_cm = messages.md5_of("wxid_other")
     foreign = messages.row_key(ACCT, foreign_cm, "message_0.db", 99, TS)
     store.upsert_batch(con, [{**rows[0], "msg_key": foreign, "local_id": 99,
                               "chat_md5": foreign_cm, "chat_id": "wxid_other"}])
     res = usecases.message_media(
         "wxid_x", keys=[rows[0]["msg_key"], foreign],
-        out_dir=str(tmp_path / "media"), account=ACCT, _ctx=_FakeCtx(), _con=con)
+        out_dir=str(tmp_path / "media"), account=ACCT)
     assert [s.msg_key for s in res.states] == [rows[0]["msg_key"]]
 
 
@@ -332,13 +318,11 @@ def test_relative_out_dir_is_answered_absolute(tmp_path, monkeypatch, idx):
     con, rows = idx
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     d = tmp_path / "media" / CM / "image" / MON
     d.mkdir(parents=True)
     (d / ("c" * 32 + ".jpg")).write_bytes(b"x")
     res = usecases.message_media(
-        "wxid_x", keys=[rows[3]["msg_key"]], out_dir="media", account=ACCT,
-        _ctx=_FakeCtx(), _con=con)
+        "wxid_x", keys=[rows[3]["msg_key"]], out_dir="media", account=ACCT)
     assert res.states[0].status == "exported"
     assert pathlib.Path(res.out_dir).is_absolute()
     assert pathlib.Path(res.states[0].path) == (d / ("c" * 32 + ".jpg")).resolve()
@@ -353,8 +337,7 @@ def test_empty_keys_answers_zero_states(tmp_path, idx):
     """
     con, _rows = idx
     res = usecases.message_media(
-        "wxid_x", keys=[], out_dir=str(tmp_path / "media"), account=ACCT,
-        _ctx=_FakeCtx(), _con=con)
+        "wxid_x", keys=[], out_dir=str(tmp_path / "media"), account=ACCT)
     assert res.states == []
     assert res.counts == {"none": 0, "exported": 0, "exportable": 0, "gone": 0}
 
@@ -367,11 +350,14 @@ def test_corrupt_index_is_a_project_error_not_a_bare_sqlite_one(tmp_path, monkey
     （不注入 `_con`）——畸形文件是在 `store.connect` 的 `executescript(SCHEMA)` 里炸的。
     """
     monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
+    wx = tmp_path / "wx"
+    (wx / ACCT / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     (tmp_path / "index.db").write_bytes(b"not a sqlite database at all")
     with pytest.raises(errors.IndexUnavailable) as ei:
         usecases.message_media("wxid_x", out_dir=str(tmp_path / "media"),
-                               account=ACCT, _ctx=_FakeCtx())
+                               account=ACCT)
     assert isinstance(ei.value, errors.AgentWeChatError)
     assert "本地检索库不可用" in str(ei.value)
     assert ei.value.hint          # 单行中文 + 可执行动作，正是适配层要渲染的东西
@@ -386,20 +372,18 @@ def test_many_keys_are_queried_in_batches(tmp_path, monkeypatch, idx):
     """
     con, rows = idx
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")   # 空微信树：本体一律不在
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     n = 32766 + 4                                   # 单条语句装不下的规模
     keys = ([r["msg_key"] for r in rows]
             + [messages.row_key(ACCT, CM, "message_9.db", i, TS) for i in range(n)])
     res = usecases.message_media(
-        "wxid_x", keys=keys, limit=500, out_dir=str(tmp_path / "media"), account=ACCT,
-        _ctx=_FakeCtx(), _con=con)
+        "wxid_x", keys=keys, limit=500, out_dir=str(tmp_path / "media"), account=ACCT)
     # 只答索引里真有的那几条；不存在的 key 静默略过（与 TOOLS.md §11 的承诺一致）
     assert len(res.states) == len(rows)
     assert {s.msg_key for s in res.states} == {r["msg_key"] for r in rows}
     # 去重：同一个 key 落在两个批里不该答出两行（夹具里 rows[0] 的 key 再出现一次）
     dup = usecases.message_media(
         "wxid_x", keys=[rows[0]["msg_key"]] * (store.KEYS_BATCH + 1), limit=500,
-        out_dir=str(tmp_path / "media"), account=ACCT, _ctx=_FakeCtx(), _con=con)
+        out_dir=str(tmp_path / "media"), account=ACCT)
     assert len(dup.states) == 1
 
 
@@ -423,7 +407,6 @@ def test_sticker_message_is_a_covered_kind_not_none(tmp_path, monkeypatch, idx):
     mon = monkeypatch  # 便于对齐本文件其它用例的命名习惯
     wx = tmp_path / "wx"
     mon.setattr(private, "XWECHAT_FILES", wx)
-    mon.setattr(usecases, "_voice_keys_for", lambda acct: frozenset(), raising=False)
     # 本机有那份 md5 命名的文件（`Persist` 那一支）
     p = wx / ACCT / "business/emoticon/Persist" / STICKER_MD5[:2] / STICKER_MD5
     p.parent.mkdir(parents=True)
@@ -443,7 +426,7 @@ def test_sticker_message_is_a_covered_kind_not_none(tmp_path, monkeypatch, idx):
 
     res = usecases.message_media(
         "wxid_x", keys=[r["msg_key"] for r in rows],
-        out_dir=str(tmp_path / "media"), account=ACCT, _ctx=_FakeCtx(), _con=con)
+        out_dir=str(tmp_path / "media"), account=ACCT)
     by_key = {s.msg_key: s for s in res.states}
     assert by_key[rows[-2]["msg_key"]].kind == "sticker"
     assert by_key[rows[-2]["msg_key"]].status == "gone"     # 本机有那份文件也一样
@@ -460,7 +443,6 @@ def test_sticker_without_md5_is_gone_not_guessed(tmp_path, monkeypatch, idx):
     （image 259 条），这条路径不是假想。
     """
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset(), raising=False)
     con, rows = idx
     rows.append(_row(9, messages.TYPE_STICKER))
     store.upsert_batch(con, rows[-1:])
@@ -468,7 +450,7 @@ def test_sticker_without_md5_is_gone_not_guessed(tmp_path, monkeypatch, idx):
     con.commit()
     res = usecases.message_media(
         "wxid_x", keys=[rows[-1]["msg_key"]],
-        out_dir=str(tmp_path / "media"), account=ACCT, _ctx=_FakeCtx(), _con=con)
+        out_dir=str(tmp_path / "media"), account=ACCT)
     st = {s.msg_key: s for s in res.states}[rows[-1]["msg_key"]]
     assert (st.kind, st.status) == ("sticker", "gone")
 
@@ -483,13 +465,11 @@ def test_default_keys_include_sticker_messages(tmp_path, monkeypatch, idx):
     """
     con, rows = idx
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     rows.append(_row(13, messages.TYPE_STICKER))       # 刻意**不写** media_refs 行
     store.upsert_batch(con, rows[-1:])
     con.commit()
     res = usecases.message_media(
-        "wxid_x", out_dir=str(tmp_path / "media"), account=ACCT,
-        _ctx=_FakeCtx(), _con=con)
+        "wxid_x", out_dir=str(tmp_path / "media"), account=ACCT)
     got = {s.msg_key: s for s in res.states}
     assert got[rows[-1]["msg_key"]].kind == "sticker"
     assert got[rows[-1]["msg_key"]].status == "gone"   # 没有 ref 也是 gone，不是 none
@@ -516,14 +496,14 @@ def test_a_video_thumbnail_alone_is_not_reported_as_exported(tmp_path, monkeypat
     # ① 产物命中**缩略图** → 不是「已导出」（本体没导出来）
     monkeypatch.setattr(media, "exported_path",
                         lambda *a, **k: str(tmp_path / "video" / "ef01_thumb.jpg"))
-    st = usecases._state_of(vrow, ("video", "ef01"), out_root=tmp_path,
+    st = _state_of(vrow, ("video", "ef01"), out_root=tmp_path,
                             account=ACCT, voice_keys=None)
     assert st.status == "gone", f"缩略图不是本体，却报成 {st.status}"
 
     # ② 反向守卫：真本体（.mp4）仍必须报 exported（别把判据做成一刀切）
     monkeypatch.setattr(media, "exported_path",
                         lambda *a, **k: str(tmp_path / "video" / "ef01.mp4"))
-    st2 = usecases._state_of(vrow, ("video", "ef01"), out_root=tmp_path,
+    st2 = _state_of(vrow, ("video", "ef01"), out_root=tmp_path,
                              account=ACCT, voice_keys=None)
     assert st2.status == "exported" and st2.path.endswith("ef01.mp4")
 
@@ -539,11 +519,10 @@ def test_a_key_count_exactly_equal_to_the_limit_is_not_truncated(tmp_path, monke
     """
     con, rows = idx
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     keys = [r["msg_key"] for r in rows]
     exact = usecases.message_media(
-        "wid", keys=keys, limit=len(keys), out_dir=str(tmp_path / "m"),
-        account=ACCT, _ctx=_FakeCtx(), _con=con)
+        "wxid_x", keys=keys, limit=len(keys), out_dir=str(tmp_path / "m"),
+        account=ACCT)
     assert len(exact.states) == len(keys), "该答的都要答回"
     assert exact.truncated is False, "一条没丢却报截断 = 假警"
 
@@ -558,10 +537,9 @@ def test_whole_chat_query_scans_only_this_chat(tmp_path, monkeypatch, idx):
                               "chat_id": "wxid_other",
                               "msg_key": messages.row_key(ACCT, other, "message_0.db", 9, TS)}])
     con.commit()
-    monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset(), raising=False)
     seen: list[str] = []
     con.set_trace_callback(seen.append)
-    res = usecases.message_media("wxid_x", account=ACCT, _ctx=_FakeCtx(), _con=con)
+    res = usecases.message_media("wxid_x", account=ACCT, _con=con)
     con.set_trace_callback(None)
     assert {s.msg_key for s in res.states} == {r["msg_key"] for r in rows[1:]}
     sql = next(s for s in seen if "msg_type IN" in s)

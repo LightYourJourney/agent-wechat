@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .. import appmsg, errors, media, messages, msgextra, private, retrieval, search, store, tasks
-from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, pkg_call,
-                    pkg_clamp_limit, pkg_context, validate_months)
+from . import _core
+from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, validate_months)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -69,7 +69,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     # 不能等 `store.open()` 把刚被 purge --index 删掉的空索引库已建出来才发现。
     with tasks.claim("media_export", account=account) as in_flight_id:
         private.ensure_home_dirs()
-        ctx = pkg_context(account)
+        ctx = _core.ChatContext(account)
         chat_id = ctx.resolve(contact, deny=deny)
         if isinstance(chat_id, NeedConfirm):
             return chat_id
@@ -108,7 +108,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
             # 会原样回到信封的 out_dir 里，MCP 客户端拿它没用。
             report = media.export_media(ctx.account, [chat_id], kinds=kinds_to_export, months=months,
                                         out_dir=_resolve_out(out_dir) if out_dir else None,
-                                        max_files=pkg_clamp_limit(limit),   # 不再硬卡 2000
+                                        max_files=_core.clamp_limit(limit),   # 不再硬卡 2000
                                         force=force,
                                         con=con, with_cdn=with_cdn)
     if index_note is not None:
@@ -170,19 +170,6 @@ _MEDIA_TYPES = (messages.TYPE_IMAGE, messages.TYPE_VIDEO, messages.TYPE_VOICE,
                 messages.TYPE_STICKER)
 # 四态判定只读这几列：不把 content / sender_* 这些可能很长的列取出再丢掉。
 _MEDIA_COLUMNS = ("msg_key", "account", "chat_md5", "local_id", "ts", "msg_type")
-
-
-def _voice_keys_for(account: str) -> frozenset[tuple[str, int, int]] | None:
-    """语音本体存在集合。**测试接缝**：替换它以免测试真去开 media_*.db。
-
-    写成函数而不是 `_voice_keys_for = media.voice_body_keys`：模块级取属性会把**测试接缝**
-    钉死在 import 期（替换模块属性不再生效）。生产路径上就是 `media.voice_body_keys`
-    （media 已顶层 import，见 EA-090）。
-
-    **调用点是 `pkg_call("_voice_keys_for", …)`**（拆包后本模块内直接用局部名会让包级
-    替换失效），所以 vulture 看不见它对它的引用——它是活的，只是名字走查表。
-    """
-    return media.voice_body_keys(account)
 
 
 @dataclass(frozen=True)
@@ -394,7 +381,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     validate_months(months)         # 与 media_export / moments_export 同一口径
     if _con is None and not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-    ctx = _ctx or pkg_context(account)
+    ctx = _ctx or _core.ChatContext(account)
     if _chat_id is not None:
         # 批量调用方（chat_export）已解析并校验过会话，直接复用，省掉每批重复解析 contact.db。
         chat_id = _chat_id
@@ -409,7 +396,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     # 绝对化：`--out 相对路径` 会让 states[].path 变成 MCP 客户端用不了的相对路径。
     # `.resolve()` 是纯路径运算，不碰微信数据（红线不受影响）。
     out_root = _resolve_out(out_dir)
-    lim = pkg_clamp_limit(limit, LIMIT_MEDIA)
+    lim = _core.clamp_limit(limit, LIMIT_MEDIA)
     month_sql, month_args = _month_clause(months)
     degraded: list[Degradation] = []
     unanswered: tuple[str, ...] = ()
@@ -494,7 +481,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
         if _voice_memo is not None and "keys" in _voice_memo:
             voice_keys = _voice_memo["keys"]
         else:
-            voice_keys = pkg_call("_voice_keys_for", ctx.account)
+            voice_keys = media.voice_body_keys(ctx.account)
             if _voice_memo is not None:
                 _voice_memo["keys"] = voice_keys
         if voice_keys is None:
