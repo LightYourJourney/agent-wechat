@@ -706,13 +706,14 @@ def test_harden_file_family_tightens_family_and_skips_missing(tmp_path):
     assert not (tmp_path / "missing.db").exists()
 
 
-def test_harden_file_family_does_not_follow_a_symlink(tmp_path):
+def test_harden_file_family_rejects_a_symlink_without_following(tmp_path):
     victim = tmp_path / "victim.db"
     victim.write_bytes(b"x")
     victim.chmod(0o644)
     link = tmp_path / "index.db"
     link.symlink_to(victim)
-    private.harden_file_family(link, label="索引库")
+    with pytest.raises(errors.PrivateArtifactRefused, match="符号链接"):
+        private.harden_file_family(link, label="索引库")
     assert _mode(victim) == 0o644
 
 
@@ -763,7 +764,7 @@ def test_ensure_tree_security_refusals_raise_private_refused(tmp_path, monkeypat
     out.mkdir(mode=0o700)
     real_uid = os.geteuid()
     monkeypatch.setattr(private.os, "geteuid", lambda: real_uid + 1)
-    with pytest.raises(errors.PrivateArtifactRefused, match="不属于当前用户"):
+    with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
         private.ensure_tree(out)
 
 

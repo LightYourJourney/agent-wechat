@@ -684,9 +684,9 @@ def schedule_install(*, account: str | None = None,
     private.refuse_container_write(private.launch_agents_dir(), what="LaunchAgents 目录")
     # 先把两个日志以 0600 建好/收紧：launchd 启动进程时只会打开已存在的文件沿用权限，
     # 否则会按自身默认（0644）创建。放在建目录/写 plist 之前，准备失败不留半截安装。
+    # 容器写闸已由上面的 launchd_plist() 对这两个日志路径做过；这里只预建/收紧 0600。
     for name in LAUNCHD_LOGS:
         log = private.HOME_DIR / name
-        private.refuse_container_write(log, what="launchd 日志")
         try:
             with private.open_append_private(log):
                 pass

@@ -1269,7 +1269,7 @@ def test_ensure_tree_refuses_a_directory_not_owned_by_current_user(tmp_path, mon
     out = tmp_path / "foreign"
     out.mkdir()
     monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
-    with pytest.raises(errors.PrivateArtifactRefused, match="不属于当前用户"):
+    with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
         private.ensure_tree(out)
 
 

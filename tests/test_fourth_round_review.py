@@ -161,13 +161,14 @@ def test_home_sync_log_symlink_into_container_is_not_written(tmp_path, monkeypat
     assert not target.exists()
 
 
-def test_harden_db_perms_does_not_follow_a_symlink(tmp_path):
+def test_harden_file_family_does_not_follow_a_symlink(tmp_path):
     victim = tmp_path / "victim.db"
     victim.write_bytes(b"x")
     victim.chmod(0o644)
     link = tmp_path / "index.db"
     link.symlink_to(victim)
-    private.harden_file_family(link, label="索引库")
+    with pytest.raises(errors.PrivateArtifactRefused, match="符号链接"):
+        private.harden_file_family(link, label="索引库")
     assert victim.stat().st_mode & 0o777 == 0o644
 
 

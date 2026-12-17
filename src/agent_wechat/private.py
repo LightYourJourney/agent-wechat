@@ -697,8 +697,8 @@ def open_append_private(p: str | pathlib.Path, *, create: bool = True) -> TextIO
     统一口径：`O_NOFOLLOW` 拒绝符号链接（`ELOOP` → `PrivateArtifactRefused`）、`fstat`
     校验属主是当前用户、`fchmod(0600)` 收紧权限（属主不符 / 收紧失败 → `PrivateArtifactRefused`）。
     `create=False` 时不带 `O_CREAT`：文件不在就抛 `FileNotFoundError`（给「补写不许把被
-    purge 删掉的锁文件建回来」的调用方用）。其余打开 I/O 失败（权限、磁盘满等）保持 `OSError`
-    由调用方按语境翻成项目异常或降级。"""
+    purge 删掉的锁文件建回来」的调用方用）。打开 / `fstat` 等 I/O 失败（权限、磁盘满等）保持
+    `OSError`，由调用方按语境翻成项目异常或降级。"""
     flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
     if create:
         flags |= os.O_CREAT
@@ -711,22 +711,8 @@ def open_append_private(p: str | pathlib.Path, *, create: bool = True) -> TextIO
                 hint="把该符号链接换回普通文件或删掉；数据目录下的日志与锁不能是符号链接") from exc
         raise
     try:
-        try:
-            st = os.fstat(fd)
-        except OSError as exc:
-            raise PrivateArtifactRefused(
-                f"无法读取私有文件状态：{p}：{redact(str(exc))}",
-                hint="确认数据目录下的日志与锁文件可用；修复权限后重试") from exc
-        if st.st_uid != os.geteuid():
-            raise PrivateArtifactRefused(
-                f"私有文件不归当前用户所有：{pathlib.Path(p).name}",
-                hint="数据目录下的日志与锁文件必须属于当前用户；修复属主后重试")
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError as exc:
-            raise PrivateArtifactRefused(
-                f"无法把私有文件权限收紧到 0600：{pathlib.Path(p).name}：{redact(str(exc))}",
-                hint="确认文件属主属于当前用户且文件系统可改权限；修复后重试") from exc
+        st = os.fstat(fd)
+        _tighten_owned_fd(fd, st, what="私有文件", target=pathlib.Path(p).name, mode=0o600)
         return os.fdopen(fd, "a", encoding="utf-8")
     except BaseException:
         try:
@@ -741,10 +727,9 @@ def harden_file_family(base: pathlib.Path, *, label: str) -> None:
 
     索引库与排除清单共用这一份实现（此前 store / exclusions 各写一份近乎同构的副本）：
     缺文件（`ENOENT`）跳过；`O_NOFOLLOW` 打开后 `fstat` 校验属主、再 `fchmod(0600)`。
-    符号链接的 `ELOOP` 不跟随也不改目标（入口路径闸门已拒绝符号链接）。其余打开 / `fstat`
-    失败、属主不是当前 euid、`fchmod` 失败一律抛 `PrivateArtifactRefused`——静默继续会让
-    明文页暴露给同机其他用户。`label` 用于报错文案（如「索引库」「排除清单」）。"""
-    euid = os.geteuid()
+    符号链接（`ELOOP`）不跟随也不改目标，直接抛 `PrivateArtifactRefused`；其余打开 / `fstat`
+    失败、属主不是当前 euid、`fchmod` 失败一律抛 `PrivateArtifactRefused`——静默跳过或继续
+    会让明文页暴露给同机其他用户。`label` 用于报错文案（如「索引库」「排除清单」）。"""
     for f in (base, pathlib.Path(f"{base}-wal"), pathlib.Path(f"{base}-shm"),
               pathlib.Path(f"{base}-journal")):
         fd = -1
@@ -754,7 +739,10 @@ def harden_file_family(base: pathlib.Path, *, label: str) -> None:
             continue
         except OSError as exc:
             if exc.errno == errno.ELOOP:
-                continue
+                raise PrivateArtifactRefused(
+                    f"{label}路径是符号链接，拒绝使用：{f}",
+                    hint="把该符号链接换回普通文件或删掉；数据目录下的数据库文件不能是符号链接"
+                ) from exc
             raise PrivateArtifactRefused(
                 f"无法检查{label}文件权限：{redact(str(exc))}",
                 hint=f"确认数据目录下的{label}文件族可读且属于当前用户；修复权限或属主后重试"
@@ -766,16 +754,7 @@ def harden_file_family(base: pathlib.Path, *, label: str) -> None:
                 raise PrivateArtifactRefused(
                     f"无法读取{label}文件状态：{redact(str(exc))}",
                     hint=f"确认数据目录与{label}文件可用；修复权限后重试") from exc
-            if st.st_uid != euid:
-                raise PrivateArtifactRefused(
-                    f"{label}文件不归当前用户所有：{f.name}",
-                    hint=f"{label}及其 -wal/-shm/-journal 必须属于当前用户；修复属主后重试")
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError as exc:
-                raise PrivateArtifactRefused(
-                    f"无法把{label}文件权限收紧到 0600：{f.name}：{redact(str(exc))}",
-                    hint="确认文件属主属于当前用户且文件系统可改权限；修复属主后重试") from exc
+            _tighten_owned_fd(fd, st, what=f"{label}文件", target=f.name, mode=0o600)
         finally:
             try:
                 os.close(fd)
@@ -783,33 +762,43 @@ def harden_file_family(base: pathlib.Path, *, label: str) -> None:
                 pass
 
 
-def _tighten_dir_fd(fd: int, path: pathlib.Path) -> None:
-    """对已打开的目录 fd 校验属主并收紧到 0700。
+def _tighten_owned_fd(fd: int, st: os.stat_result, *, what: str, target: str,
+                      mode: int) -> None:
+    """校验已打开的私有产物 fd 属主是当前用户，并收紧到 `mode`（fail-closed）。
 
-    属主不符 / `fchmod` 失败是安全拒绝 → `PrivateArtifactRefused`；`fstat` 失败是 I/O 故障 →
-    `MediaOutputError`（调用方本就把它当「输出目录不可用」）。"""
+    属主不符 / `fchmod` 失败是安全拒绝 → `PrivateArtifactRefused`。`fstat` 的 I/O 异常由
+    调用方各自处理（`harden_file_family` 翻成拒绝、`_tighten_dir_fd` 翻成 `MediaOutputError`、
+    `open_append_private` 保持 `OSError` 交给调用方）。`what` / `target` 用于报错文案。"""
+    if st.st_uid != os.geteuid():
+        raise PrivateArtifactRefused(
+            f"{what}不归当前用户所有：{target}",
+            hint=f"{what}必须属于当前用户；修复属主后重试")
+    try:
+        os.fchmod(fd, mode)
+    except OSError as exc:
+        raise PrivateArtifactRefused(
+            f"无法把{what}权限收紧到 {mode:04o}：{target}：{redact(str(exc))}",
+            hint="确认文件属主属于当前用户且文件系统可改权限；修复属主后重试") from exc
+
+
+def _tighten_dir_fd(fd: int, path: pathlib.Path) -> None:
+    """对已打开的目录 fd 校验属主并收紧到 0700（属主/权限拒绝 → `PrivateArtifactRefused`，
+    `fstat` 失败是 I/O 故障 → `MediaOutputError`）。"""
     try:
         st = os.fstat(fd)
     except OSError as exc:
         raise MediaOutputError(
             f"输出目录不可用：{path}",
             hint=f"{exc}；请检查该路径的权限与磁盘空间") from exc
-    if st.st_uid != os.geteuid():
-        raise PrivateArtifactRefused(
-            f"输出目录不属于当前用户：{path}",
-            hint="用 --out 指向自己拥有的目录（共享目录或其他用户的目录不收）")
-    try:
-        os.fchmod(fd, 0o700)
-    except OSError as exc:
-        raise PrivateArtifactRefused(
-            f"输出目录权限无法收紧到 0700：{path}",
-            hint=f"{exc}；请检查目录属主与权限，或改用自己拥有的目录") from exc
+    _tighten_owned_fd(fd, st, what="输出目录", target=str(path), mode=0o700)
 
 
 def safe_part(part: str) -> str:
     """校验导出路径单段，拒绝空段、`.`/`..`、路径分隔符与 NUL，防止路径穿越。"""
     if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
-        raise MediaOutputError(f"非法输出路径段：{part!r}")
+        raise MediaOutputError(
+            f"非法输出路径段：{part!r}",
+            hint="输出路径的每一段不得为空、`.`、`..`，也不能含路径分隔符或 NUL 字符")
     return part
 
 
