@@ -154,11 +154,12 @@ agent-wechat/
 │   ├── webui.py           本地工作台（仅 loopback，浏览与派生文本删除接口）
 │   ├── derived.py         本地 OCR/ASR 派生文本与事实记忆（Phase 06）
 │   ├── retrieval.py       统一检索与两阶段披露（Phase 05）
+│   ├── retrieval_modes.py 检索模式常量（轻量模块，CLI 冷启动不拉起重依赖）
 │   ├── sync.py            同步编排与只读诊断（Phase 04）
 │   ├── mcp_server.py      MCP 工具层
 │   └── cli.py             命令行入口
 ├── tests/                 集成测试（合成加密库，不依赖真机）
-├── scripts/               门禁与评测脚本（check.sh、mcp_bench.py 等）
+├── scripts/               门禁与评测脚本（check.sh、check_bench.py、mcp_bench.py、bench_*.py 等）
 ├── security/              提交前安全扫描（scan.py）、allowlist 与 git hooks
 ├── .github/               CI 工作流（workflows/ci.yml）与安全策略（SECURITY.md）
 ├── skills/                随仓库分发的 Claude Code Skill（wechat-reply）
@@ -175,6 +176,7 @@ agent-wechat/
     ├── FAQ.md             常见问题
     ├── schema-4.1.13.md   微信库结构实测记录
     ├── audit/             Phase 00–03 审计与验收报告
+    ├── RELEASE_NOTES_0.3.0.md  0.3.0 发布说明
     ├── CHANGELOG.md       版本记录
     └── CONTRIBUTING.md    贡献指南
 ```
@@ -208,4 +210,4 @@ Copyright (C) 2026 Yanjin Li
 > 包括但不限于账号受限。开发者不对任何人因使用本项目而遭受的损失负责。请勿用于
 > 读取他人账号数据或任何商业用途。
 
-版本：`0.2.0rc1`（发布候选）。
+版本：`0.3.0`（发布候选）。

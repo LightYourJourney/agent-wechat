@@ -191,6 +191,14 @@ def _fts_desynced(con: sqlite3.Connection) -> bool:
             and con.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None)
 
 
+# 稠密 FTS 命中短路阈值：限量探针数到这么多命中就改用「最新消息窗口 + FTS 过滤」。
+# 普通路径把全部命中按 ts 排序，高频词代价随命中量线性涨；窗口路径只碰最近 cap 行。
+_FTS_DENSE = 2000
+_FTS_DENSE_WINDOW_FACTOR = 32
+_FTS_DENSE_WINDOW_MIN = 2000
+_FTS_DENSE_WINDOW_MAX = 20_000
+
+
 def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], limit: int,
                 *, columns: str, like_columns: str, join: str, order: str, notes: list[dict],
                 count_only: bool
@@ -211,15 +219,54 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
     if len(q) >= 3:
         # trigram 对 1–2 字恒不命中：短查询直接走短词索引 / LIKE，避免无谓 MATCH，也避免
         # messages_fts 结构不完整时把 mode 提前置 like 而跳过尚可用的短词索引。
+        match_expr = "{content} : " + fts_phrase(q)
         try:
-            # MATCH 限定到 content 列：messages_fts 还有 chat_id 列，不限定时恰好是会话 id
-            # 子串的查询（某个 username 的前缀、`chatroom`）会命中该会话的全部消息——正文里
-            # 并没有这个词，且与只查 content 的 LIKE 路答案不同。
-            sql = (f"SELECT {columns} FROM messages_fts "
-                   f"JOIN messages m ON m.id = messages_fts.rowid {join} "
-                   f"WHERE messages_fts MATCH ? AND {w}{order} LIMIT ?")
-            rows = con.execute(sql, ["{content} : " + fts_phrase(q),
-                                     *args, limit]).fetchall()
+            # 稠密命中短路：普通 FTS 查询先物化全部命中再按 ts 排序，高频词（如 20% 消息
+            # 命中）在 10 万消息库上要几百毫秒。先限量探测命中量；超过阈值时改在「最新的
+            # 有限消息窗口」里做 FTS 过滤，凑够 limit 即用（窗口内已按同一 order 排序，
+            # 结果是精确 top-limit）；窗口不足则回落普通 FTS 查询，输出与旧路径逐条一致。
+            if order and not count_only and limit > 0:
+                probe = con.execute(
+                    "SELECT count(*) FROM (SELECT 1 FROM messages_fts "
+                    "WHERE messages_fts MATCH ? LIMIT ?)",
+                    (match_expr, _FTS_DENSE)).fetchone()[0]
+                if probe >= _FTS_DENSE:
+                    cap = min(max(limit * _FTS_DENSE_WINDOW_FACTOR, _FTS_DENSE_WINDOW_MIN),
+                              _FTS_DENSE_WINDOW_MAX)
+                    # 沿时间索引从新到旧只读有限窗口（不碰全量命中），在 Python 里按与 trigram
+                    # 相同的 `fts_fold` 折叠判断子串；凑够 limit 条后再按 id 回 FTS 取 snippet
+                    # （MATCH 保证高亮格式与原路径逐字节一致）。窗口装不下 limit 条时回落普通
+                    # FTS 查询，保证答案与旧路径逐条相同。
+                    win = con.execute(
+                        f"SELECT m.id, m.content FROM messages m WHERE {w}{order} LIMIT ?",
+                        [*args, cap]).fetchall()
+                    needle = fts_fold(q)
+                    ids: list[int] = []
+                    for r in win:
+                        content = r[1]
+                        if isinstance(content, str) and needle in fts_fold(content):
+                            ids.append(r[0])
+                            if len(ids) >= limit:
+                                break
+                    if len(ids) >= limit or len(win) < cap:
+                        if ids:
+                            marks = ",".join("?" * len(ids))
+                            dense_sql = (
+                                f"SELECT {columns} FROM messages_fts "
+                                f"JOIN messages m ON m.id = messages_fts.rowid {join} "
+                                f"WHERE messages_fts MATCH ? AND m.id IN ({marks}){order} LIMIT ?")
+                            rows = con.execute(dense_sql, [match_expr, *ids, limit]).fetchall()
+                        else:
+                            rows = []
+                    # else: 窗口里命中不足 limit，走下面的普通 FTS 查询（稀疏/窗口之外命中）
+            if not rows:
+                # MATCH 限定到 content 列：messages_fts 还有 chat_id 列，不限定时恰好是会话 id
+                # 子串的查询（某个 username 的前缀、`chatroom`）会命中该会话的全部消息——正文里
+                # 并没有这个词，且与只查 content 的 LIKE 路答案不同。
+                sql = (f"SELECT {columns} FROM messages_fts "
+                       f"JOIN messages m ON m.id = messages_fts.rowid {join} "
+                       f"WHERE messages_fts MATCH ? AND {w}{order} LIMIT ?")
+                rows = con.execute(sql, [match_expr, *args, limit]).fetchall()
             # 首次导出的 FTS 批量路径进行中：全文索引要到导出结束才一次建好，此前 MATCH 恒空。
             if not rows and con.execute(
                     "SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone() is not None:

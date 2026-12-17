@@ -41,7 +41,7 @@ _SNIP_LEAD = 40                # 证据片段在命中处之前保留的字数
 _HIT_RE = re.compile(r"【(.+?)】")            # FTS `snippet()` 的命中标记（search.search 里定的）
 
 # 明确支持的三种模式；其它值按入参错误拒绝（不静默回退）。
-MODES = ("keyword", "semantic", "hybrid")
+from .retrieval_modes import MODES as MODES
 
 _WXID_RE = re.compile(r"wxid_[A-Za-z0-9_-]{4,}")
 _CHATROOM_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@chatroom")

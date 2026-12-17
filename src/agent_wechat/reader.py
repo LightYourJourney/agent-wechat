@@ -1245,7 +1245,7 @@ class MessageReader:
         `indexed_in` / `on_source_gone`（schema v12，两个都给才启用）：源库删除的标记。每读完一段
         **完整的** local_id 区间——前向扫描的 `(起点, 表尾]`、回看的 `(游标, 本段最后一行]`
         （本段不足 `audit_rows` 行即读到了表尾）——就向调用方要索引里这段区间
-        内尚未标记的行 `indexed_in(shard, chat_md5, lo, hi)`，逐条回源表核对，源表里按
+        内尚未标记的行 `indexed_in(shard, chat_md5, lo, hi)`，分批回源表核对，源表里按
         `(local_id, create_time)` 找不到的经 `on_source_gone(shard, chat_md5, [(local_id, ts)])`
         交回去标记。保守判据（宁漏不错）：
         - 只核对**这个分片里存在的那张会话表**：分片文件不在、会话表不在（分不清被删还是分片
@@ -1323,7 +1323,7 @@ class MessageReader:
                         if probe is not None:
                             # 前向扫描接下来读的是 `(start, 表尾]` 整段。核对放在扫描**之前**：同一份
                             # 快照，先后结果一样；放在之后的话，本轮刚写进去的行（首次导出就是整张表）
-                            # 也成了候选，白做一遍逐条回查。
+                            # 也成了候选，白做一遍回查。
                             lo = start - 1 if latest_gone else start
                             gone = self._source_gone(con, table,
                                                      probe(shard.name, md5hex, lo, tail))
@@ -1415,14 +1415,44 @@ class MessageReader:
 
     def _source_gone(self, con: decrypt.ReadConnection, table: str,
                      candidates: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
-        """候选 `(local_id, ts)` 里源表已经没有的那些。按主键逐条回查而不是拿「本段读到的行」
-        做集合差：前向扫描是流式的，攒下整表的键就破了恒定内存；回查只碰候选行。
+        """候选 `(local_id, ts)` 里源表已经没有的那些。
 
-        判据与表重建识别是同一个——那一行不在，或在但 create_time 对不上（键含 create_time：
-        同号不同秒是另一条消息）。`candidates` 由调用方从索引流式给出，这里一口气取完。
+        按主键**分批**回查（每批至多 500 个参数，远低于 SQLite 的参数上限）：批内一条
+        `WHERE local_id IN (?, …)` 取回存在的行及其 `create_time`，再对批内候选逐条比对。
+        判据与逐条的 `_table_rebuilt` 相同：行不在，或在但 `int(create_time or 0)` 与候选
+        `ts` 不同（同号不同秒是另一条消息）。不拿「本段读到的行」做集合差：前向扫描是流式的，
+        攒下整表的键就破了恒定内存；分批同样只保留一批候选与结果行。
+        `candidates` 由调用方从索引流式给出；若给的是生成器，用完或中途出错都会关闭它。
         """
-        return [(lid, ts) for lid, ts in candidates
-                if self._table_rebuilt(con, table, lid, ts)]
+        it = iter(candidates)
+        gone: list[tuple[int, int]] = []
+        batch_size = 500
+        try:
+            while True:
+                batch: list[tuple[int, int]] = []
+                for item in it:
+                    batch.append(item)
+                    if len(batch) >= batch_size:
+                        break
+                if not batch:
+                    break
+                lids = list(dict.fromkeys(lid for lid, _ in batch))
+                marks = ",".join("?" * len(lids))
+                rows = con.execute(
+                    f"SELECT local_id, create_time FROM '{table}' "
+                    f"WHERE local_id IN ({marks})", lids).fetchall()
+                present: dict[int, int] = {}
+                for row in rows:
+                    # 与逐条 `fetchone()` 一致：同号多行（正常主键下不会）取第一行
+                    present.setdefault(row[0], int(row[1] or 0))
+                for lid, ts in batch:
+                    if lid not in present or present[lid] != ts:
+                        gone.append((lid, ts))
+        finally:
+            close = getattr(it, "close", None)
+            if close is not None:
+                close()
+        return gone
 
     def raw_contents(self, shard: str, wanted: Iterable[tuple[str, int]]
                      ) -> dict[tuple[str, int], str | None]:

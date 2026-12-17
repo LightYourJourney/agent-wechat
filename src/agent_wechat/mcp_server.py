@@ -788,24 +788,47 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
                     out, f"unanswered 还有 {len(unanswered) - u_keep} 个未列出：缩小 keys 分批再查")
         return out
 
-    def _fits(payload: dict[str, Any]) -> bool:
-        text = json.dumps(_for_agent(payload), ensure_ascii=False, separators=(",", ":"))
+    def _fits(keep: int, u_keep: int) -> bool:
+        text = json.dumps(_for_agent(_build(keep, u_keep)), ensure_ascii=False,
+                          separators=(",", ":"))
         return (_est_tokens(text) <= OUTPUT_TOKEN_BUDGET
                 and len(text) <= OUTPUT_CHAR_BUDGET)
 
     # 篇幅预算与检索类工具同一口径：固定信封（含 chat_id / out_dir / counts / by_kind /
     # degraded）也计费；超了只留前面的，counts / by_kind / next_cursor 由用例按留下的那些重算
     # （翻页逻辑只在用例层一处）。unanswered 先用剩余预算尽量列出，放不下的截短并计数。
+    # 旧实现逐条递减 keep / u_keep，每一步都 json.dumps 整份负载（500 keys 时 O(n²)）；
+    # 两者对篇幅单调（keep / u_keep 越大负载越长），改为二分找满足预算的最大值，输出不变。
     envelope = {"chat_id": res.chat_id, "out_dir": res.out_dir,
                 "counts": res.counts, "by_kind": res.by_kind,
                 "truncated": res.truncated,
                 "degraded": [d.envelope() for d in res.degraded]}
     keep = _fit_budget(msgs, newest_first=True, envelope=envelope)
-    while keep > 1 and not _fits(_build(keep, 0)):
-        keep -= 1
+    if keep > 1 and not _fits(keep, 0):
+        if not _fits(1, 0):
+            keep = 1
+        else:
+            lo, hi = 1, keep - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _fits(mid, 0):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            keep = lo
     u_keep = len(unanswered)
-    while u_keep > 0 and not _fits(_build(keep, u_keep)):
-        u_keep -= 1
+    if u_keep > 0 and not _fits(keep, u_keep):
+        if not _fits(keep, 0):
+            u_keep = 0
+        else:
+            lo, hi = 0, u_keep - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _fits(keep, mid):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            u_keep = lo
     return _build(keep, u_keep)
 
 

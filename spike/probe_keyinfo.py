@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac as hmac_mod
-import itertools
 import shutil
 import sqlite3
 import struct

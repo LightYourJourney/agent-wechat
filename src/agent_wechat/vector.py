@@ -1010,6 +1010,7 @@ def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
         scanned_texts: dict[str, tuple[str, ...] | None] = dict.fromkeys(
             k for (k,) in con.execute("SELECT msg_key FROM pending_reembed"))
         embedded = skipped = 0
+        dirty_touched = 0
         # 嵌入失败（`VectorError`；重嵌的失败已记账、队列保留）先记下，下面照样记向量数、刷新近似索引
         # （之前已提交的向量要进 ANN），最后再抛——此前直接中止，ANN 一直过期到嵌入恢复为止。
         # 前向扫描也在内：targets=[A, B] 时 B 嵌入出错，A 刚提交的新向量同样要进 ANN。
@@ -1034,6 +1035,7 @@ def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
                     dirty = apply_dirty(con, accounts=targets, embedder=embedder,
                                         covered_above=wm_before, scanned_texts=scanned_texts)
                     embedded += dirty["embedded"]
+                    dirty_touched += sum(int(v) for v in dirty.values())
                     if dirty["embedded"] == 0 and dirty["dropped"] == 0 \
                             and dirty["deferred"] == 0:
                         break      # 队列已空（或只剩失败 / 嵌入期间又被改的，留给下一轮）
@@ -1043,6 +1045,18 @@ def _build_index_locked(accounts: Sequence[str] | None, rebuild: bool,
             embed_error = exc
         meta = _meta(con)      # 恒非空（开头 `_ensure_meta` 写过）；None 分支只为类型收窄
         prev_skipped = meta["skipped"] if meta is not None else 0
+        # 空增量（向量表没有任何写入/删除）：不跑 vec0 的整表 count(*)，沿用 vector_meta.embedded
+        # 与 vector_state 维护的条数；只有 skipped 变化时才写 meta。有向量变更 / 重建 / 失败记账时
+        # 保持原逻辑（整表重数，自愈漂移）。
+        no_vec_writes = (embedded == 0 and skipped == 0 and dirty_touched == 0
+                         and embed_error is None and meta is not None and not rebuild)
+        if no_vec_writes:
+            state = con.execute(
+                "SELECT CASE WHEN COUNT(vectors) = COUNT(*) THEN COALESCE(SUM(vectors), 0) "
+                "ELSE NULL END FROM vector_state").fetchone()[0]
+            if state is not None:
+                _refresh_ann(con, targets, int(state))
+                return {"embedded_this_run": 0, "skipped_this_run": 0}
         total = con.execute("SELECT count(*) FROM vec_messages").fetchone()[0]
         _write_meta(con, embedded=total, skipped=prev_skipped + skipped)
         # ANN 的条数是全部向量：主向量 + 长转发的分段

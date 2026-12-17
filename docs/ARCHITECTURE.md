@@ -65,6 +65,7 @@ src/agent_wechat/
 │                   只处理已导出媒体；派生文本按 msg_key 关联、删除留墓碑
 ├── retrieval.py   统一检索与两阶段披露（Phase 05）：keyword/semantic/RRF 融合、
 │                   时间窗、片段预算、读取范围与遮盖；全文由 context 二次读取
+├── retrieval_modes.py 检索模式常量（`MODES`；轻量模块，避免 CLI 冷启动拉起重依赖）
 ├── sync.py        同步编排与只读诊断（Phase 04）：环境检查→导出→向量脏队列→健康快照；
 │                   全局非阻塞锁；launchd plist 只生成不加载
 ├── mcp_server.py   MCP 薄适配层（15 工具，只做参数编组与渲染）

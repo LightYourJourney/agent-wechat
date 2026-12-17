@@ -11,8 +11,8 @@ import sys
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
-from . import account, bootstrap, decrypt, errors, keys, paths
-from .retrieval import MODES as RETRIEVAL_MODES
+from . import account, bootstrap, errors, keys, paths
+from .retrieval_modes import MODES as RETRIEVAL_MODES
 
 if TYPE_CHECKING:
     # 仅类型检查期：usecases 会连带拉起 vector→fastembed，不能进 CLI 的启动路径
@@ -147,6 +147,7 @@ def _unreadable_db(exc: sqlite3.Error) -> errors.DecryptError:
 
 
 def cmd_decrypt(args: argparse.Namespace) -> int:
+    from . import decrypt   # 惰性：sqlcipher3 只在真解密时才需要（冷启动不为它买单）
     if args.out:
         # C-11：整库明文（SECURITY.md §1 标为极高敏感）**绝不**落进微信自己的容器目录。
         # 判据在 paths（五个 `--out` 入口共用），且先于账号解析与解密——那才是真正贵的两步。
@@ -192,6 +193,7 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
+    from . import decrypt   # 惰性：同上
     """schema 探测：解密指定库，dump 全部表结构与样本行。微信升级后的第一站。"""
     acc = account.resolve_account(args.account)
     db = _db_under_storage(acc, args.db)

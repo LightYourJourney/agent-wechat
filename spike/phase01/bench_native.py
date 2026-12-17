@@ -78,7 +78,7 @@ def rs_one(tables):
     for is_room, rows in tables:
         part = []
         for ltype, mc, ct in rows:
-            content = nd.decode_one(mc, ct)
+            content = nd.decode_one(mc, ct)  # type: ignore[attr-defined]
             t = ltype & 0xffffffff
             sender = None
             if is_room and content:
@@ -95,17 +95,17 @@ def rs_one(tables):
 
 def rs_batch(tables):
     import native_decode as nd
-    return [nd.decode_rows(rows, is_room) for is_room, rows in tables]
+    return [nd.decode_rows(rows, is_room) for is_room, rows in tables]  # type: ignore[attr-defined]
 
 
 def noop_one(tables):
     import native_decode as nd
-    return [[nd.noop_one(mc) for _, mc, _ in rows] for _, rows in tables]
+    return [[nd.noop_one(mc) for _, mc, _ in rows] for _, rows in tables]  # type: ignore[attr-defined]
 
 
 def noop_batch(tables):
     import native_decode as nd
-    return [nd.noop_rows(rows) for _, rows in tables]
+    return [nd.noop_rows(rows) for _, rows in tables]  # type: ignore[attr-defined]
 
 
 IMPLS = {"py": py_kernel, "rs_one": rs_one, "rs_batch": rs_batch,
@@ -164,7 +164,7 @@ def fuzz(n: int = 200_000) -> dict:
         except errors.DecryptError:
             a, ea = None, "err"
         try:
-            b, eb = nd.decode_one(raw, ct), None
+            b, eb = nd.decode_one(raw, ct), None  # type: ignore[attr-defined]
         except ValueError:
             b, eb = None, "err"
         if ea != eb:

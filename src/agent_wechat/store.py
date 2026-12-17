@@ -324,6 +324,9 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_msg_chat_ts ON messages(account, chat_id, ts);
 CREATE INDEX IF NOT EXISTS idx_msg_ts      ON messages(account, ts);
+-- 会话选择器（`chats_in_index`）按 (account, chat_md5) 聚合、取规范 chat_id / max(ts) / count：
+-- 覆盖索引让它不必回表读 content 等大列，也免去 GROUP BY 临时排序；无墓碑的常见路径纯索引扫描。
+CREATE INDEX IF NOT EXISTS idx_msg_chat_md5 ON messages(account, chat_md5, chat_id, ts);
 -- v12：按 (分片, 会话, local_id) 区间取索引里的行，与源表逐条核对「还在不在」（`source_gone_candidates`）
 {MSG_SRC_INDEX};
 -- EA-076：**预留、零消费者**（照 `server_id` 的先例标注）。删除它需要动既有库（IF NOT EXISTS

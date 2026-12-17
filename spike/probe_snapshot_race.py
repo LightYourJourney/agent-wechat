@@ -52,7 +52,7 @@ def _stat(db: pathlib.Path) -> tuple:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "snapshot race probe").splitlines()[0])
     ap.add_argument("--account", help="账号目录名；省略取当前登录账号")
     ap.add_argument("--shard", help="分片文件名（如 message_0.db）；省略取编号最大的那个")
     ap.add_argument("--iterations", type=int, default=200)

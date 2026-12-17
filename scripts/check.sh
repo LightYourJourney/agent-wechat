@@ -3,16 +3,17 @@
 #
 # 用法：scripts/check.sh [--fast]
 #   --fast  只跑快速检查（import 环 + `import mcp` 泄漏），给 pre-commit 用（实测 ~0.07 s）；
-#   不带参数跑全部八步，给 pre-push 用（本机三次连跑 133–156 s，绝大部分是 pytest；
+#   不带参数跑全部门禁（含性能基准门槛），给 pre-push 用（本机三次连跑 133–156 s，绝大部分是 pytest；
 #   文件缓存与机器负载会拉大，实测见过 275 s）。
 #   **计时时不要并跑其它 pytest**：SQLite 的 fsync 争用会把墙钟放大到 3 倍以上（实测）。
 #
-# 八步与 spec §7 的对应（②′ ②″ ④′ 是 spec 之后补的）：
+# 门禁步骤与 spec §7 的对应（②′ ②″ ④′ ⑥ 是 spec 之后补的）：
 #   ① 运行时 import 环（scripts/check_import_cycles.py）
 #   ② vulture 候选**集**不超基线（scripts/check_vulture.py；基线 security/gate-baseline.txt）
 #   ②′ ruff 的 pyflakes（F）规则，零告警
 #   ②″ pyright（basic 档），零错误
-#   ③ pytest 全量
+#   ③ pytest 全量（含 spike/ 合成测试 tests/test_spike_tools.py）
+#   ⑥ 性能基准回归门槛（scripts/check_bench.py：各独立合成基准脚本的 --check 模式）
 #   ④ security/scan.py --all（占位符/形状扫描）
 #   ④′ security/scan.py --verify-allowlist（allowlist 校验）
 #   ⑤ security/scan.py --check-hooks（钩子自检）
@@ -55,8 +56,8 @@ if [ "${1:-}" != "--fast" ]; then
   step "② vulture 候选" "$PY" scripts/check_vulture.py
 
   # ②′ pyflakes 级 lint（规则集见 pyproject 的 [tool.ruff.lint]）：未用导入、遮蔽、未定义名。
-  #    只查 src——测试里的「未用」导入多半是共享夹具（pytest 按名注入）。
-  step "②′ ruff (F)" "$PY" -m ruff check --no-cache src
+  #    查 src 与 spike（测试里的「未用」导入多半是共享夹具，pytest 按名注入，不在扫描面）。
+  step "②′ ruff (F)" "$PY" -m ruff check --no-cache src spike
 
   # ②″ pyright basic 档（配置见 pyproject 的 [tool.pyright]），零错误。Node 运行时来自
   #    `pyright[nodejs]` 的 wheel、pyright 本体随包分发，离线可用；不走 PATH 上的 pyright，
@@ -65,6 +66,7 @@ if [ "${1:-}" != "--fast" ]; then
   step "②″ pyright" env PYRIGHT_PYTHON_IGNORE_WARNINGS=1 "$PY" -m pyright
 
   step "③ pytest" "$PY" -m pytest tests/ -q
+  step "⑥ 性能基准门槛" "$PY" scripts/check_bench.py
   step "④ scan --all" "$PY" security/scan.py --all
   step "④′ allowlist 校验" "$PY" security/scan.py --verify-allowlist
   step "⑤ 钩子自检" "$PY" security/scan.py --check-hooks

@@ -3,6 +3,14 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 0.3.0：第八轮全量审查·阶段 B 与发布（2026-12-17）
+
+- 版本号 `0.2.0rc1` → `0.3.0`，发布说明见 [RELEASE_NOTES_0.3.0.md](RELEASE_NOTES_0.3.0.md)。
+- 性能：稠密 FTS 命中（≥3 字）限量探针 + 最新消息窗口扫描 + `fts_fold` 过滤 + 按 id 回 FTS 取 snippet（与旧路径结果/片段逐条一致）；`get_message_media` 预算递减改为二分（500 keys 序列化 248 → 21 次，约 1070 ms → 10 ms）；`export --full` 源删除回查按 500 条一批 `IN` 查询（5000 候选 5002 → 5 次）；`messages` 新增覆盖索引 `idx_msg_chat_md5(account, chat_md5, chat_id, ts)` 加速 `chats_in_index`（旧库写连接自动建）；向量空增量构建跳过 `vec_messages`/`vec_chunks` 整表 `count(*)` 与无意义 meta 提交；CLI 拆出轻量 `retrieval_modes.py` 并惰性导入 `decrypt`（`import agent_wechat.cli` 约 128 → 18 ms）。
+- 基准与门禁：新增 6 个独立合成基准脚本 `scripts/bench_search_dense.py` / `bench_media_budget.py` / `bench_export_full.py` / `bench_chats_index.py` / `bench_vector_incremental.py` / `bench_cli_import.py`（均带 `--check`），`scripts/check_bench.py` 作为 `scripts/check.sh` 第 ⑥ 步运行。
+- spike：`ruff`（F）与 `pyright`（basic）覆盖 `src` 与 `spike`，新增 `tests/test_spike_tools.py`（合成数据测试 spike 纯函数/清理逻辑），随默认 pytest 门禁运行。
+- 文档：`CONTRIBUTING` / `SECURITY` 同步门禁步骤；新增 `docs/RELEASE_NOTES_0.3.0.md`；README 版本号与 docs 目录树更新。
+
 ### 第八轮全量审查·阶段 A（2026-12-17）
 
 - 安全：只读入口（`store.readonly_scope()`）打开索引前同样过数据目录位置闸门（只校验、不建目录不改权限），提示缓存落盘前也过同一闸门；`launchd` plist 增加 `Umask=0o077`，`schedule install` 预先以 0600 创建/收紧两个 launchd 日志；索引库与排除清单文件族的权限收紧改为 fail-closed（`O_NOFOLLOW`、校验属主、`fchmod` 失败翻 `IndexUnavailable`），可写 `exclusions.standalone()` 退出前同样收紧文件族；`security/scan.py` 只跳过仓库根的 `uv.lock`，并扫描文件相对路径（`scan_repo` 与 diff 新侧路径）中的形状泄漏；`spike/phase03/acceptance.py` 改 0700 临时工作目录并保证 `finally` 清理，`spike/probe_keyinfo.py` 临时快照目录清理移入 `finally`。
