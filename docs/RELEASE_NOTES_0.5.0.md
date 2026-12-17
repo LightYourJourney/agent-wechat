@@ -34,8 +34,8 @@
   `search_messages` 截断时补上可执行续取/缩小范围的 `hint`；`semantic_search` 的翻页/上限提示同步
   改为统一前缀。`omitted_keys` / `omitted_extra_keys` / `omitted_unanswered` 与续取字段不变。
 - **性能门槛**：`scripts/bench_media_budget.py --check` 的完整序列化次数门槛从 80 调整为 600
-  （两轴 Pareto 前沿扫描 O(size0 + size1)，500 keys 实测约 458 次、约 160 ms）；旧实现逐条
-  递减约 248 次但并非权重最优。
+  （两轴 Pareto 前沿扫描 O(size0 + size1)，500 keys 实测约 458 次、约 160 ms）；上一版 0.4.0
+  的二分查找约 21 次、更早的逐条递减实现约 248 次，但语义只是贪心优先级而非权重最优。
 
 ## 测试与文档
 

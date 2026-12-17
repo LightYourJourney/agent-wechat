@@ -40,8 +40,8 @@ chat 名字收口等），每处都要同时改三份计费逻辑；传输形态
    （extras）2、未答键（unanswered）1。目标为权重和最大；并列时按轴顺序依次优先保留更多前缀
    （主内容 > 辅助 > 未答）；主内容轴至少保留 1 条（即使单条超预算也照给），其余轴可为 0。
    - 2 轴（media）：Pareto 前沿扫描，判定次数 O(size0 + size1)；`bench_media_budget --check`
-     的完整序列化次数门槛从 80 调整为 600（实测 500 keys 约 458 次；旧逐条实现约 248 次但
-     语义只是贪心优先级）。
+     的完整序列化次数门槛从 80 调整为 600（实测 500 keys 约 458 次；上一版 0.4.0 的二分查找
+     约 21 次，更早的逐条递减实现约 248 次但语义只是贪心优先级）。
    - 3 轴（parts，各 ≤50 keys）：前两轴枚举 + 最后一轴二分，加上界剪枝与贪心初始解，保证精确最优。
 4. **对外字段与文案统一**：八个会截断的工具（`list_contacts` / `get_recent_messages` /
    `search_history` / `semantic_search` / `search_messages` / `get_message_context` /
@@ -61,7 +61,7 @@ chat 名字收口等），每处都要同时改三份计费逻辑；传输形态
   `hint`；未截断的 `get_message_context` / `get_message_parts` / `search_messages` 现在也带
   `truncated: false`；`mcp_server` 不再暴露 `OUTPUT_*` / `_est_tokens` / `_fit_budget` / `_when` /
   `_slim_*` 等名字，导入方改从 `mcp_budget` 取。
-- **性能**：media 的 2 轴精确搜索比旧二分多做一些完整序列化（500 keys 极端负载
+- **性能**：media 的 2 轴精确搜索比上一版二分（约 21 次完整序列化）多做一些完整序列化（500 keys 极端负载
   `res.head` + 序列化约 458 次，单次调用约 160 ms，仍在门槛 600 内）；parts 的 3 轴精确搜索在
   50×3 合成负载上约 150 ms（未进门禁）。
 - **版本**：升 `0.5.0`，发布说明见 [RELEASE_NOTES_0.5.0.md](../RELEASE_NOTES_0.5.0.md)。

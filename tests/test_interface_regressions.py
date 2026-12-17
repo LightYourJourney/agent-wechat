@@ -155,7 +155,7 @@ def test_semantic_search_truncation_below_the_ceiling_still_gives_next_offset(mo
 # ---------- 4. `when`：越界时间戳不让后处理抛异常 ----------
 
 def test_for_agent_survives_an_out_of_range_timestamp():
-    """修前：`time.localtime(2**62)` 抛 OSError，而 `_for_agent` 在 `_guard` 之外。"""
+    """修前：`time.localtime(2**62)` 抛 OSError，而 `mcp_budget.for_agent` 在 `_guard` 之外。"""
     out = mcp_budget.for_agent({"msg_key": "wxid_a:1:2", "ts": 2**62, "content": "x"})
     assert out["ts"] == 2**62 and "when" not in out
     assert mcp_budget.when(2**62) == ""

@@ -6,7 +6,7 @@
 ### 0.5.0：架构深化·MCP 响应预算与传输形态深 module（2026-12-18）
 
 - **模块**：新增 `mcp_budget.py`，收拢预算常量 `OUTPUT_TOKEN_BUDGET` / `OUTPUT_CHAR_BUDGET`、估算 `token_centi` / `est_tokens`、裁剪 `fit_budget` / `whole_second` / `fit_axes` + `Axis` / `truncation_hint`，以及响应形态助手 `for_agent` / `when` / `compact_text` / `group_days` / `slim_message` / `slim_hit` / `slim_contact` / `fold_self`；`mcp_server.py` 不留旧名转发，调用点、测试与 `scripts/mcp_bench.py` 改向 `mcp_budget`。详见 [ADR-0002](adr/0002-response-budget-module.md) 与 [RELEASE_NOTES_0.5.0.md](RELEASE_NOTES_0.5.0.md)。
-- **预算裁剪**：所有裁剪统一按最终发给 Agent 的形态（`for_agent` + 紧凑 JSON）度量；`get_message_media`（messages 3 / unanswered 1）与 `get_message_parts`（parts 3 / extras 2 / unanswered 1）改由 `fit_axes` 做权重和最大的多轴精确最优裁剪（并列按轴顺序优先，主内容至少 1 条），删除 parts 的手算 JSON 片段/前缀和与 media 自带 `_fits`。`bench_media_budget --check` 的完整序列化次数门槛 80 → 600（500 keys 实测约 458 次、约 160 ms）。
+- **预算裁剪**：所有裁剪统一按最终发给 Agent 的形态（`for_agent` + 紧凑 JSON）度量；`get_message_media`（messages 3 / unanswered 1）与 `get_message_parts`（parts 3 / extras 2 / unanswered 1）改由 `fit_axes` 做权重和最大的多轴精确最优裁剪（并列按轴顺序优先，主内容至少 1 条），删除 parts 的手算 JSON 片段/前缀和与 media 自带 `_fits`。`bench_media_budget --check` 的完整序列化次数门槛 80 → 600（500 keys 实测约 458 次、约 160 ms；上一版二分约 21 次，更早逐条递减约 248 次）。
 - **输出契约**：八个可截断工具恒带 `truncated: bool`；检索类 `total` 恒为本次返回条数；体积预算截断的 `hint` 统一以「结果过大，已截断：」开头，`get_recent_messages` / `search_messages` 截断时补充 `hint`，`semantic_search` 的翻页提示同步。
 - 测试与文档：新增 `tests/test_mcp_budget.py` 直测估算/度量/两轴与三轴穷举对照/并列打破/最小保留；更新 `test_mcp_server.py` / `test_point_read_budget.py` / `test_eighth_round_perf_media.py` 等；`CONTEXT.md` 新增「篇幅预算」词条；新增 `docs/adr/0002-response-budget-module.md`、`docs/RELEASE_NOTES_0.5.0.md`；同步 `ARCHITECTURE` / `MCP_EFFICIENCY` / `TOOLS` / `README`；版本 `0.4.0` → `0.5.0`。
 

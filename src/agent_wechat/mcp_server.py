@@ -144,7 +144,7 @@ class _Server(MCPServer):
 
     - `list_tools`：描述去掉 docstring 的缩进；inputSchema 去掉自动生成的 title 与可选参数的 null 联合。
     - `call_tool`：文本结果由 `indent=2` 改为紧凑 JSON，消息条目的 msg_key 换成短键并补
-      `when`（`_for_agent`）；其余键与值不变。所有工具都只发文本块、不带 structuredContent（`get_task_status` 用
+      `when`（`mcp_budget.for_agent`）；其余键与值不变。所有工具都只发文本块、不带 structuredContent（`get_task_status` 用
       `structured_output=False`；校验错误的 `_envelope` 同理）。
     """
 
@@ -375,15 +375,15 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
         return _need_confirm(res)
     # shard / local_id / id 是存储细节（msg_key 已能定位消息），空值不占篇幅；matched_text 是给
     # 片段遮盖用的辅助文本全文（snip 已给出命中处），原样再给一遍只是多花上下文。
-    # 群成员 ID 和没有媒体提示的系统/撤回类型由 _slim_hit 保留。限定会话的 chat_id 只在顶层给一次。
+    # 群成员 ID 和没有媒体提示的系统/撤回类型由 `mcp_budget.slim_hit` 保留。限定会话的 chat_id 只在顶层给一次。
     drop = {"shard", "local_id", "id", "matched_text", "msg_type", "sender_id"}
     if "chat_id" in res:
         drop.add("chat_id")
     ts = [h.get("ts") for h in res["hits"]]                 # 翻页要用的秒，瘦身后命中里不再有它
     hits = [mcp_budget.slim_hit(h, "sender_name", drop) for h in res["hits"]]
     more = res.pop("more", False)                   # 用例：还有更早的命中（边界那一秒已给全）
-    cut = mcp_budget.truncation_hint("传 before_ts=next_before_ts 续搜更早的命中")
-    hint = messages.append_hint({"hint": res.get("hint")}, cut)    # 预算估算按最终的完整提示算
+    hint = mcp_budget.truncation_hint("传 before_ts=next_before_ts 续搜更早的命中",
+                                      existing=res.get("hint"))    # 预算估算按最终的完整提示算
     # 先为续页位置和截断提示留位，再按秒补齐边界。单条或同一秒本身超限时仍完整返回。
     envelope = {**res, "untrusted": True, "truncated": True, "hint": hint,
                 "next_before_ts": ts[-1] if ts else None}
@@ -473,8 +473,8 @@ def search_messages(query: str, contact: str | None = None,
     res["truncated"] = bool(res.get("truncated", False)) or keep < len(hits)
     if keep < len(hits):
         usecases.trim_chat_names(res)
-        messages.append_hint(res, mcp_budget.truncation_hint(
-            "缩小查询范围或降低 limit 重试"))
+        res["hint"] = mcp_budget.truncation_hint(
+            "缩小查询范围或降低 limit 重试", existing=res.get("hint"))
     return res
 
 
@@ -505,9 +505,9 @@ def get_message_context(contact: str, msg_key: str | None = None, before: int = 
     res["messages"] = [m for i, m in enumerate(msgs) if i in kept]
     if len(kept) < len(msgs):
         res["truncated"] = True
-        note = mcp_budget.truncation_hint(
-            f"丢掉了离目标最远的 {len(msgs) - len(kept)} 条：缩小 before/after 重试")
-        messages.append_hint(res, note)
+        res["hint"] = mcp_budget.truncation_hint(
+            f"丢掉了离目标最远的 {len(msgs) - len(kept)} 条：缩小 before/after 重试",
+            existing=res.get("hint"))
     return res
 
 
@@ -593,7 +593,8 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
                 actions.append(
                     f"unanswered 还有 {len(unanswered) - u_keep} 个未列出：缩小 keys 分批再查")
         if actions:
-            messages.append_hint(out, mcp_budget.truncation_hint("；".join(actions)))
+            out["hint"] = mcp_budget.truncation_hint(
+                "；".join(actions), existing=out.get("hint"))
         return out
 
     # 篇幅预算按最终发给 Agent 的形态精确判定：messages（权重 3）与 unanswered（权重 1）
@@ -719,7 +720,6 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
         payload = {**base, "truncated": False,
                    "unanswered": unanswered[:uk], "parts": parts[:kp],
                    "extras": extras[:ke]}
-        hints = list(base_hints)
         actions: list[str] = []
         omitted_parts = [messages.short_key(p["msg_key"]) for p in parts[kp:]]
         omitted_extras = [messages.short_key(e["msg_key"]) for e in extras[ke:]]
@@ -734,9 +734,10 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
             actions.append(f"unanswered 还有 {len(unanswered) - uk} 个未列出：缩小 keys 分批再查")
         if actions:
             payload["truncated"] = True
-            hints.append(mcp_budget.truncation_hint("；".join(actions)))
-        if hints:
-            payload["hint"] = "；".join(hints)
+            payload["hint"] = mcp_budget.truncation_hint(
+                "；".join(actions), existing="；".join(base_hints) if base_hints else None)
+        elif base_hints:
+            payload["hint"] = "；".join(base_hints)
         return payload
 
     # 三轴连续前缀（parts 权重 3 / extras 权重 2 / unanswered 权重 1）按最终序列化形态做

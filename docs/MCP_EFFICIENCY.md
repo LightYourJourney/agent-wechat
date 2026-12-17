@@ -812,7 +812,7 @@ ROOT="$PWD"
 
 | # | 改动 | 位置 | 状态 |
 |---|---|---|---|
-| 1 | `mcp_budget.slim_contact`：去空值；`remark` 非空就保留；`nick_name` 等于 `display` 时省略；`kind` 为 `direct` 时省略（省略 = 私聊）；`username` / `display` 不参与过滤。只用于 MCP 的 `list_contacts` 与 `need_confirm`，CLI 不变 | `mcp_server.py` `mcp_budget.slim_contact` / `_need_confirm` / `list_contacts` | 完成 |
+| 1 | `mcp_budget.slim_contact`：去空值；`remark` 非空就保留；`nick_name` 等于 `display` 时省略；`kind` 为 `direct` 时省略（省略 = 私聊）；`username` / `display` 不参与过滤。只用于 MCP 的 `list_contacts` 与 `need_confirm`，CLI 不变 | `mcp_budget.py` `mcp_budget.slim_contact` / `_need_confirm` / `list_contacts` | 完成 |
 | 2 | `get_task_status` 用 `structured_output=False`，返回形状不变；空列表返回文本 `[]`；`_envelope` 不再带 `structuredContent` | `mcp_server.py` `get_task_status` / `_envelope` | 完成 |
 | 3 | 联系人行与每行名字字段的小写串（NUL 连接）作为**同一条**缓存条目按 contact.db 签名缓存（`_contact_memo`，同 LRU 上限 256），行与索引由同一次读取产出、不会错配；子串匹配一行一次 `in`，返回副本。结果与顺序同旧实现；空查询词、含 NUL 的查询词走旧路径 | `reader.py` `_blobs_of` / `_name_index` / `resolve_chat` | 完成 |
 | 4 | `store.shared_connection()`：一次用例调用内 `store.open()` 对同一库共用一条连接，每个块仍各自 commit / rollback；嵌套打开另开独立连接；线程局部、按库路径区分。`search_history` / `search_messages` 用装饰器包住（`semantic_search` 不包：用例里只开一次库，向量检索自己开带扩展的连接，共用不会少开）；块出口连接仍在事务中则回滚，回滚失败则关闭并摘出槽 | `store.py` `shared_connection` / `open`，`usecases/retrieve.py` `_one_connection` | 完成 |

@@ -51,9 +51,13 @@ def est_tokens(text: str) -> int:
     return -(-token_centi(text) // 100)
 
 
-def truncation_hint(action: str) -> str:
-    """统一的体积预算截断提示：固定前缀 + 可执行续取/缩小范围动作。"""
-    return f"结果过大，已截断：{action}"
+def truncation_hint(action: str, *, existing: str | None = None) -> str:
+    """统一的体积预算截断提示：固定前缀 + 可执行续取/缩小范围动作。
+
+    `existing` 是工具原有的提示（如未回填 / 索引为空 / 会话统计提示）：统一提示排在最前，
+    保证截断时 `hint` 恒以「结果过大，已截断：」开头。"""
+    text = f"结果过大，已截断：{action}"
+    return f"{text}；{existing}" if existing else text
 
 
 def when(ts: int) -> str:
@@ -289,16 +293,6 @@ def fit_axes(axes: Sequence[Axis], render: Callable[[tuple[int, ...]], Any], *,
         return mins
 
     n = len(axes)
-    if n == 1:
-        lo, hi = mins[0], sizes[0]
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if fits((mid,)):
-                lo = mid
-            else:
-                hi = mid - 1
-        return (lo,)
-
     if n == 2:
         # Pareto 前沿扫描：k0 从可行最大前缀递减，k1 随 k0 减小单调不减；每步只做一次
         # 可行性判定，总判定次数 O(size0 + size1)。
@@ -323,7 +317,7 @@ def fit_axes(axes: Sequence[Axis], render: Callable[[tuple[int, ...]], Any], *,
             k0 -= 1
         return best if best is not None else mins
 
-    # 3+ 轴：前 n-1 轴枚举 + 最后一轴二分，带权重上界剪枝与贪心初始解。两处调用方最多 3 轴。
+    # 其余（1 轴或 3+ 轴）：前 n-1 轴枚举 + 最后一轴二分，带权重上界剪枝与贪心初始解。两处调用方最多 3 轴。
     suffix_max = [0] * (n + 1)
     for i in range(n - 1, -1, -1):
         suffix_max[i] = suffix_max[i + 1] + weights[i] * sizes[i]

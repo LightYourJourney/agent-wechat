@@ -106,9 +106,90 @@ def test_fit_axes_tie_break_prefers_earlier_axis_and_min_keep():
 
 def test_truncation_hint_uses_one_prefix():
     assert mcp_budget.truncation_hint("传 next_offset 续取") == "结果过大，已截断：传 next_offset 续取"
+    # 已有提示排在其后，不破坏统一前缀
+    assert mcp_budget.truncation_hint("动作", existing="旧提示") == "结果过大，已截断：动作；旧提示"
 
 
 def test_for_agent_shortens_keys_and_compact_text_roundtrips():
     out = mcp_budget.compact_text(json.dumps(
         {"hits": [{"msg_key": "acct|deadbeefcafe|message_0.db|1|1700000000"}]}, ensure_ascii=False))
     assert out == '{"hits":[{"msg_key":"deadbeef:1:1700000000"}]}'
+
+
+def test_when_formats_local_time_and_returns_empty_on_overflow():
+    import time
+    assert mcp_budget.when(1700000000) == time.strftime("%Y-%m-%d %H:%M", time.localtime(1700000000))
+    assert mcp_budget.when(2 ** 62) == ""
+
+
+def test_slim_message_drops_derivable_fields_and_folds_self():
+    ts = 1700000000
+    out = mcp_budget.slim_message({
+        "msg_key": "acct|md5|message_0.db|1|1700000000", "time": ts, "type": "text",
+        "sender": "alice", "is_self": False, "content": "hi", "untrusted": True, "extra": None,
+    }, drop_text_key=True)
+    assert out == {"when": mcp_budget.when(ts), "sender": "alice", "content": "hi"}
+    mine = mcp_budget.slim_message({"time": ts, "type": "image", "sender": "Me",
+                                    "is_self": True, "content": "[image]"})
+    assert mine["sender"] == "我" and "is_self" not in mine
+    # 对方昵称恰好叫「我」时补 is_self: False
+    other = mcp_budget.slim_message({"time": ts, "type": "text", "sender": "我",
+                                     "is_self": False, "content": "x"})
+    assert other["is_self"] is False
+
+
+def test_slim_hit_drops_fields_and_folds_self():
+    hit = {"msg_key": "acct|md5|message_0.db|1|1700000000", "ts": 1700000000,
+           "sender": "alice", "is_self": False, "snippet": "片段", "chat_id": "c",
+           "sources": ["keyword"], "ranks": {"keyword": 1}, "distance": None,
+           "snippet_extra": "keep"}
+    out = mcp_budget.slim_hit(hit, "sender", {"sources", "ranks", "chat_id", "sender_id"})
+    assert out == {"msg_key": "acct|md5|message_0.db|1|1700000000",
+                   "when": mcp_budget.when(1700000000), "sender": "alice",
+                   "snippet": "片段", "snippet_extra": "keep"}
+    mine = mcp_budget.slim_hit({"ts": 1700000000, "sender": "x", "is_self": True}, "sender", set())
+    assert mine["sender"] == "我" and "is_self" not in mine
+
+
+def test_slim_contact_drops_empty_duplicate_and_direct_kind():
+    row = {"username": "u_1", "display": "老李", "nick_name": "老李",
+           "kind": "direct", "remark": "", "alias": None}
+    assert mcp_budget.slim_contact(row) == {"username": "u_1", "display": "老李"}
+    group = {"username": "1@chatroom", "display": "项目群", "kind": "group", "remark": "项目群"}
+    assert mcp_budget.slim_contact(group) == {
+        "username": "1@chatroom", "display": "项目群", "kind": "group", "remark": "项目群"}
+
+
+def test_group_days_splits_by_date_and_keeps_timeless_message():
+    grouped = mcp_budget.group_days([
+        {"when": "2025-01-02 03:04", "content": "a"},
+        {"when": "2025-01-02 03:05", "content": "b"},
+        {"when": "2025-01-01 23:59", "content": "c"},
+        {"content": "no-when"},
+    ])
+    assert grouped == [
+        {"date": "2025-01-02", "messages": [
+            {"when": "03:04", "content": "a"}, {"when": "03:05", "content": "b"}]},
+        {"date": "2025-01-01", "messages": [{"when": "23:59", "content": "c"},
+                                            {"content": "no-when"}]},
+    ]
+
+
+def test_fold_self_writes_me_and_marks_name_collision():
+    out: dict = {}
+    mcp_budget.fold_self(out, {"is_self": True}, "sender")
+    assert out == {"sender": "我"}
+    out2 = {"sender": "我"}
+    mcp_budget.fold_self(out2, {"sender": "我", "is_self": False}, "sender")
+    assert out2["is_self"] is False
+
+
+def test_fit_axes_single_axis_binary_search():
+    def render(counts: tuple[int, ...]) -> dict:
+        return {"items": ["x" * 10] * counts[0]}
+
+    got = mcp_budget.fit_axes((mcp_budget.Axis(5, 1, 1),), render,
+                              token_budget=18, char_budget=100)
+    assert 1 <= got[0] < 5
+    assert _fits_serialized(render(got), 18, 100)
+    assert not _fits_serialized(render((got[0] + 1,)), 18, 100)

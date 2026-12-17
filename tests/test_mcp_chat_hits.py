@@ -202,8 +202,9 @@ def test_the_partial_hint_survives_a_budget_truncation_hint(wx, monkeypatch):
     res = _call("search_history", {"query": "会议"})
     assert res["truncated"] is True and "next_before_ts" in res
     assert "before_ts=next_before_ts" in res["hint"] and "不完整" in res["hint"]
-    # 追加恒在已有提示之后：先是 chat_hits 的「不完整」，再是截断的续搜说明
-    assert res["hint"].index("不完整") < res["hint"].index("before_ts=next_before_ts")
+    # 统一截断提示恒在最前（以「结果过大，已截断：」开头），原有 chat_hits 提示排在其后
+    assert res["hint"].startswith("结果过大，已截断：")
+    assert res["hint"].index("before_ts=next_before_ts") < res["hint"].index("不完整")
 
 
 def test_the_budget_cut_still_names_every_chat_in_chat_hits(wx, monkeypatch):

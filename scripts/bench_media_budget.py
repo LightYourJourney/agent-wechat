@@ -2,9 +2,9 @@
 
 用 250 条命中状态 + 250 条未命中长键（`keys` 合法上限内的极端组合）构造接近/超出预算的
 信封，统计 `get_message_media` 做预算判断时构造负载前缀（`res.head` + 序列化）的次数与耗时。
-旧实现逐条递减 `keep` / `u_keep`，每一步都序列化整份负载（O(n²)，500 keys 约 248 次）；
-当前实现按价值权重（messages 3 / unanswered 1）在多轴连续前缀间做精确最优裁剪，两轴
-Pareto 前沿扫描的判定次数 O(size0 + size1)（500 keys 约 460 次）。
+更早的逐条递减实现每一步都序列化整份负载（O(n²)，500 keys 约 248 次），上一版 0.4.0
+改为二分查找（约 21 次）；当前实现按价值权重（messages 3 / unanswered 1）在多轴连续前缀间
+做精确最优裁剪，两轴 Pareto 前沿扫描的判定次数 O(size0 + size1)（500 keys 约 458 次）。
 
 用法：
 
@@ -138,7 +138,7 @@ def main() -> int:
     calls = min(calls_list)
     ms = statistics.median(times) * 1000
     print("合成负载：250 命中状态 + 250 未命中长键（500 keys，合法上限）")
-    print(f"预算判断调用 head（序列化整份负载）次数: {calls}（逐条二分/递减旧实现约 248 次；前沿扫描上界 O(size0+size1)）")
+    print(f"预算判断调用 head（序列化整份负载）次数: {calls}（上一版二分约 21 次；更早逐条递减约 248 次；前沿扫描上界 O(size0+size1)）")
     print(f"单次调用耗时中位数: {ms:.2f} ms")
     print("结果形状: "
           f"messages={len(out.get('messages', []))}, "

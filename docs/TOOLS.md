@@ -1122,7 +1122,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   按价值权重精确最优分配（至少留一条 part；并列按轴顺序优先多留 `parts` → `extras` → `unanswered`）；
   没给出的 key 分别列在 `omitted_keys`（parts）与 `omitted_extra_keys`（extras），`unanswered` 放不下时
   只列前一部分并另带 `omitted_unanswered`（省略个数），`truncated` 为 `true` 且 `hint` 以「结果过大，已截断：」开头，
-  按对应列表分批再查。没截断时 `omitted_*` 与 `hint` 不出现（`hint` 仍可能因表为空 / 缺内容而出现）。
+  按对应列表分批再查。没截断时 `omitted_*` 不出现（`hint` 仍可能因表为空 / 缺内容而出现）。
 - **合并转发（`kind=19`）另有 `children`**（第十轮；为空时不出现）：内层 `<recorditem>` 解析出的子消息列表，
   每条恒为四个键 `{sender, time, datatype, text}`——发送人显示名（转发那一刻的快照）、`<sourcetime>` 原样的
   可读时间串（不转 unix 秒、不猜时区）、子项类型（数字）、正文。文本子项（`datatype=1`）给原文（与引用的
