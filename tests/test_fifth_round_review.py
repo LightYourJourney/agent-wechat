@@ -12,7 +12,7 @@ import sqlite3
 import pytest
 import sqlite_vec
 
-from agent_wechat import (derived, errors, exclusions, media, messages, paths, purge, search,
+from agent_wechat import (derived, errors, exclusions, media, messages, private, purge, search,
                           store, sync, tasks, usecases, vector)
 from agent_wechat.usecases import _core
 
@@ -24,7 +24,7 @@ BLOCKED = "wxid_blocked"
 def _container(tmp_path, monkeypatch):
     bundle = tmp_path / "bundle"
     bundle.mkdir(exist_ok=True)
-    monkeypatch.setattr(paths, "CONTAINER_DATA", bundle / "Data")
+    monkeypatch.setattr(private, "CONTAINER_DATA", bundle / "Data")
     return bundle
 
 
@@ -41,9 +41,9 @@ def test_home_gate_requires_a_real_regular_file_marker(tmp_path, monkeypatch, ki
         target = tmp_path / "outside.json"
         target.write_text("{}")
         marker.symlink_to(target)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    with pytest.raises(errors.HomeUnavailable, match="不是本工具"):
-        paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不是本工具"):
+        private.ensure_home_dirs()
 
 
 @pytest.mark.parametrize("kind", ["dir", "symlink"])
@@ -58,7 +58,7 @@ def test_purge_all_requires_a_real_regular_file_marker(tmp_path, monkeypatch, ki
         target = tmp_path / "outside.db"
         target.write_text("x")
         marker.symlink_to(target)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
     with pytest.raises(errors.PurgeRefused, match="看起来不是数据目录"):
@@ -72,7 +72,7 @@ def test_standalone_rejects_symlinked_exclusions_and_leaves_target(tmp_path, mon
     home = tmp_path / "home"
     home.mkdir()
     (home / "index.db").write_bytes(b"")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     target = tmp_path / "external.db"
     con = sqlite3.connect(target)
@@ -82,7 +82,7 @@ def test_standalone_rejects_symlinked_exclusions_and_leaves_target(tmp_path, mon
     con.close()
     before = target.read_bytes()
     (home / "exclusions.db").symlink_to(target)
-    with pytest.raises(errors.IndexUnavailable, match="符号链接"):
+    with pytest.raises(errors.PrivateArtifactRefused, match="符号链接"):
         with exclusions.standalone(store.DB_PATH, readonly=True):
             pass
     assert target.read_bytes() == before
@@ -92,9 +92,9 @@ def test_standalone_refuses_container_path_fail_closed(tmp_path, monkeypatch):
     bundle = _container(tmp_path, monkeypatch)
     home = bundle / "home"        # bundle 的子树 = 容器内
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
-    with pytest.raises(errors.ContainerWriteRefused):
+    with pytest.raises(errors.PrivateArtifactRefused):
         with exclusions.standalone(store.DB_PATH, readonly=True):
             pass
 
@@ -103,7 +103,7 @@ def test_standalone_readonly_cannot_write_or_modify_file(tmp_path, monkeypatch):
     _container(tmp_path, monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open() as con:
         exclusions.add(con, [("a|aaaa|message_0.db|1", "a", "aaaa")])
@@ -126,7 +126,7 @@ def test_db_file_families_include_journal_and_purge_plan_knows_them(tmp_path, mo
     (home / "index.db-journal").write_bytes(b"journal")
     (home / "exclusions.db").write_bytes(b"")
     (home / "exclusions.db-journal").write_bytes(b"journal")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     assert store.db_paths()[-1] == home / "index.db-journal"
     assert store.exclusions_db_paths()[-1] == home / "exclusions.db-journal"
@@ -171,7 +171,7 @@ def test_open_append_private_tightens_existing_file_and_rejects_symlink(tmp_path
     p = tmp_path / "log.jsonl"
     p.write_text("old\n")
     p.chmod(0o644)
-    with paths.open_append_private(p) as f:
+    with private.open_append_private(p) as f:
         f.write("new\n")
     assert p.stat().st_mode & 0o777 == 0o600
     assert p.read_text() == "old\nnew\n"
@@ -179,8 +179,8 @@ def test_open_append_private_tightens_existing_file_and_rejects_symlink(tmp_path
     target.write_text("keep")
     link = tmp_path / "link.log"
     link.symlink_to(target)
-    with pytest.raises(OSError):
-        paths.open_append_private(link)
+    with pytest.raises(errors.PrivateArtifactRefused):
+        private.open_append_private(link)
     assert target.read_text() == "keep"
 
 
@@ -189,7 +189,7 @@ def test_sync_log_tightens_mode_and_refuses_non_container_symlink(tmp_path, monk
     home = tmp_path / "home"
     home.mkdir()
     (home / "passphrase.json").write_text("{}")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     log = home / "sync.log"
     log.write_text("")
     log.chmod(0o644)
@@ -208,16 +208,16 @@ def test_lock_files_refuse_non_container_symlinks(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     (home / "passphrase.json").write_text("{}")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
     target = tmp_path / "external.lock"
     target.write_text("keep")
     cases = [
-        ("sync.lock", sync._sync_lock, errors.HomeUnavailable),
-        ("tasks.json.lock", tasks._file_lock, errors.HomeUnavailable),
-        ("derived.lock", derived._lock, errors.HomeUnavailable),
-        ("vector_build.lock", vector._build_lock, errors.VectorError),
-        ("shard_hints.json.lock", _hints_lock_cm, OSError),
+        ("sync.lock", sync._sync_lock, errors.PrivateArtifactRefused),
+        ("tasks.json.lock", tasks._file_lock, errors.PrivateArtifactRefused),
+        ("derived.lock", derived._lock, errors.PrivateArtifactRefused),
+        ("vector_build.lock", vector._build_lock, errors.PrivateArtifactRefused),
+        ("shard_hints.json.lock", _hints_lock_cm, errors.PrivateArtifactRefused),
     ]
     for name, cm, exc in cases:
         link = home / name
@@ -242,7 +242,7 @@ def _hints_lock_cm():
 
 def test_media_rebuild_refs_commits_each_batch(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open():
         pass
@@ -298,7 +298,7 @@ def test_voice_null_create_time_is_normalized_to_zero(tmp_path, monkeypatch):
 def test_derived_chat_filter_includes_degraded_id(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     cm = messages.chat_md5(CHAT)
     degraded = messages.degraded_chat_id(cm)
@@ -336,7 +336,7 @@ def test_derived_chat_filter_includes_degraded_id(tmp_path, monkeypatch):
 def test_delete_chat_with_empty_account_skips_vector_state(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open() as con:
         con.enable_load_extension(True)
@@ -354,7 +354,7 @@ def test_delete_chat_with_empty_account_skips_vector_state(tmp_path, monkeypatch
 def test_execute_chat_empty_account_does_not_drop_ann(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     calls: list[str] = []
     monkeypatch.setattr(vector, "drop_ann", lambda acct: calls.append(acct))
@@ -377,7 +377,7 @@ def test_chat_index_wraps_unresolvable_home(tmp_path, monkeypatch):
     a, b = tmp_path / "a", tmp_path / "b"
     a.symlink_to(b)
     b.symlink_to(a)
-    monkeypatch.setattr(paths, "HOME_DIR", a)
+    monkeypatch.setattr(private, "HOME_DIR", a)
     with pytest.raises(errors.HomeUnavailable, match="数据目录无法解析"):
         usecases.chat_index(out_dir=str(out), account=ACCT)
 
@@ -398,7 +398,7 @@ class _OneCon:
 def test_short_query_skips_trigram_fts_when_fts_table_missing(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open() as con:
         store.upsert_batch(con, [messages.make_row(

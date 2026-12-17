@@ -27,7 +27,7 @@ import time
 import uuid
 from typing import Callable, Iterator
 
-from . import errors, paths
+from . import errors, private
 
 # 孤儿任务的失败文案：上次进程退出时还在 running，说明它已经死了。不得新增
 # `interrupted` 状态值——TOOLS.md §5 已把枚举发布为 running/done/failed 三值。
@@ -49,7 +49,7 @@ KEEP_FINISHED_SECONDS = 30 * 24 * 3600
 # 会得出**错误**的结论（「李四导出了」而实际没跑）。新增区分字段时把它加进这个元组。
 _IDENTITY_KEYS = ("account", "chat_id", "full", "rebuild")
 
-TASKS_FILE = paths.HOME_DIR / "tasks.json"
+TASKS_FILE = private.HOME_DIR / "tasks.json"
 # 本进程（约略的）启动时刻：本模块载入时取一次。任务都由载入了本模块的进程登记，所以
 # 「pid 是本进程、却开始于此刻之前」的 running 记录只能是上一个用了同一 pid 的进程留下的孤儿。
 _PROCESS_STARTED_AT = int(time.time())
@@ -98,7 +98,7 @@ def _harvest(rec: dict, now: int) -> dict:
     EA-015：此前无条件把 running 改判 failed——另一个进程（MCP server）里正在跑的任务
     被这里一读就写死，而 `get_task_status` 会答「失败」，使用者据得出的结论是**错的**。
     F6：只看 pid 不够（pid 会被复用）。第一道是「该 pid 现在的进程**晚于任务开始**才启动」
-    （`paths.pid_started_after`，与 `store.fts_bulk_interrupted` 同一判据）——起任务的进程必然
+    （`private.pid_started_after`，与 `store.fts_bulk_interrupted` 同一判据）——起任务的进程必然
     早于 `started_at` 启动，晚于它的只能是复用者；判不出来时它答 False，于是还有第二道：
     时间兜底（STALE_RUNNING_SECONDS）。本进程 pid 的记录不问 `ps`（答案恒为否），改比
     `_PROCESS_STARTED_AT`：开始于本进程启动之前的，是崩溃进程的 pid 恰被本进程复用——不收割
@@ -111,8 +111,8 @@ def _harvest(rec: dict, now: int) -> dict:
     pid, started = rec.get("pid"), rec.get("started_at")
     reused = isinstance(pid, int) and isinstance(started, int) and (
         started < _PROCESS_STARTED_AT if pid == os.getpid()
-        else paths.pid_started_after(pid, started))
-    if stale or not paths.pid_alive(pid) or reused:
+        else private.pid_started_after(pid, started))
+    if stale or not private.pid_alive(pid) or reused:
         return {**rec, "status": "failed", "error": ORPHAN_ERROR}
     return rec
 
@@ -147,12 +147,12 @@ def _file_lock(create: bool = True) -> Iterator[None]:
     """
     lock = lock_file()
     try:
-        paths.refuse_container_write(lock, what="任务锁")
+        private.refuse_container_write(lock, what="任务锁")
         if create:      # `create=False`：目录不在就失败（补写不许把 purge 掉的数据目录建回来）
             lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # `create=False` 时锁文件已不在也不新建：purge --all 删掉 tasks.json.lock 之后，
         # 锁外那次 exists() 与这里之间被删完的窗口里不许把锁文件重新建回数据目录。
-        f = paths.open_append_private(lock, create=create)
+        f = private.open_append_private(lock, create=create)
     except OSError as exc:
         # A 矩阵：建锁目录 / 开锁文件此前裸穿（R2-A-002/003 的同类；ENOSPC / EACCES / EINTR
         # 都实测到）。任务注册表与锁都在数据目录里——不可用就是 HomeUnavailable。
@@ -171,11 +171,11 @@ def _file_lock(create: bool = True) -> Iterator[None]:
 def _sweep_stale_tmp() -> None:
     """清掉崩溃遗留的 `tasks.json.<pid>.tmp`（R2-A-001，P3）。
 
-    tmp 名带 pid（F5 的并发要求）：进程被 SIGKILL 时 `paths.atomic_write` 的 except 跑不到，
+    tmp 名带 pid（F5 的并发要求）：进程被 SIGKILL 时 `private.atomic_write` 的 except 跑不到，
     于是那份**完整的合并快照**会一直躺在数据目录里。它不会被读路径当成注册表，但会无限堆积
-    （每次崩溃留一份）。只清死 pid 的，判据见 `paths.sweep_stale_tmp`。
+    （每次崩溃留一份）。只清死 pid 的，判据见 `private.sweep_stale_tmp`。
     """
-    paths.sweep_stale_tmp(TASKS_FILE)
+    private.sweep_stale_tmp(TASKS_FILE)
 
 
 def _load_locked() -> None:
@@ -225,7 +225,7 @@ def _persist_locked(changed: dict[str, dict], drop: frozenset[str] = frozenset()
     ENOENT 窗口。读不动时以内存视图为准照常写——下一次落盘就把坏文件修好。
     `drop`：本操作要**删掉**的 id（`forget` 用；合并式写回本身只会加、不会删）。
     """
-    paths.ensure_home_dirs()          # 收口闸：HOME 指进容器时在这里拒绝（复审补）
+    private.ensure_home_dirs()          # 收口闸：HOME 指进容器时在这里拒绝（复审补）
     disk = snapshot()
     merged = disk if disk is not None else dict(_tasks)
     merged.update(changed)
@@ -234,8 +234,8 @@ def _persist_locked(changed: dict[str, dict], drop: frozenset[str] = frozenset()
         merged.pop(tid, None)
     merged = _prune(merged, int(time.time()))
     try:
-        # 读者要么看到旧全量、要么看到新全量；失败不留 tmp 残骸（见 `paths.atomic_write`）
-        paths.atomic_write(TASKS_FILE, json.dumps(merged, ensure_ascii=False, indent=1))
+        # 读者要么看到旧全量、要么看到新全量；失败不留 tmp 残骸（见 `private.atomic_write`）
+        private.atomic_write(TASKS_FILE, json.dumps(merged, ensure_ascii=False, indent=1))
         for tid in [t for t in _unsaved if t in merged or t in drop]:
             del _unsaved[tid]           # 已经写回（或本次删掉）了
     except OSError as exc:
@@ -293,14 +293,14 @@ def start(kind: str, runner: Callable[[str], int | None], **fields: object) -> s
     # 回滚接不住 `HomeUnavailable`，在锁内抛会留一条 runner 永不执行的幽灵记录）。
     # 注：这仍是**逐点补闸**——收口（把绝对路径判据搬进 HOME_DIR 的取值处 + 源码护栏防新增
     # 写入者）归 T15 的门禁批，清单与理由记在 ⑤。
-    paths.ensure_home_dirs()
+    private.ensure_home_dirs()
     with _lock, _file_lock():
         _load_locked()
         _refuse_during_purge_locked(kind)
         for tid, rec in _tasks.items():
             if (rec.get("status") == "running" and rec.get("kind") == kind
                     and all(rec.get(k) == fields.get(k) for k in _IDENTITY_KEYS)
-                    and paths.pid_alive(rec.get("pid"))):
+                    and private.pid_alive(rec.get("pid"))):
                 return tid
         task_id = uuid.uuid4().hex[:12]
         now = int(time.time())
@@ -347,7 +347,7 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
     failed）记进 `_unsaved`，由下一次 `flush_unsaved` 补写——不能指望收割：常驻 MCP 进程的
     pid 一直活着，要等 24 小时心跳过期，期间挡住 `purge --chat`。
     """
-    paths.ensure_home_dirs()             # 同 `start`：失败发生在任何状态改动之前
+    private.ensure_home_dirs()             # 同 `start`：失败发生在任何状态改动之前
     task_id = uuid.uuid4().hex[:12]
     now = int(time.time())
     rec = {"id": task_id, "kind": kind, "status": "running", "rows": 0,
@@ -382,9 +382,9 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
                 _tasks.pop(task_id, None)
             # `purge --all` 删空了 HOME_DIR 后再退出 claim：不要因为释放记录把刚删的目录与
             # tasks.json / tasks.json.lock 重建回来。
-            if paths.HOME_DIR.exists() and TASKS_FILE.exists():
+            if private.HOME_DIR.exists() and TASKS_FILE.exists():
                 with _lock, _file_lock():
-                    if paths.HOME_DIR.exists() and TASKS_FILE.exists():
+                    if private.HOME_DIR.exists() and TASKS_FILE.exists():
                         _load_locked()
                         _tasks.pop(task_id, None)
                         _persist_locked({}, frozenset({task_id}))

@@ -10,7 +10,7 @@ import urllib.parse
 import pytest
 
 from agent_wechat import account as account_mod
-from agent_wechat import derived, errors, media, messages, paths, store, webui
+from agent_wechat import derived, errors, media, messages, private, store, webui
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -25,8 +25,8 @@ def _key(lid: int) -> str:
 def _env(tmp_path, monkeypatch, *, seed=True):
     wx = tmp_path / "wx"
     (wx / ACCT / "db_storage").mkdir(parents=True)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "home" / "index.db")
     monkeypatch.delenv("AGENT_WECHAT_DENY", raising=False)
     monkeypatch.setattr(webui.account_mod, "status", lambda: account_mod.AccountStatus(
@@ -353,10 +353,10 @@ def test_message_content_is_never_rewritten_by_path_scrubbing(srv):
 
 def test_error_envelopes_do_not_carry_absolute_paths(tmp_path, monkeypatch):
     """错误文案是自由文本，按键名截不住——两个已知根要换成末段（工作台在浏览器里）。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
-    text = f"数据目录不可用：{paths.HOME_DIR}"
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
+    text = f"数据目录不可用：{private.HOME_DIR}"
     out = webui._scrub_abs_paths(text)
-    assert str(paths.HOME_DIR) not in out
+    assert str(private.HOME_DIR) not in out
     assert webui._scrub_abs_paths(None) is None
 
 

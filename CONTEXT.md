@@ -5,7 +5,15 @@
 便于按词索骥。
 
 ## 账号（account）
-一个已登录微信账号的目录名（形如 `wxid_xxx_abcd`）。出处：`paths.py` / `account.py`。
+一个已登录微信账号的目录名（形如 `wxid_xxx_abcd`）。出处：`private.py` / `account.py`。
+
+## 私有产物（private artifact）
+本工具在数据目录 / 导出目标里创建或持有的本地文件与目录：`index.db`、`exclusions.db`、
+`tasks.json`、`passphrase.json`、各类日志与锁、`tmp/`，以及 `media/` / `moments/` 等导出树。
+它们只属于当前用户：不得落进微信容器，不得经符号链接、属主不符或权限过宽的状态读写。
+容器/位置写闸门、私有文件族与目录树的 0600/0700 加固、安全/策略拒绝的错误类
+（`errors.PrivateArtifactRefused`）统一归 `private.py`。出处：`private.py`、
+[docs/SECURITY.md](docs/SECURITY.md)、[ADR-0001](docs/adr/0001-private-artifacts-module.md)。
 
 ## 会话（chat_id）
 一段对话的稳定标识：`wxid_*`（单聊）、`*@chatroom`（群）、`gh_*`（公众号）或
@@ -17,7 +25,7 @@
 
 ## 分片（shard）
 微信侧的 `message/message_N.db`——同一会话的消息按时间分区散落在多个分片里，
-每个分片的 `local_id` 独立从 1 计数。出处：`paths.message_shards`、
+每个分片的 `local_id` 独立从 1 计数。出处：`private.message_shards`、
 [docs/schema-4.1.13.md](docs/schema-4.1.13.md)。
 
 ## msg_key

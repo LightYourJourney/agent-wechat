@@ -31,7 +31,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from . import chat_html, chat_md, errors, messages, msgextra, paths
+from . import chat_html, chat_md, errors, messages, msgextra, private
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -188,16 +188,15 @@ def write(view: ChatView, *, formats: Sequence[str] = FORMATS) -> list[pathlib.P
         raise errors.SearchInputError(
             f"导出格式只能是 {', '.join(FORMATS)}（至少要一种）："
             f"收到 {list(formats) or '空'}")
-    from . import media            # 惰性：media 顶层拉起 cryptography（同 usecases 的取舍）
-    root = media.ensure_tree(pathlib.Path(view.out_dir), "chat")
+    root = private.ensure_tree(pathlib.Path(view.out_dir), "chat")
     out: list[pathlib.Path] = []
     for fmt in formats:
         p = root / f"index.{fmt}"
         try:
             # 原子写：两次并发导出（或写到一半被中断）不会在 `index.*` 上留下互相拼接的半截页。
-            paths.atomic_write(p, _RENDERERS[fmt](view).encode("utf-8"))
+            private.atomic_write(p, _RENDERERS[fmt](view).encode("utf-8"))
         except OSError:
-            # 原子写失败时终路径**原样不动**、不留半截（见 `paths.atomic_write`），所以这里
+            # 原子写失败时终路径**原样不动**、不留半截（见 `private.atomic_write`），所以这里
             # 什么都不删：盘上若有，那是上一次导出的完好产物。此前（R2-A-009，直接写终路径
             # 的年代）在这里 `unlink`，换成原子写之后删掉的就是那份好文件了。
             # 返回列表只含本次真正写成的文件。

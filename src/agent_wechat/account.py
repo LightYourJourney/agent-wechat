@@ -14,10 +14,10 @@ import subprocess
 import time
 from collections.abc import Collection
 
-from . import paths
+from . import private
 from .errors import AccountNotFound
 
-# 模块级可替换点：测试注入桩进程输出的唯一手段（同 keys.CACHE_FILE / paths.XWECHAT_FILES）。
+# 模块级可替换点：测试注入桩进程输出的唯一手段（同 keys.CACHE_FILE / private.XWECHAT_FILES）。
 _run = subprocess.run
 
 
@@ -27,7 +27,7 @@ class AccountStatus:
     current: str | None        # 当前登录账号目录名（<微信号>_<hex4>），不确定时为 None
     accounts: list[str]        # 本机全部账号目录名
     pid: int | None
-    # 排障诊断（issue #1）：数据目录在不在、里面哪些子目录没认成账号（只给形状，见 paths）
+    # 排障诊断（issue #1）：数据目录在不在、里面哪些子目录没认成账号（只给形状，见 private）
     data_dir_exists: bool = True
     unrecognized: list[str] = dataclasses.field(default_factory=list)
 
@@ -80,7 +80,7 @@ def _parse_account_from_lsof(out: str, known: Collection[str] | None = None) -> 
             continue
         tail = line.split("xwechat_files/", 1)[1]
         name = tail.split("/", 1)[0]
-        if paths.ACCOUNT_RE.match(name) and (known is None or name in known):
+        if private.ACCOUNT_RE.match(name) and (known is None or name in known):
             hits.add(name)
     return next(iter(hits)) if len(hits) == 1 else None
 
@@ -129,9 +129,9 @@ def _cached_current(pid: int, accounts: list[str]) -> str | None:
 
 def status() -> AccountStatus:
     pid = _cached_pid()
-    accounts = paths.account_dirs()
+    accounts = private.account_dirs()
     cur = _cached_current(pid, accounts) if pid else None
-    unrecognized = paths.unrecognized_dirs()
+    unrecognized = private.unrecognized_dirs()
     return AccountStatus(running=pid is not None, current=cur, accounts=accounts, pid=pid,
                          data_dir_exists=unrecognized is not None,
                          unrecognized=unrecognized or [])
@@ -140,8 +140,8 @@ def status() -> AccountStatus:
 def resolve_account(account: str | None) -> str:
     """把 None 解析成当前登录账号；显式指定但目录不存在时报错。"""
     if account:
-        if account not in paths.account_dirs():
-            raise AccountNotFound(f"账号目录不存在: {account}（已知: {paths.account_dirs()}）")
+        if account not in private.account_dirs():
+            raise AccountNotFound(f"账号目录不存在: {account}（已知: {private.account_dirs()}）")
         return account
     st = status()
     if not st.logged_in:

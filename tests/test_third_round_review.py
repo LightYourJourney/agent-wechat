@@ -12,7 +12,7 @@ import sqlite3
 import pytest
 
 from agent_wechat import (appmsg, derived, errors, exclusions, mcp_server, messages, msgextra,
-                          paths, purge, store, sync, tasks, usecases, vector, webui)
+                          private, purge, store, sync, tasks, usecases, vector, webui)
 from agent_wechat.usecases import foreground
 from helpers import mk_row, patch_atomic_failure
 from test_msg_key_v10 import ACCT, FRIEND, T0, con, md5, wx  # noqa: F401  （夹具）
@@ -54,21 +54,21 @@ def test_ensure_home_dirs_refuses_an_unrelated_existing_directory(tmp_path, monk
     home = tmp_path / "home"
     home.mkdir()
     (home / "notes.txt").write_text("别动我", encoding="utf-8")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
-    with pytest.raises(errors.HomeUnavailable, match="不是本工具"):
-        paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", True)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不是本工具"):
+        private.ensure_home_dirs()
     assert (home / "notes.txt").read_text(encoding="utf-8") == "别动我"
 
 
 def test_ensure_home_dirs_refuses_protected_system_directory(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "protected_system_dirs",
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "protected_system_dirs",
                         lambda: frozenset({home.resolve()}))
-    with pytest.raises(errors.HomeUnavailable, match="系统或共享"):
-        paths.ensure_home_dirs()
+    with pytest.raises(errors.PrivateArtifactRefused, match="系统或共享"):
+        private.ensure_home_dirs()
 
 
 def test_ensure_home_dirs_accepts_an_existing_tool_directory_and_tightens(tmp_path, monkeypatch):
@@ -76,9 +76,9 @@ def test_ensure_home_dirs_accepts_an_existing_tool_directory_and_tightens(tmp_pa
     home.mkdir(mode=0o755)
     (home / "index.db").touch()
     home.chmod(0o755)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
-    paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", True)
+    private.ensure_home_dirs()
     assert home.stat().st_mode & 0o777 == 0o700
 
 
@@ -122,7 +122,7 @@ def test_atomic_write_detects_tmp_path_swap_and_keeps_targets(tmp_path, monkeypa
 
     monkeypatch.setattr(os, "fdopen", fake_fdopen)
     with pytest.raises(OSError, match="被替换"):
-        paths.atomic_write(dest, b"new")
+        private.atomic_write(dest, b"new")
     assert dest.read_bytes() == b"old"
     assert victim.read_bytes() == b"safe"
     assert list(tmp_path.glob("dest.txt.*.tmp")) == []
@@ -156,7 +156,7 @@ def test_readonly_mcp_tool_does_not_run_schema_self_heal(wx):
 
 def test_webui_get_does_not_create_exclusions_or_missing_tables(srv):
     from test_webui import ACCT as W_ACCT, CHAT, _req
-    ex = paths.HOME_DIR / "exclusions.db"
+    ex = private.HOME_DIR / "exclusions.db"
     with store.open() as con:
         con.execute("DROP TABLE display_names")
         con.commit()
@@ -246,7 +246,7 @@ def test_chat_export_and_message_reads_require_index_without_creating_it(wx):
 # ================================================================ 6. chat_index 自定义 out 也在 HOME 内
 
 def test_chat_index_claims_even_with_custom_out_inside_home(wx, monkeypatch):
-    out = paths.HOME_DIR / "media" / "sub"
+    out = private.HOME_DIR / "media" / "sub"
     md5s = messages.chat_md5(FRIEND)
     chat_dir = out / md5s / "chat"
     chat_dir.mkdir(parents=True)
@@ -262,7 +262,7 @@ def test_chat_index_claims_even_with_custom_out_inside_home(wx, monkeypatch):
     res = usecases.chat_index(out_dir=str(out), account=ACCT)
     assert res.chats == 1 and kinds == ["chat_index"]
 
-    outside = paths.HOME_DIR.parent / "outside"
+    outside = private.HOME_DIR.parent / "outside"
     outside.mkdir()
     (outside / md5s / "chat").mkdir(parents=True)
     (outside / md5s / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
@@ -322,10 +322,10 @@ def test_require_fts_secure_delete_restores_missing_config_in_transaction():
 # ================================================================ 8. purge undo / logs 闸门与 WebUI 拒读
 
 def test_purge_undo_and_logs_clean_go_through_home_gate(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path("relative/home"))
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("relative/home"))
     with pytest.raises(errors.PurgeRefused):
         purge.undo_chat([{"account": "a", "chat_id": "wxid_x"}])
-    with pytest.raises(errors.HomeUnavailable):
+    with pytest.raises(errors.PrivateArtifactRefused):
         sync.clean_logs(yes=False)
 
 

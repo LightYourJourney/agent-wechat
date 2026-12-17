@@ -3,6 +3,12 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 0.4.0：架构深化·私有产物安全深 module（2026-12-17）
+
+- **破坏性变更**：`agent_wechat.paths` 删除，改为 `agent_wechat.private`（路径常量与推导 + 容器/位置写闸门 + 私有文件族/目录树加固 + 原子写 + 追加原语同住一个 module，旧位置不留转发）；`errors.ContainerWriteRefused` / `errors.OutDirRefused` 删除，安全/策略拒绝统一抛 `errors.PrivateArtifactRefused`；`open_append_private` 补齐属主校验（`O_NOFOLLOW` + `fstat` 属主 + `fchmod 0600`）。详见 [ADR-0001](adr/0001-private-artifacts-module.md) 与 [RELEASE_NOTES_0.4.0.md](RELEASE_NOTES_0.4.0.md)。
+- **收敛**：新增 `private.harden_file_family(base, *, label)`、`private.ensure_tree`、`private.safe_part`；删除 `store._harden_db_perms`、`exclusions._harden_file_family`、`sync._prepare_launchd_log`、`media.ensure_tree`；数据目录位置闸门的全部拒绝（含非绝对路径、根、系统目录、主目录或其祖先、非本工具目录、不是目录、不可读）与符号链接/属主/fchmod 失败一律抛 `PrivateArtifactRefused`；`mkdir`/`open` 等真写不动 I/O 失败与库损坏仍保持调用方原错误类。
+- 测试与文档：`tests/test_paths.py` 重组为 `tests/test_private.py` 并补直测原语用例；`CONTEXT.md` 新增「私有产物」词条；新增 `docs/adr/0001-private-artifacts-module.md`、`docs/RELEASE_NOTES_0.4.0.md`；`ARCHITECTURE` / `SECURITY` / `CONTRIBUTING` / `README` 同步；版本号 `0.3.0` → `0.4.0`。
+
 ### 0.3.0：第八轮全量审查·阶段 B 与发布（2026-12-17）
 
 - 版本号 `0.2.0rc1` → `0.3.0`，发布说明见 [RELEASE_NOTES_0.3.0.md](RELEASE_NOTES_0.3.0.md)。

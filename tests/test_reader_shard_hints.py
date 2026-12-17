@@ -4,13 +4,13 @@
 （真机 6 片 × 约 28 ms）。全部用临时目录里的假分片，不碰微信目录。"""
 import pathlib
 
-from agent_wechat import paths, reader
+from agent_wechat import private, reader
 
 
 def _shard(tmp_path: pathlib.Path, data: bytes = b"shard") -> pathlib.Path:
     p = tmp_path / "message" / "message_0.db"
     p.parent.mkdir(parents=True, exist_ok=True)
-    paths.HOME_DIR.mkdir(parents=True, exist_ok=True)   # 数据目录不在时 `_save_hints` 不存（不建目录）
+    private.HOME_DIR.mkdir(parents=True, exist_ok=True)   # 数据目录不在时 `_save_hints` 不存（不建目录）
     p.write_bytes(data)
     return p
 
@@ -27,7 +27,7 @@ def test_hints_survive_a_new_process(monkeypatch, tmp_path):
     key = (reader._file_sig(shard), "a" * 32)
     reader._empty_before[key] = 1700000000.0
     reader._save_hints()
-    assert (paths.HOME_DIR / "shard_hints.json").is_file()
+    assert (private.HOME_DIR / "shard_hints.json").is_file()
 
     _reload(monkeypatch)
     assert reader._empty_before == {key: 1700000000}
@@ -55,8 +55,8 @@ def test_a_shard_that_vanished_invalidates_its_hints(monkeypatch, tmp_path):
 
 
 def test_a_broken_hints_file_is_ignored(monkeypatch):
-    paths.HOME_DIR.mkdir(parents=True, exist_ok=True)
-    (paths.HOME_DIR / "shard_hints.json").write_text("{ not json", encoding="utf-8")
+    private.HOME_DIR.mkdir(parents=True, exist_ok=True)
+    (private.HOME_DIR / "shard_hints.json").write_text("{ not json", encoding="utf-8")
     _reload(monkeypatch)                       # 不抛
     assert reader._empty_before == {}
 
@@ -68,7 +68,7 @@ def test_a_shard_without_the_chat_is_persisted_as_null(monkeypatch, tmp_path):
     key = (reader._file_sig(shard), "d" * 32)
     reader._empty_before[key] = float("inf")
     reader._save_hints()
-    raw = (paths.HOME_DIR / "shard_hints.json").read_text(encoding="utf-8")
+    raw = (private.HOME_DIR / "shard_hints.json").read_text(encoding="utf-8")
     assert "Infinity" not in raw and "null" in raw
 
     _reload(monkeypatch)

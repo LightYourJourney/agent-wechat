@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from agent_wechat import errors, keys, paths, purge, store, tasks
+from agent_wechat import errors, keys, private, purge, store, tasks
 from faultkit import Fault, expect_project_error, install
 from moments_fixtures import ACCT as M_ACCT, env          # noqa: F401  (共享夹具)
 from test_decrypt_pipeline import fake_wechat_db          # noqa: F401  (共享夹具)
@@ -43,7 +43,7 @@ def _home(tmp_path):
                          ids=["-".join(str(v) for v in case[:3]) for case in CASES])
 def test_fault_matrix(tmp_path, monkeypatch, flow, api, fault, keyword):
     home = _home(tmp_path)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
 
@@ -79,7 +79,7 @@ def test_purge_delete_failure_is_reentrant(tmp_path, monkeypatch):
     purge 的 index 产物来自 `store.db_paths()`（随 `store.DB_PATH`），不是 HOME 里猜的路径。
     """
     home = _home(tmp_path)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     db = store.db_paths()[0]
     db.write_text("seed")
     plan = purge.plan(frozenset({"index"}))
@@ -98,7 +98,7 @@ def test_purge_delete_failure_is_reentrant(tmp_path, monkeypatch):
 def test_keys_write_failure_preserves_existing_cache(tmp_path, monkeypatch):
     """不变量 4：既有密钥缓存必须在写入失败后原样可解析——不得被删掉或截断。"""
     home = _home(tmp_path)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     seeded = {"accounts": {"old": {"passphrase_hex": "aa" * 32, "captured_at": 0}}}
     (home / "passphrase.json").write_text(json.dumps(seeded))   # 必须在 install 之前种
@@ -119,7 +119,7 @@ def test_keys_write_failure_preserves_existing_cache(tmp_path, monkeypatch):
 def test_store_failure_preserves_existing_rows(tmp_path, monkeypatch):
     """不变量 4：注入前种入数据；失败后既有行必须原样还在。"""
     home = _home(tmp_path)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     from agent_wechat import messages
     row = messages.make_row(account="wxid_testacct01_ab12", chat_md5="m" * 32,
@@ -151,7 +151,7 @@ def test_store_exit_commit_failure_is_project_error(tmp_path, monkeypatch):
     不显式 commit，让 234 的退出提交成为第一次提交。
     """
     home = _home(tmp_path)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     from agent_wechat import messages
     row = messages.make_row(account="wxid_testacct01_ab12", chat_md5="m" * 32,
@@ -210,7 +210,7 @@ def test_fault_matrix_late(tmp_path, monkeypatch, flow, api, fault, keyword):
 def test_decrypt_snapshot_copy_failure(fake_wechat_db, tmp_path, monkeypatch):
     from agent_wechat import decrypt
     enc, _passphrase = fake_wechat_db
-    home = tmp_path / "home"; home.mkdir(); monkeypatch.setattr(paths, "HOME_DIR", home)
+    home = tmp_path / "home"; home.mkdir(); monkeypatch.setattr(private, "HOME_DIR", home)
     # 克隆不可用（跨卷 / 非 APFS）时才走 copy2：这里注入的正是那条回退路径
     monkeypatch.setattr(decrypt, "_clonefile", None)
     inj = install([Fault("shutil.copy2", "EACCES")])
@@ -323,13 +323,13 @@ def test_gate_internal_fault_does_not_write_into_container(tmp_path, monkeypatch
     """
     fake_data = tmp_path / "Containers" / "com.tencent.xinWeChat" / "Data"
     fake_data.mkdir(parents=True)
-    monkeypatch.setattr(paths, "CONTAINER_DATA", fake_data)
+    monkeypatch.setattr(private, "CONTAINER_DATA", fake_data)
     home = fake_data / "home_probe"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     inj = install([Fault("resolve", "EACCES", path=str(home), nth=1)])
     try:
         try:
-            paths.ensure_home_dirs()
+            private.ensure_home_dirs()
         except errors.AgentWeChatError:
             pass                      # 拒了也算守住了不变量
     finally:

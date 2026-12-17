@@ -95,13 +95,13 @@ def test_probe_snapshot_race_stat_reads_wal_header(tmp_path):
 
 def test_phase03_probe_freezes_storage_and_reports_rss(monkeypatch):
     mod = _load("phase03/probe.py", "spike_probe")
-    from agent_wechat import paths
-    real = paths.db_storage
+    from agent_wechat import private
+    real = private.db_storage
     frozen = "/tmp/synthetic-frozen-source"
     monkeypatch.setenv("AW_FROZEN", frozen)
     try:
         mod._freeze()
-        assert paths.db_storage("acct") == pathlib.Path(frozen)
+        assert private.db_storage("acct") == pathlib.Path(frozen)
     finally:
-        paths.db_storage = real
+        private.db_storage = real
     assert mod._rss_mb() > 0

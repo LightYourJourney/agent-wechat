@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import errors, keys, media, moments, moments_html, paths, sns_media
+from agent_wechat import errors, keys, media, moments, moments_html, private, sns_media
 from moments_fixtures import ACCT, _passthrough, env  # noqa: F401  (EA-117 共享夹具)
 
 
@@ -131,7 +131,7 @@ def test_iter_posts_wraps_a_corrupt_db_as_schema_drift(tmp_path, monkeypatch):
     wx = tmp_path / "wx"
     d = wx / ACCT / "db_storage" / "sns"
     d.mkdir(parents=True)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
     fake = d / "sns.db"
     fake.write_bytes(b"this is not a database" * 64)       # `iter_posts` 先探存在再解密
     monkeypatch.setattr(moments.decrypt, "open_db",
@@ -280,8 +280,8 @@ def sns(tmp_path, monkeypatch):
     home.mkdir()
     (home / "passphrase.json").write_text(json.dumps(
         {"accounts": {"wxid_testacct01": {"passphrase_hex": "aa" * 32, "captured_at": 0}}}))
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(dec_mod, "open_db", _passthrough)
     monkeypatch.setattr("agent_wechat.moments.decrypt", dec_mod)
@@ -331,7 +331,7 @@ def test_iter_posts_filters_by_month_and_chat(sns):
 
 def test_iter_posts_missing_db_raises_data_not_found(tmp_path, monkeypatch):
     from agent_wechat import errors
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "nope")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "nope")
     with pytest.raises(errors.DataNotFound):
         list(moments.iter_posts(ACCT))
 

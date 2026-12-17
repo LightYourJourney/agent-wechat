@@ -7,7 +7,7 @@ import pathlib
 
 import pytest
 
-from agent_wechat import export, media, paths, purge, search, store
+from agent_wechat import export, media, private, purge, search, store
 from test_reader_export_pipeline import ACCT, env, wechat  # noqa: F401  (夹具链)
 
 
@@ -51,11 +51,11 @@ def test_media_export_idempotent(tmp_path, monkeypatch):
 def test_purge_plan_equals_deleted_plus_residual(tmp_path, monkeypatch):
     """D-3：计划集 = 实删 ∪ 残留；残留由**独立磁盘枚举**得出（不信计划的自我陈述）。
 
-    `store.DB_PATH` 是 import 期绑定，必须一起重定向——只改 `paths.HOME_DIR` 的话
+    `store.DB_PATH` 是 import 期绑定，必须一起重定向——只改 `private.HOME_DIR` 的话
     `purge.plan` 计划的还是 conftest 那个库，本用例就测了个寂寞。
     """
     home = tmp_path / "home"; home.mkdir(exist_ok=True)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     db = home / "index.db"
     monkeypatch.setattr(store, "DB_PATH", db)
     db.write_text("x")

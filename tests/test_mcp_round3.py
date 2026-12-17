@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (account, decrypt, export, mcp_server, paths, reader, roster, store,
+from agent_wechat import (account, decrypt, export, mcp_server, private, reader, roster, store,
                           usecases, vector)
 from helpers import flat_days
 from test_msg_key_v10 import wx  # noqa: F401  （夹具）
@@ -35,8 +35,8 @@ def probes(monkeypatch):
     monkeypatch.setattr(account, "wechat_pid", pgrep)
     monkeypatch.setattr(account, "current_account", lsof)
     monkeypatch.setattr(account.time, "monotonic", lambda: clock.now)
-    monkeypatch.setattr(paths, "account_dirs", lambda: [ACCT])
-    monkeypatch.setattr(paths, "unrecognized_dirs", lambda: [])
+    monkeypatch.setattr(private, "account_dirs", lambda: [ACCT])
+    monkeypatch.setattr(private, "unrecognized_dirs", lambda: [])
     return clock
 
 
@@ -113,7 +113,7 @@ def test_recent_uses_the_per_chat_roster_not_the_full_one(env, monkeypatch):
 def test_contact_reads_are_reused_until_contact_db_changes(env, tmp_path, monkeypatch):
     wx_copy = tmp_path / "wx"
     shutil.copytree(env.wx, wx_copy)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx_copy)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx_copy)
     opened = _contact_opens(monkeypatch)
     for _ in range(2):                                  # 第二轮全部命中缓存（新 reader 也一样）
         r = reader.MessageReader(ACCT)
@@ -163,7 +163,7 @@ def test_a_degraded_roster_is_not_cached(tmp_path, monkeypatch, env):
     wx_copy = tmp_path / "wx"
     shutil.copytree(env.wx, wx_copy)
     drift_tree(wx_copy, ACCT, drop_table="chat_room")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx_copy)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx_copy)
     for _ in range(2):
         r = reader.MessageReader(ACCT)
         r.roster_for("wxid_a")
@@ -236,7 +236,7 @@ def _call(name, args):
 
 def test_message_items_drop_derivable_fields(wx):
     # (local_id, type, sender rowid, create_time, 正文, ...)：sender 2 = 本人，type 3 = 图片
-    build_shard(paths.XWECHAT_FILES, ACCT, "message_0.db",
+    build_shard(private.XWECHAT_FILES, ACCT, "message_0.db",
                 {FRIEND: [(1, 1, 1, T0 + 60, "对方说的", 0),
                               (2, 1, 2, T0 + 120, "我说的", 0),
                               (3, 3, 1, T0 + 180, None, 0)]},

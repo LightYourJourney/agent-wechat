@@ -11,7 +11,7 @@ import plistlib
 
 import pytest
 
-from agent_wechat import (decrypt, errors, export, keys, mcp_server, paths, purge, reader,
+from agent_wechat import (decrypt, errors, export, keys, mcp_server, private, purge, reader,
                           store, sync, tasks, usecases)
 from helpers import patch_atomic_failure
 from test_msg_key_v10 import ACCT, T0, wx  # noqa: F401  （夹具）
@@ -73,14 +73,14 @@ def test_a_null_create_time_is_exported_as_zero(wx):
 ])
 def test_a_malformed_hints_file_is_ignored(body):
     """修前 `{"entries": null}`、路径里带 NUL 的条目会从 `recent(before_ts=…)` 裸抛出去。"""
-    paths.HOME_DIR.mkdir(parents=True, exist_ok=True)
+    private.HOME_DIR.mkdir(parents=True, exist_ok=True)
     reader.hints_path().write_text(body, encoding="utf-8")
     reader._load_hints()                       # 不抛
     assert reader._empty_before == {}
 
 
 def test_forget_hints_drops_only_that_chat(tmp_path):
-    paths.HOME_DIR.mkdir(parents=True, exist_ok=True)   # 数据目录不在时 `_save_hints` 不存（不建目录）
+    private.HOME_DIR.mkdir(parents=True, exist_ok=True)   # 数据目录不在时 `_save_hints` 不存（不建目录）
     shard = tmp_path / "message_0.db"
     shard.write_bytes(b"x")
     sig = reader._file_sig(shard)
@@ -96,7 +96,7 @@ def test_forget_hints_drops_only_that_chat(tmp_path):
 def test_forget_hints_rewrites_an_unreadable_file_empty_with_a_fresh_epoch():
     """第九轮：读不出来时不再删文件（删掉 = 计数归 0，记着 0 的常驻进程会把被删会话的
     未存盘条目写回来），改写成空表 + 谁都没见过的计数。"""
-    paths.HOME_DIR.mkdir(parents=True, exist_ok=True)
+    private.HOME_DIR.mkdir(parents=True, exist_ok=True)
     reader.hints_path().write_text("{ not json " + "a" * 32, encoding="utf-8")
     reader.forget_hints(["a" * 32])
     data = json.loads(reader.hints_path().read_text())
@@ -106,7 +106,7 @@ def test_forget_hints_rewrites_an_unreadable_file_empty_with_a_fresh_epoch():
 def test_purge_chat_drops_the_chats_hint_entries(wx):
     wx([(1, T0 + 1, "x")])
     export.run_export(ACCT)
-    shard = paths.message_shards(ACCT)[0]
+    shard = private.message_shards(ACCT)[0]
     reader._empty_before[(reader._file_sig(shard), md5(FRIEND))] = 5
     reader._save_hints()
     assert md5(FRIEND) in reader.hints_path().read_text()
@@ -127,7 +127,7 @@ def test_writers_refuse_to_start_while_a_purge_is_running(purge_kind):
         with pytest.raises(errors.TaskBusy, match="正在销毁"):
             tasks.start("export", lambda tid: 0, account="a")
         with pytest.raises(errors.TaskBusy):
-            usecases.chat_index(account="acct") if (paths.HOME_DIR / "media").exists() \
+            usecases.chat_index(account="acct") if (private.HOME_DIR / "media").exists() \
                 else tasks.claim("chat_index").__enter__()
     # 销毁结束后照常入场
     with tasks.claim("media_export"):
@@ -153,7 +153,7 @@ def test_sync_reports_concurrent_and_writes_nothing_while_a_purge_runs(wx):
 
 def test_launchd_plist_carries_a_custom_home(monkeypatch, tmp_path):
     """修前 plist 不带 AGENT_WECHAT_HOME：定时任务同步进默认目录，日志却指着自定义目录。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "custom-home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "custom-home")
     d = plistlib.loads(sync.launchd_plist().encode())
     assert d["EnvironmentVariables"] == {"AGENT_WECHAT_HOME": str(tmp_path / "custom-home")}
     assert d["StandardOutPath"].startswith(str(tmp_path / "custom-home"))
@@ -161,14 +161,14 @@ def test_launchd_plist_carries_a_custom_home(monkeypatch, tmp_path):
 
 def test_launchd_plist_for_the_default_home_is_unchanged(monkeypatch):
     import pathlib
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path.home() / ".agent-wechat")
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path.home() / ".agent-wechat")
     assert "EnvironmentVariables" not in plistlib.loads(sync.launchd_plist().encode())
 
 
 # ---------- 6. `purge --all` 只删看起来像数据目录的目录 ----------
 
 def _home(*names: str):
-    home = paths.HOME_DIR
+    home = private.HOME_DIR
     home.mkdir(parents=True, exist_ok=True)
     for n in names:
         if n.endswith("/"):
@@ -196,8 +196,8 @@ def test_purge_all_refuses_a_directory_that_is_not_ours():
     ("index.db",),
 ])
 def test_purge_all_accepts_our_data_directory(names, monkeypatch):
-    monkeypatch.setattr(store, "DB_PATH", paths.HOME_DIR / "index.db")
-    monkeypatch.setattr(tasks, "TASKS_FILE", paths.HOME_DIR / "tasks.json")
+    monkeypatch.setattr(store, "DB_PATH", private.HOME_DIR / "index.db")
+    monkeypatch.setattr(tasks, "TASKS_FILE", private.HOME_DIR / "tasks.json")
     monkeypatch.setattr(purge, "_run", lambda *a, **k: type(
         "R", (), {"stdout": "", "stderr": "", "returncode": 0})())
     home = _home(*names)
@@ -249,7 +249,7 @@ def test_purge_keys_removes_the_corrupt_copy_and_the_lock(monkeypatch):
     """`passphrase.json.corrupt` 装着密钥：只删缓存本体会把它留在盘上。"""
     monkeypatch.setattr(purge, "_run", lambda *a, **k: type(
         "R", (), {"stdout": "", "stderr": "", "returncode": 0})())
-    paths.HOME_DIR.mkdir(parents=True, exist_ok=True)
+    private.HOME_DIR.mkdir(parents=True, exist_ok=True)
     keys.CACHE_FILE.write_text("{ broken", encoding="utf-8")
     keys.save_cached_hex("wxid_otheracct", "ab" * 32)
     assert keys.corrupt_copy().exists() and keys.lock_file().exists()
@@ -267,10 +267,10 @@ def test_stale_tempdir_of_a_reused_pid_is_swept(monkeypatch):
     d = decrypt.tmp_dir() / f"awdec-{other}-abc"
     d.mkdir()
     (d / "plain.db").write_bytes(b"secret")
-    monkeypatch.setattr(paths, "pid_alive", lambda pid: True)
-    monkeypatch.setattr(paths, "pid_started_after", lambda pid, ts: False)
+    monkeypatch.setattr(private, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(private, "pid_started_after", lambda pid, ts: False)
     assert decrypt.sweep_stale_tempdirs() == 0 and d.exists()      # 判不出来：留着
-    monkeypatch.setattr(paths, "pid_started_after", lambda pid, ts: True)
+    monkeypatch.setattr(private, "pid_started_after", lambda pid, ts: True)
     assert decrypt.sweep_stale_tempdirs() == 1 and not d.exists()
 
 
@@ -278,7 +278,7 @@ def test_own_tempdir_is_never_swept(monkeypatch):
     decrypt.ensure_home_dirs()
     d = decrypt.tmp_dir() / f"awdec-{os.getpid()}-mine"
     d.mkdir()
-    monkeypatch.setattr(paths, "pid_started_after", lambda pid, ts: True)
+    monkeypatch.setattr(private, "pid_started_after", lambda pid, ts: True)
     assert decrypt.sweep_stale_tempdirs() == 0 and d.exists()
 
 
@@ -327,7 +327,7 @@ def test_chat_export_reports_the_formats_it_could_not_write(monkeypatch, tmp_pat
 def test_mcp_export_chat_is_an_error_when_nothing_was_written(monkeypatch, tmp_path):
     """修前磁盘满时 MCP 回 `files: []` 的成功信封（CLI 同一情况退 1）。"""
     out = _export_env(monkeypatch, tmp_path)
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)          # out 在数据目录之下：过 MCP 的放行
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)          # out 在数据目录之下：过 MCP 的放行
     _fail_writes(monkeypatch, ["html", "md"])
     r = asyncio.run(mcp_server.server.call_tool(
         "export_chat", {"contact": "wxid_testacct02", "out_dir": str(out), "account": "acct"}))
@@ -338,7 +338,7 @@ def test_mcp_export_chat_is_an_error_when_nothing_was_written(monkeypatch, tmp_p
 
 def test_mcp_export_chat_names_a_partially_failed_format(monkeypatch, tmp_path):
     out = _export_env(monkeypatch, tmp_path)
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     _fail_writes(monkeypatch, ["md"])
     r = asyncio.run(mcp_server.server.call_tool(
         "export_chat", {"contact": "wxid_testacct02", "out_dir": str(out), "account": "acct"}))

@@ -11,7 +11,7 @@ import pytest
 import json
 import pathlib
 
-from agent_wechat import errors, keys, paths
+from agent_wechat import errors, keys, private
 from helpers import patch_atomic_failure
 
 ACC = "wxid_testacct01_ab12"
@@ -52,7 +52,7 @@ def test_save_cached_hex_raises_project_error_on_unwritable_home(tmp_path, monke
     穿透两个适配层：CLI 一整个 traceback、MCP 落 generic_payload）。只读目录 → 项目异常。"""
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     home.chmod(0o500)                     # r-x：mkdir 过（已存在），写文件必失败
     try:
@@ -65,17 +65,17 @@ def test_save_cached_hex_raises_project_error_on_unwritable_home(tmp_path, monke
 
 
 def test_save_cached_hex_refuses_a_relative_home(tmp_path, monkeypatch):
-    """F1（T9 复审，P2）：EA-003 的闸门长在 `paths.ensure_home_dirs` 上，而密钥缓存的唯一
+    """F1（T9 复审，P2）：EA-003 的闸门长在 `private.ensure_home_dirs` 上，而密钥缓存的唯一
     写入者 `save_cached_hex` 自建目录、**从不经过它**——`AGENT_WECHAT_HOME=relhome` 时
     passphrase.json 仍然落进进程的 CWD（文档化的引导命令正是 `sudo uv run agent-wechat
     bootstrap`，落进去的还有 0700 目录与 sudo 下的 chown）。写入必须先过同一道闸。
 
-    把 `paths.ensure_home_dirs()` 那行换回自己的 `HOME_DIR.mkdir(...)` 本测试必红。
+    把 `private.ensure_home_dirs()` 那行换回自己的 `HOME_DIR.mkdir(...)` 本测试必红。
     """
     monkeypatch.chdir(tmp_path)          # 相对路径关进 tmp——变异时也不许脏仓库 CWD
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path("relhome"))
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("relhome"))
     monkeypatch.setattr(keys, "CACHE_FILE", pathlib.Path("relhome/passphrase.json"))
-    with pytest.raises(errors.HomeUnavailable) as ei:
+    with pytest.raises(errors.PrivateArtifactRefused) as ei:
         keys.save_cached_hex("wxid_testacct01", "ab" * 32)
     assert "绝对路径" in str(ei.value)
     assert not (tmp_path / "relhome").exists(), "判据必须在 mkdir 之前拦住"
@@ -120,17 +120,17 @@ def test_a_failed_chmod_does_not_leave_a_loosely_permissioned_cache(tmp_path, mo
     """
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     cache = home / "passphrase.json"
     monkeypatch.setattr(keys, "CACHE_FILE", cache)
 
     def _boom(fd, mode):
         raise OSError(1, "Operation not permitted")
-    monkeypatch.setattr(paths.os, "fchmod", _boom)
+    monkeypatch.setattr(private.os, "fchmod", _boom)
 
-    with pytest.raises(errors.HomeUnavailable) as ei:
+    with pytest.raises(errors.PrivateArtifactRefused) as ei:
         keys.save_cached_hex("wxid_testacct01", "ab" * 32)
-    assert "无法写入密钥缓存" in str(ei.value)
+    assert "0600" in str(ei.value)
     assert not cache.exists(), "权限没收敛的缓存不许留在盘上"
 
 
@@ -166,7 +166,7 @@ def test_a_write_killed_midway_leaves_the_existing_cache_intact(tmp_path, monkey
     """
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     cache = home / "passphrase.json"
     monkeypatch.setattr(keys, "CACHE_FILE", cache)
     cache.write_text(json.dumps({"accounts": {"old": {"passphrase_hex": "aa" * 32}}}))
@@ -185,7 +185,7 @@ def test_the_temp_cache_file_is_born_0600(tmp_path, monkeypatch):
     import stat as stat_mod
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     modes = []
     real_fdopen = os.fdopen

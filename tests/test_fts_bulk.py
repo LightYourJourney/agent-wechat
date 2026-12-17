@@ -153,9 +153,9 @@ def test_another_connection_during_the_fill_does_not_corrupt_fts(tmp_path, monke
     """灌库期间别的连接（MCP 检索 / status）打开索引：此前 `connect()` 每次跑整套 SCHEMA，会把
     拆掉的触发器建回来，灌库自己的 UPDATE 随即对没进过索引的行做 FTS 'delete'——
     `database disk image is malformed`。"""
-    from agent_wechat import paths
+    from agent_wechat import private
     from test_reader_export_pipeline import FRIEND, mk_row
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     db = tmp_path / "i.db"
     con = store.connect(db)
     try:
@@ -174,9 +174,9 @@ def test_another_connection_during_the_fill_does_not_corrupt_fts(tmp_path, monke
 
 
 def test_search_during_the_fill_falls_back_to_like_and_says_so(tmp_path, monkeypatch):
-    from agent_wechat import paths, search
+    from agent_wechat import private, search
     from test_reader_export_pipeline import FRIEND, mk_row
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "i.db")
     con = store.connect()
     try:
@@ -195,9 +195,9 @@ def test_search_during_the_fill_falls_back_to_like_and_says_so(tmp_path, monkeyp
 
 
 def test_bulk_begin_refuses_a_non_empty_index(tmp_path, monkeypatch):
-    from agent_wechat import paths
+    from agent_wechat import private
     from test_reader_export_pipeline import FRIEND, mk_row
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     with store.open(tmp_path / "i.db") as con:
         store.upsert_batch(con, [mk_row("a", FRIEND, 1, "一二三", shard="message_0.db")])
         assert store.fts_bulk_begin(con) is False

@@ -14,7 +14,7 @@ import pytest
 
 import test_media as tm
 import test_moments_usecases as tmu
-from agent_wechat import appmsg, errors, media, moments, paths, sns_media, usecases
+from agent_wechat import appmsg, errors, media, moments, private, sns_media, usecases
 from moments_fixtures import ACCT, build_env, env  # noqa: F401  (共享夹具)
 
 XML = tmu.XML          # `env` 夹具按调用方模块的 XML 取数据
@@ -329,7 +329,7 @@ def test_derive_keys_survives_a_truncated_first_v2_sample(tmp_path, monkeypatch)
     报成「密钥码不匹配」并关停全部图片导出。现在取前若干个 V2 样本，任一个验证通过即放行。"""
     root, account = tm.make_tree(tmp_path, monkeypatch)
     code = "222222"
-    img = paths.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
     dats = _put(img, [("a_trunc.dat", _v2_truncated(account, code))]
                 + [(f"b{i}.dat", tm._v0_dat()) for i in range(4)]
                 + [("z_good.dat", _v2_good(account, code))])
@@ -342,7 +342,7 @@ def test_derive_keys_survives_a_truncated_first_v2_sample(tmp_path, monkeypatch)
 def test_derive_keys_with_no_codes_says_so(tmp_path, monkeypatch):
     """修前：`codes` 为空也落到「密钥码与账号不匹配」，把「没有 code」说成「code 不对」。"""
     root, account = tm.make_tree(tmp_path, monkeypatch)
-    img = paths.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
     dats = _put(img, [(f"a{i}.dat", tm._v0_dat()) for i in range(4)])
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(dats))
     monkeypatch.setattr(media, "_kvcomm_codes", lambda: [])
@@ -355,7 +355,7 @@ def test_derive_keys_with_no_codes_says_so(tmp_path, monkeypatch):
 def _old_format_tree(tmp_path, monkeypatch, n_old: int):
     root, account = tm.make_tree(tmp_path, monkeypatch)
     code = "222222"
-    img = paths.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
     dats = _put(img, [(f"a{i:04d}.dat", tm._v0_dat()) for i in range(n_old)]
                 + [("zz_v2.dat", _v2_good(account, code))])
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(dats))
@@ -398,12 +398,12 @@ _PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
 def _export_one(tmp_path, monkeypatch, dat_bytes: bytes):
     root, account = tm.make_tree(tmp_path, monkeypatch)
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1.statistic").write_bytes(b"")
-    img = paths.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1.statistic").write_bytes(b"")
+    img = private.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
     samples = _put(img, [(f"a{i}.dat", tm._v0_dat()) for i in range(4)])
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(samples))
     cm = hashlib.md5(b"chatA@chatroom").hexdigest()
-    _put(paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img",
+    _put(private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img",
          [("beef.dat", dat_bytes)])
     out = root / "home" / "media"
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["image"],

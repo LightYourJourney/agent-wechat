@@ -1,12 +1,12 @@
 """全测试套件的**真实数据隔离闸**。
 
-为什么需要它：`store.py:20` 的 `DB_PATH = paths.HOME_DIR / "index.db"` 是 **import 期绑定**，
-所以 `monkeypatch.setattr(paths, "HOME_DIR", …)` **拦不住它** —— 忘记 patch `store.DB_PATH`
+为什么需要它：`store.py:20` 的 `DB_PATH = private.HOME_DIR / "index.db"` 是 **import 期绑定**，
+所以 `monkeypatch.setattr(private, "HOME_DIR", …)` **拦不住它** —— 忘记 patch `store.DB_PATH`
 的用例会以默认路径打开**用户真实**的 `~/.agent-wechat/index.db`，而 `store.connect()`
 会执行整个 SCHEMA。本周期实测到 `test_media_export_unwritable_out_dir_is_one_line` 就是这样漏的
-（它既没 patch `paths.HOME_DIR`、也没 patch `store.DB_PATH`，只 patch 了
+（它既没 patch `private.HOME_DIR`、也没 patch `store.DB_PATH`，只 patch 了
 `pathlib.Path.mkdir`——所以默认路径原样生效），T3 的新 DDL 因此落进了真实库。
-> 订正：此处原写「它只 patch 了 `paths.HOME_DIR`」，**与事实不符**（T4b 审阅者核出）。
+> 订正：此处原写「它只 patch 了 `private.HOME_DIR`」，**与事实不符**（T4b 审阅者核出）。
 > 「它确实会漏」这个结论成立，但当时给的机制是错的。
 
 **放 conftest 而不是逐条补 patch**：逐条补只修这一次，下一份忘记 patch 的用例照样漏。
@@ -15,7 +15,7 @@
 
 **闸两道，缺一即漏：**
 - `store.DB_PATH` —— **import 期绑定**的那一份（上面说的那个洞）。
-- `paths.HOME_DIR` —— **调用时求值**的那些路径都读它：`exclusions.path()`、`decrypt.tmp_dir()`、
+- `private.HOME_DIR` —— **调用时求值**的那些路径都读它：`exclusions.path()`、`decrypt.tmp_dir()`、
   `media.export_root()`、`moments.export_root()`，以及 `purge` 的整条计划/执行/核查。只闸 DB_PATH 的话，
   一句 `exclusions.path().unlink()` 就能删掉用户真实的排除清单（T2/T3/T7 都会碰它）。
 
@@ -26,37 +26,37 @@
 起线程的用例自己 `_wait_done` 到终态（`status` 与 `_persist` 同锁 → 看见终态即已落盘）。
 
 **第四个闸（T9 复审 F1 连带，2026-10-14 补）**：测试期**不许起真实 `tmutil`**。让写入路径统一
-过 `paths.ensure_home_dirs()`（F1 的修法）之后，一批原本不碰它的用例（`test_keys` 的写缓存、
+过 `private.ensure_home_dirs()`（F1 的修法）之后，一批原本不碰它的用例（`test_keys` 的写缓存、
 `test_paths` 的建目录）会真的对**临时目录**执行 `tmutil addexclusion`——那是改系统状态，且本机
-实测一次调用就是 10s 级。闸的做法是把 `paths.shutil.which` 钉成「找不到 tmutil」，于是
+实测一次调用就是 10s 级。闸的做法是把 `private.shutil.which` 钉成「找不到 tmutil」，于是
 `ensure_home_dirs` 走便宜路径（连子进程都不起）。要测 tmutil 本身的用例自己桩
-`paths.subprocess.run`（`test_paths.py` 的两条就是），它们在本夹具之后生效、互不冲突。
+`private.subprocess.run`（`test_private.py` 的两条就是），它们在本夹具之后生效、互不冲突。
 
 **第六个闸（2026-11-30 补）**：`keys.CACHE_FILE` 与 `vector.MODEL_CACHE_DIR` 也是 import 期绑定，
 此前「刻意不管」（理由是写点都在用例内自带 patch）。实测不够：`purge.known_artifacts()` 会把这
-两个路径列进销毁计划——一条只 patch 了 `paths.HOME_DIR` 的 `purge.plan(all_=True)` 用例，计划里
+两个路径列进销毁计划——一条只 patch 了 `private.HOME_DIR` 的 `purge.plan(all_=True)` 用例，计划里
 就带着**真实**的 `~/.agent-wechat/passphrase.json` 与 `models/`（核查把它们报成「未删除」，本机
 门禁因此变红；换成 `--keys` 范围就是真的删掉密钥缓存）。现在默认一并指到临时目录；标了
 `real` / `slow` 的真机用例除外——它们要的正是真实的密钥缓存与模型缓存。
 """
 import pytest
 
-from agent_wechat import exclusions, keys, paths, purge, store, tasks, vector
+from agent_wechat import exclusions, keys, private, purge, store, tasks, vector
 
 
 @pytest.fixture(autouse=True)
 def _forbid_real_tmutil(monkeypatch):
     """见模块 docstring「第四个闸」：测试期不起真实 tmutil。"""
     from types import SimpleNamespace
-    monkeypatch.setattr(paths, "shutil", SimpleNamespace(which=lambda name: None))
-    monkeypatch.setattr(paths, "_tm_seen", None)     # 进程级缓存：别让一条用例的桩值漏给下一条
+    monkeypatch.setattr(private, "shutil", SimpleNamespace(which=lambda name: None))
+    monkeypatch.setattr(private, "_tm_seen", None)     # 进程级缓存：别让一条用例的桩值漏给下一条
 
 
 @pytest.fixture(autouse=True)
 def _forbid_real_external_commands(monkeypatch):
     """**第五个闸**（Phase 00 基线实测补）：测试期不许起任何真实外部命令。
 
-    上一个闸只钉 `paths.shutil`，而 `purge._tmutil` / `purge._holders` 走的是本模块自己的
+    上一个闸只钉 `private.shutil`，而 `purge._tmutil` / `purge._holders` 走的是本模块自己的
     模块级别名 `purge._run = subprocess.run`——那条路绕过了它。实测 故障矩阵用例
     的 purge 格真的执行了 `tmutil isexcluded` / `tmutil listlocalsnapshots`（进程路径里带
     `test_cell_purge__purge_py_*`），与「测试期不许起真实 tmutil」的明文承诺相反，也让
@@ -87,7 +87,7 @@ def _reset_process_caches(monkeypatch):
 @pytest.fixture(autouse=True)
 def _isolate_index_db(tmp_path, monkeypatch, request):
     """每条用例一个自己的 HOME_DIR 与 index.db —— 谁也不可能写到用户真实的那个。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
     if not any(request.node.get_closest_marker(m) for m in ("real", "slow")):

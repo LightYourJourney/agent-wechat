@@ -7,7 +7,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import errors, keys, media, moments, paths, sns_media, usecases
+from agent_wechat import errors, keys, media, moments, private, sns_media, usecases
 from moments_fixtures import ACCT, _passthrough, env  # noqa: F401  (EA-117 共享夹具)
 
 
@@ -51,7 +51,7 @@ def _md5_xml(bad_md5: str) -> str:
 
 def _add_post(xml: str, tid: int = 2) -> None:
     """往合成库里补插一条动态。共享 `env` 夹具只插一条，需要对照组的测试自行补。"""
-    con = sqlite3.connect(paths.db_storage(ACCT) / "sns" / "sns.db")
+    con = sqlite3.connect(private.db_storage(ACCT) / "sns" / "sns.db")
     con.execute("INSERT INTO SnsTimeLine(tid, user_name, content) VALUES (?,'u',?)",
                 (tid, xml))
     con.commit()
@@ -92,12 +92,12 @@ def test_export_refuses_a_relative_home(env, tmp_path, monkeypatch):
     `HOME_DIR/moments`，而 usecases 入口此前不经过任何闸——相对 `AGENT_WECHAT_HOME` 下
     它会经 `media.ensure_tree` 在 CWD 里建出整棵树（EA-003 的原始后果换了个入口）。
 
-    删掉 `paths.ensure_home_dirs()` 那行本测试必红。
+    删掉 `private.ensure_home_dirs()` 那行本测试必红。
     """
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path("relhome"))
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("relhome"))
 
-    with pytest.raises(errors.HomeUnavailable):
+    with pytest.raises(errors.PrivateArtifactRefused):
         usecases.moments_export(account=ACCT)
     assert not (tmp_path / "relhome").exists(), "判据必须在 mkdir 之前拦住"
 
@@ -157,7 +157,7 @@ def test_export_parse_failures_are_visible(env):
 
     变异：删掉 usecases 里 `if report.failed:` 那段 → degraded 为空 → 红。
     """
-    con = sqlite3.connect(paths.db_storage(ACCT) / "sns" / "sns.db")
+    con = sqlite3.connect(private.db_storage(ACCT) / "sns" / "sns.db")
     con.execute("DELETE FROM SnsTimeLine")                 # 库里**一条可解析的都没有**
     con.commit()
     con.close()

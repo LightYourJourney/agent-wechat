@@ -27,7 +27,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import account as account_mod
-from . import derived, errors, paths, retrieval, store, sync, usecases
+from . import derived, errors, private, retrieval, store, sync, usecases
 
 DEFAULT_PORT = 8765
 MAX_LIMIT = 100
@@ -506,7 +506,7 @@ def _scrub_abs_paths(text: str | None) -> str | None:
     roots: list[pathlib.Path] = []
     # 容器 bundle 是 XWECHAT_FILES 的祖先：容器闸门的错误文案里带的是它的绝对路径，
     # 单靠 XWECHAT_FILES 替换不到（例如 AGENT_WECHAT_HOME 指进容器时的拒绝消息）。
-    for root in (paths.XWECHAT_FILES, paths.HOME_DIR, paths.container_bundle()):
+    for root in (private.XWECHAT_FILES, private.HOME_DIR, private.container_bundle()):
         roots.append(root)
         try:
             resolved = root.resolve(strict=False)
@@ -527,7 +527,7 @@ def _account(qs: dict) -> str:
     value = (qs.get("account") or [""])[0].strip()
     if not value:
         raise errors.AccountNotFound("必须显式指定 account（不做跨账号默认）")
-    if value not in {str(p) for p in paths.account_dirs()}:
+    if value not in {str(p) for p in private.account_dirs()}:
         raise errors.AccountNotFound(f"账号目录不存在: {value}")
     return value
 
@@ -639,7 +639,7 @@ def _route_impl(path: str, qs: dict) -> dict:
 def _status() -> dict:
     st = account_mod.status()
     return {
-        "accounts": [str(p) for p in paths.account_dirs()],
+        "accounts": [str(p) for p in private.account_dirs()],
         "wechat_running": st.running,
         "current": st.current,
         "index_exists": store.DB_PATH.exists(),

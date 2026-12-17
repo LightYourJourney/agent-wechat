@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 MAPPING: dict[str, list[str]] = {
-    "paths": ["tests/test_paths.py", "tests/test_container_out_gate.py"],
+    "private": ["tests/test_private.py", "tests/test_container_out_gate.py"],
     "store": ["tests/test_store.py", "tests/test_msg_parts_store.py"],
     "purge": ["tests/test_purge.py"],
     "usecases": ["tests/test_usecases.py", "tests/test_exclusions.py",

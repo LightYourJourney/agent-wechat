@@ -4,7 +4,7 @@
 
 两条不可违反的约定：
 - 路径**调用时求值**（`path()`），绝不做模块常量——purge 的红线 fixture 靠 monkeypatch
-  `paths.HOME_DIR` 把路径重定向到临时目录，import 时绑定值会让那条保护静默失效，
+  `private.HOME_DIR` 把路径重定向到临时目录，import 时绑定值会让那条保护静默失效，
   后果是测试去删真实数据。
 - 本模块的表在 SQL 里一律写成 **`exclusions.excluded`**（带库名前缀）：它由
   `store.connect()` ATTACH 进来，而 SQLite 的 upsert 伪表就叫 `excluded`，不限定就有歧义。
@@ -13,14 +13,12 @@
 from __future__ import annotations
 
 import contextlib
-import errno
-import os
 import pathlib
 import sqlite3
 import time
 from collections.abc import Iterator, Sequence
 
-from . import errors, messages, paths
+from . import errors, messages, private
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS exclusions.excluded (
@@ -39,7 +37,7 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
 
 def path() -> pathlib.Path:
     """排除清单文件。**调用时求值**，理由见模块 docstring。"""
-    return paths.HOME_DIR / "exclusions.db"
+    return private.HOME_DIR / "exclusions.db"
 
 
 def path_for(db_path: pathlib.Path) -> pathlib.Path:
@@ -49,53 +47,6 @@ def path_for(db_path: pathlib.Path) -> pathlib.Path:
     才能让排除表也落在 tmp 里。生产上两者一致——`store.DB_PATH` 就是 `HOME_DIR/index.db`。
     """
     return db_path.parent / "exclusions.db"
-
-
-def _harden_file_family(p: pathlib.Path) -> None:
-    """把排除清单文件族收紧到 0600（fail-closed；与 `store._harden_db_perms` 同口径）。
-
-    为什么在本模块写一份局部实现：`store` 已 import `exclusions`，反向 import 会成环。
-    对已存在文件以 `O_NOFOLLOW` 打开后校验属主并 `fchmod(0600)`；`ENOENT` 跳过，
-    符号链接的 `ELOOP` 不跟随也不改目标（入口闸门已拒绝符号链接），其余失败/属主不符翻成
-    `errors.IndexUnavailable`。"""
-    euid = os.geteuid()
-    for f in (p, pathlib.Path(f"{p}-wal"), pathlib.Path(f"{p}-shm"),
-              pathlib.Path(f"{p}-journal")):
-        fd = -1
-        try:
-            fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                continue
-            raise errors.IndexUnavailable(
-                f"无法检查排除清单文件权限：{errors.redact(str(exc))}",
-                hint="确认数据目录下的 exclusions.db 及其 -wal/-shm/-journal 可读且属于当前用户；"
-                     "修复权限或属主后重试") from exc
-        try:
-            try:
-                st = os.fstat(fd)
-            except OSError as exc:
-                raise errors.IndexUnavailable(
-                    f"无法读取排除清单文件状态：{errors.redact(str(exc))}",
-                    hint="确认排除清单文件可用；修复权限后重试") from exc
-            if st.st_uid != euid:
-                raise errors.IndexUnavailable(
-                    f"排除清单文件不归当前用户所有：{f.name}",
-                    hint="exclusions.db 及其 -wal/-shm/-journal 必须属于当前用户；"
-                         "修复属主后重试")
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError as exc:
-                raise errors.IndexUnavailable(
-                    f"无法把排除清单文件权限收紧到 0600：{f.name}：{errors.redact(str(exc))}",
-                    hint="确认文件属主属于当前用户且文件系统可改权限；修复后重试") from exc
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 @contextlib.contextmanager
@@ -116,7 +67,7 @@ def standalone(db_path: pathlib.Path | None = None, *,
     重定向（测试、以及将来任何多库布局）——那时两者分叉，读到的是另一份清单。
 
     **不把默认值改成 `path_for(store.DB_PATH)`**：那要 import `store`（`store` 已 import
-    本模块，成环），且 `store.DB_PATH` 在 import 期绑定——测试靠 monkeypatch `paths.HOME_DIR`
+    本模块，成环），且 `store.DB_PATH` 在 import 期绑定——测试靠 monkeypatch `private.HOME_DIR`
     重定向，默认值跟着 import 期常量走会读到真实数据目录。
 
     **安全边界**：文件族（基库 / `-wal` / `-shm` / `-journal`）任何一项是符号链接即拒绝；
@@ -131,17 +82,17 @@ def standalone(db_path: pathlib.Path | None = None, *,
     try:
         for f in family:
             if f.is_symlink():
-                raise errors.IndexUnavailable(
+                raise errors.PrivateArtifactRefused(
                     f"排除清单路径是符号链接，拒绝使用：{f}",
                     hint="把该符号链接换回普通文件或删掉；数据目录下的数据库文件不能是符号链接")
-        paths.refuse_container_write(p, what="排除清单")
+        private.refuse_container_write(p, what="排除清单")
         for f in family[1:]:
             if f.exists():
-                paths.refuse_container_write(f, what="排除清单")
+                private.refuse_container_write(f, what="排除清单")
         # uri=True：Python 3.12 下 ATTACH 的 `file:…?mode=ro` 只有在连接启用 URI 解析时生效。
         con = sqlite3.connect(":memory:", uri=True)
         if p.exists():
-            target = (paths.sqlite_ro_uri(p) if readonly else str(p))
+            target = (private.sqlite_ro_uri(p) if readonly else str(p))
             con.execute("ATTACH DATABASE ? AS exclusions", (target,))
         else:
             con.execute("ATTACH DATABASE ':memory:' AS exclusions")
@@ -163,7 +114,7 @@ def standalone(db_path: pathlib.Path | None = None, *,
     finally:
         try:
             if not readonly:
-                _harden_file_family(p)
+                private.harden_file_family(p, label="排除清单")
         finally:
             con.close()
 

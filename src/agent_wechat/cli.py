@@ -11,7 +11,7 @@ import sys
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
-from . import account, bootstrap, errors, keys, paths
+from . import account, bootstrap, errors, keys, private
 from .retrieval_modes import MODES as RETRIEVAL_MODES
 
 if TYPE_CHECKING:
@@ -56,9 +56,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             where = "存在，但没认出账号（账号目录应形如 <微信号>_<hex4>，且其下有 db_storage/）"
             if st.unrecognized:
                 where += f"\n  （未识别的子目录：{', '.join(st.unrecognized)}）"
-        print(f"  微信数据目录 {paths.XWECHAT_FILES}：{where}")
+        print(f"  微信数据目录 {private.XWECHAT_FILES}：{where}")
     for acc in st.accounts:
-        bare = paths.bare_wxid(acc)
+        bare = private.bare_wxid(acc)
         cached = keys.load_cached_hex(bare)
         line = f"  {acc}: 缓存{'✓' if cached else '✗'}"
         if cached and args.verify_keys:
@@ -71,7 +71,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             if unreadable:
                 line += f"（另有 {unreadable} 个库读不到）"   # EA-051：读不到 ≠ 不过
         print(line)
-    tm = paths.time_machine_state()
+    tm = private.time_machine_state()
     if tm is not None:
         # EA-054（F2 修法）：印**只读查询**到的真实状态（与 purge 的核查同源）。查不出来时
         # 不印——「判不出来」与「没排除」是两件事，混成一行正是本仓在消灭的那种假象。
@@ -130,7 +130,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 
 def _db_under_storage(acc: str, rel: str) -> pathlib.Path:
     """把 `--db` 解析在账号 `db_storage` 之下，拒绝绝对路径或 `..` 穿越。"""
-    base = paths.db_storage(acc).resolve()
+    base = private.db_storage(acc).resolve()
     cand = (base / rel).resolve()
     if not cand.is_relative_to(base):
         raise errors.SearchInputError(
@@ -150,12 +150,12 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
     from . import decrypt   # 惰性：sqlcipher3 只在真解密时才需要（冷启动不为它买单）
     if args.out:
         # C-11：整库明文（SECURITY.md §1 标为极高敏感）**绝不**落进微信自己的容器目录。
-        # 判据在 paths（五个 `--out` 入口共用），且先于账号解析与解密——那才是真正贵的两步。
+        # 判据在 private（五个 `--out` 入口共用），且先于账号解析与解密——那才是真正贵的两步。
         # 路径与下面写入时**逐字一致**（`HOME_DIR / args.out`：绝对路径时 pathlib 丢弃左操作数）。
         out_path = pathlib.Path(args.out)
         if not out_path.is_absolute():
-            paths.ensure_home_dirs()
-        paths.refuse_container_out(paths.HOME_DIR / out_path)
+            private.ensure_home_dirs()
+        private.refuse_container_out(private.HOME_DIR / out_path)
     acc = account.resolve_account(args.account)
     db = _db_under_storage(acc, args.db)
     if not db.exists():
@@ -173,15 +173,15 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
         return 0
     # `--out` 要的就是一份整库明文文件：只有 CLI 后端的 sqlcipher_export 产得出来
     with decrypt.decrypted(db, passphrase) as plain:
-        out = paths.HOME_DIR / args.out
+        out = private.HOME_DIR / args.out
         try:
             out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             # 上次被强杀留下的 `<out>.<pid>.<tid>.tmp` 也是整库明文、无人会清：先收掉死进程的
-            paths.sweep_stale_tmp(out)
+            private.sweep_stale_tmp(out)
             # EA-050：整库明文必须 0600。先写再 chmod 留一个 umask 权限（0644）的窗口，绝对路径
             # 落在共享目录时别的用户读得到；atomic_copy 的临时文件**建出时**就是 0600，且流式
             # 复制（几百 MB 的库不整读进内存），`out` 是符号链接时替换链接本身、不写穿到目标。
-            paths.atomic_copy(plain, out, mode=0o600)
+            private.atomic_copy(plain, out, mode=0o600)
         except OSError as exc:
             # 临时文件已由 `atomic_copy` 清理，这里不再删除可能已存在的旧目标 `out`。
             raise errors.MediaOutputError(
@@ -843,7 +843,7 @@ def _exclusion_count() -> tuple[int | None, str | None]:
       最需要知道的是「**无法确认排除还在不在生效**」——不说，`--index`/`--all` 两条路都会
       静默给出一个「看起来没问题」的输出。
 
-    **刻意不走 `store.open()`**：那条路会 `paths.ensure_home_dirs()` 再把整个索引 schema
+    **刻意不走 `store.open()`**：那条路会 `private.ensure_home_dirs()` 再把整个索引 schema
     建出来，于是 `purge --index` 刚删掉的 index.db、`purge --all` 刚删掉的整个数据目录都会被
     原样重建——「已删除」当场变成假象，紧接着的 verify 还会把重建出来的 index.db 报成
     「计划内仍未删除」（实测：这两件事都发生了）。
@@ -930,7 +930,7 @@ def cmd_purge(args: argparse.Namespace) -> int:
         # 这行是「目录本身也没了」的唯一出口：removed 数的是 HOME_DIR 的顶层条目，目录自身
         # 不在其中，空目录的 --all 会印「已删除 0 项，释放 0 B」；残留核查那边也只按路径判
         # 存活（`✅ 计划内路径已清空` 对「目录还在」与「目录没了」是同一句话）。
-        print(f"数据目录本身已一并删除：{paths.HOME_DIR.resolve()}")
+        print(f"数据目录本身已一并删除：{private.HOME_DIR.resolve()}")
     for p, err in report.failed:
         print(f"  ⚠️ 未能删除 {p}：{err}", file=sys.stderr)
     if args.index or args.all:
@@ -979,9 +979,9 @@ def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
     # 据以说 --yes 的唯一依据。一个能省掉参数的默认值，就是让那句在该印的时候消失的入口。
     print("将删除：")
     # 绝对目标必须先印：下面每行的路径都可能与用户以为的那个目录无关（AGENT_WECHAT_HOME
-    # 被设成相对路径时全都相对当前工作目录；空值回落默认目录，见 paths.HOME_DIR / EA-003），
+    # 被设成相对路径时全都相对当前工作目录；空值回落默认目录，见 private.HOME_DIR / EA-003），
     # 而「将删除：」这四个字是这张表唯一的上下文。
-    print(f"目标目录：{paths.HOME_DIR.resolve()}")
+    print(f"目标目录：{private.HOME_DIR.resolve()}")
     for i in plan.items:
         # 目录现在也有整树体积（_item 走 _tree_size），不再印「—」——那张表是用户据以说
         # --yes 的唯一依据，而「—」让最大的一项（media/，10 GB）看起来无事发生。
@@ -1204,9 +1204,9 @@ def _cmd_purge_excluded() -> int:
     """列出排除清单的规模（按会话分组）。**不打印会话名**——那要查索引，而这条命令可能在
     `purge --index` 之后跑、索引已经不在了（spec §3）。"""
     from . import exclusions, purge, store
-    purge._check_home_is_sane(paths.HOME_DIR)
+    purge._check_home_is_sane(private.HOME_DIR)
     ex_path = exclusions.path_for(store.DB_PATH)
-    verdict = paths.container_verdict(ex_path)
+    verdict = private.container_verdict(ex_path)
     if verdict is True:
         raise errors.PurgeRefused(
             f"拒绝读取落在微信容器（或其上级目录）的排除清单：{ex_path}",

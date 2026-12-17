@@ -16,7 +16,7 @@ import test_media as tm
 import test_sns_media as tsns
 import test_webui as tw
 from agent_wechat import (appmsg, chat_html, chat_index, chat_md, chat_text, chatview,
-                          media, paths, sns_media, webui)
+                          media, private, sns_media, webui)
 from agent_wechat.usecases import MediaRefState
 
 
@@ -157,7 +157,7 @@ def test_chatview_write_failure_keeps_the_previous_artifact(tmp_path, monkeypatc
 
     def boom(dest, data, **k):
         raise OSError(28, "No space left on device")
-    monkeypatch.setattr(paths, "atomic_write", boom)
+    monkeypatch.setattr(private, "atomic_write", boom)
     assert chatview.write(view, formats=["md"]) == []      # 没写成就不进返回列表
     assert out.read_bytes() == whole, "上一次导出的完好文件被删了"
 
@@ -177,7 +177,7 @@ def _wxgf_sticker_env(tmp_path, monkeypatch):
 
 
 def _fake_transcode(data, dest):
-    paths.atomic_write(dest, b"\xff\xd8\xff" + b"x" * 20)
+    private.atomic_write(dest, b"\xff\xd8\xff" + b"x" * 20)
     return True
 
 

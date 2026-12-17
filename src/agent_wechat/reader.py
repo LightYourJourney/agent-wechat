@@ -23,7 +23,7 @@ from dataclasses import dataclass, asdict
 from typing import Any
 
 from . import (appmsg, decrypt, errors, keys, media, messages, msgextra,
-                paths, roster, schema, store)
+                private, roster, schema, store)
 from .errors import DataNotFound, DependencyMissing
 
 try:
@@ -210,21 +210,21 @@ _hints_epoch: tuple[str, int] | None = None
 def hints_path() -> pathlib.Path:
     """提示缓存文件。调用时求值：测试把 HOME_DIR 指到临时目录后要跟着走；`purge` 的产物清单
     也从这里取路径。"""
-    return paths.HOME_DIR / _HINTS_NAME
+    return private.HOME_DIR / _HINTS_NAME
 
 
 def hints_lock_file() -> pathlib.Path:
     """`forget_hints` 与 `_save_hints` 读-改-写互斥的锁文件（0 字节）。调用时求值，`purge` 的产物
     清单也从这里取路径。锁打在独立文件上而不是提示文件本身：`atomic_write` 每次都换 inode。"""
-    return paths.HOME_DIR / (_HINTS_NAME + ".lock")
+    return private.HOME_DIR / (_HINTS_NAME + ".lock")
 
 
 @contextlib.contextmanager
 def _hints_file_lock() -> Iterator[None]:
     """跨进程互斥（写法同 `tasks._file_lock`）。**不建目录**：数据目录不在时 `open` 抛
     FileNotFoundError，由调用方当作「不存」处理——purge --all 之后不许把数据目录建回来。"""
-    paths.refuse_container_write(hints_lock_file(), what="提示缓存锁")
-    with paths.open_append_private(hints_lock_file()) as f:
+    private.refuse_container_write(hints_lock_file(), what="提示缓存锁")
+    with private.open_append_private(hints_lock_file()) as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield
@@ -241,8 +241,8 @@ def _file_epoch(data: object) -> int:
 def _hints_dir_writable() -> bool:
     """能不能落提示文件：数据目录在（不建它：purge --all 之后不许建回来），且不在微信容器里
     （`ensure_home_dirs` 的容器红线；读消息这条路径上没有别处会过那道闸）。"""
-    return (paths.HOME_DIR.is_dir() and not paths._write_gate_refuses(paths.HOME_DIR)
-            and not paths._write_gate_refuses(hints_lock_file()))
+    return (private.HOME_DIR.is_dir() and not private._write_gate_refuses(private.HOME_DIR)
+            and not private._write_gate_refuses(hints_lock_file()))
 
 
 def _fresh_epoch() -> int:
@@ -349,7 +349,7 @@ def forget_hints(chat_md5s: Iterable[str]) -> None:
                 # 不删文件：删掉之后「文件不在」读作计数 0，记着 0 的常驻进程会把未存盘的、
                 # 恰属被删会话的条目写回来。改写成空表 + 谁都没见过的计数（纳秒时间戳）。
                 kept, epoch = [], _fresh_epoch()
-            paths.atomic_write(path, json.dumps(
+            private.atomic_write(path, json.dumps(
                 {"version": 1, "epoch": epoch, "entries": kept},
                 ensure_ascii=False).encode("utf-8"))
         # 本进程内存里这些会话的条目上面已经剔掉：跟上新计数，别把自己的其它未存盘条目也丢了
@@ -398,7 +398,7 @@ def _save_hints() -> None:
                     for key in [k for k in _empty_before if k not in _hints_persisted]:
                         del _empty_before[key]
                 epoch = _fresh_epoch()
-                paths.atomic_write(path, json.dumps(
+                private.atomic_write(path, json.dumps(
                     {"version": 1, "epoch": epoch, "entries": []}).encode("utf-8"))
                 _hints_epoch = (str(path), epoch)
                 return
@@ -424,7 +424,7 @@ def _save_hints() -> None:
                                    float("inf") if e[3] is None else e[3])
                     e = [e[0], e[1], e[2], None if stronger == float("inf") else int(stronger)]
                 merged[key] = e
-            paths.atomic_write(path, json.dumps(
+            private.atomic_write(path, json.dumps(
                 {"version": 1, "epoch": epoch, "entries": list(merged.values())[-_HINTS_MAX:]},
                 ensure_ascii=False).encode("utf-8"))
             _hints_epoch = (str(path), epoch)
@@ -472,7 +472,7 @@ class MessageReader:
         self.acct = acct
         # passphrase **惰性**取（见 `passphrase`）：构造 reader 不碰密钥缓存。
         self._passphrase: bytes | None = None
-        self.self_wxid = paths.bare_wxid(acct)
+        self.self_wxid = private.bare_wxid(acct)
         self._contacts_all: list[dict] | None = None   # 实例级缓存，见 _contacts_all_cached
         self._probed: set[tuple[str, str, str]] = set()   # (rel, capability, only or table)
         self._drifted: dict[tuple[str, str, str], errors.SchemaDrift] = {}
@@ -509,7 +509,7 @@ class MessageReader:
         这次计算里记下了漂移或源级降级的**不缓存**：降级说明挂在 reader 实例上，命中缓存的
         下一次调用拿不到它，名字静默回落 wxid 却没有 degraded——宁可再读一次库。
         """
-        sig = _file_sig(paths.db_storage(self.acct) / "contact/contact.db")
+        sig = _file_sig(private.db_storage(self.acct) / "contact/contact.db")
         with _contact_lock:
             hit, val = _cache_get(sig, key)
         if hit:
@@ -536,7 +536,7 @@ class MessageReader:
 
     @contextlib.contextmanager
     def _open(self, rel: str) -> Iterator[decrypt.ReadConnection]:
-        db = paths.db_storage(self.acct) / rel
+        db = private.db_storage(self.acct) / rel
         if not db.exists():
             raise DataNotFound(f"{db} 不存在")
         with decrypt.open_db(db, self.passphrase) as con:
@@ -545,10 +545,10 @@ class MessageReader:
 
     def prewarm_keys(self) -> int:
         """预先派生会话、联系人、表情与各消息分片的密钥（见 `decrypt.prewarm_keys`）。"""
-        ds = paths.db_storage(self.acct)
+        ds = private.db_storage(self.acct)
         return decrypt.prewarm_keys([ds / "session" / "session.db", ds / "contact" / "contact.db",
                                      ds / "emoticon" / "emoticon.db",
-                                     *paths.message_shards(self.acct)], self.passphrase)
+                                     *private.message_shards(self.acct)], self.passphrase)
 
     def _check(self, capability: str, rel: str, con: decrypt.ReadConnection, *,
                table: str | None = None, only: str | None = None) -> None:
@@ -636,7 +636,7 @@ class MessageReader:
                 # 但**留一条降级记录**（非漂移成因）——否则这次降级对用户完全不可见。
                 self._record_source_degrade("username_pool", rel)
                 continue
-        for shard in paths.message_shards(self.acct):
+        for shard in private.message_shards(self.acct):
             rel = f"message/{shard.name}"
             try:
                 with self._open(rel) as con:
@@ -786,7 +786,7 @@ class MessageReader:
             for row in self._contacts_all:
                 names.setdefault(row["username"], row["display"])
             return {c: names.get(c, c) for c in ids}
-        sig = _file_sig(paths.db_storage(self.acct) / "contact/contact.db")
+        sig = _file_sig(private.db_storage(self.acct) / "contact/contact.db")
         out: dict[str, str] = {}
         with _contact_lock:
             for c in ids:
@@ -1084,7 +1084,7 @@ class MessageReader:
         pieces: list[Message] = []
         learned = False                              # 这一趟有没有学到新的「这片是空的」
         bound = float("inf") if before_ts is None else before_ts
-        for shard in reversed(paths.message_shards(self.acct)):
+        for shard in reversed(private.message_shards(self.acct)):
             sig = (_file_sig(shard), md5hex)
             with _empty_lock:
                 if _empty_before.get(sig, float("-inf")) >= bound:
@@ -1282,7 +1282,7 @@ class MessageReader:
         # 而是什么都读不了——吞掉就成了「成功导出 0 条」。
         self.skipped_shards = []
         probe = indexed_in if on_source_gone is not None else None    # 两个都给才启用
-        shards = paths.message_shards(self.acct)
+        shards = private.message_shards(self.acct)
         for shard in shards:
             rel = f"message/{shard.name}"
             # 本分片核对出的「源里已没有」：分片整个读完才交出去（见 docstring 的保守判据）
@@ -1501,7 +1501,7 @@ class MessageReader:
         `skipped_shards`（已供出的行照常落库——回填是幂等 upsert），全部分片都失败才按第一个错误抛。
         """
         self.skipped_shards = []
-        shards = paths.message_shards(self.acct)
+        shards = private.message_shards(self.acct)
         for shard in shards:
             rel = f"message/{shard.name}"
             try:
@@ -1552,7 +1552,7 @@ class MessageReader:
         分片策略同 `iter_all` / `iter_extras_input`：单个分片解不开就跳过、记降级，全坏才抛。
         """
         self.skipped_shards = []
-        shards = paths.message_shards(self.acct)
+        shards = private.message_shards(self.acct)
         for shard in shards:
             rel = f"message/{shard.name}"
             try:

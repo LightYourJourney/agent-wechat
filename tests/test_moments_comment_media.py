@@ -12,7 +12,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import mcp_server, media, moments, moments_html, paths, sns_media, usecases
+from agent_wechat import mcp_server, media, moments, moments_html, private, sns_media, usecases
 from moments_fixtures import ACCT, env  # noqa: F401  (EA-117 共享夹具)
 
 GIF = b"GIF89a" + bytes(32)
@@ -215,7 +215,7 @@ def test_refused_host_is_not_downloaded_not_failed(env, monkeypatch):
 def test_emoji_without_plain_url_is_failed_without_request(env, monkeypatch):
     """只剩需解密的 encrypt_url（解法未实测）：不猜、不请求，记失败。"""
     xml = XML.replace(f"<url>{EMOJI_URL.replace('&', '&amp;')}</url>", "")
-    con = sqlite3.connect(paths.db_storage(ACCT) / "sns" / "sns.db")
+    con = sqlite3.connect(private.db_storage(ACCT) / "sns" / "sns.db")
     con.execute("UPDATE SnsTimeLine SET content=? WHERE tid=1", (xml,))
     con.commit()
     con.close()
@@ -242,7 +242,7 @@ def test_second_export_reuses_files_without_network(env, monkeypatch):
 
 def test_filename_includes_post_key(env, monkeypatch):
     """同一表情（同 md5）出现在两条动态里：各落一份，文件名含帖子主键、互不认领。"""
-    con = sqlite3.connect(paths.db_storage(ACCT) / "sns" / "sns.db")
+    con = sqlite3.connect(private.db_storage(ACCT) / "sns" / "sns.db")
     con.execute("INSERT INTO SnsTimeLine(tid, user_name, content) VALUES (2,'u',?)",
                 (XML.replace("<id>P1</id>", "<id>P2</id>"),))
     con.commit()

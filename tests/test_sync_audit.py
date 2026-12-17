@@ -11,7 +11,7 @@ import tracemalloc
 
 import pytest
 
-from agent_wechat import errors, exclusions, export, keys, messages, paths, purge, store
+from agent_wechat import errors, exclusions, export, keys, messages, private, purge, store
 
 from test_reader_export_pipeline import ACCT, FRIEND, PW, SELF, T0, build_shard, enc_db, md5
 
@@ -19,8 +19,8 @@ SHARD = "message_0.db"
 
 
 def _set_paths(monkeypatch, wx: pathlib.Path, home: pathlib.Path) -> None:
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     keys.save_cached_hex(SELF, PW.encode().hex())

@@ -27,7 +27,7 @@ import struct
 import time
 from collections.abc import Iterator
 
-from . import paths
+from . import private
 from .errors import HomeUnavailable, KeyNotFound
 
 KDF_ITER = 256_000
@@ -38,7 +38,7 @@ SALT_SZ = 16
 RESERVE = 80          # IV(16) + HMAC-SHA512(64)
 HMAC_SZ = 64
 
-CACHE_FILE = paths.HOME_DIR / "passphrase.json"
+CACHE_FILE = private.HOME_DIR / "passphrase.json"
 
 
 # ---------- 缓存 ----------
@@ -114,8 +114,8 @@ def leftover_tmp_files() -> list[pathlib.Path]:
 def _cache_lock(lock_path: pathlib.Path) -> Iterator[None]:
     """缓存读-改-写的跨进程互斥：`flock` 打在单独的锁文件上（缓存本身每次被 `os.replace`
     换掉 inode，锁在它上面没有意义）。同进程的两个线程各开各的 fd，flock 照样互斥。"""
-    paths.refuse_container_write(lock_path, what="密钥缓存锁")
-    with paths.open_append_private(lock_path) as f:
+    private.refuse_container_write(lock_path, what="密钥缓存锁")
+    with private.open_append_private(lock_path) as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield
@@ -146,11 +146,11 @@ def save_cached_hex(bare: str, passphrase_hex: str) -> str | None:
     那条契约），裸 OSError 会穿透两个适配层（CLI 一整个 traceback、MCP 落
     generic_payload）。文案沿用 `_load_cache` 同一句。
     """
-    # F1（T9 复审）：目录的**建与判**都归 `paths.ensure_home_dirs`——这里此前自建目录，
+    # F1（T9 复审）：目录的**建与判**都归 `private.ensure_home_dirs`——这里此前自建目录，
     # 于是 EA-003 的「必须是绝对路径」那道闸（长在 ensure_home_dirs 上）对**密钥缓存这条
     # 代价最高的写入路径**完全不起作用：AGENT_WECHAT_HOME 是相对值时 passphrase.json 照样
     # 落进进程 CWD。ensure_home_dirs 同时负责 mkdir（0700）与备份排除尝试。
-    paths.ensure_home_dirs()
+    private.ensure_home_dirs()
     # 读整份 → 改本账号 → 整份写，三步之间没有锁时，两个并发的 bootstrap（不同账号）会各读各的、
     # 后写的盖掉先写的，丢一个账号的条目（要 sudo 重新引导 + 重新登录才能找回）。所以整个
     # 读-改-写在跨进程锁里做，**锁内重读**：拿到锁时看到的才是别人刚落盘的那份。
@@ -164,18 +164,18 @@ def save_cached_hex(bare: str, passphrase_hex: str) -> str | None:
             # `_load_cache` 把损坏文件当空缓存；紧接着整份覆盖就会静默丢掉其它账号。既有文件
             # 非空却解析不出来时，先留一份 `.corrupt`（0600，覆盖旧的），人还能从里面捞回密钥。
             if (bad := _corrupt_raw()) is not None:
-                paths.atomic_write(corrupt_copy(), bad)
+                private.atomic_write(corrupt_copy(), bad)
             # **临时文件 + `os.replace`**：此前是 `CACHE_FILE.write_text` 原地截断再写，进程在中途
             # 被杀（SIGKILL / 断电）就留下半截 JSON——`_load_cache` 把它当「没有缓存」，**所有账号**
             # 的密钥一起丢，恢复要 sudo 重新引导 + 在微信里重新登录（全项目代价最高的一次恢复）。
-            # 现在走 `paths.atomic_write`（与任务注册表、媒体产物共用）：任何一步失败，盘上那份
+            # 现在走 `private.atomic_write`（与任务注册表、媒体产物共用）：任何一步失败，盘上那份
             # 既有缓存都原样不动；临时文件以 0600 建出，任何中断都把它抹掉——它装着全部账号的
             # 密钥，sudo 下属主还是 root，留在盘上就没人清。崩溃（SIGKILL）留下的
             # `passphrase.json.<pid>.tmp` 同理，写之前顺手收掉。`.corrupt` 副本的残骸
             # （`passphrase.json.corrupt.<pid>.<tid>.tmp`）按缓存的名字认不出来，按副本的名字再扫一遍。
-            paths.sweep_stale_tmp(CACHE_FILE)
-            paths.sweep_stale_tmp(corrupt_copy())
-            paths.atomic_write(CACHE_FILE, json.dumps(cache, indent=2))
+            private.sweep_stale_tmp(CACHE_FILE)
+            private.sweep_stale_tmp(corrupt_copy())
+            private.atomic_write(CACHE_FILE, json.dumps(cache, indent=2))
     except OSError as exc:
         raise HomeUnavailable(
             f"无法写入密钥缓存：{CACHE_FILE}",
@@ -184,7 +184,7 @@ def save_cached_hex(bare: str, passphrase_hex: str) -> str | None:
     side = [corrupt_copy()] if corrupt_copy().exists() else []
     warns = [w for w in (_deprivilege(CACHE_FILE), _deprivilege(lock_path),
                          *(_deprivilege(x) for x in side),
-                         _deprivilege(paths.HOME_DIR)) if w]
+                         _deprivilege(private.HOME_DIR)) if w]
     return warns[0] if warns else None
 
 
@@ -223,7 +223,7 @@ def verify_passphrase(account: str, passphrase: bytes, *,
     `continue`——与「HMAC 不过」在结果里完全同形，于是引导在「一个库都没读到」时给出
     **错误诊断**（「重试捕获」而不是「读不到库」）。第二个返回值让调用方分开说。
     """
-    targets = dbs if dbs is not None else paths.all_dbs(account)
+    targets = dbs if dbs is not None else private.all_dbs(account)
     out: list[tuple[str, bool]] = []
     unreadable = 0
     for db in targets:
@@ -262,7 +262,7 @@ def decode_cached_hex(bare: str, hexstr: str) -> bytes:
 
 def get_passphrase(account: str) -> bytes:
     """取账号的 passphrase（裸 wxid 键）。无缓存则抛 KeyNotFound 并给出指引。"""
-    bare = paths.bare_wxid(account)
+    bare = private.bare_wxid(account)
     hexstr = load_cached_hex(bare)
     if not hexstr:
         raise KeyNotFound(

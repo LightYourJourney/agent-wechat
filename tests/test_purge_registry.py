@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from agent_wechat import (cli, errors, exclusions, keys, messages, paths, purge, reader, store,
+from agent_wechat import (cli, errors, exclusions, keys, messages, private, purge, reader, store,
                           sync, tasks, vector)
 
 from test_cli import _isolate, _stub_resolution
@@ -19,7 +19,7 @@ from test_cli import _isolate, _stub_resolution
 
 def _redirect(home: pathlib.Path, monkeypatch) -> pathlib.Path:
     """purge 会碰的路径全部跟着 `home` 走（含 tasks.json：conftest 默认把它放在 home 之外）。"""
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
@@ -197,9 +197,9 @@ def test_an_independent_or_missing_dir_still_passes(tmp_path):
 # ---------- 4. launchd plist 不接受相对数据目录 ----------
 
 def test_launchd_plist_refuses_a_relative_home(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path("rel/home"))
-    monkeypatch.setattr(paths, "launch_agents_dir", lambda: tmp_path / "LaunchAgents")
-    with pytest.raises(errors.HomeUnavailable, match="绝对路径"):
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("rel/home"))
+    monkeypatch.setattr(private, "launch_agents_dir", lambda: tmp_path / "LaunchAgents")
+    with pytest.raises(errors.PrivateArtifactRefused, match="绝对路径"):
         sync.launchd_plist()
     for sub in ("print", "install"):
         with pytest.raises(SystemExit) as ei:
@@ -302,7 +302,7 @@ def test_save_hints_does_not_resurrect_entries_forgotten_elsewhere(tmp_path, mon
     shard.write_bytes(b"x")
     sig = reader._file_sig(shard)
     victim, keeper = "a" * 32, "b" * 32
-    paths.HOME_DIR.mkdir(parents=True)      # 第八轮：数据目录不在时 `_save_hints` 不存（不建目录）
+    private.HOME_DIR.mkdir(parents=True)      # 第八轮：数据目录不在时 `_save_hints` 不存（不建目录）
     reader._empty_before[(sig, victim)] = 100
     reader._save_hints()
     # 另一个进程（CLI 的 purge --chat）只改了文件，本进程内存表里还留着 victim

@@ -26,9 +26,9 @@
 #    `daemon_threads` / `address_family` / `text_factory` / `row_factory` / `do_DELETE` / `do_PATCH`）：
 #    `http.server`、`sqlite3` 与我们自己的别名赋值在运行期按名字取，静态分析同样看不见。
 #    同样不能 noqa。
-# ③ **有意保留的旧 API**：`paths.key_info_dat` / `key_info_db`（磁盘解密路线已结项，留路径
+# ③ **有意保留的旧 API**：`private.key_info_dat` / `key_info_db`（磁盘解密路线已结项，留路径
 #    形状作存档）、`store.get_watermark`（CONTEXT.md 记「零生产调用，保留」）、
-#    `paths.in_wechat_container`（`container_verdict` 的只读薄壳：生产侧走的是
+#    `private.in_wechat_container`（`container_verdict` 的只读薄壳：生产侧走的是
 #    `container_verdict`/`refuse_container_out`，但 `tests/test_container_out_gate.py`
 #    与 `tests/test_properties.py` 直接测它——它是那组判据的**可测面**，不是死代码）。
 #    删之前先看 CONTEXT/docs 怎么说的。
@@ -58,9 +58,9 @@ src/agent_wechat/moments.py:: unused variable 'is_rich' (60% confidence)
 src/agent_wechat/moments.py:: unused variable 'is_video_post' (60% confidence)
 src/agent_wechat/moments.py:: unused variable 'live_key' (60% confidence)
 src/agent_wechat/moments.py:: unused variable 'post_id' (60% confidence)
-src/agent_wechat/paths.py:: unused function 'key_info_dat' (60% confidence)
-src/agent_wechat/paths.py:: unused function 'key_info_db' (60% confidence)
-src/agent_wechat/paths.py:: unused function 'in_wechat_container' (60% confidence)
+src/agent_wechat/private.py:: unused function 'key_info_dat' (60% confidence)
+src/agent_wechat/private.py:: unused function 'key_info_db' (60% confidence)
+src/agent_wechat/private.py:: unused function 'in_wechat_container' (60% confidence)
 src/agent_wechat/store.py:: unused attribute 'row_factory' (60% confidence)
 src/agent_wechat/store.py:: unused function 'get_watermark' (60% confidence)
 src/agent_wechat/webui.py:: unused attribute 'daemon_threads' (60% confidence)

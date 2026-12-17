@@ -79,11 +79,11 @@ else:
     WORK.mkdir(parents=True, exist_ok=True)
     os.environ["AGENT_WECHAT_HOME"] = str(WORK / "home")      # 合成库与真实数据目录隔开
 
-# 环境变量先于 import：paths.HOME_DIR 在 import 期定值
+# 环境变量先于 import：private.HOME_DIR 在 import 期定值
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 import numpy as np  # noqa: E402
 
-from agent_wechat import messages, paths, store, vector  # noqa: E402
+from agent_wechat import messages, private, store, vector  # noqa: E402
 
 D = vector.DIM
 SYN_ACCT = "bench_acct"
@@ -128,7 +128,7 @@ def _real() -> tuple[sqlite3.Connection, str, np.ndarray | None]:
     db = store.DB_PATH
     if not db.exists():
         sys.exit(f"没有索引库：{db}")
-    con = sqlite3.connect(paths.sqlite_ro_uri(db), uri=True)     # 只读：任何写都会报错
+    con = sqlite3.connect(private.sqlite_ro_uri(db), uri=True)     # 只读：任何写都会报错
     con.row_factory = sqlite3.Row
     con.enable_load_extension(True)
     vector._sqlite_vec().load(con)

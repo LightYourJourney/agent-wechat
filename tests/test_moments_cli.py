@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import cli, keys, paths, usecases
+from agent_wechat import cli, keys, private, usecases
 from moments_fixtures import ACCT, _passthrough, env  # noqa: F401  (EA-117 共享夹具)
 
 XML = """<SnsDataItem><TimelineObject><id>P1</id><username>u</username>
@@ -46,7 +46,7 @@ def test_missing_timeline_table_is_a_one_line_error_not_a_traceback(env, capsys)
     变异：删掉 `iter_posts` 里那圈 `except sqlite3.OperationalError` → 抛的是
     OperationalError、`main` 不认 → 本用例拿不到 SystemExit → 红。
     """
-    con = sqlite3.connect(paths.db_storage(ACCT) / "sns" / "sns.db")
+    con = sqlite3.connect(private.db_storage(ACCT) / "sns" / "sns.db")
     con.execute("DROP TABLE SnsTimeLine")
     con.commit()
     con.close()
@@ -61,7 +61,7 @@ def test_missing_timeline_table_is_a_one_line_error_not_a_traceback(env, capsys)
 
 def _sole_row(xml: str) -> None:
     """把合成库换成只有这一条动态（夹具默认已插一条）。"""
-    con = sqlite3.connect(paths.db_storage(ACCT) / "sns" / "sns.db")
+    con = sqlite3.connect(private.db_storage(ACCT) / "sns" / "sns.db")
     con.execute("DELETE FROM SnsTimeLine")
     con.execute("INSERT INTO SnsTimeLine(tid, user_name, content) VALUES (1,'u',?)", (xml,))
     con.commit()
@@ -91,7 +91,7 @@ def test_truncated_run_tells_how_many_are_left(env, capsys):
 
     变异：把 `{r.remaining}` 写死成 0 → 红。
     """
-    con = sqlite3.connect(paths.db_storage(ACCT) / "sns" / "sns.db")
+    con = sqlite3.connect(private.db_storage(ACCT) / "sns" / "sns.db")
     con.execute("INSERT INTO SnsTimeLine(tid, user_name, content) VALUES (2,'u',?)",
                 (SECOND_XML,))
     con.commit()

@@ -121,7 +121,7 @@ agent-wechat/
 ├── .mcp.json.example      Claude Code 项目级 MCP 配置模板（复制成 .mcp.json）
 ├── .codex/config.toml.example  Codex 项目级 MCP 配置模板（TOML 版）
 ├── src/agent_wechat/      核心包（模块职责见 ARCHITECTURE.md）
-│   ├── paths.py           路径常量与账号目录解析
+│   ├── private.py          私有产物：路径常量/解析 + 容器与位置写闸门 + 私有文件族/目录树加固 + 原子写
 │   ├── account.py         登录态检测与账号识别
 │   ├── keys.py            密钥派生/校验/缓存
 │   ├── bootstrap.py       lldb 捕获（sudo）
@@ -176,6 +176,8 @@ agent-wechat/
     ├── FAQ.md             常见问题
     ├── schema-4.1.13.md   微信库结构实测记录
     ├── audit/             Phase 00–03 审计与验收报告
+    ├── adr/               架构决策记录（ADR）
+    ├── RELEASE_NOTES_0.4.0.md  0.4.0 发布说明
     ├── RELEASE_NOTES_0.3.0.md  0.3.0 发布说明
     ├── CHANGELOG.md       版本记录
     └── CONTRIBUTING.md    贡献指南
@@ -210,4 +212,4 @@ Copyright (C) 2026 Yanjin Li
 > 包括但不限于账号受限。开发者不对任何人因使用本项目而遭受的损失负责。请勿用于
 > 读取他人账号数据或任何商业用途。
 
-版本：`0.3.0`（发布候选）。
+版本：`0.4.0`。

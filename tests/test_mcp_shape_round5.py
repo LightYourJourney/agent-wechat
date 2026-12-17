@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from agent_wechat import export, mcp_server, messages, paths, retrieval, store, usecases
+from agent_wechat import export, mcp_server, messages, private, retrieval, store, usecases
 from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, SELF, T0, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import build_shard
@@ -128,7 +128,7 @@ def _local(day: str, hm: str) -> int:
 
 def _shard(rows):
     """rows: [(local_id, local_type, sender rowid（1 对方 / 2 本人）, ts, 正文)]"""
-    build_shard(paths.XWECHAT_FILES, ACCT, "message_0.db",
+    build_shard(private.XWECHAT_FILES, ACCT, "message_0.db",
                 {FRIEND: [(*r, 0) for r in rows]}, [FRIEND, SELF])
 
 

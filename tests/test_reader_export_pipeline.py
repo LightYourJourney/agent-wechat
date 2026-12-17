@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 import zstandard
 
-from agent_wechat import (errors, export, keys, messages, paths, reader, search, store,
+from agent_wechat import (errors, export, keys, messages, private, reader, search, store,
                           usecases, vector)
 
 from helpers import ext_buffer, member, mk_row
@@ -149,8 +149,8 @@ def wechat(tmp_path_factory):
 @pytest.fixture()
 def env(wechat, monkeypatch):
     """把路径常量指到合成目录，并落 passphrase 缓存。每个测试独立 index.db。"""
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wechat.wx)
-    monkeypatch.setattr(paths, "HOME_DIR", wechat.home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wechat.wx)
+    monkeypatch.setattr(private, "HOME_DIR", wechat.home)
     monkeypatch.setattr(keys, "CACHE_FILE", wechat.home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", wechat.home / f"index-{uuid.uuid4().hex[:8]}.db")
     keys.save_cached_hex(SELF, PW.encode().hex())
@@ -160,9 +160,9 @@ def env(wechat, monkeypatch):
 # ---------- store ----------
 
 def test_store_upsert_idempotent_and_watermark(tmp_path, monkeypatch):
-    # 必须隔离 HOME_DIR：store.connect → paths.ensure_home_dirs() 会对真实
+    # 必须隔离 HOME_DIR：store.connect → private.ensure_home_dirs() 会对真实
     # ~/.agent-wechat 做 mkdir 并调用一次 tmutil addexclusion
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     with store.open(tmp_path / "i.db") as con:
         batch = [mk_row("a", FRIEND, 1, "一", shard="message_0.db"),
                  mk_row("a", FRIEND, 2, "二", shard="message_0.db")]
@@ -185,7 +185,7 @@ def test_store_open_really_closes_on_exit(tmp_path, monkeypatch):
     反证 `with sqlite3.connect(...)` 那种写法只是 commit/rollback、不 close——
     退出后再执行任何语句必须抛 ProgrammingError。
     """
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "i.db")
     with store.open() as con:
         assert con.execute("SELECT 1").fetchone()[0] == 1
@@ -195,7 +195,7 @@ def test_store_open_really_closes_on_exit(tmp_path, monkeypatch):
 
 def test_store_open_commits_on_success(tmp_path, monkeypatch):
     """成功路径退出即提交：写入的行在连接关闭后仍读得到。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "i.db")
     with store.open() as con:
         store.upsert_batch(con, [mk_row("a", FRIEND, 1, "落盘", shard="message_0.db")])
@@ -205,7 +205,7 @@ def test_store_open_commits_on_success(tmp_path, monkeypatch):
 
 def test_store_open_rolls_back_on_error(tmp_path, monkeypatch):
     """异常路径退出即回滚：未提交的写入不得落盘。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "i.db")
     with pytest.raises(RuntimeError, match="boom"):
         with store.open() as con:
@@ -218,7 +218,7 @@ def test_store_open_rolls_back_on_error(tmp_path, monkeypatch):
 
 def test_store_connect_rows_are_rows_and_positional_access_still_works(tmp_path, monkeypatch):
     """connect 默认给 sqlite3.Row：列名与位置取值都要能用（既有消费者按位置取值）。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     with store.open(tmp_path / "i.db") as con:
         assert con.row_factory is sqlite3.Row
         store.upsert_batch(con, [mk_row("a", FRIEND, 1, "一", shard="message_0.db")])
@@ -232,7 +232,7 @@ def test_store_connect_rows_are_rows_and_positional_access_still_works(tmp_path,
 
 def test_load_export_watermarks_shape_multi_shard_multi_chat(tmp_path, monkeypatch):
     """批量读取导出水位线：键为 (shard, chat_md5)，值为 max_local_id，且账号隔离。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     with store.open(tmp_path / "i.db") as con:
         store.upsert_batch(con, [
             mk_row("a", FRIEND, 1, "一", shard="message_0.db"),
@@ -251,14 +251,14 @@ def test_load_export_watermarks_shape_multi_shard_multi_chat(tmp_path, monkeypat
 
 def test_load_export_watermarks_empty_account(tmp_path, monkeypatch):
     """没导出过的账号读出来是空 dict（不是 None/异常）。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     with store.open(tmp_path / "i.db") as con:
         assert store.load_export_watermarks(con, "never_seen") == {}
 
 
 def test_clear_export_watermarks_only_clears_named_account(tmp_path, monkeypatch):
     """B2 语义护栏：重置水位线只清指定账号，别的账号必须原样保留。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     with store.open(tmp_path / "i.db") as con:
         store.upsert_batch(con, [mk_row("a", FRIEND, 1, "一", shard="message_0.db"),
                                  mk_row("b", FRIEND, 2, "二", shard="message_0.db")])
@@ -268,9 +268,9 @@ def test_clear_export_watermarks_only_clears_named_account(tmp_path, monkeypatch
 
 
 def test_store_media_refs_upsert_idempotent(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     # **必须**隔离 DB_PATH：store.DB_PATH 在 import 期绑定真实 HOME_DIR，
-    # 只 patch paths.HOME_DIR 拦不住它——会把假数据写进真实 index.db
+    # 只 patch private.HOME_DIR 拦不住它——会把假数据写进真实 index.db
     monkeypatch.setattr(store, "DB_PATH", tmp_path / f"index-{uuid.uuid4().hex[:8]}.db")
     with store.open() as con:
         store.upsert_media_refs(con, [("k1", "image", "aaaa", "bbbb")])
@@ -287,7 +287,7 @@ def test_store_upsert_media_refs_does_not_own_transaction(tmp_path, monkeypatch)
     判别性：`upsert_media_refs` 若自己 commit 一下，回滚后这行仍在——同事务的保证就没了
     （T5 的 `run_export` 正是靠 upsert_batch 的 commit 把 refs 和 messages 收进一个事务）。
     """
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "i.db")
     with pytest.raises(RuntimeError, match="boom"):
         with store.open() as con:
@@ -543,7 +543,7 @@ def room_env(env, tmp_path, monkeypatch):
         "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
                       "owner TEXT, ext_buffer BLOB)", []),
     })
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     return root
 
 
@@ -795,7 +795,7 @@ def test_iter_all_respects_the_batch_size(env, tmp_path, monkeypatch):
         (3, 3, 1, T0 + 2, zstandard.compress(IMG_XML.encode()), 4, b"F" * 32),
         (4, 1, 1, T0 + 3, "文本二", 0),
     ]}, [FRIEND, SELF])
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     monkeypatch.setattr(store, "BATCH", 2)
     batches = list(reader.MessageReader(ACCT).iter_all())
     rows = [r for b, _refs, _parts in batches for r in b]
@@ -819,8 +819,8 @@ def test_incremental_export_covers_non_latest_shard(tmp_path, monkeypatch):
     rows1 = {x: [(i, 1, 1, T0 - 100 + i, f"分片壹{i}", 0) for i in range(1, 51)]}
     build_shard(wx, ACCT, "message_0.db", rows0, [x, SELF])
     build_shard(wx, ACCT, "message_1.db", rows1, [x, SELF])
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     keys.save_cached_hex(SELF, PW.encode().hex())
@@ -863,7 +863,7 @@ def test_roster_does_not_use_the_search_limit(env, tmp_path, monkeypatch):
     这个：必须真的超过 5000 行才测得出 LIMIT 的存在。
 
     所以这条用一个**本测试自己造的**独立库（不污染 module 级的 wechat fixture）：
-    `_open` 拼的是 `paths.db_storage(acct) / rel`，而 `db_storage` 就是
+    `_open` 拼的是 `private.db_storage(acct) / rel`，而 `db_storage` 就是
     `XWECHAT_FILES / acct / "db_storage"`——把 `XWECHAT_FILES` 指过去即可。
     """
     n = 5001
@@ -877,10 +877,10 @@ def test_roster_does_not_use_the_search_limit(env, tmp_path, monkeypatch):
         "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
                       "owner TEXT, ext_buffer BLOB)", []),
     })
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     rows = reader.MessageReader(ACCT).roster()
-    private = [x for x in rows if x[0] == x[1]]
-    assert len(private) == n, f"联系人被截断了：拿到 {len(private)}，应为 {n}"
+    private_rows = [x for x in rows if x[0] == x[1]]
+    assert len(private_rows) == n, f"联系人被截断了：拿到 {len(private_rows)}，应为 {n}"
 
 
 def test_contact_lookup_does_not_use_the_search_limit(env, tmp_path, monkeypatch):
@@ -907,7 +907,7 @@ def test_contact_lookup_does_not_use_the_search_limit(env, tmp_path, monkeypatch
         "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
                       "owner TEXT, ext_buffer BLOB)", []),
     })
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     r = reader.MessageReader(ACCT)
 
     # 排序是 (remark, nick_name)，升序；`名字05000` 是第 5001 行 → 窗口**外**
@@ -949,8 +949,8 @@ def test_iter_all_resolves_a_chat_whose_name_lives_in_another_shard(tmp_path, mo
     rows1 = {other: [(1, 1, 1, T0 + 2, "另一会话", 0)]}
     build_shard(wx, ACCT, "message_0.db", rows0, [other, SELF])   # users 里**没有** lone
     build_shard(wx, ACCT, "message_1.db", rows1, [lone, other, SELF])
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     keys.save_cached_hex(SELF, PW.encode().hex())
@@ -966,7 +966,7 @@ def _tree_with_a_name2id_less_newest_shard(env, tmp_path, monkeypatch):
     没有目标会话的表，也**没有 `Name2Id`**——EA-017 的触发形态。"""
     root = tmp_path / "wx_no_n2i"
     shutil.copytree(env.wx, root)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     cols = ("local_id INTEGER, local_type INTEGER, real_sender_id INTEGER, "
             "create_time INTEGER, message_content, WCDB_CT_message_content INTEGER, "
             "packed_info_data BLOB, server_id INTEGER")
@@ -1014,7 +1014,7 @@ def test_username_pool_degrades_when_a_name_only_source_is_undecryptable(env, tm
     """
     root = tmp_path / "wx_pool"
     shutil.copytree(env.wx, root)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     (root / ACCT / "db_storage" / "session" / "session.db").write_bytes(b"\x00" * 8192)
 
     r = reader.MessageReader(ACCT)
@@ -1113,7 +1113,7 @@ def test_search_still_works_when_roster_degrades_on_drift(env, tmp_path, monkeyp
     """
     root = tmp_path / "driftwx"
     shutil.copytree(env.wx, root)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     export.run_export(ACCT, full=True)                # 先建好索引库（此时 contact.db 还好）
     enc_db(root / ACCT / "db_storage" / "contact" / "contact.db", {
         "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
@@ -1148,7 +1148,7 @@ def test_search_survives_a_bare_sqlite_error_from_the_roster(env, tmp_path, monk
     """
     root = tmp_path / "norowidwx"
     shutil.copytree(env.wx, root)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     export.run_export(ACCT, full=True)                # 先建好索引库（此时 contact.db 还好）
     enc_db(root / ACCT / "db_storage" / "contact" / "contact.db", {
         "name2id": ("CREATE TABLE name2id (id INTEGER PRIMARY KEY, username TEXT) WITHOUT ROWID",
@@ -1208,7 +1208,7 @@ def test_contacts_raises_schema_drift_when_table_missing(env, tmp_path, monkeypa
     """`contacts` 是唯一来源，漂移时**不降级**——返回空会让用户以为「没有这个人」。"""
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="contact")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     with pytest.raises(errors.SchemaDrift) as ei:
         reader.MessageReader(ACCT).contacts()
     assert ei.value.capability == "contacts" and ei.value.table == "contact"
@@ -1218,7 +1218,7 @@ def test_contacts_raises_schema_drift_when_table_missing(env, tmp_path, monkeypa
 def test_contacts_raises_schema_drift_and_names_the_missing_column(env, tmp_path, monkeypatch):
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_column="nick_name")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     with pytest.raises(errors.SchemaDrift) as ei:
         reader.MessageReader(ACCT).contacts()
     assert ei.value.missing_columns == ("nick_name",)
@@ -1237,7 +1237,7 @@ def test_recent_raises_schema_drift_when_message_columns_change(env, tmp_path, m
             "server_id INTEGER)",
             [(1, 1, 1, T0, "hi", 9001)]),
     })
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     with pytest.raises(errors.SchemaDrift) as ei:
         reader.MessageReader(ACCT).recent(FRIEND, limit=5)
     assert "WCDB_CT_message_content" in ei.value.missing_columns
@@ -1257,7 +1257,7 @@ def test_export_raises_schema_drift_when_message_columns_change(env, tmp_path, m
             "server_id INTEGER)",
             [(1, 1, 1, T0, "hi", 9001)]),
     })
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     with pytest.raises(errors.SchemaDrift) as ei:
         list(reader.MessageReader(ACCT).iter_all())     # 生成器：必须消费才触发
     assert ei.value.capability == "messages"
@@ -1277,7 +1277,7 @@ def test_iter_all_raises_schema_drift_when_packed_info_data_missing(env, tmp_pat
             "WCDB_CT_message_content INTEGER, server_id INTEGER)",  # 其余声明列齐全，唯独缺 packed_info_data
             [(1, 1, 1, T0, "hi", 0, 9001)]),
     })
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     with pytest.raises(errors.SchemaDrift) as ei:
         list(reader.MessageReader(ACCT).iter_all())
     assert ei.value.capability == "messages"
@@ -1295,7 +1295,7 @@ def test_username_pool_degrades_when_one_source_drifts(env, tmp_path, monkeypatc
     enc_db(root / ACCT / "db_storage" / "session" / "session.db", {
         "SessionTable": ("CREATE TABLE SessionTable (username TEXT)", [(FRIEND,)]),
     })                                                 # session 源是好的
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     r = reader.MessageReader(ACCT)
     pool = r.username_pool()                            # 不该抛
     assert FRIEND in pool                               # 漂移的源被跳过，其余照常贡献
@@ -1313,7 +1313,7 @@ def test_drift_names_the_table_that_actually_drifted(env, tmp_path, monkeypatch)
             "real_sender_id INTEGER, create_time INTEGER, message_content BLOB, "
             "WCDB_CT_message_content INTEGER, server_id INTEGER)", [(1, 1, 1, T0, "hi", 0, 9001)]),
     })
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     with pytest.raises(errors.SchemaDrift) as ei:
         reader.MessageReader(ACCT).recent(FRIEND, limit=5)
     assert ei.value.table == "Name2Id", "该点名缺了的 Name2Id，而不是那张存在的 Msg_ 表"
@@ -1325,7 +1325,7 @@ def test_check_only_validates_the_named_table(env, tmp_path, monkeypatch):
     `roster` 的全部三条声明，第一条漂移就抛——后面的源永远记不上 `_drift`。"""
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="chat_room")       # 群昵称源没了，contact 还在
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     r = reader.MessageReader(ACCT)
     with r._open("contact/contact.db") as con:
         r._check("roster", "contact/contact.db", con, only="contact")   # 不该抛
@@ -1342,7 +1342,7 @@ def test_a_bare_sql_column_typo_still_crashes(env, tmp_path, monkeypatch):
     自家的 bug 不该被降级掩盖。没有这条，整个设计就退化成「统一 catch 一切」。"""
     root = tmp_path / "wx"
     drift_tree(root, ACCT)                              # 结构完全正常
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
 
     def broken_contacts(self, *a, **k):
         with self._open("contact/contact.db") as con:
@@ -1361,7 +1361,7 @@ def test_inspect_still_works_in_a_drifted_tree(env, tmp_path, monkeypatch):
     from agent_wechat import cli                     # 函数内 import，不动文件头
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="contact")     # 结构是坏的
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     monkeypatch.setattr(reader, "MessageReader",           # 若它被间接调用，必须炸
                         lambda *a: pytest.fail("inspect 不该经过 reader"))
     with pytest.raises(SystemExit) as ei:
@@ -1375,10 +1375,10 @@ def test_roster_survives_missing_chat_room(env, tmp_path, monkeypatch):
     """`chat_room` 没了 → 没有群昵称，但私聊行（备注/昵称）照常产出。"""
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="chat_room")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     rows = reader.MessageReader(ACCT).roster()          # 不该抛
-    private = [r for r in rows if r[0] == r[1]]
-    assert private and private[0][2] == "张三"
+    private_rows = [r for r in rows if r[0] == r[1]]
+    assert private_rows and private_rows[0][2] == "张三"
 
 
 def test_roster_survives_missing_contact(env, tmp_path, monkeypatch):
@@ -1396,7 +1396,7 @@ def test_roster_survives_missing_contact(env, tmp_path, monkeypatch):
                       [(1, GROUP, None, ext_buffer(member(FRIEND, "群里的张三"),
                                                    member("wxid_friend02")))]),
     })                                          # **唯独没有 contact 表**
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     rows = reader.MessageReader(ACCT).roster()          # 不该抛
     got = {(c, k): d for c, k, d in rows}
     assert got[(GROUP, FRIEND)] == "群里的张三", "群昵称不依赖 contact"
@@ -1409,7 +1409,7 @@ def test_roster_records_both_drifts_when_both_sources_are_gone(env, tmp_path, mo
     enc_db(root / ACCT / "db_storage" / "contact" / "contact.db", {
         "name2id": ("CREATE TABLE name2id (username TEXT)", []),
     })
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     r = reader.MessageReader(ACCT)
     assert r.roster() == []
     assert {d.table for d in r._drift if d.capability == "roster"} == {"chat_room", "contact"}
@@ -1428,7 +1428,7 @@ def test_second_roster_call_does_not_bypass_the_drift_guard(env, tmp_path, monke
     from agent_wechat import schema                     # 函数内 import，不动文件头
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="chat_room")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     r = reader.MessageReader(ACCT)
 
     first = r.roster()
@@ -1459,7 +1459,7 @@ def test_drift_recorded_once_per_capability_and_table(env, tmp_path, monkeypatch
     root = tmp_path / "wx"
     for shard in ("message_0.db", "message_1.db"):
         enc_db(root / ACCT / "db_storage" / "message" / shard, {})   # 两片都没有 Name2Id
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     r = reader.MessageReader(ACCT)
     r.username_pool()                                   # 降级：跳过读不到的源
     assert [(d.capability, d.table) for d in r._drift] == [("username_pool", "Name2Id")]
@@ -1472,7 +1472,7 @@ def test_degradations_are_collected_and_deduped(env, tmp_path, monkeypatch):
     去重后只挂一条——否则一次导出会给用户几十条重复提示（spec §7）。"""
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="chat_room")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     r = reader.MessageReader(ACCT)
     r.roster()
     r.roster()                                   # 第二次：缓存命中，但 _drift 不再追加
@@ -1514,7 +1514,7 @@ def test_recent_messages_carries_degradations(env, tmp_path, monkeypatch):
     """降级说明要挂进**返回结构**，而不是靠全局状态。"""
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="chat_room")     # 显示名降级，但消息可读
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     monkeypatch.setattr(keys, "CACHE_FILE", root / "passphrase.json")
     keys.save_cached_hex(SELF, PW.encode().hex())
     res = usecases.recent_messages(FRIEND, limit=5, account=ACCT)
@@ -1535,7 +1535,7 @@ def test_recent_survives_contact_table_drift(env, tmp_path, monkeypatch):
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="contact")
     build_shard(root, ACCT, "message_0.db", {FRIEND: [(1, 1, 1, T0, "你好", 0)]}, [FRIEND])
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
 
     res = usecases.recent_messages(FRIEND, limit=5, account=ACCT)
     assert [m.content for m in res.messages] == ["你好"]        # 消息照常可读
@@ -1548,7 +1548,7 @@ def test_semantic_search_survives_contact_table_drift(env, tmp_path, monkeypatch
     富化跟着 `contact` 漂移一起抛，等于把「显示名暂时拿不到」升级成「什么都搜不到」。"""
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="contact")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     # 不打嵌入（要模型）：这条钉的是富化与降级，不是检索本身
     monkeypatch.setattr(vector, "semantic_search", lambda *a, **k: {
         "mode": "semantic", "total": 1,
@@ -1583,7 +1583,7 @@ def test_iter_all_yields_refs_for_image_message(env, tmp_path, monkeypatch):
     """iter_all 的 yield 变为 (rows, refs)：图片消息的 packed 32-hex 进 refs（文件名权威），
     XML md5 随行佐证。XML 只存在于**原始** content（_decode_row 产出的是 "[image]" 占位），
     且这里是 zstd 压缩的——实现若把占位符或未解压字节当 content 传下去，这条必红。"""
-    monkeypatch.setattr(paths, "XWECHAT_FILES", _tree_with_image_message(env, tmp_path))
+    monkeypatch.setattr(private, "XWECHAT_FILES", _tree_with_image_message(env, tmp_path))
 
     batches = list(reader.MessageReader(ACCT).iter_all())
     rows = [r for batch, _, _ in batches for r in batch]
@@ -1602,7 +1602,7 @@ def test_run_export_writes_media_refs_same_transaction(env, tmp_path, monkeypatc
     若 upsert_media_refs 自带 commit，refs 会在回滚后幸存。恢复后跑成功路径：refs 落地，
     且 messages 不因 refs 多出行。
     """
-    monkeypatch.setattr(paths, "XWECHAT_FILES", _tree_with_image_message(env, tmp_path))
+    monkeypatch.setattr(private, "XWECHAT_FILES", _tree_with_image_message(env, tmp_path))
 
     real_batch = store.upsert_batch_counted
 
@@ -1631,7 +1631,7 @@ def test_media_rebuild_refs_idempotent_and_does_not_touch_messages(env, tmp_path
 
     「不碰 messages」断言在**空索引**上做：若实现顺手走了 upsert_batch，这里会凭空长出
     3 行消息——先跑过导出的话，幂等 upsert 会让这一违规不可见。"""
-    monkeypatch.setattr(paths, "XWECHAT_FILES", _tree_with_image_message(env, tmp_path))
+    monkeypatch.setattr(private, "XWECHAT_FILES", _tree_with_image_message(env, tmp_path))
     key = messages.row_key(ACCT, md5(FRIEND), "message_0.db", 1, T0)
 
     assert usecases.media_rebuild_refs(account=ACCT) == 1
@@ -1741,7 +1741,7 @@ def test_sticker_captions_maps_md5_to_caption(env, tmp_path, monkeypatch):
     空 caption 跳过、md5 归一化成小写（XML 那边的 md5 大小写不定，合并时按小写对齐）。
     """
     root = tmp_path / "wx"
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     enc_db(root / ACCT / "db_storage" / "emoticon" / "emoticon.db", {
         "kStoreEmoticonCaptionsTable": (
             "CREATE TABLE kStoreEmoticonCaptionsTable "
@@ -1823,7 +1823,7 @@ def test_iter_all_yields_a_sticker_ref_carrying_the_xml_md5(env, tmp_path, monke
     build_shard(root, ACCT, "message_0.db",
                 {FRIEND: [(1, 47, 1, T0, f'<msg><emoji md5="{sticker_md5}"></emoji></msg>', 0)]},
                 [FRIEND, SELF])
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
 
     batches = list(reader.MessageReader(ACCT).iter_all())
     rows = [r for batch, _, _ in batches for r in batch]
@@ -1858,7 +1858,7 @@ def test_recent_and_iter_all_pass_emoticon_captions_down(env, tmp_path, monkeypa
             "(package_id_ TEXT, md5_ TEXT, language_ TEXT, caption_ TEXT)",
             [("pkg_a", sticker_md5, "default", "滑稽")]),
     })
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
 
     calls: list[int] = []
     real = reader.MessageReader.sticker_captions
@@ -1905,8 +1905,8 @@ def test_rewrites_are_caught_by_the_audit_pass_but_not_by_forward_scan(tmp_path,
     })
     rows_v1 = [(1, 1, 1, T0 + 10, "第一版正文", 0)]
     build_shard(wx, ACCT, "message_0.db", {FRIEND: rows_v1}, [FRIEND])
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     keys.save_cached_hex(SELF, PW.encode().hex())
@@ -1979,15 +1979,15 @@ def test_chat_export_renders_the_location_block_end_to_end(tmp_path, monkeypatch
            ' poiCategoryTips="咖啡"/></msg>')
     build_shard(wx, ACCT, "message_0.db",
                 {FRIEND: [(1, 48, 1, T0 + 10, loc, 0)]}, [FRIEND])
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     keys.save_cached_hex(SELF, PW.encode().hex())
 
     assert export.run_export(ACCT) == 1
     # **必须显式给 `--account`**：`resolve_account(None)` 走 `lsof` 判本机当前登录的微信账号，
-    # 与 `paths.XWECHAT_FILES` 的 patch 无关——不给就解析到**真实的那个账号**，然后
+    # 与 `private.XWECHAT_FILES` 的 patch 无关——不给就解析到**真实的那个账号**，然后
     # `KeyNotFound`（实测踩过；`run_export` 那条路是显式传 account 的，所以没暴露）。
     # **对照组先跑**：没回填时产物里一行都不印（这是契约，不是缺陷）
     before = usecases.chat_export(FRIEND, account=ACCT)

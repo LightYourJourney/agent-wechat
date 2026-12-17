@@ -10,7 +10,7 @@ import hashlib
 import pytest
 import sqlite_vec
 
-from agent_wechat import errors, exclusions, messages, paths, purge, store, vector
+from agent_wechat import errors, exclusions, messages, private, purge, store, vector
 
 from test_vector import FakeEmbedder, vec
 
@@ -39,7 +39,7 @@ def _key(lid: int, acct: str = ACCT, chat: str = CHAT) -> str:
 def con(tmp_path, monkeypatch):
     """真实 sqlite-vec 连接（行工厂 sqlite3.Row），每例独立 index.db。"""
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     c = vector.connect()
     yield c
     c.close()

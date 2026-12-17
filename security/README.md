@@ -94,9 +94,9 @@ vulture 那一步比的是**候选集**而不是条数：`security/gate-baseline
 当成工具坏了），所以按 ① 的规格挪成**能被 pytest 钉住**的脚本，
 `tests/test_vulture_gate.py` 真跑 vulture 来守它。
 
-**真实失败场景演示（2026-10-14 首建时做的）**：给 `paths.py` 加一行 `from . import purge`
-（`purge` 顶层就 import `paths`）造出运行时环 →
-`git -c core.hooksPath=security/hooks commit` **rc=1**（打印 `account → bootstrap → … → paths
+**真实失败场景演示（2026-10-14 首建时做的）**：给 `private.py` 加一行 `from . import purge`
+（`purge` 顶层就 import `private`）造出运行时环 →
+`git -c core.hooksPath=security/hooks commit` **rc=1**（打印 `account → bootstrap → … → private
 → purge → store → … → account` 的完整环，并逐模块列出回边）；`security/hooks/pre-push`
 **rc=1**（① import 环、③ pytest 同时红——真环会让导入本身就崩）；删掉那一行、md5 与原件
 对拍一致后两枚钩子都恢复绿灯，且**没有多出提交**。

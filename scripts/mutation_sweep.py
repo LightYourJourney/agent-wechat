@@ -133,7 +133,7 @@ def mutate(src: str, site: dict) -> str:
     return ast.unparse(tree)
 
 
-DEFAULT_MODULES = ["paths", "store", "purge", "usecases", "decrypt", "media",
+DEFAULT_MODULES = ["private", "store", "purge", "usecases", "decrypt", "media",
                    "messages", "search", "tasks"]
 
 

@@ -5,7 +5,7 @@ import zlib
 
 import pytest
 
-from agent_wechat import errors, exclusions, messages, paths, purge, store, tasks, usecases
+from agent_wechat import errors, exclusions, messages, private, purge, store, tasks, usecases
 from helpers import patch_atomic_failure
 
 
@@ -690,9 +690,9 @@ def test_chat_index_lists_a_markdown_only_export(con, chat_env):
 
 def test_chat_index_refuses_while_a_chat_purge_is_running(con, tmp_path):
     """互斥的一半：`purge --chat` 在跑时不重建总目录页——否则会把它刚删的会话写回页上。"""
-    root = paths.HOME_DIR / "media"          # 默认导出根（conftest 已把 HOME 指到临时目录）
+    root = private.HOME_DIR / "media"          # 默认导出根（conftest 已把 HOME 指到临时目录）
     root.mkdir(parents=True)
-    (paths.HOME_DIR / "passphrase.json").write_text("{}")   # 数据目录文件型标记（新闸门）
+    (private.HOME_DIR / "passphrase.json").write_text("{}")   # 数据目录文件型标记（新闸门）
     with tasks.claim("purge_chat", chat_id="wxid_otherchat"):
         with pytest.raises(errors.TaskBusy, match="purge --chat"):
             usecases.chat_index(account="acct")

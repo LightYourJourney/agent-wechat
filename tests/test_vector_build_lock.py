@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from agent_wechat import errors, paths, store, usecases, vector
+from agent_wechat import errors, private, store, usecases, vector
 
 from test_vector import FakeEmbedder
 from test_vector_dirty import ACCT, ACCT_B, CHAT, _key, _row, _seed, _texts, _vec_count
@@ -18,7 +18,7 @@ from test_vector_dirty import ACCT, ACCT_B, CHAT, _key, _row, _seed, _texts, _ve
 @pytest.fixture()
 def con(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     c = vector.connect()
     yield c
     c.close()

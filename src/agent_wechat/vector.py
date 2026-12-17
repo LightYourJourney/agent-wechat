@@ -20,7 +20,7 @@ import time
 from collections.abc import Collection, Iterator
 from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
-from . import appmsg, errors, exclusions, messages, migrations, paths, search, store
+from . import appmsg, errors, exclusions, messages, migrations, private, search, store
 from .errors import SearchInputError, VectorError, VectorIndexEmpty, redact
 
 
@@ -34,7 +34,7 @@ MODEL_NAME = "BAAI/bge-small-zh-v1.5"
 DIM = store.VECTOR_DIM                      # 单一真值在 store；本模块只做短别名
 MODEL_ID = f"fastembed:{MODEL_NAME}:{DIM}"
 QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："   # BGE 官方 s2p 指令，仅查询侧加
-MODEL_CACHE_DIR = paths.HOME_DIR / "models"   # 固定目录：不用 $TMPDIR（重启即清）
+MODEL_CACHE_DIR = private.HOME_DIR / "models"   # 固定目录：不用 $TMPDIR（重启即清）
 BATCH = 256                                  # 一次 flush（分页 + 排序窗口）的行数
 # 送进 fastembed 的**推理**批大小，与 BATCH 分开（Phase 02）。此前整组 256 条作一个推理批：
 # 组内按长度排了序，却仍被 padding 到组里最长的那条，注意力张量随之膨胀——真实数据均匀抽样
@@ -387,9 +387,9 @@ class FastEmbedEmbedder:
             # 此前它只靠 `store.open()` **间接**过关——相对 `AGENT_WECHAT_HOME` 那条确实会被
             # 拦住，但那是传递性保证：换一条不碰索引的入口（或将来把模型缓存挪到别处）就没了，
             # 而这里一 `mkdir` 就会把模型落到进程的当前工作目录。
-            paths.ensure_home_dirs()
+            private.ensure_home_dirs()
             # `HOME/models` 也可能是指向容器的符号链接；模型下载会把权重写进它。
-            paths.refuse_container_write(MODEL_CACHE_DIR, what="模型缓存目录")
+            private.refuse_container_write(MODEL_CACHE_DIR, what="模型缓存目录")
             try:
                 MODEL_CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             except OSError as exc:
@@ -433,7 +433,7 @@ class FastEmbedEmbedder:
                 raise VectorError(
                     f"嵌入模型不可用：{exc}",
                     hint=f"模型缓存缺失或损坏；联网环境可先跑一次 vector-build 下载模型，"
-                         f"离线环境请准备 {paths.HOME_DIR / 'models'}") from exc
+                         f"离线环境请准备 {private.HOME_DIR / 'models'}") from exc
         return self._model
 
     def warm_up(self) -> None:
@@ -498,7 +498,7 @@ def warm_up_if_ready() -> bool:
     try:
         if not any(MODEL_CACHE_DIR.iterdir()):
             return False
-        con = sqlite3.connect(paths.sqlite_ro_uri(store.DB_PATH), uri=True)
+        con = sqlite3.connect(private.sqlite_ro_uri(store.DB_PATH), uri=True)
         try:
             row = con.execute("SELECT embedded FROM vector_meta WHERE model_id=?",
                               (MODEL_ID,)).fetchone()
@@ -830,7 +830,7 @@ def build_index(accounts: Sequence[str] | None = None, rebuild: bool = False,
 
 def lock_file() -> pathlib.Path:
     """向量构建的跨进程互斥锁文件。**调用时求值**（测试会重定向 HOME_DIR）。"""
-    return paths.HOME_DIR / "vector_build.lock"
+    return private.HOME_DIR / "vector_build.lock"
 
 
 @contextlib.contextmanager
@@ -846,11 +846,11 @@ def _build_lock() -> Iterator[None]:
     `flock` 打在独立锁文件上（同 `tasks._file_lock` 的理由），非阻塞：构建一跑几小时，排队等
     不如当场说清楚。flock 按打开的文件描述归属，同一进程里的两个线程也互斥。
     """
-    paths.ensure_home_dirs()             # 闸门先于 mkdir（同 `_ensure` 对模型目录的做法）
+    private.ensure_home_dirs()             # 闸门先于 mkdir（同 `_ensure` 对模型目录的做法）
     lock = lock_file()
-    paths.refuse_container_write(lock, what="向量构建锁")
+    private.refuse_container_write(lock, what="向量构建锁")
     try:
-        f = paths.open_append_private(lock)
+        f = private.open_append_private(lock)
     except OSError as exc:
         raise VectorError(f"向量构建锁不可用：{lock}",
                           hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写") from exc
@@ -1664,7 +1664,7 @@ def usearch_installed() -> bool:
 
 def ann_dir() -> pathlib.Path:
     """ANN 文件目录，与 index.db 同在数据目录下。**调用时求值**（测试会重定向 HOME_DIR）。"""
-    return paths.HOME_DIR / "vector_ann"
+    return private.HOME_DIR / "vector_ann"
 
 
 def ann_files(account: str) -> tuple[pathlib.Path, pathlib.Path]:
@@ -1688,7 +1688,7 @@ def _ann_all_files(account: str) -> list[pathlib.Path]:
 def drop_ann(account: str) -> None:
     """删掉该账号的全部 ANN 文件（不在也算成功）。元数据先删：中途失败时剩下的索引文件没有
     元数据，读侧按「不存在」处理，不会被当成可用的。"""
-    paths.refuse_container_write(ann_dir(), what="近似索引目录")
+    private.refuse_container_write(ann_dir(), what="近似索引目录")
     idx, meta = ann_files(account)
     didx, dmeta = ann_delta_files(account)
     meta.unlink(missing_ok=True)
@@ -2317,7 +2317,7 @@ def _refresh_ann_account(con: sqlite3.Connection, acct: str, n: int | None) -> N
         return
     # 被 SIGKILL 的构建留下的 `<md5>.usearch.<pid>.tmp` / 元数据的 atomic_write 残片：只清死 pid 的
     for p in (*ann_files(acct), *ann_delta_files(acct)):
-        paths.sweep_stale_tmp(p)
+        private.sweep_stale_tmp(p)
     if st.state == ANN_PRESENT and (_verify_ann(st, acct) or not _counts_ok(st, acct)):
         # 同样大小、内容坏了（或元数据记的条数不对）、向量没增删：token 对得上、`_ann_status` 不验
         # sha256 与条数仍判 present。不在这里验，查询侧「重新构建一次即会重建」就永远不成立。
@@ -2419,13 +2419,13 @@ def _fsync(p: pathlib.Path) -> None:
 
 
 def _tmp_of(p: pathlib.Path) -> pathlib.Path:
-    """索引文件写到一半的临时名（同目录、带本进程 pid：`paths.sweep_stale_tmp` 只清死 pid 的）。"""
+    """索引文件写到一半的临时名（同目录、带本进程 pid：`private.sweep_stale_tmp` 只清死 pid 的）。"""
     return p.with_name(f"{p.name}.{os.getpid()}.tmp")
 
 
 def _save_index(index: Any, p: pathlib.Path) -> tuple[str, int]:
     """索引存到同目录的临时文件、落盘、算 sha256，返回 (sha256, 字节数)；之后由调用方改名。"""
-    paths.refuse_container_write(p.parent, what="近似索引目录")
+    private.refuse_container_write(p.parent, what="近似索引目录")
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = _tmp_of(p)
     index.save(str(tmp))
@@ -2464,7 +2464,7 @@ def _write_ann(index: Any, acct: str, *, token: str, count: int, gen: str, seq: 
         _place(idx, digest)
     finally:
         _tmp_of(idx).unlink(missing_ok=True)
-    paths.atomic_write(meta, json.dumps({"format": ANN_FORMAT, "mode": mode,
+    private.atomic_write(meta, json.dumps({"format": ANN_FORMAT, "mode": mode,
                                          **_meta_common(token, count, size, digest, gen, seq)}))
 
 
@@ -2480,7 +2480,7 @@ def _write_delta(index: Any, acct: str, *, token: str, gen: str, seq: int, base_
         _place(didx, digest)
     finally:
         _tmp_of(didx).unlink(missing_ok=True)
-    paths.atomic_write(dmeta, json.dumps({"format": ANN_DELTA_FORMAT, "base_gen": base_gen,
+    private.atomic_write(dmeta, json.dumps({"format": ANN_DELTA_FORMAT, "base_gen": base_gen,
                                           "tombstones": tombstones,
                                           **_meta_common(token, len(index), size, digest, gen,
                                                          seq)}))

@@ -9,7 +9,7 @@ import os
 
 import pytest
 
-from agent_wechat import media, messages, paths, store
+from agent_wechat import media, messages, private, store
 
 ACCT = "wxid_testacct01"
 CHAT = "chatA@chatroom"
@@ -29,7 +29,7 @@ KEYS = ["have", "hd", "adj", "upper", "broken", "gone", "art_t", "art_up", "art_
 def tree(tmp_path, monkeypatch):
     wx = tmp_path / "wx"
     out = tmp_path / "out"
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
 
     def src(mon: str):
         d = wx / ACCT / "msg/attach" / CM / mon / "Img"

@@ -32,13 +32,13 @@ def _rss() -> float:
 
 
 def load_rows() -> list[tuple[bool, list[tuple]]]:
-    from agent_wechat import account, decrypt, keys, paths, reader
+    from agent_wechat import account, decrypt, keys, private, reader
     acct = account.resolve_account(None)
     r = reader.MessageReader(acct)
     md5map = r.md5_map()
     pp = keys.get_passphrase(acct)
     out = []
-    for shard in paths.message_shards(acct):
+    for shard in private.message_shards(acct):
         with decrypt.open_db(shard, pp) as con:
             con.text_factory = bytes
             tables = [t[0].decode() for t in con.execute(

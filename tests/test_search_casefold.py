@@ -13,7 +13,7 @@ import contextlib
 
 import pytest
 
-from agent_wechat import derived, paths, search, store
+from agent_wechat import derived, private, search, store
 
 from helpers import mk_row
 from test_derived import ACCT as D_ACCT
@@ -39,7 +39,7 @@ PAIRS = [
 def idx(tmp_path, monkeypatch):
     home = tmp_path / "aw-home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open() as con:
         store.upsert_batch(con, [mk_row(ACCT, "bob", i + 1, text, ts=1_700_000_000 + i)

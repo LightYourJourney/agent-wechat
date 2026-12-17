@@ -1,16 +1,16 @@
-"""store 的读路径。**注意**：store.connect() 会调 paths.ensure_home_dirs()，
+"""store 的读路径。**注意**：store.connect() 会调 private.ensure_home_dirs()，
 不隔离 HOME 就会在真实的 ~/.agent-wechat 下建目录 —— 夹具必须挡住这一手。
 """
 from __future__ import annotations
 
 import pytest
 
-from agent_wechat import messages, paths, store
+from agent_wechat import messages, private, store
 
 
 @pytest.fixture
 def con(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     c = store.connect(tmp_path / "index.db")
     yield c
     c.close()
@@ -245,7 +245,7 @@ def test_schema_drift_notes_detect_a_stale_trigger_body(tmp_path, monkeypatch):
 
     新库 → 无 note；把触发器体改掉重建 → 恰好报那一条。
     """
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     con = store.connect(tmp_path / "i.db")
     try:
         assert store.schema_drift_notes(con) == [], "新库不该报漂移"
@@ -461,7 +461,7 @@ def test_roster_skip_chat_md5_is_empty_without_a_roster(con):
 def test_connect_sets_synchronous_normal(tmp_path, monkeypatch):
     """`PRAGMA synchronous=NORMAL` 是性能设定也是崩溃语义的一部分——
     WAL 下 NORMAL 才不至于每条提交都 fsync（删掉它退化成 FULL）。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     c = store.connect(tmp_path / "index.db")
     try:
         assert c.execute("PRAGMA synchronous").fetchone()[0] == 1   # 1 = NORMAL
@@ -485,7 +485,7 @@ def test_open_rolls_back_on_an_exception_inside_the_block(tmp_path, monkeypatch)
 
     本用例钉的是这个可观测契约，**不是** `con.rollback()` 那一行：删掉它仍然绿，
     因为 `close()` 对未提交事务同样回滚（§5.4 已判等价）。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     db = tmp_path / "index.db"
     with pytest.raises(RuntimeError):
         with store.open(db) as c:

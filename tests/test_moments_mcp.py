@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import keys, mcp_server, paths, sns_media, usecases
+from agent_wechat import keys, mcp_server, private, sns_media, usecases
 from moments_fixtures import ACCT, _passthrough, env  # noqa: F401  (EA-117 共享夹具)
 
 # 媒体**带 url + token + md5**：这样 with_media=True 时 fetch 才会真的被调用
@@ -66,7 +66,7 @@ def test_envelope_reports_parse_failures(env):
     变异：删掉 mcp_server 里的 `"failed": r.failed` → KeyError → 红；删掉 usecases
     里那条降级 → `degraded` 为空 → 红。
     """
-    con = sqlite3.connect(paths.db_storage(ACCT) / "sns" / "sns.db")
+    con = sqlite3.connect(private.db_storage(ACCT) / "sns" / "sns.db")
     con.execute("UPDATE SnsTimeLine SET content = '<FutureShape><Whatever/></FutureShape>'")
     con.commit()
     con.close()
@@ -81,7 +81,7 @@ def test_envelope_reports_remaining_when_truncated(env):
 
     变异：把信封里的 `"remaining": r.remaining` 写死成 0（或删掉该键 → 上一条的键集断言红）→ 红。
     """
-    con = sqlite3.connect(paths.db_storage(ACCT) / "sns" / "sns.db")
+    con = sqlite3.connect(private.db_storage(ACCT) / "sns" / "sns.db")
     con.execute("INSERT INTO SnsTimeLine(tid, user_name, content) VALUES (2,'u',?)",
                 (SECOND_XML,))
     con.commit()

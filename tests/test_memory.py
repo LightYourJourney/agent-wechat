@@ -5,7 +5,7 @@ import hashlib
 
 import pytest
 
-from agent_wechat import derived, errors, messages, paths, store
+from agent_wechat import derived, errors, messages, private, store
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -19,7 +19,7 @@ def _key(lid: int) -> str:
 
 def _env(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     with store.open() as con:
         store.upsert_batch(con, [messages.make_row(
             account=ACCT, chat_md5=hashlib.md5(CHAT.encode()).hexdigest(),

@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from agent_wechat import errors, paths, tasks
+from agent_wechat import errors, private, tasks
 
 
 def _simulate_restart():
@@ -32,19 +32,19 @@ def _wait_done(tid, timeout=2.0):
 
 def test_start_refuses_a_relative_home(tmp_path, monkeypatch):
     """F1 的同族入口（review-T9 复验条件 3）：`tasks.start` 是 `TASKS_FILE` 的唯一写入入口，
-    而它此前只自建目录、不过 `paths.ensure_home_dirs` 那道闸——相对 `AGENT_WECHAT_HOME` 下
+    而它此前只自建目录、不过 `private.ensure_home_dirs` 那道闸——相对 `AGENT_WECHAT_HOME` 下
     `tasks.json` 会落进进程 CWD（MCP 的 export_full_history / build_vector_index 都走这里，
     且 `tasks.start` 在 `store.open` **之前**）。
 
     闸放在入口（拿锁之前）：失败发生在任何状态改动之前，内存里不留一条 runner 永不执行的
-    幽灵记录。删掉 `paths.ensure_home_dirs()` 那行本测试必红。
+    幽灵记录。删掉 `private.ensure_home_dirs()` 那行本测试必红。
     """
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path("relhome"))
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("relhome"))
     monkeypatch.setattr(tasks, "TASKS_FILE", pathlib.Path("relhome/tasks.json"))
 
     before = set(tasks._tasks)          # `_tasks` 是模块级状态、跨用例不重置（全量跑时
-    with pytest.raises(errors.HomeUnavailable):   # 前面用例会留下记录）——比快照，不比空
+    with pytest.raises(errors.PrivateArtifactRefused):  # 前面用例会留下记录）——比快照，不比空
         tasks.start("export", lambda tid: None)
     assert not (tmp_path / "relhome").exists(), "判据必须在 mkdir 之前拦住"
     assert set(tasks._tasks) == before, "闸在入口：失败不留幽灵记录"
@@ -637,7 +637,7 @@ def test_a_huge_pid_in_the_registry_does_not_escape_core(tmp_path, monkeypatch):
     于是一份被手工改过（或写坏）的 `tasks.json` 里有个超大 pid，`status` / `start` 全都把它
     抛到 CLI 的 `except AgentWeChatError` 之外（用户看到 traceback）。
     `decrypt._pid_alive` 早为同一条修过（T10 复审 N1），两份实现**已经分叉**——判据现已合并到
-    `paths.pid_alive`，这条同时钉住合并后的那一份。
+    `private.pid_alive`，这条同时钉住合并后的那一份。
     """
     monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
     tasks.TASKS_FILE.write_text(json.dumps({"t1": {
@@ -649,16 +649,16 @@ def test_a_huge_pid_in_the_registry_does_not_escape_core(tmp_path, monkeypatch):
 
 
 def test_pid_alive_is_one_criterion_for_both_callers():
-    """判据只有一份（`paths.pid_alive`）：两份实现分叉过一次，不该再分叉。"""
+    """判据只有一份（`private.pid_alive`）：两份实现分叉过一次，不该再分叉。"""
     import inspect
-    from agent_wechat import decrypt, paths
-    assert paths.pid_alive(10 ** 20) is True, "判不出来一律当活着（保守）"
-    assert paths.pid_alive(None) is False and paths.pid_alive(0) is False
-    assert paths.pid_alive(True) is False, "bool 是 int 的子类，但 pid 不该收它"
-    assert paths.pid_alive("123") is False
+    from agent_wechat import decrypt, private
+    assert private.pid_alive(10 ** 20) is True, "判不出来一律当活着（保守）"
+    assert private.pid_alive(None) is False and private.pid_alive(0) is False
+    assert private.pid_alive(True) is False, "bool 是 int 的子类，但 pid 不该收它"
+    assert private.pid_alive("123") is False
     for mod in (tasks, decrypt):
         assert not hasattr(mod, "_pid_alive"), f"{mod.__name__} 又长出第二份判据了"
-    assert "os.kill" in inspect.getsource(paths.pid_alive)
+    assert "os.kill" in inspect.getsource(private.pid_alive)
 
 
 def test_stale_tmp_from_a_crash_is_swept(tmp_path, monkeypatch):

@@ -1,5 +1,10 @@
-"""微信数据路径解析（纯函数 + 常量），外加本项目数据目录的文件系统原语：
-建目录 / 原子写（`atomic_write` / `atomic_copy` / `sweep_stale_tmp`）。
+"""私有产物：路径解析（纯函数 + 常量）与文件系统安全原语。
+
+本模块是「私有产物」规则的唯一拥有者——路径常量与推导（`HOME_DIR`、`CONTAINER_DATA`、
+`XWECHAT_FILES`、`account_dirs` 等）、微信容器/数据目录位置写闸门、私有文件族与目录树的
+0600/0700 加固（`harden_file_family` / `ensure_tree`）、私有追加（`open_append_private`）、
+以及原子写（`atomic_write` / `atomic_copy` / `sweep_stale_tmp`）。安全/策略拒绝一律抛
+`errors.PrivateArtifactRefused`；真写不动的 I/O 失败由调用方按语境翻成各自的项目异常。
 
 实测路径结构（WeChat 4.1.13, macOS 沙盒容器）：
     ~/Library/Containers/com.tencent.xinWeChat/Data/Documents/
@@ -10,6 +15,7 @@
 """
 from __future__ import annotations
 
+import errno
 import os
 import pathlib
 import re
@@ -22,7 +28,7 @@ import time
 from collections.abc import Callable
 from typing import BinaryIO, TextIO
 
-from .errors import ContainerWriteRefused, HomeUnavailable, OutDirRefused
+from .errors import HomeUnavailable, MediaOutputError, PrivateArtifactRefused, redact
 
 CONTAINER = pathlib.Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Documents"
 XWECHAT_FILES = CONTAINER / "xwechat_files"
@@ -139,12 +145,12 @@ def refuse_unsafe_home_location() -> None:
     """数据目录的位置闸门：绝对路径、非容器、非系统/共享目录、且已有目录必须是空的或
     本工具的数据目录。`ensure_home_dirs` 与只删固定日志文件的 `sync.clean_logs` 共用。"""
     if not HOME_DIR.is_absolute():
-        raise HomeUnavailable(
+        raise PrivateArtifactRefused(
             f"AGENT_WECHAT_HOME 必须是绝对路径：{HOME_DIR}",
             hint="设为绝对路径，或删掉该变量用默认 ~/.agent-wechat")
     _require_guard_resolvable()
     if _write_gate_refuses(HOME_DIR):
-        raise ContainerWriteRefused(
+        raise PrivateArtifactRefused(
             f"拒绝把数据目录指向微信容器目录（{container_bundle()} 及其所有上级目录）："
             f"{HOME_DIR}",
             hint="把 AGENT_WECHAT_HOME 指到容器之外（例如 ~/.agent-wechat），"
@@ -152,35 +158,35 @@ def refuse_unsafe_home_location() -> None:
     try:
         resolved = HOME_DIR.resolve(strict=False)
     except (OSError, RuntimeError, ValueError) as exc:
-        raise HomeUnavailable(
+        raise PrivateArtifactRefused(
             f"数据目录不可用：{HOME_DIR}",
             hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可用") from exc
     if resolved == pathlib.Path("/"):
-        raise HomeUnavailable(
+        raise PrivateArtifactRefused(
             f"拒绝把文件系统根当作数据目录：{resolved}",
             hint="AGENT_WECHAT_HOME 必须指向独立的子目录（如 ~/.agent-wechat）")
     if any(_same_dir_identity(resolved, d) for d in protected_system_dirs()):
-        raise HomeUnavailable(
+        raise PrivateArtifactRefused(
             f"拒绝把数据目录指向系统或共享目录：{resolved}",
             hint="AGENT_WECHAT_HOME 必须指向独立的数据子目录（如 ~/.agent-wechat）")
     for home in _user_home_dirs():
         if resolved == home or home.is_relative_to(resolved):
-            raise HomeUnavailable(
+            raise PrivateArtifactRefused(
                 f"拒绝把数据目录指向用户主目录或其祖先：{resolved}",
                 hint="AGENT_WECHAT_HOME 必须指向独立的数据子目录（如 ~/.agent-wechat）")
     if resolved.exists():
         try:
             if not resolved.is_dir():
-                raise HomeUnavailable(
+                raise PrivateArtifactRefused(
                     f"数据目录不可用：{HOME_DIR}（不是目录）",
                     hint="删掉该文件或把 AGENT_WECHAT_HOME 指向一个目录")
             entries = list(resolved.iterdir())
         except OSError as exc:
-            raise HomeUnavailable(
+            raise PrivateArtifactRefused(
                 f"数据目录不可读：{HOME_DIR}",
                 hint=f"{exc}；请检查该目录的权限") from exc
         if entries and not any(_is_home_marker_entry(e) for e in entries):
-            raise HomeUnavailable(
+            raise PrivateArtifactRefused(
                 f"拒绝把已有目录用作数据目录（看起来不是本工具的数据目录）：{HOME_DIR}",
                 hint="AGENT_WECHAT_HOME 指向空目录，或已含 index.db / passphrase.json / "
                      "tasks.json 等本工具文件型产物的目录；本次不会改动该目录")
@@ -299,14 +305,14 @@ def _require_guard_resolvable() -> None:
     try:
         container_bundle().resolve(strict=False)
     except (OSError, RuntimeError, ValueError) as exc:
-        raise ContainerWriteRefused(
+        raise PrivateArtifactRefused(
             f"无法确认容器目录的位置：{container_bundle()}",
             hint=f"{exc}；为安全起见拒绝写入，请检查路径解析（符号链接 / 权限）后重试"
         ) from exc
 
 
 def refuse_container_out(p: str | pathlib.Path) -> None:
-    """`p` 在微信容器内 → `ContainerWriteRefused`。五个 `--out` 入口的共享闸门。
+    """`p` 在微信容器内 → `PrivateArtifactRefused`。五个 `--out` 入口的共享闸门。
 
     **在写之前叫停**：不静默改写路径、也不「警告后照写」——`--out` 是用户显式指定的
     落点，悄悄换地方会让「产物到底在哪」不可预期（判据见 `in_wechat_container`）。
@@ -329,7 +335,7 @@ def refuse_container_out(p: str | pathlib.Path) -> None:
     except RuntimeError:
         return
     if _write_gate_refuses(p):
-        raise ContainerWriteRefused(
+        raise PrivateArtifactRefused(
             f"拒绝把输出写进微信容器目录（{container_bundle()} 及其所有上级目录）：{p}",
             hint="换一个容器之外的目录（CLI 的 --out / MCP 的 out_dir），"
                  "例如 ~/Desktop/wechat-export（MCP 的 out_dir 另须在放行范围内，"
@@ -356,12 +362,12 @@ def mcp_out_roots() -> tuple[pathlib.Path, ...]:
         except (RuntimeError, OSError, ValueError) as exc:
             # `~nouser` 在这里抛 RuntimeError（其余是路径含非法字符 / 主目录查不到）——
             # core 契约只抛项目异常，且要明确指向环境变量配置而不是让 traceback 穿透。
-            raise OutDirRefused(
+            raise PrivateArtifactRefused(
                 f"{MCP_OUT_ROOTS_ENV} 的条目无法展开为路径：{raw}",
                 hint=f"检查 {MCP_OUT_ROOTS_ENV} 的配置：每条须是绝对路径，或用 ~ 表示当前用户"
                      f"主目录（如 ~/Desktop/wechat-export），不要写不存在的用户名；{exc}") from exc
         if not root.is_absolute():
-            raise OutDirRefused(
+            raise PrivateArtifactRefused(
                 f"{MCP_OUT_ROOTS_ENV} 的条目必须是绝对路径：{raw}",
                 hint=f"用 `{os.pathsep}` 分隔多个绝对路径，例如 ~/Desktop/wechat-export")
         roots.append(root)
@@ -381,14 +387,14 @@ def refuse_container_write(p: str | pathlib.Path, *, what: str = "数据") -> No
     except RuntimeError:
         target = pathlib.Path(p)
     if _write_gate_refuses(target):
-        raise ContainerWriteRefused(
+        raise PrivateArtifactRefused(
             f"拒绝把{what}写入微信容器目录（{container_bundle()} 及其所有上级目录）：{p}",
             hint="检查 AGENT_WECHAT_HOME 下的路径是否被符号链接指向容器，"
                  "或把数据目录指向容器之外（例如 ~/.agent-wechat）")
 
 
 def refuse_mcp_out(out_dir: str | None, default_root: pathlib.Path | None = None) -> None:
-    """MCP 的 `out_dir` 不在放行范围内 → `OutDirRefused`。**只给 MCP 入口用**。
+    """MCP 的 `out_dir` 不在放行范围内 → `PrivateArtifactRefused`。**只给 MCP 入口用**。
 
     `default_root`：拒绝时 hint 里给的默认根（省略 = 媒体导出的 `HOME_DIR/media`；朋友圈
     导出传它自己的根）。
@@ -414,7 +420,7 @@ def refuse_mcp_out(out_dir: str | None, default_root: pathlib.Path | None = None
                 return
         except (RuntimeError, OSError, ValueError):
             continue
-    raise OutDirRefused(
+    raise PrivateArtifactRefused(
         f"MCP 只允许把产物写到数据目录之下或显式放行的目录：{out_dir}",
         hint=f"省略 out_dir 用默认根（{default_root or HOME_DIR / 'media'}）；确需写到别处，"
              f"把该目录加进环境变量 {MCP_OUT_ROOTS_ENV}（`{os.pathsep}` 分隔的绝对路径），"
@@ -439,7 +445,7 @@ def _tighten_home_mode() -> None:
             f"数据目录不可用：{HOME_DIR}",
             hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可用") from exc
     if st.st_uid != os.geteuid():
-        raise HomeUnavailable(
+        raise PrivateArtifactRefused(
             f"数据目录不归当前用户所有：{HOME_DIR}",
             hint="AGENT_WECHAT_HOME 必须指向当前用户拥有的独立目录（如 ~/.agent-wechat）")
     if HOME_DIR.is_symlink():
@@ -449,7 +455,7 @@ def _tighten_home_mode() -> None:
     try:
         os.chmod(HOME_DIR, 0o700)
     except OSError as exc:
-        raise HomeUnavailable(
+        raise PrivateArtifactRefused(
             f"无法把数据目录权限收紧到 0700：{HOME_DIR}",
             hint=f"{exc}；请先手工修正目录权限与属主后重试") from exc
 
@@ -686,22 +692,211 @@ def sqlite_rw_uri(p: str | pathlib.Path) -> str:
 
 
 def open_append_private(p: str | pathlib.Path, *, create: bool = True) -> TextIO:
-    """以 0600 追加模式打开数据目录下的日志 / 锁文件。
+    """以 0600 追加模式打开数据目录下的日志 / 锁文件（私有产物原语）。
 
-    `O_NOFOLLOW` 拒绝符号链接（不跟随到容器或其他位置）；对已存在的文件也 `fchmod(0600)`，
-    避免早先以 0644 建出的日志把内容暴露给同机其他用户。`create=False` 时不带 `O_CREAT`：
-    文件不在就抛 `FileNotFoundError`（给「补写不许把被 purge 删掉的锁文件建回来」的调用方用）。
-    异常原样上抛，由调用方按各自语境翻成项目异常或降级。"""
+    统一口径：`O_NOFOLLOW` 拒绝符号链接（`ELOOP` → `PrivateArtifactRefused`）、`fstat`
+    校验属主是当前用户、`fchmod(0600)` 收紧权限（属主不符 / 收紧失败 → `PrivateArtifactRefused`）。
+    `create=False` 时不带 `O_CREAT`：文件不在就抛 `FileNotFoundError`（给「补写不许把被
+    purge 删掉的锁文件建回来」的调用方用）。其余打开 I/O 失败（权限、磁盘满等）保持 `OSError`
+    由调用方按语境翻成项目异常或降级。"""
     flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
     if create:
         flags |= os.O_CREAT
-    fd = os.open(p, flags, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        fd = os.open(p, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PrivateArtifactRefused(
+                f"私有文件路径是符号链接，拒绝使用：{p}",
+                hint="把该符号链接换回普通文件或删掉；数据目录下的日志与锁不能是符号链接") from exc
+        raise
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise PrivateArtifactRefused(
+                f"无法读取私有文件状态：{p}：{redact(str(exc))}",
+                hint="确认数据目录下的日志与锁文件可用；修复权限后重试") from exc
+        if st.st_uid != os.geteuid():
+            raise PrivateArtifactRefused(
+                f"私有文件不归当前用户所有：{pathlib.Path(p).name}",
+                hint="数据目录下的日志与锁文件必须属于当前用户；修复属主后重试")
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError as exc:
+            raise PrivateArtifactRefused(
+                f"无法把私有文件权限收紧到 0600：{pathlib.Path(p).name}：{redact(str(exc))}",
+                hint="确认文件属主属于当前用户且文件系统可改权限；修复后重试") from exc
         return os.fdopen(fd, "a", encoding="utf-8")
     except BaseException:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         raise
+
+
+def harden_file_family(base: pathlib.Path, *, label: str) -> None:
+    """把 `base` 及其 `-wal` / `-shm` / `-journal` 文件族收紧到 0600（fail-closed）。
+
+    索引库与排除清单共用这一份实现（此前 store / exclusions 各写一份近乎同构的副本）：
+    缺文件（`ENOENT`）跳过；`O_NOFOLLOW` 打开后 `fstat` 校验属主、再 `fchmod(0600)`。
+    符号链接的 `ELOOP` 不跟随也不改目标（入口路径闸门已拒绝符号链接）。其余打开 / `fstat`
+    失败、属主不是当前 euid、`fchmod` 失败一律抛 `PrivateArtifactRefused`——静默继续会让
+    明文页暴露给同机其他用户。`label` 用于报错文案（如「索引库」「排除清单」）。"""
+    euid = os.geteuid()
+    for f in (base, pathlib.Path(f"{base}-wal"), pathlib.Path(f"{base}-shm"),
+              pathlib.Path(f"{base}-journal")):
+        fd = -1
+        try:
+            fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                continue
+            raise PrivateArtifactRefused(
+                f"无法检查{label}文件权限：{redact(str(exc))}",
+                hint=f"确认数据目录下的{label}文件族可读且属于当前用户；修复权限或属主后重试"
+            ) from exc
+        try:
+            try:
+                st = os.fstat(fd)
+            except OSError as exc:
+                raise PrivateArtifactRefused(
+                    f"无法读取{label}文件状态：{redact(str(exc))}",
+                    hint=f"确认数据目录与{label}文件可用；修复权限后重试") from exc
+            if st.st_uid != euid:
+                raise PrivateArtifactRefused(
+                    f"{label}文件不归当前用户所有：{f.name}",
+                    hint=f"{label}及其 -wal/-shm/-journal 必须属于当前用户；修复属主后重试")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as exc:
+                raise PrivateArtifactRefused(
+                    f"无法把{label}文件权限收紧到 0600：{f.name}：{redact(str(exc))}",
+                    hint="确认文件属主属于当前用户且文件系统可改权限；修复属主后重试") from exc
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _tighten_dir_fd(fd: int, path: pathlib.Path) -> None:
+    """对已打开的目录 fd 校验属主并收紧到 0700。
+
+    属主不符 / `fchmod` 失败是安全拒绝 → `PrivateArtifactRefused`；`fstat` 失败是 I/O 故障 →
+    `MediaOutputError`（调用方本就把它当「输出目录不可用」）。"""
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        raise MediaOutputError(
+            f"输出目录不可用：{path}",
+            hint=f"{exc}；请检查该路径的权限与磁盘空间") from exc
+    if st.st_uid != os.geteuid():
+        raise PrivateArtifactRefused(
+            f"输出目录不属于当前用户：{path}",
+            hint="用 --out 指向自己拥有的目录（共享目录或其他用户的目录不收）")
+    try:
+        os.fchmod(fd, 0o700)
+    except OSError as exc:
+        raise PrivateArtifactRefused(
+            f"输出目录权限无法收紧到 0700：{path}",
+            hint=f"{exc}；请检查目录属主与权限，或改用自己拥有的目录") from exc
+
+
+def safe_part(part: str) -> str:
+    """校验导出路径单段，拒绝空段、`.`/`..`、路径分隔符与 NUL，防止路径穿越。"""
+    if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+        raise MediaOutputError(f"非法输出路径段：{part!r}")
+    return part
+
+
+def ensure_tree(root: pathlib.Path, *parts: str) -> pathlib.Path:
+    """逐级建目录并**逐级收紧到 0700**，返回最终路径（fs 安全原语，三处产物共用）。
+
+    **fd 级实现**：从 `/` 起逐级 `mkdir(dir_fd=…)` + `open(O_DIRECTORY | O_NOFOLLOW, dir_fd=…)`，
+    不对已经解析过的路径逐段重走，也不跟随任何一级符号链接；root 本身及以下每一级都校验
+    属主是当前用户，`fchmod(0700)` 失败或属主不符 → `PrivateArtifactRefused`。
+    中间级与 root 在同一次打开过程中收紧；既有的无关文件不动。
+
+    错误归类：容器闸门 / 符号链接 / 属主不符 / 权限收紧失败 → `PrivateArtifactRefused`；
+    目录解析不了、非法路径段、`mkdir` / 打开失败等 I/O 故障 → `MediaOutputError`。
+    """
+    # 默认根（HOME/media 等）与子目录都可能是符号链接：解析后落进微信容器时必须在 mkdir/chmod
+    # 之前拒绝（否则会经由链接在容器里建目录、改权限、写明文——只读红线）。
+    refuse_container_out(root)
+    try:
+        resolved = pathlib.Path(root).expanduser().resolve(strict=False)
+    except (RuntimeError, ValueError) as exc:
+        raise MediaOutputError(
+            f"输出路径解析不了（符号链接环？含 NUL？）：{root}",
+            hint="换一个正常的目录重试（CLI 的 --out / MCP 的 out_dir）") from exc
+    except OSError as exc:
+        raise MediaOutputError(
+            f"输出路径不可用：{exc.strerror or type(exc).__name__}",
+            hint="请检查该路径的权限与磁盘空间，或用 --out 指定一个可写目录") from exc
+    safe_parts = tuple(safe_part(part) for part in parts)
+    full = resolved.joinpath(*safe_parts)
+    components = full.parts[1:]                 # 去掉绝对路径的根 `/`
+    root_depth = len(resolved.parts) - 1        # root 本身在 components 里的深度
+    fd = -1
+    try:
+        try:
+            fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise MediaOutputError(
+                f"无法打开根目录以创建输出目录：{full}",
+                hint=f"{exc}；请检查文件描述符上限与系统状态") from exc
+        for idx, name in enumerate(components, start=1):
+            try:
+                os.mkdir(name, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise MediaOutputError(
+                    f"输出目录不可用：{full}",
+                    hint=f"{exc}；请检查该路径的权限与磁盘空间，或用 --out 指定一个可写目录"
+                ) from exc
+            try:
+                nfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as exc:
+                is_link = exc.errno in (errno.ELOOP, errno.ENOTDIR)
+                if is_link:
+                    try:
+                        is_link = stat.S_ISLNK(
+                            os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+                    except OSError:
+                        is_link = False
+                if is_link:
+                    raise PrivateArtifactRefused(
+                        f"输出目录含符号链接：{full}",
+                        hint="改用不经过符号链接的输出目录") from exc
+                raise MediaOutputError(
+                    f"输出目录越出目标根或含符号链接：{full}",
+                    hint="改用不经过符号链接的输出目录") from exc
+            old_fd, fd = fd, -1
+            try:
+                os.close(old_fd)
+            except OSError as exc:
+                try:
+                    os.close(nfd)
+                except OSError:
+                    pass
+                raise MediaOutputError(
+                    f"输出目录不可用：{full}",
+                    hint=f"{exc}；请检查文件描述符上限与磁盘状态") from exc
+            fd = nfd
+            if idx >= root_depth:
+                _tighten_dir_fd(fd, full)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass            # 收尾关闭失败不掩盖原异常
+    return full
 
 
 def atomic_write(dest: pathlib.Path, data: str | bytes, *, mode: int = 0o600) -> None:
@@ -843,10 +1038,10 @@ def container_bundle() -> pathlib.Path:
     """写闸门的判据根：`…/com.tencent.xinWeChat`（整个容器 bundle）。
 
     **调用时由 `CONTAINER_DATA.parent` 派生，不做模块常量**：测试会 monkeypatch
-    `paths.CONTAINER_DATA` 把判据重定向到 tmp（`test_fault_injection` /
+    `private.CONTAINER_DATA` 把判据重定向到 tmp（`test_fault_injection` /
     故障矩阵用例），import 期绑定的副本会让那条重定向静默失效。
 
-    定义在文件末尾是**刻意的**：故障矩阵按**行号**冻结（`paths.py:65:resolve` 这类），
+    定义在文件末尾是**刻意的**：故障矩阵按**行号**冻结（`private.py:65:resolve` 这类），
     在文件前部插函数会把所有行号推移，整批格子随之「故障未命中」。追加在末尾，
     行号零位移。
     """

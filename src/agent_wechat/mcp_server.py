@@ -18,7 +18,7 @@ from mcp.types import Tool as MCPTool
 from mcp.types import ToolAnnotations
 from pydantic import ValidationError
 
-from . import appmsg, errors, messages, msgextra, paths, retrieval, store, tasks, usecases
+from . import appmsg, errors, messages, msgextra, private, retrieval, store, tasks, usecases
 
 if TYPE_CHECKING:
     # 仅类型检查期：reader 已由 usecases 间接载入，这里只为让注解可解析
@@ -716,7 +716,7 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
     """导出单会话媒体至本机，回传计数和 out_dir，不列文件。kinds 逗号分隔 image 解密、voice 转 WAV、video 复制。months 逗号分隔 YYYY-MM。
     limit 限新增，已有跳过，force=true 重做。truncated 时重跑续传，remaining 为剩余数。历史媒体 missing 多属正常。
     默认离线。贴纸需显式加 sticker 和 with_cdn=true，腾讯 CDN 明文 HTTP 传 filekey，失败计 counts.sticker.failed 不重试。"""
-    paths.refuse_mcp_out(out_dir)
+    private.refuse_mcp_out(out_dir)
     res = usecases.media_export(
         contact, kinds=[k.strip() for k in kinds.split(",") if k.strip()],
         months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
@@ -742,7 +742,7 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
     """查会话媒体是否存在、可否导出和本机路径。省略 keys 查全部图片、语音、视频、贴纸。也可逗号分隔≤500 个 msg_key，未答见 unanswered（超预算时截短并见 omitted_unanswered）。out_dir 须与导出一致，避免误判。
     按 by_kind 看状态。exported 有 path，exportable 本体可导（视频可能仅缩略图），gone 本机缺失（图片视频常见，贴纸可用 export_chat_media 加 sticker 和 with_cdn=true），none 类型不支持。
     truncated 时 counts/by_kind 仅本页，传 cursor=next_cursor。查无记录且无截断时按当前索引回答，无需额外导出。"""
-    paths.refuse_mcp_out(out_dir)
+    private.refuse_mcp_out(out_dir)
     key_list = [k.strip() for k in keys.split(",") if k.strip()] if keys else None
     usecases.check_keys_count(key_list or [], usecases.MAX_MEDIA_KEYS)
     res = usecases.message_media(
@@ -842,7 +842,7 @@ def export_moments(contact: str | None = None, months: str | None = None,
     默认离线引用已有媒体（downloaded）。with_media=true 从微信 CDN 下载解密，可达数百 MB，表情明文 HTTP URL 含 filekey。
     counts.media_failed 计失败次数，白名单外计 media_not_downloaded，comment_media_* 同理。counts.failed 接近 posts 时检查 XML 解析。window 仅本机缓存范围。truncated 时保留最新，较早未含数见 counts.remaining。"""
     from . import moments    # 惰性：只为拒绝时 hint 里的默认根（与 usecases 同一来源）
-    paths.refuse_mcp_out(out_dir, default_root=moments.export_root())
+    private.refuse_mcp_out(out_dir, default_root=moments.export_root())
     res = usecases.moments_export(
         contact,
         months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
@@ -874,7 +874,7 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
                 account: str | None = None) -> dict:
     """导出单会话可读时间线，仅返回路径和计数。format 默认 html,md，空或未知报错。months 须升序连续 YYYY-MM。limit 取最近 N 条。out_dir 必须和 export_chat_media 同根以相对引用媒体。
     counts 按 kind 计，unparsed/rejected 计无法解析或拒绝的 appmsg。degraded 提示 appmsg rebuild 时只有标题。位置、名片需 agent-wechat extras rebuild，缺失无提示。"""
-    paths.refuse_mcp_out(out_dir)
+    private.refuse_mcp_out(out_dir)
     res = usecases.chat_export(
         contact,
         months=[m.strip() for m in months.split(",") if m.strip()] if months else None,

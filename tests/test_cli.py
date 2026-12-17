@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (account, bootstrap, cli, decrypt, errors, keys, media, paths, reader,
+from agent_wechat import (account, bootstrap, cli, decrypt, errors, keys, media, private, reader,
                           search, store, usecases, vector)
 # 合成微信目录（真实 sqlcipher 解密链路；路径全部指向 tmp_path，绝不碰真实数据）。
 # 跨模块复用夹具与 test_usecases 同法：`env` 依赖它**自己模块**里的 module 级 `wechat`。
@@ -104,7 +104,7 @@ def test_search_renders_self_as_me(monkeypatch, capsys):
 
 def test_main_prints_project_error_to_stderr_and_exits_1(monkeypatch, capsys):
     """错误路径必须是单行中文 + 退出码 1，且**不得**出现 Traceback。"""
-    monkeypatch.setattr(account.paths, "account_dirs", lambda: [])
+    monkeypatch.setattr(account.private, "account_dirs", lambda: [])
     with pytest.raises(SystemExit) as ei:
         cli.main(["contacts", "--account", "wxid_missing_0000"])
     assert ei.value.code == 1
@@ -282,9 +282,9 @@ def _isolate(tmp_path, monkeypatch):
     """把 purge 会碰的路径全部指向 tmp_path，并把外部命令注入桩。patch 的是**模块属性**——
     purge.py 用 `from . import keys` 取常量，所以 patch keys.CACHE_FILE 才生效
     （`from .keys import CACHE_FILE` 那种写法 patch 不掉，会删到真实数据，spec §4）。"""
-    from agent_wechat import keys, paths, purge, store, tasks, vector
+    from agent_wechat import keys, private, purge, store, tasks, vector
     home = tmp_path / "home"; home.mkdir(parents=True)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     # models/ 与 tasks.json 是**没有 CLI 开关**的产物（scope=None）：`--foo` 选不中它们，但
@@ -606,10 +606,10 @@ def test_purge_all_refuses_on_empty_home_env(tmp_path, monkeypatch, capsys):
     `chdir(tmp_path)` 是**爆炸半径控制**，不是隔离洁癖：闸门一旦回归，这条测试做的第一件事就是
     rmtree 当前工作目录，而 pytest 的 CWD 就是仓库本身。绑到 tmp_path 后，回归只毁一个临时目录，
     测试仍然照常红（断言「相对路径」在 stderr 里）。"""
-    from agent_wechat import paths as _paths
+    from agent_wechat import private as _private
     monkeypatch.chdir(tmp_path)          # CWD 就是缺陷要删的东西，先挪到临时目录
     monkeypatch.setenv("AGENT_WECHAT_HOME", "")
-    monkeypatch.setattr(_paths, "HOME_DIR", pathlib.Path(""))
+    monkeypatch.setattr(_private, "HOME_DIR", pathlib.Path(""))
     with pytest.raises(SystemExit) as ei:
         cli.main(["purge", "--all", "--yes"])
     assert ei.value.code == 1
@@ -624,10 +624,10 @@ def test_purge_dry_run_refuses_symlink_loop_without_traceback(tmp_path, monkeypa
 
     不走 `_isolate`：它会把 HOME_DIR patch 成绝对路径，正好把这个输入掩掉。
     闸门在 plan() 第一句，所以任何真实产物都不会被 lstat 到。"""
-    from agent_wechat import paths as _paths
+    from agent_wechat import private as _private
     a = tmp_path / "a"; b = tmp_path / "b"
     a.symlink_to(b); b.symlink_to(a)
-    monkeypatch.setattr(_paths, "HOME_DIR", a)
+    monkeypatch.setattr(_private, "HOME_DIR", a)
     with pytest.raises(SystemExit) as ei:
         cli.main(["purge", "--index"])          # dry-run：没有 --yes
     assert ei.value.code == 1
@@ -642,13 +642,13 @@ def test_status_refuses_symlink_loop_home_without_traceback(tmp_path, monkeypatc
 
     账号用 stub——不依赖微信此刻是否在跑（真实 st.accounts 为空时循环不执行，
     这条测试就会静默地什么都不测）。"""
-    from agent_wechat import paths as _paths
+    from agent_wechat import private as _private
     a = tmp_path / "a"; b = tmp_path / "b"
     a.symlink_to(b); b.symlink_to(a)
     monkeypatch.setattr(account, "status",
                         lambda: SimpleNamespace(running=False, current=None,
                                                 accounts=["wxid_stub_ab12"], pid=None))
-    monkeypatch.setattr(_paths, "HOME_DIR", a)
+    monkeypatch.setattr(_private, "HOME_DIR", a)
     monkeypatch.setattr(keys, "CACHE_FILE", a / "passphrase.json")
     with pytest.raises(SystemExit) as ei:
         cli.main(["status"])
@@ -918,10 +918,10 @@ def test_search_renders_roster_degradation_to_stderr_not_stdout(env, tmp_path,
     `_refresh_roster` 吞掉漂移——显示名**静默**回落成 wxid，用户无从知道。所以这条路
     也要与 recent 同一个出口：stderr 一行说明，stdout 不含它。走真实链路（漂移的
     contact.db：`chat_room` 没了、检索本身照常）。"""
-    from agent_wechat import paths
+    from agent_wechat import private
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="chat_room")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     with store.open():
         pass
     assert cli.cmd_search(SimpleNamespace(account=ACCT, contact=None,
@@ -935,7 +935,7 @@ def test_semantic_renders_degradation_to_stderr_not_stdout(monkeypatch, capsys, 
     """semantic 的 hits 同样靠名册（`display` 由 `display_name` 富化，Ruling 13）。
     这条走**用例层**：漂移挂在 reader 上（T4 记的形状），`usecases.semantic_search`
     翻成信封的 degraded，CLI 把它印到 stderr——接线与渲染一起钉住。"""
-    from agent_wechat import paths, store
+    from agent_wechat import private, store
 
     class _DriftedReader:
         def __init__(self, acct):
@@ -946,9 +946,9 @@ def test_semantic_renders_degradation_to_stderr_not_stdout(monkeypatch, capsys, 
 
     monkeypatch.setattr(account, "resolve_account", lambda a: "acct")
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")   # _refresh_roster 会开库
-    # HOME_DIR 也要隔离：store.connect → paths.ensure_home_dirs() 否则会对真实
+    # HOME_DIR 也要隔离：store.connect → private.ensure_home_dirs() 否则会对真实
     # ~/.agent-wechat 做 mkdir 并跑一次 tmutil addexclusion
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(reader, "MessageReader", _DriftedReader)
     monkeypatch.setattr(vector, "semantic_search", lambda *a, **k: {
         "mode": "semantic", "total": 0, "hits": []})
@@ -967,7 +967,7 @@ def test_export_renders_username_pool_degradation_to_stderr(env, tmp_path, monke
     群名 search 返回 0 且**无任何提示**。更糟的是它把一个原本响亮的失败（裸
     OperationalError → 导出失败）变成了「成功」。降级说明走 stderr、不进 stdout——那是
     给人看的表，也是管道里机器可读的部分（spec §7）。"""
-    from agent_wechat import paths
+    from agent_wechat import private
     root = tmp_path / "wx"
     ds = root / ACCT / "db_storage"
     # session 源漂移：SessionTable 少了 username 列（微信改列比删表常见）。
@@ -975,7 +975,7 @@ def test_export_renders_username_pool_degradation_to_stderr(env, tmp_path, monke
     enc_db(ds / "session" / "session.db", {
         "SessionTable": ("CREATE TABLE SessionTable (user_name TEXT)", [(FRIEND,)])})
     build_shard(root, ACCT, "message_0.db", {FRIEND: [(1, 1, 1, T0, "你好", 0)]}, [FRIEND])
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
 
     assert cli.cmd_export(SimpleNamespace(account=ACCT, contact=None, full=False)) == 0
     out, err = capsys.readouterr()
@@ -1317,12 +1317,12 @@ def test_media_locate_prints_absolute_paths_for_relative_out(tmp_path, monkeypat
 
     这条走**真实** usecases.message_media（只在 `_ctx`/`_con` 处注入夹具的索引）：替身那条
     路上 out_dir 由替身自己编，绝对化是替身的性质，测不出这里。"""
-    from agent_wechat import paths
+    from agent_wechat import private
     con, rows = idx
     real = usecases.message_media
     monkeypatch.setattr(usecases, "message_media",
                         lambda contact, **kw: real(contact, _ctx=_FakeCtx(), _con=con, **kw))
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")   # 空微信树：不碰真实数据
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")   # 空微信树：不碰真实数据
     monkeypatch.chdir(tmp_path)
     d = tmp_path / "media" / CM / "image" / MON
     d.mkdir(parents=True)
@@ -1346,7 +1346,7 @@ def test_media_locate_rejects_bad_months_with_search_input_error(captured, tmp_p
     删掉或挪后（正是本用例要抓的变异），真实 `~/.agent-wechat/index.db` 就会被打开并跑一遍
     DDL。夹具不许依赖「被测代码的执行顺序恰好没走到那一步」。
     """
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     with pytest.raises(SystemExit) as ei:
         cli.main(["media", "locate", "--chat", "张三", "--months", "2026-9"])
@@ -2168,7 +2168,7 @@ def test_decrypt_out_absolute_path_is_written_there_and_chmods_0600(tmp_path, mo
     plain = tmp_path / "plain.db"
     plain.write_bytes(b"SECRET")
     monkeypatch.setattr(account, "resolve_account", lambda a: "wxid_testacct01_ab12")
-    monkeypatch.setattr(paths, "db_storage", lambda acc: db.parent)
+    monkeypatch.setattr(private, "db_storage", lambda acc: db.parent)
     monkeypatch.setattr(keys, "get_passphrase", lambda acc: b"p" * 32)
 
     class _Ctx:
@@ -2200,7 +2200,7 @@ def test_decrypt_out_plaintext_never_exists_with_group_or_other_bits(tmp_path, m
     plain = tmp_path / "plain.db"
     plain.write_bytes(b"SECRET")
     monkeypatch.setattr(account, "resolve_account", lambda a: "wxid_testacct01_ab12")
-    monkeypatch.setattr(paths, "db_storage", lambda acc: db.parent)
+    monkeypatch.setattr(private, "db_storage", lambda acc: db.parent)
     monkeypatch.setattr(keys, "get_passphrase", lambda acc: b"p" * 32)
 
     class _Ctx:
@@ -2288,7 +2288,7 @@ def test_decrypt_without_out_runs_quick_check(tmp_path, monkeypatch, capsys):
     con.commit()
     con.close()
     monkeypatch.setattr(account, "resolve_account", lambda a: "wxid_testacct01_ab12")
-    monkeypatch.setattr(paths, "db_storage", lambda acc: db.parent)
+    monkeypatch.setattr(private, "db_storage", lambda acc: db.parent)
     monkeypatch.setattr(keys, "get_passphrase", lambda acc: b"p" * 32)
     # 不带 `--out` 只做完整性检查：走 `open_db`（与日常读取同一后端），不再要 CLI 整库导出
     monkeypatch.setattr(decrypt, "open_db", lambda d, pp: plain_open_db(plain, pp))
@@ -2300,7 +2300,7 @@ def test_decrypt_without_out_runs_quick_check(tmp_path, monkeypatch, capsys):
 
 
 def test_decrypt_out_relative_path_lands_under_home_with_0700_parent(tmp_path, monkeypatch, capsys):
-    """EA-097/114：相对 `--out` 落在 `paths.HOME_DIR` 下，父目录 0700（整库明文的目录面）。"""
+    """EA-097/114：相对 `--out` 落在 `private.HOME_DIR` 下，父目录 0700（整库明文的目录面）。"""
     from agent_wechat import decrypt, keys
     db = tmp_path / "message" / "message_0.db"
     db.parent.mkdir(parents=True)
@@ -2309,8 +2309,8 @@ def test_decrypt_out_relative_path_lands_under_home_with_0700_parent(tmp_path, m
     plain.write_bytes(b"SECRET")
     home = tmp_path / "home"
     monkeypatch.setattr(account, "resolve_account", lambda a: "wxid_testacct01_ab12")
-    monkeypatch.setattr(paths, "db_storage", lambda acc: db.parent)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "db_storage", lambda acc: db.parent)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "get_passphrase", lambda acc: b"p" * 32)
 
     class _Ctx:
@@ -2333,7 +2333,7 @@ def test_decrypt_out_relative_path_lands_under_home_with_0700_parent(tmp_path, m
 def test_decrypt_missing_db_is_one_line_and_exit_1(tmp_path, monkeypatch, capsys):
     """EA-097：`db` 不存在 → stderr 一行中文、退出码 1（不是 traceback）。"""
     monkeypatch.setattr(account, "resolve_account", lambda a: "wxid_testacct01_ab12")
-    monkeypatch.setattr(paths, "db_storage", lambda acc: tmp_path / "message")
+    monkeypatch.setattr(private, "db_storage", lambda acc: tmp_path / "message")
     with pytest.raises(SystemExit) as ei:
         cli.main(["decrypt", "message_9.db"])
     assert ei.value.code == 1
@@ -2351,7 +2351,7 @@ def test_status_success_path_covers_both_entries(tmp_path, monkeypatch, capsys):
     from agent_wechat import keys as keys_mod
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys_mod, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(account, "status", lambda: account.AccountStatus(
         running=True, pid=999, current="wxid_testacct01_ab12",
@@ -2386,12 +2386,12 @@ def test_status_explains_why_no_account_was_found(tmp_path, monkeypatch, capsys)
     「微信运行: True」自相矛盾，后一句分不清「数据目录不在」与「在，但一个都没认出来」。"""
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(account, "wechat_pid", lambda: 999)
     monkeypatch.setattr(account, "current_account", lambda pid, known=None: None)
 
     root = tmp_path / "xwechat_files"
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     with pytest.raises(SystemExit):
         cli.main(["status"])
     out = capsys.readouterr().out
@@ -2483,11 +2483,11 @@ def test_status_says_when_the_index_cannot_be_read(tmp_path, monkeypatch):
 
 
 def test_status_reports_the_real_backup_exclusion_state(tmp_path, monkeypatch, capsys):
-    """F2（T9 复审，P2）：`status` 印的是**只读查询**到的真实状态（桩在 `paths.subprocess`
+    """F2（T9 复审，P2）：`status` 印的是**只读查询**到的真实状态（桩在 `private.subprocess`
     层的那条测试负责查询本身，这条负责渲染——两层合起来才是端到端）。
 
     原实现记的是进程内「上次尝试的成败」，在「一次调用一个进程」的 CLI 里恒为 None，
-    那行**永不打印**；原测试直接 `monkeypatch.setattr(paths, "_tm_exclusion_ok", False)`
+    那行**永不打印**；原测试直接 `monkeypatch.setattr(private, "_tm_exclusion_ok", False)`
     把它测成绿的（假护栏）。另：F12——这条此前没隔离 `keys.CACHE_FILE`，会读**真实**
     `~/.agent-wechat/passphrase.json`。
     """
@@ -2499,13 +2499,13 @@ def test_status_reports_the_real_backup_exclusion_state(tmp_path, monkeypatch, c
         running=True, pid=999, current="wxid_testacct01_ab12",
         accounts=["wxid_testacct01_ab12"]))
 
-    monkeypatch.setattr(paths, "time_machine_excluded", lambda: "[Included]")   # 未排除
+    monkeypatch.setattr(private, "time_machine_excluded", lambda: "[Included]")   # 未排除
     with pytest.raises(SystemExit) as ei:
         cli.main(["status"])
     assert ei.value.code == 0
     assert "备份排除: [Included]" in capsys.readouterr().out
 
-    monkeypatch.setattr(paths, "time_machine_excluded", lambda: None)           # 判不出来
+    monkeypatch.setattr(private, "time_machine_excluded", lambda: None)           # 判不出来
     with pytest.raises(SystemExit):
         cli.main(["status"])
     assert "备份排除" not in capsys.readouterr().out, "判不出来 ≠ 没排除，不许印"
@@ -2520,7 +2520,7 @@ def test_status_verify_keys_renders_the_hmac_line(tmp_path, monkeypatch, capsys)
     from agent_wechat import keys as keys_mod
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys_mod, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(account, "status", lambda: account.AccountStatus(
         running=True, pid=999, current="wxid_testacct01_ab12",
@@ -2547,7 +2547,7 @@ def test_status_verify_keys_survives_a_corrupt_cache(tmp_path, monkeypatch, caps
     from agent_wechat import keys as keys_mod
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys_mod, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(account, "status", lambda: account.AccountStatus(
         running=True, pid=999, current="wxid_testacct01_ab12",
@@ -2574,7 +2574,7 @@ def test_status_verify_keys_names_the_unreadable_dbs(tmp_path, monkeypatch, caps
     from agent_wechat import keys as keys_mod
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys_mod, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(account, "status", lambda: account.AccountStatus(
         running=True, pid=999, current="wxid_testacct01_ab12",
@@ -2711,7 +2711,7 @@ def test_cli_status_prints_the_same_index_notes_as_mcp(tmp_path, monkeypatch, ca
     from agent_wechat import exclusions
     monkeypatch.setattr(account, "status", lambda: account.AccountStatus(
         running=True, pid=999, current=None, accounts=[]))
-    monkeypatch.setattr(paths, "time_machine_excluded", lambda: None)
+    monkeypatch.setattr(private, "time_machine_excluded", lambda: None)
     store.DB_PATH.write_bytes("这不是数据库".encode())
     exclusions.path_for(store.DB_PATH).write_bytes(b"")
 

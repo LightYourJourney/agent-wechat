@@ -225,10 +225,10 @@ def test_key_warm_up_leaves_nothing_to_derive_on_the_first_call(wx, monkeypatch)
 
 def _two_shards(wx, newer):
     """message_0：张三 1..5 号（T0+60..300）；message_1：张三 newer 里的那些（更新的）。"""
-    from agent_wechat import paths
+    from agent_wechat import private
     from test_reader_export_pipeline import FRIEND, SELF, build_shard
     wx([(i, T0 + i * 60, f"旧{i}") for i in range(1, 6)])
-    build_shard(paths.XWECHAT_FILES, ACCT, "message_1.db",
+    build_shard(private.XWECHAT_FILES, ACCT, "message_1.db",
                 {FRIEND: [(lid, 1, 1, ts, f"新{lid}", 0) for lid, ts in newer]}, [FRIEND, SELF])
 
 
@@ -265,10 +265,10 @@ def test_a_changed_shard_is_looked_at_again(wx, monkeypatch):
 
 
 def test_a_shard_without_the_chat_is_skipped_after_the_first_look(wx, monkeypatch):
-    from agent_wechat import paths
+    from agent_wechat import private
     from test_reader_export_pipeline import SELF, build_shard
     wx([(1, T0 + 60, "只在旧片")])
-    build_shard(paths.XWECHAT_FILES, ACCT, "message_1.db", {"wxid_otherchat": [(1, 1, 1, T0 + 9999, "x", 0)]},
+    build_shard(private.XWECHAT_FILES, ACCT, "message_1.db", {"wxid_otherchat": [(1, 1, 1, T0 + 9999, "x", 0)]},
                 ["wxid_otherchat", SELF])
     seen = _opens(monkeypatch)
     args = {"contact": "张三", "account": ACCT}

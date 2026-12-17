@@ -2,7 +2,7 @@
 `--out` 前先收掉死进程留下的 `<out>.<pid>.<tid>.tmp`（活进程的不碰）。全部用合成数据。"""
 import pytest
 
-from agent_wechat import account, cli, decrypt, keys, paths
+from agent_wechat import account, cli, decrypt, keys, private
 
 
 def test_decrypt_out_sweeps_stale_plaintext_tmp_of_dead_pids(tmp_path, monkeypatch):
@@ -12,7 +12,7 @@ def test_decrypt_out_sweeps_stale_plaintext_tmp_of_dead_pids(tmp_path, monkeypat
     plain = tmp_path / "plain.db"
     plain.write_bytes(b"SECRET")
     monkeypatch.setattr(account, "resolve_account", lambda a: "wxid_testacct01_ab12")
-    monkeypatch.setattr(paths, "db_storage", lambda acc: db.parent)
+    monkeypatch.setattr(private, "db_storage", lambda acc: db.parent)
     monkeypatch.setattr(keys, "get_passphrase", lambda acc: b"p" * 32)
 
     class _Ctx:
@@ -29,7 +29,7 @@ def test_decrypt_out_sweeps_stale_plaintext_tmp_of_dead_pids(tmp_path, monkeypat
     live = target.with_name("m0.db.222.7.tmp")         # 另一个还活着的进程正在写
     for p in (dead, live):
         p.write_bytes(b"OLD-PLAINTEXT")
-    monkeypatch.setattr(paths, "pid_alive", lambda pid: pid == 222)
+    monkeypatch.setattr(private, "pid_alive", lambda pid: pid == 222)
     with pytest.raises(SystemExit) as ei:
         cli.main(["decrypt", "message_0.db", "--out", str(target)])
     assert ei.value.code == 0

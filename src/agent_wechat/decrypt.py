@@ -32,7 +32,7 @@ import threading
 from collections.abc import Iterator
 from typing import Any, Protocol
 
-from . import errors, keys, paths
+from . import errors, keys, private
 from .errors import DecryptError, HomeUnavailable
 
 try:
@@ -61,7 +61,7 @@ _STALE_TMP_RE = re.compile(r"^(?:awdec|awvoice)-(\d+)-")
 
 def tmp_dir() -> pathlib.Path:
     """解密临时目录（0700）。调用方负责确保存在（见 ensure_home_dirs）。"""
-    return paths.HOME_DIR / "tmp"
+    return private.HOME_DIR / "tmp"
 
 
 _swept_stale = False          # 每进程只扫一次（EA-019）
@@ -88,13 +88,13 @@ def sweep_stale_tempdirs() -> int:
         if not m:
             continue
         pid = int(m.group(1))
-        if paths.pid_alive(pid):
+        if private.pid_alive(pid):
             # pid 活着也可能是**复用者**：原进程被 SIGKILL 后这个号给了无关进程，只看死活的话
             # 这份明文永远没人清。目录最后一次被写（mtime）时原主必然还活着——现在占着这个
             # pid 的进程若是在那之后才启动的，它不可能是原主。判不出来（False）就留着。
             try:
                 reused = (pid != os.getpid()         # 本进程自己的目录：不必起 `ps` 去问
-                          and paths.pid_started_after(pid, int(d.lstat().st_mtime)))
+                          and private.pid_started_after(pid, int(d.lstat().st_mtime)))
             except OSError:
                 reused = False
             if not reused:
@@ -113,13 +113,13 @@ def sweep_stale_tempdirs() -> int:
 
 def ensure_home_dirs() -> None:
     global _swept_stale
-    paths.ensure_home_dirs()
+    private.ensure_home_dirs()
     # `HOME/tmp` 本身可能是符号链接；落到微信容器里时 mkdir / mkdtemp 会把明文快照写进容器。
-    paths.refuse_container_write(tmp_dir(), what="解密临时目录")
+    private.refuse_container_write(tmp_dir(), what="解密临时目录")
     try:
         tmp_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as exc:
-        # EA-005：同路径那处（paths.ensure_home_dirs）的立场——core 只抛项目异常。
+        # EA-005：同路径那处（private.ensure_home_dirs）的立场——core 只抛项目异常。
         raise HomeUnavailable(
             f"解密临时目录不可用：{tmp_dir()}",
             hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可用") from exc
@@ -342,7 +342,7 @@ def decrypted(db: pathlib.Path, passphrase: bytes) -> Iterator[pathlib.Path]:
 def open_plain(plain: pathlib.Path) -> sqlite3.Connection:
     """打开明文副本（只读模式）。"""
     try:
-        return sqlite3.connect(paths.sqlite_ro_uri(plain), uri=True)
+        return sqlite3.connect(private.sqlite_ro_uri(plain), uri=True)
     except (sqlite3.Error, OSError) as exc:
         # A 矩阵 145：这处此前裸穿 OperationalError/DatabaseError/OSError。
         raise DecryptError(
@@ -482,7 +482,7 @@ def _connect_encrypted(snap: pathlib.Path, enc_key: bytes) -> _CipherConnection:
     快照缺 -shm 时也能读（用例覆盖）；任何写语句都被拒成 `sqlite3.OperationalError`。
     """
     try:
-        raw = sqlcipher3.connect(paths.sqlite_ro_uri(snap), uri=True)
+        raw = sqlcipher3.connect(private.sqlite_ro_uri(snap), uri=True)
     except sqlcipher3.Error as exc:
         raise DecryptError(f"{snap.name}: 快照打不开（{type(exc).__name__}）",
                            hint="确认 AGENT_WECHAT_HOME 下的 tmp/ 可读写后重试") from None

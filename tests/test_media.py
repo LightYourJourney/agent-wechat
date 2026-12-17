@@ -9,7 +9,7 @@ import urllib.request
 import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from agent_wechat import errors, media, messages, paths, store
+from agent_wechat import errors, media, messages, private, store
 from helpers import patch_atomic_failure
 
 
@@ -134,9 +134,9 @@ def make_tree(tmp_path, monkeypatch):
     home.mkdir()
     (home / "passphrase.json").write_text(_json.dumps(
         {"accounts": {"wxid_testacct01": {"passphrase_hex": "aa" * 32, "captured_at": 0}}}))
-    monkeypatch.setattr(paths, "CONTAINER", docs)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", docs / "xwechat_files")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "CONTAINER", docs)
+    monkeypatch.setattr(private, "XWECHAT_FILES", docs / "xwechat_files")
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(_keys, "CACHE_FILE", home / "passphrase.json")
     return root, account
 
@@ -169,7 +169,7 @@ def test_resolve_image_month_and_suffix_priority(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     cm = "a" * 32
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())   # 月由 ts 现算（Ruling 13.1）
-    img = paths.XWECHAT_FILES / account / "msg/attach" / cm / media.month_of(ts) / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / cm / media.month_of(ts) / "Img"
     img.mkdir(parents=True)
     (img / "beef_hd.dat").write_bytes(b"x")     # _hd 优先于 _h 与裸名
     (img / "beef_h.dat").write_bytes(b"x")
@@ -185,7 +185,7 @@ def test_resolve_image_adjacent_month_fallback(tmp_path, monkeypatch):
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     prev = (datetime.datetime.fromtimestamp(ts).replace(day=1)
             - datetime.timedelta(days=1)).strftime("%Y-%m")
-    img = paths.XWECHAT_FILES / account / "msg/attach" / cm / prev / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / cm / prev / "Img"
     img.mkdir(parents=True)
     (img / "cafe.dat").write_bytes(b"x")
     assert media.resolve_image(account, cm, ts, "cafe") is not None
@@ -194,7 +194,7 @@ def test_resolve_image_adjacent_month_fallback(tmp_path, monkeypatch):
 def test_resolve_video_mp4_then_thumb(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
+    vdir = private.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
     vdir.mkdir(parents=True)
     (vdir / "abcd.mp4").write_bytes(mp4_like(b"x"))
     (vdir / "ef01_thumb.jpg").write_bytes(b"x")
@@ -209,16 +209,16 @@ def make_media_tree(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     # kvcomm 写一个 code；attach 放一张可解密的图 + 一个 wxgf；video 放 mp4 + 孤 thumb
     code = "999999"
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    img = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
     img.mkdir(parents=True)
     # dat 必须用 derive_keys 会推出来的那把 aesKey 造：md5(code + 裸wxid) 前 16 字符的 ASCII
     # （spec §2.2）。用 FAKE_KEY 造的话样本验证就过不了，整条导出会退化成「图片解密不可用」。
-    aes = hashlib.md5((code + paths.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+    aes = hashlib.md5((code + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
     # xorKey 要 ≥4 个尾部一致的样本才认可（spec §2.2「≥4 个文件一致」）：除 beef 外补 3 个，
     # 放在不导出的月份里（months 过滤把它们挡在导出之外，只参与推导计数）。
-    sdir = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
+    sdir = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
     sdir.mkdir(parents=True)
     for i in range(3):
         (sdir / f"sam{i}.dat").write_bytes(
@@ -233,8 +233,8 @@ def make_media_tree(tmp_path, monkeypatch):
     # 钉成「无 ffmpeg」：本机装了 ffmpeg 时，它对这段假 HEVC 报解码错误，第八轮起按 failed 计
     # （D19c），夹具的「存原容器」前提就不成立了——与机器上装没装 ffmpeg 无关才可复现。
     monkeypatch.setattr(media, "_find_ffmpeg", lambda: None)
-    (paths.XWECHAT_FILES / account / "msg/video/2026-09").mkdir(parents=True, exist_ok=True)
-    vdir = paths.XWECHAT_FILES / account / "msg/video/2026-09"
+    (private.XWECHAT_FILES / account / "msg/video/2026-09").mkdir(parents=True, exist_ok=True)
+    vdir = private.XWECHAT_FILES / account / "msg/video/2026-09"
     (vdir / "abcd.mp4").write_bytes(mp4_like(b"m" * 32))
     (vdir / "ef01_thumb.jpg").write_bytes(b"t" * 16)
     return root, account, cm
@@ -267,7 +267,7 @@ def test_export_media_key_error_degrades_not_raises(tmp_path, monkeypatch):
 def test_export_media_output_dir_is_0700(tmp_path, monkeypatch):
     import os, stat as st
     root, account = make_tree(tmp_path, monkeypatch)
-    (paths.CONTAINER / "app_data/net/kvcomm/key_1_a.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_1_a.statistic").write_bytes(b"")
     out = root / "home" / "media"
     media.export_media(account, ["c@chatroom"], kinds=["video"], out_dir=out)
     assert st.S_IMODE(os.stat(out).st_mode) == 0o700
@@ -286,8 +286,8 @@ def test_export_media_report_carries_actual_out_dir(tmp_path, monkeypatch):
 
 def test_export_media_max_files_truncates(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
-    (paths.CONTAINER / "app_data/net/kvcomm/key_1_a.statistic").write_bytes(b"")
-    vdir = paths.XWECHAT_FILES / account / "msg/video/2026-09"
+    (private.CONTAINER / "app_data/net/kvcomm/key_1_a.statistic").write_bytes(b"")
+    vdir = private.XWECHAT_FILES / account / "msg/video/2026-09"
     vdir.mkdir(parents=True)
     for i in range(5):
         (vdir / f"{i:04d}{'0' * 28}.mp4").write_bytes(mp4_like(b"m"))
@@ -305,7 +305,7 @@ def test_export_media_single_video_at_limit_is_not_truncated(tmp_path, monkeypat
     """
     root, account = make_tree(tmp_path, monkeypatch)
     mon = _video_fixture(account, int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
+    vdir = private.XWECHAT_FILES / account / "msg/video" / mon
     (vdir / "abcd_thumb.jpg").write_bytes(b"t" * 8)   # 本体的缩略图：本体导出后它不再导出
     rep = media.export_media(account, ["c@chatroom"], kinds=["video"],
                              months=[mon], out_dir=root / "home" / "media", max_files=1)
@@ -330,10 +330,10 @@ def test_kvcomm_codes_skips_unreadable_dir(tmp_path, monkeypatch):
     """Ruling 6：kvcomm 目录读不了（权限/坏链）是**能力级**问题——跳过它，另一个目录
     照样给 code；裸 OSError 逃出 derive_keys 会击穿「core 只抛项目异常」的契约。"""
     root, account = make_tree(tmp_path, monkeypatch)
-    alt = paths.CONTAINER / "app_data/ilink/kvcomm"      # 第二个 kvcomm 目录，可读
+    alt = private.CONTAINER / "app_data/ilink/kvcomm"      # 第二个 kvcomm 目录，可读
     alt.mkdir(parents=True)
     (alt / "key_777_x.statistic").write_bytes(b"")
-    broken = paths.CONTAINER / "app_data/net/kvcomm"
+    broken = private.CONTAINER / "app_data/net/kvcomm"
     real_iterdir = pathlib.Path.iterdir
 
     def fake(self):
@@ -359,8 +359,8 @@ def test_unreadable_sample_raises_media_key_error(tmp_path, monkeypatch):
     判别式：把 `except OSError` 换成 `continue` 本用例必红。
     """
     root, account = make_tree(tmp_path, monkeypatch)
-    (paths.CONTAINER / "app_data/net/kvcomm/key_5_x.statistic").write_bytes(b"")
-    img = paths.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-09" / "Img"
+    (private.CONTAINER / "app_data/net/kvcomm/key_5_x.statistic").write_bytes(b"")
+    img = private.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-09" / "Img"
     img.mkdir(parents=True)
     bad = img / "bad.dat"
     bad.mkdir()
@@ -382,7 +382,7 @@ def _v0_dat(n: int = 64) -> bytes:
 
 
 def _v2_sample_bytes(account: str, code: str) -> bytes:
-    aes = hashlib.md5((code + paths.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+    aes = hashlib.md5((code + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
     return build_v2_dat(jpeg_like(64), b"\x33" * 8 + b"\xff\xd9", aes, FAKE_XOR)
 
 
@@ -396,11 +396,11 @@ def test_derive_keys_rejects_a_code_that_cannot_decrypt_the_v2_sample(tmp_path, 
     （不看 V2）本测试必红。
     """
     root, account = make_tree(tmp_path, monkeypatch)
-    bare_wxid = paths.bare_wxid(account)
+    bare_wxid = private.bare_wxid(account)
     right, wrong = "222222", "111111"
     aes_right = hashlib.md5((right + bare_wxid).encode()).hexdigest()[:16].encode()
     cm = "a" * 32
-    img = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
     img.mkdir(parents=True)
     v0s = [img / f"a{i}.dat" for i in range(4)]
     for p in v0s:
@@ -421,7 +421,7 @@ def test_kvcomm_codes_is_sorted_so_which_key_wins_is_not_a_filesystem_accident(t
     """EA-020：code 顺序此前由裸 `d.iterdir()` 决定（与 `_attach_dats` 的 sorted 处理不一致）
     ——「放行哪把钥匙」于是成了文件系统顺序的函数。删掉 `sorted` 本测试必红。"""
     root, account = make_tree(tmp_path, monkeypatch)
-    kv = paths.CONTAINER / "app_data/net/kvcomm"
+    kv = private.CONTAINER / "app_data/net/kvcomm"
     small, big = kv / "key_3_y.statistic", kv / "key_20_x.statistic"
     small.write_bytes(b"")
     big.write_bytes(b"")
@@ -436,8 +436,8 @@ def test_derive_keys_without_a_v2_sample_marks_the_aes_half_unverified(tmp_path,
     的 xor 路径一并废掉；但 aesKey 那一半确实没被验证过，必须标出来。改回「一律
     aes_verified=True」本测试必红。"""
     root, account = make_tree(tmp_path, monkeypatch)
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1.statistic").write_bytes(b"")
-    img = paths.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1.statistic").write_bytes(b"")
+    img = private.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
     img.mkdir(parents=True)
     v0s = [img / f"a{i}.dat" for i in range(4)]
     for p in v0s:
@@ -452,8 +452,8 @@ def test_export_media_says_when_the_aes_half_could_not_be_verified(tmp_path, mon
     """EA-020 的用户可见半边：没有 V2 样本时导出照跑，但 degraded 要说清「验证门没验到
     aesKey」——否则用户只看到失败的张数，线索全无。删掉那条 append 本测试必红。"""
     root, account = make_tree(tmp_path, monkeypatch)
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1.statistic").write_bytes(b"")
-    img = paths.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1.statistic").write_bytes(b"")
+    img = private.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
     img.mkdir(parents=True)
     v0s = [img / f"a{i}.dat" for i in range(4)]
     for p in v0s:
@@ -461,7 +461,7 @@ def test_export_media_says_when_the_aes_half_could_not_be_verified(tmp_path, mon
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(v0s))
 
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    idir = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
+    idir = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
     idir.mkdir(parents=True)
     (idir / "beef.dat").write_bytes(_v0_dat(1024))
 
@@ -482,7 +482,7 @@ def test_export_media_multi_chat_skips_video(tmp_path, monkeypatch):
     翻 N 倍；单会话路径由 test_export_media_images_and_videos 的 ok==1/thumb==1 守住。
     """
     root, account = make_tree(tmp_path, monkeypatch)
-    vdir = paths.XWECHAT_FILES / account / "msg/video/2026-09"
+    vdir = private.XWECHAT_FILES / account / "msg/video/2026-09"
     vdir.mkdir(parents=True)
     (vdir / "abcd.mp4").write_bytes(mp4_like(b"m" * 8))
     (vdir / "ef01_thumb.jpg").write_bytes(b"t" * 8)
@@ -499,7 +499,7 @@ def test_export_media_multi_chat_skips_video(tmp_path, monkeypatch):
 def _video_index(tmp_path, account, rows):
     """建一个小索引。rows = [(chat_id, local_id, ts, file_key), …]。
 
-    走 make_tree 隔离后的 HOME_DIR：`store.connect()` 会经 `paths.ensure_home_dirs()`
+    走 make_tree 隔离后的 HOME_DIR：`store.connect()` 会经 `private.ensure_home_dirs()`
     建目录，不隔离就会在真实 `~/.agent-wechat` 下动土。
     """
     con = store.connect(tmp_path / "index.db")
@@ -522,7 +522,7 @@ def test_video_export_attributes_across_two_chats(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     fk = "aa" * 16
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
+    vdir = private.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
     vdir.mkdir(parents=True)
     (vdir / f"{fk}.mp4").write_bytes(mp4_like(b"video-bytes"))
     con = _video_index(tmp_path, account, [("wxid_a", 1, ts, fk)])
@@ -545,7 +545,7 @@ def test_video_export_refs_rerun_is_skipped(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     fk = "ab" * 16
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
+    vdir = private.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
     vdir.mkdir(parents=True)
     (vdir / f"{fk}.mp4").write_bytes(mp4_like(b"video-bytes"))
     con = _video_index(tmp_path, account, [("wxid_a", 1, ts, fk)])
@@ -570,7 +570,7 @@ def test_a_thumbnail_does_not_block_the_video_body_that_shows_up_later(
     root, account = make_tree(tmp_path, monkeypatch)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     fk, mon = "ef01" * 8, media.month_of(ts)
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
+    vdir = private.XWECHAT_FILES / account / "msg/video" / mon
     vdir.mkdir(parents=True)
     (vdir / f"{fk}_thumb.jpg").write_bytes(b"\xff\xd8\xff" + b"t" * 16)
     con = _video_index(tmp_path, account, [("wxid_a", 1, ts, fk)]) if with_index else None
@@ -590,7 +590,7 @@ def test_one_video_referenced_twice_counts_once(tmp_path, monkeypatch):
     """同一视频被两条消息引用（转发）：产物是同一个文件，`remaining` 只能算一次。"""
     root, account = make_tree(tmp_path, monkeypatch)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
+    vdir = private.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
     vdir.mkdir(parents=True)
     a, b = "aa" * 16, "bb" * 16
     for fk in (a, b):
@@ -714,7 +714,7 @@ def test_video_export_thumb_keeps_source_stem(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     fk = "bb" * 16
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
+    vdir = private.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
     vdir.mkdir(parents=True)
     (vdir / f"{fk}_thumb.jpg").write_bytes(b"thumb-bytes")   # 本体不在，只剩缩略图
     con = _video_index(tmp_path, account, [("wxid_a", 1, ts, fk)])
@@ -738,7 +738,7 @@ def test_video_export_refs_at_limit_do_not_fake_truncation(tmp_path, monkeypatch
     aug = int(datetime.datetime(2026, 8, 15, 12, 0).timestamp())     # 命中月份（且更早）
     sep = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())     # 月份之外
     fk_a, fk_b = "cc" * 16, "dd" * 16
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(aug)
+    vdir = private.XWECHAT_FILES / account / "msg/video" / media.month_of(aug)
     vdir.mkdir(parents=True)
     (vdir / f"{fk_a}.mp4").write_bytes(mp4_like(b"m" * 8))      # 9 月那条不必落盘：它在过滤阶段就出局
     con = _video_index(tmp_path, account, [("wxid_a", 1, aug, fk_a), ("wxid_a", 2, sep, fk_b)])
@@ -757,16 +757,16 @@ def test_export_media_image_read_error_counts_failed(tmp_path, monkeypatch):
     """
     root, account = make_tree(tmp_path, monkeypatch)
     code = "999999"
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    aes = hashlib.md5((code + paths.bare_wxid(account)).encode()).hexdigest()[:16].encode()
-    sdir = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
+    aes = hashlib.md5((code + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+    sdir = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
     sdir.mkdir(parents=True)
     samples = [sdir / f"sam{i}.dat" for i in range(4)]
     for p in samples:
         p.write_bytes(build_v2_dat(jpeg_like(64), b"\x33" * 8 + b"\xff\xd9", aes, FAKE_XOR))
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(samples))
-    img = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
     img.mkdir(parents=True)
     (img / "beef.dat").write_bytes(
         build_v2_dat(jpeg_like(1024), b"\x11" * 50 + b"\xff\xd9", aes, FAKE_XOR))
@@ -791,7 +791,7 @@ def test_export_media_image_read_error_counts_failed(tmp_path, monkeypatch):
 def test_export_media_video_read_error_counts_missing(tmp_path, monkeypatch):
     """Ruling 9：视频本体/缩略图在但读不了 → video.missing（拿不到本体），不逃出 core 层。"""
     root, account = make_tree(tmp_path, monkeypatch)
-    vdir = paths.XWECHAT_FILES / account / "msg/video/2026-09"
+    vdir = private.XWECHAT_FILES / account / "msg/video/2026-09"
     vdir.mkdir(parents=True)
     (vdir / "aaaa.mp4").write_bytes(mp4_like(b"m" * 8))
     (vdir / "cccc_thumb.jpg").write_bytes(b"t" * 8)
@@ -820,7 +820,7 @@ def _mode(p) -> int:
 def _video_fixture(account, ts: int) -> str:
     """在 ts 所属月放一个 mp4，返回该月（月份由 ts 现算，不手写常量）。"""
     mon = media.month_of(ts)
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
+    vdir = private.XWECHAT_FILES / account / "msg/video" / mon
     vdir.mkdir(parents=True)
     (vdir / "abcd.mp4").write_bytes(mp4_like(b"m" * 8))
     return mon
@@ -835,7 +835,7 @@ def test_export_media_tree_is_0700_all_the_way(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     mon = _video_fixture(account, int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
     media.export_media(account, ["c@chatroom"], kinds=["video"], months=[mon])   # 默认 out_root
-    out = paths.HOME_DIR / "media"
+    out = private.HOME_DIR / "media"
     cm = hashlib.md5("c@chatroom".encode()).hexdigest()
     for p in (out, out / cm, out / cm / "video", out / cm / "video" / mon):
         assert _mode(p) == 0o700, p
@@ -873,17 +873,17 @@ def test_export_media_unreadable_dir_is_skipped(tmp_path, monkeypatch):
     """
     root, account = make_tree(tmp_path, monkeypatch)
     code = "999999"
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    aes = hashlib.md5((code + paths.bare_wxid(account)).encode()).hexdigest()[:16].encode()
-    sdir = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
+    aes = hashlib.md5((code + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+    sdir = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
     sdir.mkdir(parents=True)
     samples = [sdir / f"sam{i}.dat" for i in range(4)]
     for p in samples:
         p.write_bytes(build_v2_dat(jpeg_like(64), b"\x33" * 8 + b"\xff\xd9", aes, FAKE_XOR))
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(samples))
     mon = _video_fixture(account, int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
-    blocked = paths.XWECHAT_FILES / account / "msg/attach" / cm
+    blocked = private.XWECHAT_FILES / account / "msg/attach" / cm
     real_iterdir = pathlib.Path.iterdir
 
     def fake(self):
@@ -921,7 +921,7 @@ def _voice_fixture(account: str, rows: list[tuple[int, int, int, bytes]],
     换成了直通假上下文——真解密管线（sqlcipher）不在本测试的范围内。
     """
     import sqlite3
-    db = paths.XWECHAT_FILES / account / "db_storage/message" / f"media_{shard}.db"
+    db = private.XWECHAT_FILES / account / "db_storage/message" / f"media_{shard}.db"
     con = sqlite3.connect(db)
     con.executescript(
         "CREATE TABLE Name2Id (user_name TEXT);"
@@ -1100,11 +1100,11 @@ def test_export_media_image_remaining_counts_every_month(tmp_path, monkeypatch):
     """
     root, account = make_tree(tmp_path, monkeypatch)
     code = "999999"
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    aes = hashlib.md5((code + paths.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+    aes = hashlib.md5((code + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
     # 取样目录（月份不在 want 里，不参与导出），只为 derive_keys 的 xorKey 统计与 aesKey 验证
-    sdir = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
+    sdir = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
     sdir.mkdir(parents=True)
     samples = [sdir / f"sam{i}.dat" for i in range(4)]
     for p in samples:
@@ -1112,7 +1112,7 @@ def test_export_media_image_remaining_counts_every_month(tmp_path, monkeypatch):
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(samples))
     months = ("2026-08", "2026-09")
     for mon in months:
-        img = paths.XWECHAT_FILES / account / "msg/attach" / cm / mon / "Img"
+        img = private.XWECHAT_FILES / account / "msg/attach" / cm / mon / "Img"
         img.mkdir(parents=True)
         for i in range(3):
             (img / f"im{i}.dat").write_bytes(
@@ -1157,16 +1157,16 @@ def test_export_media_image_write_error_counts_failed(tmp_path, monkeypatch):
     """Ruling 20：图片 write_bytes 抛 OSError（磁盘满/只读）→ image.failed，不逃出 core。"""
     root, account = make_tree(tmp_path, monkeypatch)
     code = "999999"
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    aes = hashlib.md5((code + paths.bare_wxid(account)).encode()).hexdigest()[:16].encode()
-    sdir = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
+    aes = hashlib.md5((code + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+    sdir = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
     sdir.mkdir(parents=True)
     samples = [sdir / f"sam{i}.dat" for i in range(4)]
     for p in samples:
         p.write_bytes(build_v2_dat(jpeg_like(64), b"\x33" * 8 + b"\xff\xd9", aes, FAKE_XOR))
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(samples))
-    img = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
     img.mkdir(parents=True)
     (img / "beef.dat").write_bytes(
         build_v2_dat(jpeg_like(1024), b"\x11" * 50 + b"\xff\xd9", aes, FAKE_XOR))
@@ -1189,16 +1189,16 @@ def test_export_media_partial_write_is_unlinked(tmp_path, monkeypatch):
     """
     root, account = make_tree(tmp_path, monkeypatch)
     code = "999999"
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    aes = hashlib.md5((code + paths.bare_wxid(account)).encode()).hexdigest()[:16].encode()
-    sdir = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
+    aes = hashlib.md5((code + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+    sdir = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
     sdir.mkdir(parents=True)
     samples = [sdir / f"sam{i}.dat" for i in range(4)]
     for p in samples:
         p.write_bytes(build_v2_dat(jpeg_like(64), b"\x33" * 8 + b"\xff\xd9", aes, FAKE_XOR))
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(samples))
-    img = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
     img.mkdir(parents=True)
     (img / "beef.dat").write_bytes(
         build_v2_dat(jpeg_like(1024), b"\x11" * 50 + b"\xff\xd9", aes, FAKE_XOR))
@@ -1224,7 +1224,7 @@ def test_export_media_video_write_error_counts_missing(tmp_path, monkeypatch):
     """
     root, account = make_tree(tmp_path, monkeypatch)
     mon = _video_fixture(account, int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
+    vdir = private.XWECHAT_FILES / account / "msg/video" / mon
     (vdir / "cccc_thumb.jpg").write_bytes(b"t" * 8)
     (vdir / "bbbb.mp4").write_bytes(mp4_like(b"m" * 8))
     (vdir / "dddd_thumb.jpg").write_bytes(b"t" * 8)
@@ -1253,15 +1253,15 @@ def test_export_media_voice_write_error_counts_failed(tmp_path, monkeypatch):
 # ---------- 第三轮 fd 级加固：收紧失败即报错、非属主目录拒绝 ----------
 
 def test_ensure_tree_chmod_failure_is_fatal(tmp_path, monkeypatch):
-    """`fchmod` 失败不再静默继续写：直接 MediaOutputError（旧 Ruling 15 的尽力而为已收紧）。"""
+    """`fchmod` 失败不再静默继续写：直接 PrivateArtifactRefused（旧 Ruling 15 的尽力而为已收紧）。"""
     out = tmp_path / "notmine"
     out.mkdir()
     os.chmod(out, 0o755)
     monkeypatch.setattr(os, "fchmod",
                         lambda fd, mode: (_ for _ in ()).throw(
                             PermissionError(13, "Operation not permitted")))
-    with pytest.raises(errors.MediaOutputError) as ei:
-        media.ensure_tree(out, "cm", "voice", "2026-09")
+    with pytest.raises(errors.PrivateArtifactRefused) as ei:
+        private.ensure_tree(out, "cm", "voice", "2026-09")
     assert "0700" in str(ei.value) and ei.value.hint
 
 
@@ -1269,8 +1269,8 @@ def test_ensure_tree_refuses_a_directory_not_owned_by_current_user(tmp_path, mon
     out = tmp_path / "foreign"
     out.mkdir()
     monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
-    with pytest.raises(errors.MediaOutputError, match="不属于当前用户"):
-        media.ensure_tree(out)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不属于当前用户"):
+        private.ensure_tree(out)
 
 
 def test_export_media_out_root_chmod_failure_raises(tmp_path, monkeypatch):
@@ -1283,9 +1283,9 @@ def test_export_media_out_root_chmod_failure_raises(tmp_path, monkeypatch):
                         lambda fd, mode: (_ for _ in ()).throw(
                             PermissionError(13, "Operation not permitted")))
     mon = _video_fixture(account, int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
+    vdir = private.XWECHAT_FILES / account / "msg/video" / mon
     (vdir / "e000.mp4").write_bytes(mp4_like(b"m" * 8))
-    with pytest.raises(errors.MediaOutputError, match="0700"):
+    with pytest.raises(errors.PrivateArtifactRefused, match="0700"):
         media.export_media(account, ["c@chatroom"], kinds=["video"],
                            months=[mon], out_dir=out)
 
@@ -1300,8 +1300,8 @@ def test_unreadable_attach_tree_raises_media_key_error(tmp_path, monkeypatch):
     走 `_safe_iter` 后空样本集落到 derive_keys 既有的能力级降级上。
     """
     root, account = make_tree(tmp_path, monkeypatch)
-    (paths.CONTAINER / "app_data/net/kvcomm/key_5_x.statistic").write_bytes(b"")
-    attach = paths.XWECHAT_FILES / account / "msg/attach"
+    (private.CONTAINER / "app_data/net/kvcomm/key_5_x.statistic").write_bytes(b"")
+    attach = private.XWECHAT_FILES / account / "msg/attach"
     real_glob = pathlib.Path.glob
 
     def fake(self, pattern, **kw):
@@ -1364,16 +1364,16 @@ def test_wxgf_jpeg_chmod_failure_falls_back_to_container(tmp_path, monkeypatch):
     """
     root, account = make_tree(tmp_path, monkeypatch)
     code = "999999"
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    aes = hashlib.md5((code + paths.bare_wxid(account)).encode()).hexdigest()[:16].encode()
-    sdir = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
+    aes = hashlib.md5((code + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+    sdir = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
     sdir.mkdir(parents=True)
     samples = [sdir / f"sam{i}.dat" for i in range(4)]
     for p in samples:
         p.write_bytes(build_v2_dat(jpeg_like(64), b"\x33" * 8 + b"\xff\xd9", aes, FAKE_XOR))
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(samples))
-    img = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
     img.mkdir(parents=True)
     wxgf = b"wxgf" + b"\x00\x00\x00\x01" + b"\x00" * 16
     (img / "c0de.dat").write_bytes(build_v2_dat(wxgf, b"\x22" * 20, aes, FAKE_XOR))
@@ -1694,7 +1694,7 @@ def test_voice_body_keys_empty_set_when_no_shards(tmp_path, monkeypatch):
 def test_voice_body_keys_unreadable_shard_is_none(tmp_path, monkeypatch):
     """分片存在但打不开（这里是空文件，不是合法 sqlite）→ None = 读不到，调用方据此降级。"""
     root, account = make_tree(tmp_path, monkeypatch)
-    d = paths.db_storage(account) / "message"
+    d = private.db_storage(account) / "message"
     (d / "media_0.db").write_bytes(b"not a database")
     assert media.voice_body_keys(account) is None
 
@@ -1786,7 +1786,7 @@ def test_export_media_video_thumb_only_rerun_is_skipped(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     mon = media.month_of(ts)
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
+    vdir = private.XWECHAT_FILES / account / "msg/video" / mon
     vdir.mkdir(parents=True)
     (vdir / "abcd_thumb.jpg").write_bytes(b"t" * 8)   # 只有缩略图：本体不在磁盘
     out = root / "home" / "media"
@@ -1812,7 +1812,7 @@ def test_export_media_video_remaining_equals_the_files_a_resume_adds(tmp_path, m
     """
     root, account = make_tree(tmp_path, monkeypatch)
     mon = "2026-09"
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
+    vdir = private.XWECHAT_FILES / account / "msg/video" / mon
     vdir.mkdir(parents=True)
     for stem in ("aaaa", "bbbb"):
         (vdir / f"{stem}.mp4").write_bytes(mp4_like(b"m" * 8))
@@ -1847,17 +1847,17 @@ def test_export_media_image_rerun_skips_before_decrypting(tmp_path, monkeypatch)
     """
     root, account = make_tree(tmp_path, monkeypatch)
     code = "999999"
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1_2_3_4_5_input.statistic").write_bytes(b"")
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    aes = hashlib.md5((code + paths.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+    aes = hashlib.md5((code + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
     # 取样目录：derive_keys 要靠它统计 xorKey 并验证 aesKey（月份不在 want 里，不参与导出）
-    sdir = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
+    sdir = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-03" / "Img"
     sdir.mkdir(parents=True)
     samples = [sdir / f"sam{i}.dat" for i in range(4)]
     for p in samples:
         p.write_bytes(build_v2_dat(jpeg_like(64), b"\x33" * 8 + b"\xff\xd9", aes, FAKE_XOR))
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(samples))
-    img = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
+    img = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
     img.mkdir(parents=True)
     for stem in ("aaaa", "bbbb", "cccc"):
         (img / f"{stem}.dat").write_bytes(
@@ -2010,7 +2010,7 @@ def test_resolve_sticker_prefers_persist_then_falls_back_to_thumb(tmp_path, monk
     # plan 初稿这里写的是 `tmp_path / "business/emoticon"`，少了账号层——
     # 连它自己给的 `resolve_sticker` 实现都跑不过（实测）。
     root = tmp_path / "wxid_testacct01_ab12" / "business/emoticon"
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path)
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path)
     (root / "Persist" / md5[:2]).mkdir(parents=True)
     (root / "Thumb" / md5[:2]).mkdir(parents=True)
     (root / "Thumb" / md5[:2] / f"{md5}.thumb").write_bytes(b"x")
@@ -2773,7 +2773,7 @@ def test_media_keys_is_frozen():
 def test_kvcomm_codes_dedups_across_the_two_levels(tmp_path, monkeypatch):
     """同一个 code 在 Documents 与 Data 两级各有一份时只保留一条（`and` 变 `or`
     会让第二条在 `m` 为真时无条件追加）。"""
-    monkeypatch.setattr(paths, "CONTAINER", tmp_path / "Data")
+    monkeypatch.setattr(private, "CONTAINER", tmp_path / "Data")
     # `_kvcomm_codes` 探的是 CONTAINER 与 CONTAINER.parent 两级下的同一个子路径
     for base in ("Data", ""):
         d = tmp_path / base / "app_data/net/kvcomm"
@@ -2957,7 +2957,7 @@ def test_export_media_reports_when_the_out_dir_cannot_be_stat_ed(tmp_path, monke
     而明文媒体可能被同机其他用户读到。"""
     root, account = make_tree(tmp_path, monkeypatch)
     gone = tmp_path / "gone"
-    monkeypatch.setattr(media, "ensure_tree", lambda p: gone)     # 不存在 ⇒ stat 抛 OSError
+    monkeypatch.setattr(private, "ensure_tree", lambda *a: gone)   # 不存在 ⇒ stat 抛 OSError
     rep = media.export_media(account, ["c@chatroom"], kinds=[], out_dir=gone)
     assert any("权限未能收紧" in d for d in rep.degraded), rep.degraded
 
@@ -2970,8 +2970,8 @@ def test_export_media_counts_an_unknown_image_format_as_failed(tmp_path, monkeyp
     2026-03 的样本仍可解出 JPEG，所以密钥依旧验证通过。"""
     import hashlib
     root, account, cm = make_media_tree(tmp_path, monkeypatch)
-    aes = hashlib.md5(("999999" + paths.bare_wxid(account)).encode()).hexdigest()[:16].encode()
-    img = paths.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
+    aes = hashlib.md5(("999999" + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+    img = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img"
     for name in ("beef.dat", "c0de.dat"):
         (img / name).write_bytes(build_v2_dat(b"not-an-image!", b"\x11" * 8 + b"\xff\xd9",
                                               aes, FAKE_XOR))
@@ -2992,7 +2992,7 @@ def test_export_media_reports_image_progress(tmp_path, monkeypatch):
 def test_export_media_reports_video_progress(tmp_path, monkeypatch):
     """账号级视频那条路的 `progress(produced)` 与图片侧同一口径。"""
     root, account = make_tree(tmp_path, monkeypatch)
-    (paths.CONTAINER / "app_data/net/kvcomm/key_1_a.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_1_a.statistic").write_bytes(b"")
     mon = _video_fixture(account, int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
     seen = []
     media.export_media(account, ["c@chatroom"], kinds=["video"], months=[mon],
@@ -3004,9 +3004,9 @@ def test_export_media_truncated_thumb_without_body_is_counted(tmp_path, monkeypa
     """只有缩略图、没有本体、上限已到时，缩略图必须计入 truncated/remaining：
     漏了它，用户看到「达到上限」却数不出来还差几个文件。"""
     root, account = make_tree(tmp_path, monkeypatch)
-    (paths.CONTAINER / "app_data/net/kvcomm/key_1_a.statistic").write_bytes(b"")
+    (private.CONTAINER / "app_data/net/kvcomm/key_1_a.statistic").write_bytes(b"")
     mon = media.month_of(int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
+    vdir = private.XWECHAT_FILES / account / "msg/video" / mon
     vdir.mkdir(parents=True)
     (vdir / "abcd_thumb.jpg").write_bytes(b"t" * 8)      # 没有对应 mp4
     rep = media.export_media(account, ["c@chatroom"], kinds=["video"], months=[mon],
@@ -3037,7 +3037,7 @@ def test_video_refs_path_counts_truncated_and_missing(tmp_path, monkeypatch):
     for n in "abcde":                       # 每段一个独立索引库（_video_index 会往里播种）
         (tmp_path / n).mkdir()
     root, account = make_tree(tmp_path, monkeypatch)
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / mon
+    vdir = private.XWECHAT_FILES / account / "msg/video" / mon
     vdir.mkdir(parents=True)
     (vdir / f"{fk}.mp4").write_bytes(mp4_like(b"video-bytes"))
     con = _video_index(tmp_path / "a", account, [("wxid_a", 1, ts, fk)])
@@ -3585,11 +3585,11 @@ def test_a_purge_during_the_export_does_not_leave_media_behind(tmp_path, monkeyp
     看不见它）：purge 中途删完 `media/<md5>/`、核查报 ✅，这边照样把剩下的明文视频写回去。"""
     from agent_wechat import messages, purge, store
     _root, account = make_tree(tmp_path, monkeypatch)
-    monkeypatch.setattr(store, "DB_PATH", paths.HOME_DIR / "index.db")
+    monkeypatch.setattr(store, "DB_PATH", private.HOME_DIR / "index.db")
     chat = "victim@chatroom"
     cm = messages.chat_md5(chat)
     ts = int(datetime.datetime(2026, 5, 10, 12, 0).timestamp())
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
+    vdir = private.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
     vdir.mkdir(parents=True)
     keys_ = ("a" * 32, "b" * 32)
     for k in keys_:

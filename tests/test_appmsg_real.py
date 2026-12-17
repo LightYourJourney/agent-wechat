@@ -22,7 +22,7 @@ pytestmark = [pytest.mark.slow, pytest.mark.real]
 def _account() -> str:
     """与生产同源地取当前账号。
 
-    **不要用 `paths.account_dirs()[0]`**：多账号各有一份 index，排第一的不一定是
+    **不要用 `private.account_dirs()[0]`**：多账号各有一份 index，排第一的不一定是
     索引所属的那个，会让本用例读到另一份数据而静默通过（或莫名失败）。
     """
     try:

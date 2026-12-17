@@ -12,7 +12,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import keys, paths
+from agent_wechat import keys, private
 from helpers import plain_open_db
 
 ACCT = "wxid_testacct01_ab12"
@@ -42,8 +42,8 @@ def build_env(tmp_path, monkeypatch, xml):
     # passphrase.json。
     (home / "passphrase.json").write_text(json.dumps(
         {"accounts": {"wxid_testacct01": {"passphrase_hex": "aa" * 32, "captured_at": 0}}}))
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(dec_mod, "open_db", _passthrough)
     # 超集：三个调用方原来各自 patch 一或两个模块，统一成两个（raising=False 对谁都不伤）

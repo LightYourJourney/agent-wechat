@@ -20,7 +20,7 @@ import zlib
 
 import pytest
 
-from agent_wechat import appmsg, errors, paths, purge, store
+from agent_wechat import appmsg, errors, private, purge, store
 
 from helpers import mk_row
 from test_cli import _isolate
@@ -58,7 +58,7 @@ def _file_bytes() -> bytes:
 
 
 def _secure_delete_config() -> dict[str, list[int]]:
-    con = sqlite3.connect(paths.sqlite_ro_uri(pathlib.Path(store.DB_PATH)), uri=True)
+    con = sqlite3.connect(private.sqlite_ro_uri(pathlib.Path(store.DB_PATH)), uri=True)
     try:
         return {t: [r[0] for r in con.execute(f"SELECT v FROM {t}_config WHERE k='secure-delete'")]
                 for t in store.SECURE_DELETE_FTS}

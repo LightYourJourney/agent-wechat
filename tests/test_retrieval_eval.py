@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from agent_wechat import messages, paths, retrieval, store, vector
+from agent_wechat import messages, private, retrieval, store, vector
 
 ACCT = "wxid_testacct01_ab12"
 CHAT_A = "wxid_friend01"
@@ -73,7 +73,7 @@ def _key(chat: str, lid: int) -> str:
 
 def _env(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(vector, "MODEL_CACHE_DIR", tmp_path / "models")
     monkeypatch.delenv("AGENT_WECHAT_DENY", raising=False)
     embedder = TopicEmbedder()

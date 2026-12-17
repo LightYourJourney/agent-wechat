@@ -15,7 +15,7 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "agent_wechat"
 
 
 def test_resolve_account_explicit_unknown_raises_account_not_found(monkeypatch):
-    monkeypatch.setattr(account.paths, "account_dirs", lambda: ["wxid_real_0000"])
+    monkeypatch.setattr(account.private, "account_dirs", lambda: ["wxid_real_0000"])
     with pytest.raises(errors.AccountNotFound) as ei:
         account.resolve_account("wxid_missing_9999")
     assert isinstance(ei.value, Exception)        # 必须被 except Exception 接得住
@@ -47,9 +47,9 @@ def test_all_project_errors_share_one_base():
     # 某类改成继承 `Exception` 时它只是从集合里**消失**，断言照样绿（实测踩过）；
     # 名册相等让「丢基类」与「新增未登记」两种漂移都红。
     expected = {
-        "AccountNotFound", "CaptureError", "ContainerWriteRefused", "ContactNotFound", "DerivedBusy", "DerivedInputError",
+        "AccountNotFound", "CaptureError", "ContactNotFound", "DerivedBusy", "DerivedInputError",
         "DataNotFound", "DecryptError", "DependencyMissing", "HomeUnavailable",
-        "IndexMissing", "IndexUnavailable", "KeyNotFound", "MediaKeyError", "MediaOutputError", "OutDirRefused",
+        "IndexMissing", "IndexUnavailable", "KeyNotFound", "MediaKeyError", "MediaOutputError", "PrivateArtifactRefused",
         "PurgeRefused", "SchemaDrift", "SchemaMigrationError", "SearchInputError",
         "ScopeDenied", "SourceUnreadable", "SnsMediaError", "SyncBusy", "SyncInputError", "TaskBusy", "TaskNotFound", "VectorBusy", "VectorError", "VectorIndexEmpty",
     }

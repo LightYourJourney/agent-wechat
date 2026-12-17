@@ -19,7 +19,7 @@
 
 ```
 src/agent_wechat/
-├── paths.py        路径常量与账号目录解析（纯函数，可注入 HOME_DIR 测试）
+├── private.py      私有产物：路径常量与账号目录解析 + 容器/位置写闸门 + 私有文件族/目录树加固（0600/0700）+ 原子写（安全/策略拒绝抛 `PrivateArtifactRefused`）
 ├── account.py      登录态检测：pgrep -x -u <当前用户> WeChat + lsof -n -P 判定当前账号
 ├── keys.py         passphrase 缓存、PBKDF2 派生、page1 HMAC 自验证
 ├── bootstrap.py    lldb 断点捕获 passphrase（唯一 sudo 环节）

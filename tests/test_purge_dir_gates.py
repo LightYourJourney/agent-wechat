@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from agent_wechat import (cli, errors, exclusions, messages, paths, purge, reader, store, sync,
+from agent_wechat import (cli, errors, exclusions, messages, private, purge, reader, store, sync,
                           tasks)
 
 from test_cli import _isolate, _stub_resolution
@@ -112,7 +112,7 @@ def test_tmp_scope_under_a_system_parent_is_refused(raw, monkeypatch):
     """`AGENT_WECHAT_HOME=/private` 时 `--tmp` 的目标就是系统 /private/tmp。只跑 plan（只读）。"""
     if not (pathlib.Path(raw) / "tmp").is_dir():
         pytest.skip("本机没有这种拼写")
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path(raw))
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path(raw))
     monkeypatch.setattr(purge, "_tree_size", lambda p: 0)    # 修前别去量整个系统 tmp
     with pytest.raises(errors.PurgeRefused, match="系统或共享目录"):
         purge.plan(frozenset({"tmp"}))
@@ -237,7 +237,7 @@ def test_running_flushes_too_and_a_failed_flush_does_not_raise(monkeypatch):
     def no_write(*a, **kw):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(paths, "atomic_write", no_write)
+    monkeypatch.setattr(private, "atomic_write", no_write)
     assert all(t["id"] != tid for t in tasks.running())       # 不抛，内存视图已是终态
     assert tasks.status(tid)["status"] == "done"
     assert tid in tasks._unsaved, "写不动时留在 _unsaved 等下一次"
@@ -264,7 +264,7 @@ def _shard(tmp_path: pathlib.Path) -> tuple:
 
 def test_save_hints_drops_unsaved_entries_after_a_purge_elsewhere(tmp_path, monkeypatch):
     """常驻进程在 purge --chat（另一进程）之后才把被删会话的提示学进内存：修前照样写回。"""
-    paths.HOME_DIR.mkdir(parents=True)
+    private.HOME_DIR.mkdir(parents=True)
     sig = _shard(tmp_path)
     victim, keeper = "a" * 32, "b" * 32
     reader._empty_before[(sig, keeper)] = 100
@@ -291,7 +291,7 @@ def test_save_hints_drops_unsaved_entries_after_a_purge_elsewhere(tmp_path, monk
 
 
 def test_an_old_hints_file_without_epoch_still_works(tmp_path, monkeypatch):
-    paths.HOME_DIR.mkdir(parents=True)
+    private.HOME_DIR.mkdir(parents=True)
     sig = _shard(tmp_path)
     reader.hints_path().write_text(json.dumps({"version": 1, "entries": [
         [sig[0], "a" * 32, reader._sig_digest(sig), 100]]}))
@@ -304,7 +304,7 @@ def test_an_old_hints_file_without_epoch_still_works(tmp_path, monkeypatch):
 
 
 def test_forget_hints_bumps_the_epoch_without_discarding_its_own_entries(tmp_path, monkeypatch):
-    paths.HOME_DIR.mkdir(parents=True)
+    private.HOME_DIR.mkdir(parents=True)
     sig = _shard(tmp_path)
     reader._empty_before[(sig, "a" * 32)] = 100
     reader._save_hints()
@@ -320,22 +320,22 @@ def test_forget_hints_bumps_the_epoch_without_discarding_its_own_entries(tmp_pat
 
 def test_save_hints_does_not_recreate_a_missing_data_dir(tmp_path):
     """purge --all 删掉数据目录之后，常驻进程的下一次保存不许把它建回来（连锁文件也不建）。"""
-    assert not paths.HOME_DIR.exists()
+    assert not private.HOME_DIR.exists()
     reader._empty_before[(_shard(tmp_path), "a" * 32)] = 100
     reader._save_hints()
     reader.forget_hints(["b" * 32])
-    assert not paths.HOME_DIR.exists()
+    assert not private.HOME_DIR.exists()
 
 
 @pytest.mark.parametrize("op", ["save", "forget"])
 def test_hints_read_modify_write_holds_the_file_lock(tmp_path, monkeypatch, op):
-    paths.HOME_DIR.mkdir(parents=True)
+    private.HOME_DIR.mkdir(parents=True)
     sig = _shard(tmp_path)
     reader._empty_before[(sig, "a" * 32)] = 100
     if op == "forget":
         reader._save_hints()
     held: list[bool] = []
-    real = paths.atomic_write
+    real = private.atomic_write
 
     def spy(dest, *a, **kw):
         if pathlib.Path(dest) == reader.hints_path():
@@ -348,7 +348,7 @@ def test_hints_read_modify_write_holds_the_file_lock(tmp_path, monkeypatch, op):
                     held.append(True)
         return real(dest, *a, **kw)
 
-    monkeypatch.setattr(paths, "atomic_write", spy)
+    monkeypatch.setattr(private, "atomic_write", spy)
     monkeypatch.setattr(reader, "_hints_saved_at", None)
     reader._empty_before[(sig, "b" * 32)] = 200
     if op == "save":
@@ -361,7 +361,7 @@ def test_hints_read_modify_write_holds_the_file_lock(tmp_path, monkeypatch, op):
 def test_the_hints_lock_file_is_a_known_artifact(tmp_path, monkeypatch):
     _redirect(tmp_path / "home", monkeypatch)
     assert reader.hints_lock_file() in {a.path for a in purge.known_artifacts()}
-    assert reader.hints_lock_file().parent == paths.HOME_DIR
+    assert reader.hints_lock_file().parent == private.HOME_DIR
 
 
 # ---------- D17. 向量构建正忙：vector_busy，不算 sync 失败 ----------

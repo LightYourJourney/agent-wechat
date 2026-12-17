@@ -11,7 +11,7 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .. import appmsg, errors, media, messages, msgextra, paths, retrieval, search, store, tasks
+from .. import appmsg, errors, media, messages, msgextra, private, retrieval, search, store, tasks
 from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, pkg_call,
                     pkg_clamp_limit, pkg_context, validate_months)
 
@@ -56,7 +56,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
     """
     if out_dir:
-        paths.refuse_container_out(out_dir)
+        private.refuse_container_out(out_dir)
     if not kinds:
         raise errors.SearchInputError(
             "请至少指定一种媒体类型", hint=f"可用: {', '.join(MEDIA_KINDS)}")
@@ -68,7 +68,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     # 先登记在飞记录、再碰数据目录 / 索引库：有销毁在跑时 `tasks.claim` 立刻拒绝，
     # 不能等 `store.open()` 把刚被 purge --index 删掉的空索引库已建出来才发现。
     with tasks.claim("media_export", account=account) as in_flight_id:
-        paths.ensure_home_dirs()
+        private.ensure_home_dirs()
         ctx = pkg_context(account)
         chat_id = ctx.resolve(contact, deny=deny)
         if isinstance(chat_id, NeedConfirm):
@@ -325,12 +325,12 @@ def _resolve_out(out_dir: str | None) -> pathlib.Path:
     - 单段名超过文件系统上限（255 字节）：抛 `OSError` / `ENAMETOOLONG`（errno 63）。
 
     两种都会一路穿到 CLI，印一整屏 traceback，破坏「项目错误 → 单行中文 + 退出码 1」；
-    MCP 那边则落到 `generic_payload`，agent 只拿到「内部错误」。`paths` 对 `HOME_DIR` 侧
+    MCP 那边则落到 `generic_payload`，agent 只拿到「内部错误」。`private` 对 `HOME_DIR` 侧
     早就有这条翻译（`HomeUnavailable`），`--out` 侧此前一个都没有。
 
-    **先 `expanduser()`**：MCP 闸门 `paths.refuse_mcp_out` 按展开后的路径判范围，写侧不展开的话
+    **先 `expanduser()`**：MCP 闸门 `private.refuse_mcp_out` 按展开后的路径判范围，写侧不展开的话
     `out_dir="~/.agent-wechat/x"` 被放行、却写进 `<server CWD>/~/.agent-wechat/x`。两侧必须同一
-    解析（容器闸门 `paths.refuse_container_out` 同样展开）。`~nouser` 展不开抛 RuntimeError，
+    解析（容器闸门 `private.refuse_container_out` 同样展开）。`~nouser` 展不开抛 RuntimeError，
     走下面同一条翻译。
     """
     try:

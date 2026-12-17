@@ -3,7 +3,7 @@
 两条不可违反的约定：
 - 路径的唯一来源是**拥有它的模块**（keys.CACHE_FILE / store.db_paths() /
   decrypt.tmp_dir() / vector.MODEL_CACHE_DIR / tasks.TASKS_FILE / store.exclusions_db_paths() /
-  media.export_root() / paths.HOME_DIR）。
+  media.export_root() / private.HOME_DIR）。
   本模块**不得**自己拼 "passphrase.json" 这类字面量——那是不随拥有者演进的第二份来源。
 - 引用其它模块的常量一律走 `from . import keys` + `keys.CACHE_FILE`，
   绝不 `from .keys import CACHE_FILE`：后者在导入时绑定值，测试 monkeypatch 会失效。
@@ -25,7 +25,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 from . import (bootstrap, decrypt, errors, exclusions, keys, media, messages, migrations, moments,
-               paths, reader, store, tasks, vector)
+               private, reader, store, tasks, vector)
 
 _run = subprocess.run          # 模块级替换点（同 account._run）：测试注入桩
 
@@ -197,7 +197,7 @@ def _table_rows(a: Artifact) -> int | None:
     读不了（损坏 / 权限 / 被锁）原样抛 `sqlite3.Error` / `OSError`，由调用方翻成 PurgeRefused。"""
     if not name_there(a.path):
         return None
-    con = sqlite3.connect(paths.sqlite_ro_uri(a.path), uri=True)
+    con = sqlite3.connect(private.sqlite_ro_uri(a.path), uri=True)
     try:
         if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                        (a.table,)).fetchone() is None:
@@ -388,9 +388,9 @@ def _refuse_protected(resolved: pathlib.Path, homes: Sequence[pathlib.Path],
     数据目录本身（`_check_home_is_sane`）与每个具名产物的待删路径（`plan`）共用这一道判据；
     `note` 点明待删路径是哪个范围的目标（数据目录本身时为空）。"""
     # 常见系统/共享顶层目录（含 $TMPDIR 根）：只按精确相等拦截，不影响其下独立子目录（如测试夹具）。
-    # 名单与数据目录闸门共用 `paths.protected_system_dirs()`。
-    sys_dirs = paths.protected_system_dirs()
-    # 「相等 / 祖先」除了比字符串还要比**目录身份**（同 `paths.container_verdict`）：大小写不敏感
+    # 名单与数据目录闸门共用 `private.protected_system_dirs()`。
+    sys_dirs = private.protected_system_dirs()
+    # 「相等 / 祖先」除了比字符串还要比**目录身份**（同 `private.container_verdict`）：大小写不敏感
     # 的 APFS 上 `/users/<你>`、`/TMP`，以及 firmlink 的 `/System/Volumes/Data/Users/<你>`、
     # `/System/Volumes/Data/private/tmp`，与 `resolve()` 的产物字符串不等、却是同一个目录——
     # 只比字符串时这些拼写全部过闸（sudo 下连容器兜底也不在），实测删掉了主目录里的文件。
@@ -439,7 +439,7 @@ def _check_target_is_sane(a: Artifact, homes: Sequence[pathlib.Path]) -> None:
 def _check_home_is_sane(home: pathlib.Path) -> None:
     """拒绝看起来不像数据目录的 HOME_DIR。**这是一道数据丢失闸门，不是洁癖。**
 
-    `paths.HOME_DIR` 来自 `$AGENT_WECHAT_HOME`。**空值**自 EA-003 起已在 `paths` 那一侧回落
+    `private.HOME_DIR` 来自 `$AGENT_WECHAT_HOME`。**空值**自 EA-003 起已在 `private` 那一侧回落
     默认目录（取值用 `or`）；但**相对路径**（如 `AGENT_WECHAT_HOME=.` 或 `data`）仍会按当前
     工作目录解析——于是 `purge --all --yes` 会递归删掉**当前工作目录**（此前空值时实测确认，
     且输出最后一行还打着 ✅）。该变量是文档化的一等开关（含 MCP 的 env），写错是现实输入。
@@ -472,9 +472,9 @@ def _check_home_is_sane(home: pathlib.Path) -> None:
             f"无法确认用户主目录位置，拒绝销毁：{resolved}",
             hint="请检查 HOME 环境变量或系统用户配置后重试")
     _refuse_protected(resolved, homes)
-    # 微信容器（及其上级）是只读红线：`purge --all/--media/--tmp` 不经过 `paths.ensure_home_dirs()`，
+    # 微信容器（及其上级）是只读红线：`purge --all/--media/--tmp` 不经过 `private.ensure_home_dirs()`，
     # 必须在这里拦截。`None`（判不出来，例如父目录不可读）同样拒绝（fail-closed），文案指明真因。
-    verdict = paths.container_verdict(resolved)
+    verdict = private.container_verdict(resolved)
     if verdict is True:
         raise errors.PurgeRefused(
             f"拒绝销毁落在微信容器（或其上级目录）的路径：{resolved}",
@@ -524,13 +524,13 @@ def _looks_like_ours(d: pathlib.Path) -> bool:
         if a.kind == "table":
             continue        # 表产物与 index 共用库文件路径：不跳过会把 index.db 的 "file" 覆盖掉
         try:
-            known[d / a.path.relative_to(paths.HOME_DIR)] = a.kind
+            known[d / a.path.relative_to(private.HOME_DIR)] = a.kind
         except ValueError:
             continue
     for e in entries:
         if not stat.S_ISREG(e.lstat().st_mode):
             continue
-        if known.get(e) == "file" or paths._is_home_marker_entry(e):
+        if known.get(e) == "file" or private._is_home_marker_entry(e):
             return True
     return False
 
@@ -564,11 +564,11 @@ def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
 
     **没有 `home` 入参**（EA-031）：它曾让「计划里的路径」与「将被删的树」可以由两个不同的
     来源决定——`plan(home=A)` 给你看 A 的表，而 `execute` 只吃 plan、树却写死取
-    `paths.HOME_DIR`，于是真删删掉 B，连闸门检的都是 B 的理智性。那条入参自诞生起零调用方
-    （全仓 grep 为零），照同模块 `plan_chat` 的先例删掉：树的拥有者只有 `paths.HOME_DIR`
+    `private.HOME_DIR`，于是真删删掉 B，连闸门检的都是 B 的理智性。那条入参自诞生起零调用方
+    （全仓 grep 为零），照同模块 `plan_chat` 的先例删掉：树的拥有者只有 `private.HOME_DIR`
     一个来源。
     """
-    home = paths.HOME_DIR
+    home = private.HOME_DIR
     # 闸门在 plan 里而不是只在 execute 里：dry-run 的那张表就是用户据以说 --yes 的东西，
     # 计划表照常渲染完再由 execute 拒绝，等于默许了一张「将删除当前目录」的表。
     _check_home_is_sane(home)
@@ -740,18 +740,18 @@ def _tree_size(root: pathlib.Path) -> int:
 def execute(plan: PurgePlan) -> PurgeReport:
     """执行删除。**部分失败不中止**：敏感度高的产物应当继续被清除（spec §5.1 第 4 步）。"""
     # 与 plan() 同一道闸门，且必须是第一条语句：CLI 是「先 plan → 再 execute」，plan 到
-    # execute 之间 paths.HOME_DIR 可能被改指（或首次 plan 走的不是这条路径），到这里就
+    # execute 之间 private.HOME_DIR 可能被改指（或首次 plan 走的不是这条路径），到这里就
     # 只剩「已经开始删」了。
-    _check_home_is_sane(paths.HOME_DIR)
+    _check_home_is_sane(private.HOME_DIR)
     if plan.all_:
-        _check_home_looks_like_ours(paths.HOME_DIR)
+        _check_home_looks_like_ours(private.HOME_DIR)
     # 在 HOME_DIR 已存在时通过 tasks.claim("purge") 与并发长任务互斥；HOME_DIR 本就不存在时
     # 跳过 claim，避免空目录幂等删除凭空造出目录与 tasks.json。数据目录是符号链接时只有 `--all`
     # 跳过（它本就拒绝链接目录，见 `_execute_locked`）：具名范围照常删链接目标里的产物，
     # 写入者也照常经这条链接登记——不登记的话，期间启动的导出 / 同步会被放行。
-    if paths.HOME_DIR.exists() and not (plan.all_ and paths.HOME_DIR.is_symlink()):
+    if private.HOME_DIR.exists() and not (plan.all_ and private.HOME_DIR.is_symlink()):
         # 记录进 claim 前的整树体积（供 --all 计算 freed，不把本次 claim 临时写入的 tasks.json 算进去）
-        pre_size = _tree_size(paths.HOME_DIR) if plan.all_ else 0
+        pre_size = _tree_size(private.HOME_DIR) if plan.all_ else 0
         with contextlib.ExitStack() as stack:
             # **只容忍「登记不进注册表」**（任务表坏了、写不动）：那时没有互斥、照常删。
             # 此前 try 包住的是整个 `_execute_locked`——删到一半抛 OSError 也会落进这里，
@@ -782,7 +782,7 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
         dir_roots = tuple(i.artifact.path for i in files if i.artifact.kind == "dir")
         links = [i.artifact.path for i in files
                  if i.artifact.path.is_symlink()
-                 and (_escapes_home(i.artifact.path, paths.HOME_DIR)
+                 and (_escapes_home(i.artifact.path, private.HOME_DIR)
                       if plan.all_
                       else (i.artifact.kind == "file"
                             or _escapes_roots(i.artifact.path, dir_roots)))]
@@ -792,14 +792,14 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
             and _has_another_name(i.artifact.path)]
         if plan.all_:
             # `--all` 扫整棵 HOME_DIR 即可，不再对具名子目录重复做第二遍 os.walk
-            for p in _tree_entries(paths.HOME_DIR):
+            for p in _tree_entries(private.HOME_DIR):
                 if p.is_symlink():
-                    if _escapes_home(p, paths.HOME_DIR):
+                    if _escapes_home(p, private.HOME_DIR):
                         links.append(p)
                 elif _has_another_name(p):
                     hard.append(p)
-            if paths.HOME_DIR.is_symlink():
-                links.append(paths.HOME_DIR)
+            if private.HOME_DIR.is_symlink():
+                links.append(private.HOME_DIR)
         else:
             for i in files:
                 if i.artifact.kind != "dir" or i.artifact.path.is_symlink():
@@ -887,17 +887,17 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
     home_removed = False
     if plan.all_:
         # 先取上次遗留的改名目录：本次改名出来的那个（删失败时）不在其中，留给核查去报
-        stale = _purging_leftovers(paths.HOME_DIR)
-        if paths.HOME_DIR.exists():
-            freed = pre_size if pre_size is not None else _tree_size(paths.HOME_DIR)
+        stale = _purging_leftovers(private.HOME_DIR)
+        if private.HOME_DIR.exists():
+            freed = pre_size if pre_size is not None else _tree_size(private.HOME_DIR)
             shown = ([i.artifact.path for i in plan.items if i.exists]
                      + [e.path for e in plan.loose])
-            root = _remove_home_tree(paths.HOME_DIR, failed)
+            root = _remove_home_tree(private.HOME_DIR, failed)
 
             def moved(p: pathlib.Path) -> pathlib.Path:
                 # 计划里的路径是改名前的；改名成功后它们（若还在）在 root 之下
                 try:
-                    return root / p.relative_to(paths.HOME_DIR)
+                    return root / p.relative_to(private.HOME_DIR)
                 except ValueError:
                     return p
             if root.exists():
@@ -1001,7 +1001,7 @@ def _clear_dir_fd(fd: int, root: pathlib.Path,
         failed.append((q if q.is_absolute() else root / q, str(exc)))
 
     last = [p.name for p in (tasks.TASKS_FILE, tasks.lock_file())
-            if p.parent == paths.HOME_DIR]
+            if p.parent == private.HOME_DIR]
     try:
         with os.scandir(fd) as it:
             names = sorted(e.name for e in it)
@@ -1072,7 +1072,7 @@ def _ann_left(db: pathlib.Path, accounts: Iterable[str] | None = None) -> list[s
     if not name_there(db):
         return []
     try:
-        con = sqlite3.connect(paths.sqlite_ro_uri(db), uri=True)
+        con = sqlite3.connect(private.sqlite_ro_uri(db), uri=True)
         try:
             if accounts is None:
                 if not store.has_table(con, "vector_state"):
@@ -1102,7 +1102,7 @@ def verify(plan: PurgePlan, *, parts_accounts: Iterable[str] | None = None) -> R
                + [e.path for e in plan.loose])
     if plan.all_:
         # 改名后没删完的树（本次的或更早的）：都算计划内仍未删除
-        planned += [p for p in _purging_leftovers(paths.HOME_DIR) if p not in planned]
+        planned += [p for p in _purging_leftovers(private.HOME_DIR) if p not in planned]
     # 判据收敛到 `name_there`（模块里只留一个存活判据）：它不跟随符号链接（断链也算残留
     # ——`exists()` 会把「链接还在」判成「已删除」，在这门专门用来抓假象的字段里制造假象），
     # 也不把 `OSError` 吞成 False（`os.path.lexists` 会：父目录不可搜索时它会对残留报
@@ -1117,7 +1117,7 @@ def verify(plan: PurgePlan, *, parts_accounts: Iterable[str] | None = None) -> R
 
     planned_set = set(planned)
     try:
-        top = sorted(paths.HOME_DIR.iterdir())
+        top = sorted(private.HOME_DIR.iterdir())
     except OSError:
         top = []
     kept = tuple(p for p in top if p not in planned_set)
@@ -1149,7 +1149,7 @@ def verify(plan: PurgePlan, *, parts_accounts: Iterable[str] | None = None) -> R
 
     return ResidueReport(
         not_removed=not_removed, kept=kept, held=held, tmp_leaks=tmp_leaks,
-        tm_excluded=_tmutil(["isexcluded", str(paths.HOME_DIR)]),
+        tm_excluded=_tmutil(["isexcluded", str(private.HOME_DIR)]),
         snapshots=_tmutil(["listlocalsnapshots", "/"]),
         rows_left=tuple(rows_left),
     )
@@ -1319,7 +1319,7 @@ def _check_export_root_is_sane() -> None:
     """`purge --chat` 的导出物根（`media/`）不得经符号链接解析进微信容器：rmtree 会跟随父级
     链接删掉容器里的同名目录。判不出来（None）同样拒绝（fail-closed）。"""
     root = media.export_root()
-    verdict = paths.container_verdict(root)
+    verdict = private.container_verdict(root)
     if verdict is True:
         raise errors.PurgeRefused(
             f"拒绝销毁落在微信容器（或其上级目录）的导出目录：{root}",
@@ -1353,7 +1353,7 @@ def plan_chat(resolved: list[dict]) -> ChatPlan:
     `home` 参数**没有过调用方**（全仓 grep 为零），已删：导出根的拥有者是
     `media.export_root()`，本模块开篇那条「不得自己拼字面量」禁的正是这种第二份来源。
     """
-    _check_home_is_sane(paths.HOME_DIR)
+    _check_home_is_sane(private.HOME_DIR)
     _check_export_root_is_sane()
     try:
         entries = []
@@ -1462,9 +1462,9 @@ def execute_chat(plan: ChatPlan) -> tuple[ChatReport, ...]:
     总目录页、另一个在枚举后把旧会话写回索引页。
 
     HOME 那道闸必须在**登记之前**：登记会先 `ensure_home_dirs()`，HOME 指到容器目录时那里
-    抛的是 `ContainerWriteRefused`——而本命令对坏 HOME 的口径是 `PurgeRefused`（「未做任何
+    抛的是 `PrivateArtifactRefused`——而本命令对坏 HOME 的口径是 `PurgeRefused`（「未做任何
     删除」），文案与修法都不同。"""
-    _check_home_is_sane(paths.HOME_DIR)
+    _check_home_is_sane(private.HOME_DIR)
     _check_export_root_is_sane()
     with tasks.claim("purge_chat") as own:
         return _execute_chat_locked(plan, own)
@@ -1488,9 +1488,9 @@ def forget_chat_traces_gated(chat_ids: Iterable[str]) -> None:
     """索引库不在时的 `purge --chat --yes`：与 `execute_chat` 同一道 claim + 在飞任务闸门，
     再清 `forget_chat_traces` 那两处痕迹。数据目录不在就没有痕迹可清，也不建它。"""
     ids = list(chat_ids)
-    if not paths.HOME_DIR.is_dir():
+    if not private.HOME_DIR.is_dir():
         return
-    _check_home_is_sane(paths.HOME_DIR)
+    _check_home_is_sane(private.HOME_DIR)
     with tasks.claim("purge_chat") as own:
         _refuse_if_running(own)
         forget_chat_traces(ids)
@@ -1599,7 +1599,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
             # `store.delete_chat` 里换过，下一次向量构建按删后的向量重建）。删不掉由核查报出。
             # 空账号（索引与排除清单里都没有活行，只为删导出物而设的目标）不碰任何账号级向量产物。
             if e.account:
-                # `drop_ann` 的容器写闸会抛 `ContainerWriteRefused`（AgentWeChatError，非
+                # `drop_ann` 的容器写闸会抛 `PrivateArtifactRefused`（AgentWeChatError，非
                 # OSError）：删行已提交，这里漏接会跳过导出物删除与后续账号，核查也跑不到。
                 # 吞掉并继续——核查的 ANN 残留一项会把它报出来。
                 with contextlib.suppress(OSError, errors.AgentWeChatError):
@@ -1614,7 +1614,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
             # 两种形态都存在，所以包装范围不能跟着「哪一句抛」变：只包 BEGIN 的话，
             # 新库那条路上裸 `OperationalError` 会穿透出去，违反「core 层只抛项目异常」。
             # `OSError` 与 `sqlite3.Error` 并列接住：`store.connect()` 第一句就是
-            # `paths.ensure_home_dirs()`（mkdir），它的失败以 `OSError` 冒出来——另三处
+            # `private.ensure_home_dirs()`（mkdir），它的失败以 `OSError` 冒出来——另三处
             # （fail-closed 闸门 / `plan_chat` / `verify_chat`）本来就是这对二元组（M-1）。
             # 回滚不用手写：`store.open()` 的 except 分支已经做了。
             #
@@ -1801,9 +1801,9 @@ def undo_chat(targets: list[dict], *, apply: bool = False) -> tuple[UndoEntry, .
     `index.db` 连 schema 建回来——静默撤销那次索引 purge。走 `exclusions.standalone()`：
     `:memory:` + ATTACH，清单文件不存在时给一张**内存里的空表**，一个字节都不落盘。
     """
-    _check_home_is_sane(paths.HOME_DIR)
+    _check_home_is_sane(private.HOME_DIR)
     ex_path = exclusions.path_for(store.DB_PATH)
-    verdict = paths.container_verdict(ex_path)
+    verdict = private.container_verdict(ex_path)
     if verdict is True:
         raise errors.PurgeRefused(
             f"拒绝撤销落在微信容器（或其上级目录）的排除清单：{ex_path}",
@@ -1842,7 +1842,7 @@ def undo_chat(targets: list[dict], *, apply: bool = False) -> tuple[UndoEntry, .
 
     # 预览不动盘也不占任务记录；真正写墓碑时与 `purge --chat` 同一把互斥：
     # 先占 `purge_chat`，再拒绝其它在飞长任务（避免与导出 / 构建交错）。
-    if apply and paths.HOME_DIR.is_dir() and ex_path.exists():
+    if apply and private.HOME_DIR.is_dir() and ex_path.exists():
         with tasks.claim("purge_chat") as own:
             _refuse_if_running(own)
             return _apply()

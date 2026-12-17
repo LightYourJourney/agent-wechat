@@ -8,14 +8,14 @@
 四个入口的拒绝都走 CLI 层（退出码 1 + 一行中文，不是 traceback）：MCP 的
 `export_chat_media` / `export_moments` / `export_chat` 走的是**同一批 `usecases` 函数**，
 故 core 层的闸门一处覆盖两个适配层。`AGENT_WECHAT_HOME` 的闸门长在
-`paths.ensure_home_dirs`（所有写路径的收口处）。
+`private.ensure_home_dirs`（所有写路径的收口处）。
 """
 import os
 import pathlib
 
 import pytest
 
-from agent_wechat import cli, errors, media, paths, purge, tasks, usecases
+from agent_wechat import cli, errors, media, private, purge, tasks, usecases
 from moments_fixtures import ACCT, env  # noqa: F401  (EA-117 共享夹具)
 
 XML = """<SnsDataItem><TimelineObject><id>P1</id><username>u</username>
@@ -24,7 +24,7 @@ XML = """<SnsDataItem><TimelineObject><id>P1</id><username>u</username>
 <LocalExtraInfo><nickname>老王</nickname></LocalExtraInfo></SnsDataItem>"""
 
 # 一个**不存在**的容器子路径：任何一次被拒的调用都不许把它建出来。
-PROBE = str(paths.CONTAINER / "xwechat_files" / "__c11_gate_probe__")
+PROBE = str(private.CONTAINER / "xwechat_files" / "__c11_gate_probe__")
 
 
 def _run_cli(*argv: str) -> int:
@@ -39,26 +39,26 @@ def test_predicate_covers_container_data_and_its_ancestor_chain():
     """范围：`container_bundle()`（整个容器 bundle，含 `Data`）本身与其**子路径**，以及它的
     **全部祖先**一路到 `/`（含 `/` 本身）为真；非祖先的容器外路径为假。
     被判真的那几条都不被创建——判据是纯路径面的。"""
-    child = paths.CONTAINER / "xwechat_files" / ACCT / "db_storage"
-    assert paths.in_wechat_container(paths.CONTAINER) is True
-    assert paths.in_wechat_container(child) is True
-    assert paths.in_wechat_container(str(child)) is True              # str 与 Path 同判
-    assert paths.in_wechat_container(child / "..") is True            # `..` 回到容器内 = 仍在
+    child = private.CONTAINER / "xwechat_files" / ACCT / "db_storage"
+    assert private.in_wechat_container(private.CONTAINER) is True
+    assert private.in_wechat_container(child) is True
+    assert private.in_wechat_container(str(child)) is True              # str 与 Path 同判
+    assert private.in_wechat_container(child / "..") is True            # `..` 回到容器内 = 仍在
     # 闸门的根是**整个容器 bundle**：Data 与 Documents 都只是它的子目录
-    assert paths.in_wechat_container(paths.CONTAINER_DATA) is True
-    assert paths.in_wechat_container(paths.CONTAINER_DATA / "Library") is True
+    assert private.in_wechat_container(private.CONTAINER_DATA) is True
+    assert private.in_wechat_container(private.CONTAINER_DATA / "Library") is True
     # Data 的**兄弟目录**同样收——Phase 00 的单调性缺口：
     # `Data/..` 是 bundle（判真），而 `Data/..` 的子目录此前落到「祖先的子目录」判假。
-    assert paths.in_wechat_container(paths.CONTAINER_DATA.parent / "x") is True
-    assert paths.in_wechat_container(paths.CONTAINER_DATA / ".." / "x") is True
+    assert private.in_wechat_container(private.CONTAINER_DATA.parent / "x") is True
+    assert private.in_wechat_container(private.CONTAINER_DATA / ".." / "x") is True
     # 祖先链：两级祖先 + 一路到 `/`（含 `/` 本身）全都收
-    assert paths.in_wechat_container(paths.CONTAINER_DATA.parent) is True   # …/com.tencent.xinWeChat
-    assert paths.in_wechat_container(paths.CONTAINER_DATA.parents[2]) is True  # ~/Library
-    assert paths.in_wechat_container(paths.CONTAINER_DATA.parents[3]) is True  # ~
-    assert paths.in_wechat_container(paths.CONTAINER_DATA.parents[4]) is True  # /Users（由 home 推导）
-    assert paths.in_wechat_container(pathlib.Path("/")) is True
+    assert private.in_wechat_container(private.CONTAINER_DATA.parent) is True   # …/com.tencent.xinWeChat
+    assert private.in_wechat_container(private.CONTAINER_DATA.parents[2]) is True  # ~/Library
+    assert private.in_wechat_container(private.CONTAINER_DATA.parents[3]) is True  # ~
+    assert private.in_wechat_container(private.CONTAINER_DATA.parents[4]) is True  # /Users（由 home 推导）
+    assert private.in_wechat_container(pathlib.Path("/")) is True
     # 不是祖先、也不在容器里的路径仍然放行
-    assert paths.in_wechat_container(pathlib.Path("/tmp")) is False
+    assert private.in_wechat_container(pathlib.Path("/tmp")) is False
     assert not pathlib.Path(PROBE).exists(), "判据本身不许建任何东西"
 
 
@@ -70,22 +70,22 @@ def test_predicate_resolves_relative_path_against_cwd_and_follows_symlinks(tmp_p
     反向（`outside/sub`、裸相对路径 `elsewhere`）钉住「跟随软链」不是「一律为真」。
     """
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "into").symlink_to(paths.CONTAINER)
+    (tmp_path / "into").symlink_to(private.CONTAINER)
     (tmp_path / "outside").symlink_to(tmp_path / "elsewhere")
-    assert paths.in_wechat_container("into/xwechat_files") is True
-    assert paths.in_wechat_container("into/xwechat_files/../xwechat_files") is True
+    assert private.in_wechat_container("into/xwechat_files") is True
+    assert private.in_wechat_container("into/xwechat_files/../xwechat_files") is True
     # `..` 是**符号链接感知**的（resolve 的 POSIX 语义：先跟随软链、再对**真实**父目录
     # 上溯）：`into/../` 是 CONTAINER 的真实父目录（= Data），仍在闸门内。
-    assert paths.in_wechat_container("into/../xwechat_files") is True
-    assert paths.in_wechat_container("into/../elsewhere") is True
+    assert private.in_wechat_container("into/../xwechat_files") is True
+    assert private.in_wechat_container("into/../elsewhere") is True
     # 祖先链一路收到 `/`：第 3、4、5 个 `..` 都仍在祖先链上
-    assert paths.in_wechat_container("into/../../..") is True             # → ~/Library/Containers
-    assert paths.in_wechat_container("into/../../../..") is True          # → ~/Library
-    assert paths.in_wechat_container("into/../../../../..") is True       # → ~
+    assert private.in_wechat_container("into/../../..") is True             # → ~/Library/Containers
+    assert private.in_wechat_container("into/../../../..") is True          # → ~/Library
+    assert private.in_wechat_container("into/../../../../..") is True       # → ~
     # 祖先的**同级**不是祖先（`~/Library/Containers/elsewhere` 里没有容器），放行
-    assert paths.in_wechat_container("into/../../../elsewhere") is False
-    assert paths.in_wechat_container("outside/sub") is False
-    assert paths.in_wechat_container("elsewhere/x") is False
+    assert private.in_wechat_container("into/../../../elsewhere") is False
+    assert private.in_wechat_container("outside/sub") is False
+    assert private.in_wechat_container("elsewhere/x") is False
 
 
 def test_predicate_case_variant_of_container():
@@ -96,16 +96,16 @@ def test_predicate_case_variant_of_container():
     区分大小写的卷上构造不出「同一 inode 的另一种拼写」：跳过（那时两种拼写本就不是同一个
     目录，判据也没有要堵的洞）。删掉 `in_wechat_container` 里那段 `samefile` 回落在本机必红。
     """
-    variant = str(paths.CONTAINER).replace("/Library/", "/library/")
+    variant = str(private.CONTAINER).replace("/Library/", "/library/")
     if not os.path.exists(variant):
         pytest.skip("本卷区分大小写：无同 inode 的大小写变体可测")
-    assert variant != str(paths.CONTAINER), "变体必须真的换了拼写（否则测的不是那条回落）"
-    assert paths.in_wechat_container(variant + "/xwechat_files") is True
+    assert variant != str(private.CONTAINER), "变体必须真的换了拼写（否则测的不是那条回落）"
+    assert private.in_wechat_container(variant + "/xwechat_files") is True
     # 祖先链的换拼写各钉一条：`~/Library` 本身（② 分支）与 Data 的一个祖先（① 分支）
-    lib_variant = str(paths.CONTAINER_DATA.parents[2]).replace("/Library", "/library")
-    assert paths.in_wechat_container(lib_variant) is True
-    data_variant = str(paths.CONTAINER_DATA).replace("/Library/", "/library/")
-    assert paths.in_wechat_container(data_variant + "/xwechat_files") is True
+    lib_variant = str(private.CONTAINER_DATA.parents[2]).replace("/Library", "/library")
+    assert private.in_wechat_container(lib_variant) is True
+    data_variant = str(private.CONTAINER_DATA).replace("/Library/", "/library/")
+    assert private.in_wechat_container(data_variant + "/xwechat_files") is True
 
 
 # ---------------------------------------------------------------- 四个入口（+ chat index）
@@ -116,7 +116,7 @@ def test_media_export_cli_refuses_container_out(capsys):
     err = capsys.readouterr().err
     # 钉两样**不同**的东西：被拒范围（bundle 根）与用户给的落点（PROBE，在 Data 下）。
     # 只断言后者是空转——PROBE 自己就会被回显，把文案里的根删掉也照样绿（review 抓到的）。
-    assert "微信容器目录" in err and str(paths.container_bundle()) in err
+    assert "微信容器目录" in err and str(private.container_bundle()) in err
     assert str(PROBE) in err
     assert "Traceback" not in err
     assert not pathlib.Path(PROBE).exists(), "被拒的调用不许在容器里留下任何东西"
@@ -152,7 +152,7 @@ def test_decrypt_cli_refuses_container_out(capsys):
 def test_usecases_media_export_refuses_before_touching_anything():
     """core 层的闸门独立钉一条（MCP 的 `export_chat_media` 走的就是这里）：
     联系人不解析、索引库不打开——故 `contact` 可以是一个不存在的名字。"""
-    with pytest.raises(errors.ContainerWriteRefused) as ei:
+    with pytest.raises(errors.PrivateArtifactRefused) as ei:
         usecases.media_export("不存在的人", kinds=["image"], out_dir=PROBE)
     assert isinstance(ei.value, errors.AgentWeChatError)     # 适配层一个 except 接得住
     assert not pathlib.Path(PROBE).exists()
@@ -173,7 +173,7 @@ def test_empty_out_is_not_gated_and_cwd_in_container_does_not_matter(monkeypatch
     """
     fake = tmp_path / "com.tencent.xinWeChat" / "Data" / "Documents"
     fake.mkdir(parents=True)
-    monkeypatch.setattr(paths, "CONTAINER_DATA", fake.parent)
+    monkeypatch.setattr(private, "CONTAINER_DATA", fake.parent)
     monkeypatch.chdir(fake)                 # 只切 CWD：没有对容器的任何写入
     assert _run_cli("chat", "index", "--out", "") == 0
     assert "微信容器目录" not in capsys.readouterr().err
@@ -200,27 +200,27 @@ def test_reverse_moments_export_writes_into_plain_tmp_dir(env, tmp_path, capsys)
 def test_home_dir_in_container_is_refused_before_creating(monkeypatch):
     """`AGENT_WECHAT_HOME` 指进 Data ⇒ `ensure_home_dirs` 在 mkdir 之前拒绝，
     容器里不留任何东西（判据是 `in_wechat_container`，与 `--out` 同一个）。"""
-    home = paths.CONTAINER_DATA / "__c11_home_probe__"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    with pytest.raises(errors.ContainerWriteRefused) as ei:
-        paths.ensure_home_dirs()
+    home = private.CONTAINER_DATA / "__c11_home_probe__"
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    with pytest.raises(errors.PrivateArtifactRefused) as ei:
+        private.ensure_home_dirs()
     assert "AGENT_WECHAT_HOME" in (ei.value.hint or "")
     assert not home.exists(), "被拒的调用不许在容器里建出数据目录"
 
 
 def test_home_dir_on_container_ancestor_is_refused(monkeypatch):
     """祖先链一路收到 `/`：`~/Library` 与 `/` 本身都被拒（同一条判据）。"""
-    for home in (paths.CONTAINER_DATA.parents[2], pathlib.Path("/")):
-        monkeypatch.setattr(paths, "HOME_DIR", home)
-        with pytest.raises(errors.ContainerWriteRefused):
-            paths.ensure_home_dirs()
+    for home in (private.CONTAINER_DATA.parents[2], pathlib.Path("/")):
+        monkeypatch.setattr(private, "HOME_DIR", home)
+        with pytest.raises(errors.PrivateArtifactRefused):
+            private.ensure_home_dirs()
 
 
 def test_home_dir_outside_container_still_creates(monkeypatch, tmp_path):
     """反向：容器之外的 HOME_DIR 照常建目录（0700）——闸门不是「一律拒绝」。"""
     home = tmp_path / "home_outside"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    private.ensure_home_dirs()
     assert home.is_dir()
     assert (home.stat().st_mode & 0o777) == 0o700
 
@@ -228,7 +228,7 @@ def test_home_dir_outside_container_still_creates(monkeypatch, tmp_path):
 def test_cli_refuses_home_in_container(monkeypatch, tmp_path, capsys):
     """CLI 层：HOME 在容器里时，`moments export` 在解析账号/读盘之前就以一行中文退出
     （错误文案带 AGENT_WECHAT_HOME 这个可执行的修复动作）。"""
-    monkeypatch.setattr(paths, "HOME_DIR", paths.CONTAINER_DATA / "__c11_cli_home__")
+    monkeypatch.setattr(private, "HOME_DIR", private.CONTAINER_DATA / "__c11_cli_home__")
     assert _run_cli("moments", "export", "--account", ACCT, "--out", str(tmp_path / "out")) == 1
     err = capsys.readouterr().err
     assert "微信容器目录" in err and "AGENT_WECHAT_HOME" in err
@@ -240,9 +240,9 @@ def test_media_export_default_root_refuses_container_home(monkeypatch):
     `media.export_media` 在语音分支之前就先 `ensure_tree(export_root())`——闸必须在
     进入它之前叫停。整支复审实测过：不调 `ensure_home_dirs` 时 `--kinds image`
     能把图片写进容器的 `media/`。"""
-    home = paths.CONTAINER_DATA / "__c11_media_home__"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    with pytest.raises(errors.ContainerWriteRefused):
+    home = private.CONTAINER_DATA / "__c11_media_home__"
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    with pytest.raises(errors.PrivateArtifactRefused):
         usecases.media_export("不存在的人", kinds=["image"])
     assert not home.exists(), "被拒的调用不许建出 HOME，更不许写 media/"
 
@@ -250,9 +250,9 @@ def test_media_export_default_root_refuses_container_home(monkeypatch):
 def test_tasks_persist_refuses_container_home(monkeypatch):
     """`tasks._persist_locked` 的直写已收口到 `ensure_home_dirs`：HOME 在容器里时
     连终态落盘都不许发生（此前是一条绕过闸门的 `HOME_DIR.mkdir`）。"""
-    home = paths.CONTAINER_DATA / "__c11_tasks_home__"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    with pytest.raises(errors.ContainerWriteRefused):
+    home = private.CONTAINER_DATA / "__c11_tasks_home__"
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    with pytest.raises(errors.PrivateArtifactRefused):
         tasks._persist_locked({})
     assert not home.exists()
 
@@ -262,11 +262,11 @@ def test_symlinked_default_export_root_into_container_is_refused(tmp_path, monke
     否则默认根不经 `--out` 闸门，会在容器里建目录、写明文。"""
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    probe = paths.CONTAINER_DATA / "__c11_symlink_root_probe__"
+    probe = private.CONTAINER_DATA / "__c11_symlink_root_probe__"
     (home / "media").symlink_to(probe)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    with pytest.raises(errors.ContainerWriteRefused):
-        media.ensure_tree(media.export_root())
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    with pytest.raises(errors.PrivateArtifactRefused):
+        private.ensure_tree(media.export_root())
     assert not probe.exists()
 
 
@@ -274,7 +274,7 @@ def test_purge_chat_refuses_export_root_symlinked_into_container(tmp_path, monke
     """`purge --chat` 的导出物根经符号链接指进容器时，计划阶段就拒绝（rmtree 会跟随父链接）。"""
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    (home / "media").symlink_to(paths.CONTAINER_DATA / "__c11_purge_probe__")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    (home / "media").symlink_to(private.CONTAINER_DATA / "__c11_purge_probe__")
+    monkeypatch.setattr(private, "HOME_DIR", home)
     with pytest.raises(errors.PurgeRefused, match="导出目录"):
         purge.plan_chat([])

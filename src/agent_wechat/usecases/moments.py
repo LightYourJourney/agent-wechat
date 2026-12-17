@@ -4,7 +4,7 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING
 
-from .. import errors, media, paths
+from .. import errors, private
 from ._core import NeedConfirm, in_flight, pkg_clamp_limit, pkg_context, validate_months
 from .media import _resolve_out
 
@@ -35,11 +35,11 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     `out_dir` 落在微信容器目录之内时**拒绝**（C-11）——在任何读取之前叫停。
     """
     if out_dir:
-        paths.refuse_container_out(out_dir)
+        private.refuse_container_out(out_dir)
     # F1 的同族入口（review-T9 复验条件 3）：默认产物根在 HOME 下（`HOME_DIR/moments`），
     # 而本入口此前不过任何闸——相对 AGENT_WECHAT_HOME 下会经 `media.ensure_tree` 在 CWD 里
     # 建出整棵树（EA-003 的后果换了个入口）。同 `store.connect` / `keys.save_cached_hex` 的立场。
-    paths.ensure_home_dirs()
+    private.ensure_home_dirs()
     from .. import messages, moments, moments_html, retrieval, sns_media
     ctx = pkg_context(account)
     author = ctx.resolve_optional(contact, deny=deny)
@@ -51,7 +51,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     cap = pkg_clamp_limit(limit)          # 不再硬卡 2000
     do_fetch = fetch if fetch is not None else sns_media.fetch
 
-    out_root = media.ensure_tree(
+    out_root = private.ensure_tree(
         _resolve_out(out_dir) if out_dir else moments.export_root())
     report = moments.MomentsReport()
     emoji_seen: dict[str, sns_media.EmojiOutcome] = {}   # 本次导出里各表情地址的取件结果（见 `sns_media`）
@@ -95,7 +95,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     doc = moments_html.render(kept, report)
     index = out_root / "index.html"
     try:
-        paths.atomic_write(index, doc.encode("utf-8"))   # 并发/中断不留半截页
+        private.atomic_write(index, doc.encode("utf-8"))   # 并发/中断不留半截页
     except OSError as exc:
         raise errors.MediaOutputError(f"写产物失败：{index}") from exc
     try:

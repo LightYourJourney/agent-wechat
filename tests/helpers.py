@@ -16,7 +16,7 @@ from agent_wechat import messages
 
 
 def patch_atomic_failure(monkeypatch, match, *, exc, partial: bool = False):
-    """让 `paths._atomic` 的 fd 写入失败（替代旧的 `Path.write_bytes` 打桩）。
+    """让 `private._atomic` 的 fd 写入失败（替代旧的 `Path.write_bytes` 打桩）。
 
     `match(path: Path) -> bool` 按临时文件路径筛选；`exc` 是异常实例或异常工厂；
     `partial=True` 先写一半再抛（模拟磁盘写满留下半截）。

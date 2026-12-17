@@ -11,7 +11,7 @@ import types
 import pytest
 
 from agent_wechat import (account, cli, decrypt, derived, errors, exclusions, mcp_server,
-                          media, messages, moments, paths, purge, retrieval, search,
+                          media, messages, moments, private, purge, retrieval, search,
                           sns_media, store, sync, tasks, usecases)
 from agent_wechat.usecases import _core
 
@@ -56,44 +56,44 @@ def test_home_gate_rejects_a_directory_with_only_generic_subdirs(tmp_path, monke
     home = tmp_path / "home"
     (home / "tmp").mkdir(parents=True)
     (home / "media").mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
-    with pytest.raises(errors.HomeUnavailable, match="不是本工具"):
-        paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", True)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不是本工具"):
+        private.ensure_home_dirs()
     assert not (home / "index.db").exists()
 
 
 def test_home_gate_rejects_an_ancestor_of_user_home(tmp_path, monkeypatch):
     user_home = tmp_path / "Users" / "alice"
     user_home.mkdir(parents=True)
-    monkeypatch.setattr(paths.pathlib.Path, "home", classmethod(lambda cls: user_home))
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "Users")
-    with pytest.raises(errors.HomeUnavailable, match="祖先"):
-        paths.ensure_home_dirs()
+    monkeypatch.setattr(private.pathlib.Path, "home", classmethod(lambda cls: user_home))
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "Users")
+    with pytest.raises(errors.PrivateArtifactRefused, match="祖先"):
+        private.ensure_home_dirs()
 
 
 def test_home_gate_fails_closed_when_chmod_fails(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o755)
     home.chmod(0o755)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", True)
 
     def boom(*a, **k):
         raise PermissionError("denied")
-    monkeypatch.setattr(paths.os, "chmod", boom)
-    with pytest.raises(errors.HomeUnavailable, match="收紧"):
-        paths.ensure_home_dirs()
+    monkeypatch.setattr(private.os, "chmod", boom)
+    with pytest.raises(errors.PrivateArtifactRefused, match="收紧"):
+        private.ensure_home_dirs()
 
 
 def test_home_gate_rejects_a_directory_owned_by_another_user(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
-    monkeypatch.setattr(paths.os, "geteuid", lambda: -1)
-    with pytest.raises(errors.HomeUnavailable, match="不归当前用户"):
-        paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", True)
+    monkeypatch.setattr(private.os, "geteuid", lambda: -1)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
+        private.ensure_home_dirs()
 
 
 # ================================================================ 3. 子路径符号链接/容器闸门
@@ -104,10 +104,10 @@ def _container_env(tmp_path, monkeypatch):
     (home / "passphrase.json").write_text("{}")
     container = tmp_path / "bundle"
     container.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
-    monkeypatch.setattr(paths, "CONTAINER_DATA", container / "Data")
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
+    monkeypatch.setattr(private, "CONTAINER_DATA", container / "Data")
+    monkeypatch.setattr(private, "_tm_exclusion_checked", True)
     return home, container
 
 
@@ -116,7 +116,7 @@ def test_symlinked_index_db_is_refused(tmp_path, monkeypatch):
     target = container / "index.db"
     (home / "index.db").symlink_to(target)
     monkeypatch.setattr(account, "resolve_account", lambda a: ACCT)
-    with pytest.raises(errors.IndexUnavailable, match="符号链接"):
+    with pytest.raises(errors.PrivateArtifactRefused, match="符号链接"):
         with store.open():
             pass
     assert not target.exists()
@@ -127,7 +127,7 @@ def test_symlinked_exclusions_db_into_container_is_refused(tmp_path, monkeypatch
     (home / "index.db").write_bytes(b"")
     target = container / "exclusions.db"
     (home / "exclusions.db").symlink_to(target)
-    with pytest.raises(errors.IndexUnavailable, match="符号链接"):
+    with pytest.raises(errors.PrivateArtifactRefused, match="符号链接"):
         with store.open():
             pass
     assert not target.exists()
@@ -138,7 +138,7 @@ def test_symlinked_wal_into_container_is_refused(tmp_path, monkeypatch):
     (home / "exclusions.db").write_bytes(b"")
     target = container / "index.db-wal"
     (home / "index.db-wal").symlink_to(target)
-    with pytest.raises(errors.IndexUnavailable, match="符号链接"):
+    with pytest.raises(errors.PrivateArtifactRefused, match="符号链接"):
         with store.open():
             pass
     assert not target.exists()
@@ -148,7 +148,7 @@ def test_home_tmp_symlink_into_container_is_refused(tmp_path, monkeypatch):
     home, container = _container_env(tmp_path, monkeypatch)
     target = container / "tmp_probe"
     (home / "tmp").symlink_to(target)
-    with pytest.raises(errors.ContainerWriteRefused, match="临时目录"):
+    with pytest.raises(errors.PrivateArtifactRefused, match="临时目录"):
         decrypt.ensure_home_dirs()
     assert not target.exists()
 
@@ -167,7 +167,7 @@ def test_harden_db_perms_does_not_follow_a_symlink(tmp_path):
     victim.chmod(0o644)
     link = tmp_path / "index.db"
     link.symlink_to(victim)
-    store._harden_db_perms(link)
+    private.harden_file_family(link, label="索引库")
     assert victim.stat().st_mode & 0o777 == 0o644
 
 
@@ -245,7 +245,7 @@ def test_mcp_list_contacts_and_need_confirm_mark_untrusted(monkeypatch):
 
 def test_cli_readonly_queries_missing_index_do_not_create_files(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "missing" / "index.db")
     monkeypatch.setattr(account, "resolve_account", lambda a: ACCT)
     with pytest.raises(errors.IndexMissing):
@@ -267,7 +267,7 @@ def test_cli_readonly_queries_missing_index_do_not_create_files(tmp_path, monkey
 
 def test_cli_derived_and_memory_readonly_do_not_create_index(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "missing" / "index.db")
     with pytest.raises(errors.IndexMissing):
         cli.cmd_derived(types.SimpleNamespace(derived_cmd="list", account=ACCT, chat=None,
@@ -293,7 +293,7 @@ def test_chat_index_does_not_need_account_resolution_without_index(tmp_path, mon
 
 
 def test_chat_index_excludes_tombstoned_messages(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     monkeypatch.setattr(account, "resolve_account", lambda a: ACCT)
     with store.open() as con:
@@ -320,7 +320,7 @@ def test_derived_write_refuses_while_purge_is_running(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     (home / "passphrase.json").write_text("{}")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
     with tasks.claim("purge"):
@@ -358,24 +358,24 @@ def test_ensure_tree_wraps_root_open_and_close_errors(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     (home / "passphrase.json").write_text("{}")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "CONTAINER_DATA", tmp_path / "bundle" / "Data")
-    real_open = media.os.open
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "CONTAINER_DATA", tmp_path / "bundle" / "Data")
+    real_open = private.os.open
 
     def fail_root(path, *a, **k):
         if path == "/":
             raise OSError(24, "Too many open files")
         return real_open(path, *a, **k)
-    monkeypatch.setattr(media.os, "open", fail_root)
+    monkeypatch.setattr(private.os, "open", fail_root)
     with pytest.raises(errors.MediaOutputError, match="根目录"):
-        media.ensure_tree(tmp_path / "out")
+        private.ensure_tree(tmp_path / "out")
 
 
 def test_drop_aux_vectors_bumps_token_for_main_only_account(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     (home / "passphrase.json").write_text("{}")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     with store.open() as con:
         con.execute("CREATE TABLE IF NOT EXISTS vector_state(account TEXT PRIMARY KEY,"

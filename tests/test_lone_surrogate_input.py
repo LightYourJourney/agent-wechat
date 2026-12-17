@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from agent_wechat import cli, export, mcp_server, paths
+from agent_wechat import cli, export, mcp_server, private
 from test_msg_key_v10 import ACCT, T0, wx  # noqa: F401  （夹具）
 
 LONE = "\ud800"
@@ -44,8 +44,8 @@ def test_lone_surrogate_inside_a_list_and_in_an_argument_name(wx):
 
 def test_cli_undecodable_argv_is_a_one_line_error(capsys, tmp_path, monkeypatch):
     """非 UTF-8 argv 经 surrogateescape 进来：单行中文 + 退出码 1，不是 traceback。"""
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "xwechat_files")  # 不碰真实目录
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "xwechat_files")  # 不碰真实目录
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     bad = b"\xff".decode("utf-8", "surrogateescape")
     with pytest.raises(SystemExit) as e:
         cli.main(["context", "a:1:2", "--contact", bad])

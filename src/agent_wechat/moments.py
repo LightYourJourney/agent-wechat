@@ -1,6 +1,6 @@
 """朋友圈解析：sns.db 的 TimelineObject XML → 结构化动态。
 
-纯读取：不联网、不 import store/reader。解密复用既有 decrypt/keys/paths。
+纯读取：不联网、不 import store/reader。解密复用既有 decrypt/keys/private。
 除了解析，本模块还拥有**导出根的路径**（`export_root()`）——purge 的产物清单要求
 每条路径的唯一来源在拥有它的模块里。
 """
@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Iterator
 
-from . import appmsg, decrypt, errors, keys, media, paths
+from . import appmsg, decrypt, errors, keys, media, private
 
 TYPE_VIDEO_POST = 15
 KIND_IMAGE, KIND_VIDEO, KIND_OTHER = "image", "video", "other"
@@ -32,9 +32,9 @@ def export_root() -> pathlib.Path:
     """朋友圈导出根：`--out` 省略时的落点（`HOME_DIR/moments`）。
 
     **调用时求值**，理由见 `media.export_root()`：purge 的红线 fixture 靠 monkeypatch
-    `paths.HOME_DIR` 保护测试不碰真实数据，import 时绑定值的常量会绕过它。
+    `private.HOME_DIR` 保护测试不碰真实数据，import 时绑定值的常量会绕过它。
     """
-    return paths.HOME_DIR / "moments"
+    return private.HOME_DIR / "moments"
 
 
 def split_url(url: str | None) -> urllib.parse.SplitResult | None:
@@ -436,7 +436,7 @@ def iter_posts(account: str, *, chat_filter: str | None = None,
     解析失败的单条（XML 畸形 / 不是朋友圈结构）计入 `report.failed` 并跳过，不中断整批；
     `report=None` 表示只读遍历（真机探针），不计数。
     """
-    db = paths.db_storage(account) / "sns" / "sns.db"
+    db = private.db_storage(account) / "sns" / "sns.db"
     if not db.exists():
         raise errors.DataNotFound(f"{db} 不存在（该微信版本可能没有朋友圈库）")
     want = set(months) if months else None

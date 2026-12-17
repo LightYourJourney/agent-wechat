@@ -27,7 +27,7 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
   `reader.py` 与 `media.py`（媒体侧直接读 `VoiceInfo`/`Name2Id` 与 kvcomm 文件名）；
   schema 变化改 `schema.py` 与 [schema-4.1.13.md](schema-4.1.13.md)
 - **自验证门不可绕过**：任何密钥候选必须过 `keys.page1_hmac_ok`；禁止"看起来像就采用"
-- **路径注入**：模块不硬编码 `Path.home()`，通过 `paths.HOME_DIR`（可被环境变量覆盖）
+- **路径注入**：模块不硬编码 `Path.home()`，通过 `private.HOME_DIR`（可被环境变量覆盖）
   引用，保证可测试性
 
 ## 3. 测试策略

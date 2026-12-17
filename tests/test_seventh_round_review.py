@@ -13,7 +13,7 @@ import threading
 
 import pytest
 
-from agent_wechat import (errors, media, messages, mcp_server, msgextra, paths, purge,
+from agent_wechat import (errors, media, messages, mcp_server, msgextra, private, purge,
                           store, sync, usecases, vector, webui)
 
 ACCT = "wxid_testacct01_ab12"
@@ -30,9 +30,9 @@ def _md5(chat: str) -> str:
 def test_launchd_plist_refuses_home_inside_container(tmp_path, monkeypatch):
     bundle = tmp_path / "bundle"
     bundle.mkdir()
-    monkeypatch.setattr(paths, "CONTAINER_DATA", bundle / "Data")
-    monkeypatch.setattr(paths, "HOME_DIR", bundle / "Data" / "home")
-    with pytest.raises(errors.ContainerWriteRefused):
+    monkeypatch.setattr(private, "CONTAINER_DATA", bundle / "Data")
+    monkeypatch.setattr(private, "HOME_DIR", bundle / "Data" / "home")
+    with pytest.raises(errors.PrivateArtifactRefused):
         sync.launchd_plist()
 
 
@@ -40,8 +40,8 @@ def test_launchd_plist_refuses_an_unrelated_home_directory(tmp_path, monkeypatch
     home = tmp_path / "docs"
     home.mkdir()
     (home / "notes.txt").write_text("x", encoding="utf-8")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    with pytest.raises(errors.HomeUnavailable):
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    with pytest.raises(errors.PrivateArtifactRefused):
         sync.launchd_plist()
 
 
@@ -49,7 +49,7 @@ def test_launchd_plist_accepts_a_custom_home_with_a_marker(tmp_path, monkeypatch
     home = tmp_path / "custom"
     home.mkdir()
     (home / "passphrase.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     d = plistlib.loads(sync.launchd_plist().encode())
     assert d["EnvironmentVariables"] == {"AGENT_WECHAT_HOME": str(home)}
 
@@ -127,7 +127,7 @@ def test_webui_diagnostics_scrubs_engine_error_paths(tmp_path, monkeypatch):
 def test_execute_chat_continues_when_drop_ann_refuses(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     md5 = _md5(CHAT)
     with store.open() as con:
@@ -139,7 +139,7 @@ def test_execute_chat_continues_when_drop_ann_refuses(tmp_path, monkeypatch):
     export_dir.mkdir(parents=True)
     (export_dir / "x.txt").write_text("x", encoding="utf-8")
     monkeypatch.setattr(vector, "drop_ann", lambda acct: (_ for _ in ()).throw(
-        errors.ContainerWriteRefused("拒绝写入")))
+        errors.PrivateArtifactRefused("拒绝写入")))
     plan = purge.plan_chat([{"account": ACCT, "chat_id": CHAT}])
     reports = purge.execute_chat(plan)
     assert reports[0].export_removed is True
@@ -150,7 +150,7 @@ def test_execute_chat_continues_when_drop_ann_refuses(tmp_path, monkeypatch):
 
 def test_apply_dirty_translates_failure_bookkeeping_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     con = vector.connect()
     try:
         store.upsert_batch(con, [messages.make_row(
@@ -214,8 +214,8 @@ def test_get_message_parts_budget_covers_unanswered(tmp_path, monkeypatch):
 
 def test_ensure_tree_expands_and_resolves_the_root(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(paths, "CONTAINER_DATA", tmp_path / "bundle" / "Data")
-    p = media.ensure_tree(pathlib.Path("~/aw-export"), "chat")
+    monkeypatch.setattr(private, "CONTAINER_DATA", tmp_path / "bundle" / "Data")
+    p = private.ensure_tree(pathlib.Path("~/aw-export"), "chat")
     assert p == (tmp_path / "aw-export" / "chat").resolve()
     assert p.is_dir()
 
@@ -225,7 +225,7 @@ def test_ensure_tree_expands_and_resolves_the_root(tmp_path, monkeypatch):
 def _chat_index_env(tmp_path, monkeypatch, accounts=("acct",)):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
 
     def _not_running(account):
@@ -257,7 +257,7 @@ def test_chat_index_wechat_not_running_and_empty_index_falls_back_to_md5(
         tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     monkeypatch.setattr("agent_wechat.account.resolve_account",
                         lambda account: (_ for _ in ()).throw(errors.AccountNotFound("x")))
@@ -289,7 +289,7 @@ def test_chat_index_explicit_missing_account_does_not_fall_back(tmp_path, monkey
 def _purge_ro_env(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open() as con:
         store.upsert_batch(con, [messages.make_row(

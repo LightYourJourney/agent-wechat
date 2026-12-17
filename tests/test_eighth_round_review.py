@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import errors, exclusions, paths, store, sync
+from agent_wechat import errors, exclusions, private, store, sync
 
 SEC_ACCT = "wxid_testacct01_ab12"
 SEC_CHAT = "wxid_friend01"
@@ -48,15 +48,15 @@ def test_readonly_connect_refuses_unsafe_home_without_mkdir_or_chmod(
     db = shared / "index.db"
     con = store.connect(db)                  # 在共享目录里造出真实 index.db
     con.close()
-    monkeypatch.setattr(paths, "HOME_DIR", shared)
+    monkeypatch.setattr(private, "HOME_DIR", shared)
     monkeypatch.setattr(store, "DB_PATH", db)
-    monkeypatch.setattr(paths, "protected_system_dirs",
+    monkeypatch.setattr(private, "protected_system_dirs",
                         lambda: frozenset({shared.resolve()}))
-    monkeypatch.setattr(paths, "ensure_home_dirs",
+    monkeypatch.setattr(private, "ensure_home_dirs",
                         lambda: (_ for _ in ()).throw(
                             AssertionError("只读入口不得建目录或收紧权限")))
     with store.readonly_scope():
-        with pytest.raises(errors.HomeUnavailable, match="系统或共享目录"):
+        with pytest.raises(errors.PrivateArtifactRefused, match="系统或共享目录"):
             store.connect()
     assert _mode(shared) == 0o755, "只读入口不得改目录权限"
     assert db.exists()
@@ -67,7 +67,7 @@ def test_readonly_connect_does_not_create_a_missing_home(tmp_path, monkeypatch):
         pass
     ghost = tmp_path / "ghost-home"
     assert not ghost.exists()
-    monkeypatch.setattr(paths, "HOME_DIR", ghost)
+    monkeypatch.setattr(private, "HOME_DIR", ghost)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     with store.readonly_scope():
         con = store.connect()
@@ -85,8 +85,8 @@ def _launchd_env(tmp_path, monkeypatch):
     home.mkdir(mode=0o700)
     (home / "passphrase.json").write_text("{}", encoding="utf-8")
     agents = tmp_path / "LaunchAgents"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "launch_agents_dir", lambda: agents)
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "launch_agents_dir", lambda: agents)
     return home, agents
 
 
@@ -115,7 +115,7 @@ def test_schedule_install_refuses_symlinked_launchd_log(tmp_path, monkeypatch):
     victim.write_text("keep", encoding="utf-8")
     victim.chmod(0o644)
     (home / sync.LAUNCHD_LOGS[0]).symlink_to(victim)
-    with pytest.raises(errors.HomeUnavailable):
+    with pytest.raises(errors.PrivateArtifactRefused):
         sync.schedule_install()
     assert victim.read_text(encoding="utf-8") == "keep"
     assert _mode(victim) == 0o644, "不跟随符号链接改目标权限"
@@ -128,8 +128,8 @@ def test_schedule_install_fchmod_failure_is_home_unavailable(tmp_path, monkeypat
     def boom(_fd, _mode):
         raise OSError(1, "Operation not permitted")
 
-    monkeypatch.setattr(sync.os, "fchmod", boom)
-    with pytest.raises(errors.HomeUnavailable):
+    monkeypatch.setattr(private.os, "fchmod", boom)
+    with pytest.raises(errors.PrivateArtifactRefused):
         sync.schedule_install()
     assert not agents.exists()
 
@@ -143,7 +143,8 @@ def test_harden_db_perms_tightens_whole_family_and_skips_missing(tmp_path):
     for p in family:
         p.write_bytes(b"x")
         p.chmod(0o644)
-    store._harden_db_perms(db, tmp_path / "missing.db")
+    private.harden_file_family(db, label="索引库")
+    private.harden_file_family(tmp_path / "missing.db", label="索引库")
     assert [_mode(p) for p in family] == [0o600] * 4
 
 
@@ -154,9 +155,9 @@ def test_harden_db_perms_fchmod_failure_raises_index_unavailable(tmp_path, monke
     def boom(_fd, _mode):
         raise OSError(1, "Operation not permitted")
 
-    monkeypatch.setattr(store.os, "fchmod", boom)
-    with pytest.raises(errors.IndexUnavailable) as ei:
-        store._harden_db_perms(db)
+    monkeypatch.setattr(private.os, "fchmod", boom)
+    with pytest.raises(errors.PrivateArtifactRefused) as ei:
+        private.harden_file_family(db, label="索引库")
     assert "0600" in str(ei.value) and ei.value.hint
 
 
@@ -164,9 +165,9 @@ def test_harden_db_perms_owner_mismatch_raises_index_unavailable(tmp_path, monke
     db = tmp_path / "index.db"
     db.write_bytes(b"x")
     real_uid = os.geteuid()
-    monkeypatch.setattr(store.os, "geteuid", lambda: real_uid + 1)
-    with pytest.raises(errors.IndexUnavailable, match="不归当前用户"):
-        store._harden_db_perms(db)
+    monkeypatch.setattr(private.os, "geteuid", lambda: real_uid + 1)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
+        private.harden_file_family(db, label="索引库")
 
 
 def test_connect_surfaces_harden_failure_as_index_unavailable(tmp_path, monkeypatch):
@@ -176,15 +177,15 @@ def test_connect_surfaces_harden_failure_as_index_unavailable(tmp_path, monkeypa
     def boom(_fd, _mode):
         raise OSError(1, "Operation not permitted")
 
-    monkeypatch.setattr(store.os, "fchmod", boom)
-    with pytest.raises(errors.IndexUnavailable):
+    monkeypatch.setattr(private.os, "fchmod", boom)
+    with pytest.raises(errors.PrivateArtifactRefused):
         store.connect()
 
 
 def _exclusions_db(tmp_path, monkeypatch) -> tuple[pathlib.Path, pathlib.Path]:
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open() as con:
         exclusions.add(con, [("acct|md5|message_0.db|1", "acct", "md5")])
@@ -211,8 +212,8 @@ def test_standalone_write_harden_failure_raises_index_unavailable(tmp_path, monk
     def boom(_fd, _mode):
         raise OSError(1, "Operation not permitted")
 
-    monkeypatch.setattr(exclusions.os, "fchmod", boom)
-    with pytest.raises(errors.IndexUnavailable, match="收紧到 0600"):
+    monkeypatch.setattr(private.os, "fchmod", boom)
+    with pytest.raises(errors.PrivateArtifactRefused, match="收紧到 0600"):
         with exclusions.standalone(store.DB_PATH):
             pass
 
@@ -416,7 +417,7 @@ from types import SimpleNamespace
 import pytest
 import sqlite_vec
 
-from agent_wechat import (bootstrap, errors, messages, paths, purge, store, tasks, usecases,
+from agent_wechat import (bootstrap, errors, messages, private, purge, store, tasks, usecases,
                           vector)
 from agent_wechat.usecases import memory
 from helpers import mk_row
@@ -432,7 +433,7 @@ def test_recent_and_chat_export_survive_missing_contact_db(tmp_path, monkeypatch
     root = tmp_path / "no-contact"
     build_shard(root, ACCT, "message_0.db",
                 {FRIEND: [(1, 1, 1, T0 + 1, "你好", 0)]}, [FRIEND])
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
 
     res = usecases.recent_messages(FRIEND, limit=5, account=ACCT)
     assert [m.content for m in res.messages] == ["你好"]
@@ -451,7 +452,7 @@ def test_recent_and_chat_export_survive_missing_contact_db(tmp_path, monkeypatch
 def _isolated_index(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
 
     class _Ctx:
@@ -521,10 +522,10 @@ def test_capture_mkstemp_oserror_becomes_capture_error(monkeypatch):
 # ================================================================ 4. MCP out roots 展开失败
 
 def test_mcp_out_roots_unexpandable_tilde_is_out_dir_refused(monkeypatch):
-    monkeypatch.setenv(paths.MCP_OUT_ROOTS_ENV, "~nosuchuser_aw_eighth_round")
-    with pytest.raises(errors.OutDirRefused) as ei:
-        paths.mcp_out_roots()
-    assert paths.MCP_OUT_ROOTS_ENV in (ei.value.hint or "")
+    monkeypatch.setenv(private.MCP_OUT_ROOTS_ENV, "~nosuchuser_aw_eighth_round")
+    with pytest.raises(errors.PrivateArtifactRefused) as ei:
+        private.mcp_out_roots()
+    assert private.MCP_OUT_ROOTS_ENV in (ei.value.hint or "")
 
 
 # ================================================================ 5. tasks.status 排序键类型归一化

@@ -29,7 +29,7 @@ import time
 from collections.abc import Iterator
 
 from . import account as account_mod
-from . import decrypt, errors, export, keys, migrations, paths, store, tasks, vector
+from . import decrypt, errors, export, keys, migrations, private, store, tasks, vector
 
 MIN_FREE_BYTES = 200 * 1024 * 1024        # 同步前至少留 200 MB
 LOCK_NAME = "sync.lock"
@@ -108,11 +108,11 @@ class _Abort(Exception):
 @contextlib.contextmanager
 def _sync_lock() -> Iterator[None]:
     """**全局**非阻塞排他锁。被占用时抛 `SyncBusy`（不是故障，是并发）。"""
-    paths.ensure_home_dirs()
-    lock = paths.HOME_DIR / LOCK_NAME
-    paths.refuse_container_write(lock, what="同步锁")
+    private.ensure_home_dirs()
+    lock = private.HOME_DIR / LOCK_NAME
+    private.refuse_container_write(lock, what="同步锁")
     try:
-        f = paths.open_append_private(lock)
+        f = private.open_append_private(lock)
     except OSError as exc:
         raise errors.HomeUnavailable(
             f"无法建立同步锁：{exc}",
@@ -134,7 +134,7 @@ def _sync_lock() -> Iterator[None]:
 
 def _free_bytes() -> int:
     try:
-        return shutil.disk_usage(paths.HOME_DIR).free
+        return shutil.disk_usage(private.HOME_DIR).free
     except OSError:
         return 0
 
@@ -162,11 +162,11 @@ def _model_cache_ready() -> bool:
 
 def _append_log(rec: dict) -> None:
     """JSONL 一行，只含计数与状态。文件 0600（含账号标识，不含内容）。"""
-    path = paths.HOME_DIR / LOG_NAME
+    path = private.HOME_DIR / LOG_NAME
     try:
         # `sync.log` 若被换成指向容器的符号链接，追加会写进只读的微信目录——写前拒绝，当作写不进去。
-        paths.refuse_container_write(path, what="同步日志")
-        with paths.open_append_private(path) as f:
+        private.refuse_container_write(path, what="同步日志")
+        with private.open_append_private(path) as f:
             f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
     except (OSError, errors.AgentWeChatError):
         pass          # 日志写不进去不该让同步失败
@@ -222,18 +222,18 @@ def diagnose(account: str | None = None) -> dict:
     out["wechat"] = {"running": st.running, "current": st.current,
                      "accounts": len(st.accounts)}
     try:
-        out["source"]["accounts"] = len(paths.account_dirs())
+        out["source"]["accounts"] = len(private.account_dirs())
         if account:
-            out["source"]["shards"] = len(paths.message_shards(account))
+            out["source"]["shards"] = len(private.message_shards(account))
     except errors.AgentWeChatError as exc:
         out["problems"].append(f"源目录读不了：{exc}")
-    out["source"]["container"] = paths.XWECHAT_FILES.exists()
+    out["source"]["container"] = private.XWECHAT_FILES.exists()
     # 看**该账号**有没有缓存的密钥：缓存文件在、里面却没有这个账号（或文件损坏）时，导出照样要先
     # bootstrap。没给 --account 就按当前登录账号判（与其它子命令「省略即当前登录账号」同口径）；
     # 连登录账号都判不出时才退回只看文件在不在——没有账号可比对，只能说「有没有缓存」。
     who = account or st.current
     try:
-        out["key"]["cached"] = (keys.load_cached_hex(paths.bare_wxid(who)) is not None
+        out["key"]["cached"] = (keys.load_cached_hex(private.bare_wxid(who)) is not None
                                 if who else keys.CACHE_FILE.exists())
     except errors.AgentWeChatError as exc:
         out["problems"].append(f"密钥缓存读不了：{exc}")
@@ -245,7 +245,7 @@ def diagnose(account: str | None = None) -> dict:
                                "（`uv sync` 装回 sqlcipher3-wheels，或 brew install sqlcipher）")
 
     try:
-        stat = os.stat(paths.HOME_DIR)
+        stat = os.stat(private.HOME_DIR)
         mode = stat.st_mode & 0o777
         out["permissions"] = {"home_mode": oct(mode), "private": mode & 0o077 == 0}
         if not out["permissions"]["private"]:
@@ -603,7 +603,7 @@ def run_sync(account: str | None = None, *, full: bool = False,
 # ---------- 日志清理 ----------
 
 def log_path() -> pathlib.Path:
-    return paths.HOME_DIR / LOG_NAME
+    return private.HOME_DIR / LOG_NAME
 
 
 def clean_logs(*, yes: bool) -> dict:
@@ -612,8 +612,8 @@ def clean_logs(*, yes: bool) -> dict:
     launchd 的两个日志装的是 `sync --json` 的信封（含 detail/hint），一并算作同步日志。
     与 `ensure_home_dirs` 共用数据目录位置闸门（相对路径 / 容器 / 系统或共享目录 / 非本工具目录拒绝）。
     """
-    paths.refuse_unsafe_home_location()
-    paths_ = [log_path(), *(paths.HOME_DIR / n for n in LAUNCHD_LOGS)]
+    private.refuse_unsafe_home_location()
+    paths_ = [log_path(), *(private.HOME_DIR / n for n in LAUNCHD_LOGS)]
     try:
         existing = [p for p in paths_ if p.exists()]
         size = sum(p.stat().st_size for p in existing)
@@ -649,9 +649,9 @@ def launchd_plist(*, account: str | None = None,
     # 数据目录的位置闸门与 `ensure_home_dirs` / `logs clean` 同一份：填进 plist 的
     # StandardOutPath / StandardErrorPath 由 launchd 在进程启动前自行打开，绕得过 Python
     # 侧任何写闸门——HOME 在容器 / 系统目录 / 相对路径时必须在生成 plist 之前拒绝。
-    paths.refuse_unsafe_home_location()
+    private.refuse_unsafe_home_location()
     for name in LAUNCHD_LOGS:
-        paths.refuse_container_write(paths.HOME_DIR / name, what="launchd 日志")
+        private.refuse_container_write(private.HOME_DIR / name, what="launchd 日志")
     args = [_program(), "sync", "--json"]
     if account:
         args += ["--account", account]
@@ -663,58 +663,41 @@ def launchd_plist(*, account: str | None = None,
         # launchd 在 Python 之外创建 StandardOutPath / StandardErrorPath；不写 Umask 时按默认
         # 0644 落盘，日志里的账号/错误信封会对同机其他用户可读。
         "Umask": 0o077,
-        "StandardOutPath": str(paths.HOME_DIR / LAUNCHD_LOGS[0]),
-        "StandardErrorPath": str(paths.HOME_DIR / LAUNCHD_LOGS[1]),
+        "StandardOutPath": str(private.HOME_DIR / LAUNCHD_LOGS[0]),
+        "StandardErrorPath": str(private.HOME_DIR / LAUNCHD_LOGS[1]),
     }
     # 自定义数据目录要带进定时任务：launchd 起的进程没有当前 shell 的环境变量，不写的话它会
     # 同步进默认的 `~/.agent-wechat`，而上面两个日志路径却指着自定义目录——安装时看着一切正常，
     # 实际同步到了另一个地方。只在数据目录不是默认值时写（默认安装的 plist 保持原样）。
-    if paths.HOME_DIR != pathlib.Path.home() / ".agent-wechat":
-        payload["EnvironmentVariables"] = {"AGENT_WECHAT_HOME": str(paths.HOME_DIR)}
+    if private.HOME_DIR != pathlib.Path.home() / ".agent-wechat":
+        payload["EnvironmentVariables"] = {"AGENT_WECHAT_HOME": str(private.HOME_DIR)}
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False).decode("utf-8")
-
-
-def _prepare_launchd_log(path: pathlib.Path) -> None:
-    """以 0600 预建/收紧 launchd 日志（launchd 自己在 Python 之外打开这两个路径）。
-
-    `O_NOFOLLOW` 不跟随符号链接；已存在文件先校验属主再 `fchmod(0600)`。容器写闸拒绝照旧
-    （`ContainerWriteRefused`）；其余打开/属主/收紧失败翻成 `HomeUnavailable`。"""
-    paths.refuse_container_write(path, what="launchd 日志")
-    fd = -1
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-        st = os.fstat(fd)
-        if st.st_uid != os.geteuid():
-            raise PermissionError(f"日志文件不归当前用户所有：{path.name}")
-        os.fchmod(fd, 0o600)
-    except OSError as exc:
-        raise errors.HomeUnavailable(
-            f"无法准备 launchd 日志：{exc}",
-            hint="检查数据目录下 sync.launchd.out.log / sync.launchd.err.log 的权限与属主，"
-                 "或删掉后重试") from exc
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 def schedule_install(*, account: str | None = None,
                      interval_minutes: int = 360) -> pathlib.Path:
     """写 plist 到真实家目录的 `~/Library/LaunchAgents/`。**不加载**（默认不启用）。"""
-    dest = paths.launch_agents_dir() / f"{LABEL}.plist"
+    dest = private.launch_agents_dir() / f"{LABEL}.plist"
     # 先生成内容（相对路径等校验在这里报错），再建目录：拒绝时不留下空的 LaunchAgents 目录
     body = launchd_plist(account=account, interval_minutes=interval_minutes)
     # LaunchAgents 目录本身可能是符号链接（指向微信容器时不许把 plist 写进去）。
-    paths.refuse_container_write(paths.launch_agents_dir(), what="LaunchAgents 目录")
+    private.refuse_container_write(private.launch_agents_dir(), what="LaunchAgents 目录")
     # 先把两个日志以 0600 建好/收紧：launchd 启动进程时只会打开已存在的文件沿用权限，
     # 否则会按自身默认（0644）创建。放在建目录/写 plist 之前，准备失败不留半截安装。
     for name in LAUNCHD_LOGS:
-        _prepare_launchd_log(paths.HOME_DIR / name)
+        log = private.HOME_DIR / name
+        private.refuse_container_write(log, what="launchd 日志")
+        try:
+            with private.open_append_private(log):
+                pass
+        except OSError as exc:
+            raise errors.HomeUnavailable(
+                f"无法准备 launchd 日志：{exc}",
+                hint="检查数据目录下 sync.launchd.out.log / sync.launchd.err.log 的权限与属主，"
+                     "或删掉后重试") from exc
     try:
-        paths.launch_agents_dir().mkdir(parents=True, exist_ok=True)
-        paths.atomic_write(dest, body, mode=0o600)
+        private.launch_agents_dir().mkdir(parents=True, exist_ok=True)
+        private.atomic_write(dest, body, mode=0o600)
     except OSError as exc:
         raise errors.HomeUnavailable(
             f"无法写入 LaunchAgent：{exc}",
@@ -723,9 +706,9 @@ def schedule_install(*, account: str | None = None,
 
 
 def schedule_uninstall() -> bool:
-    dest = paths.launch_agents_dir() / f"{LABEL}.plist"
+    dest = private.launch_agents_dir() / f"{LABEL}.plist"
     # 卸载只删名字，但父目录若是指向容器的符号链接，unlink 仍会删到容器里的同名文件。
-    paths.refuse_container_write(paths.launch_agents_dir(), what="LaunchAgents 目录")
+    private.refuse_container_write(private.launch_agents_dir(), what="LaunchAgents 目录")
     try:
         if dest.is_symlink() or dest.exists():
             dest.unlink()
@@ -739,7 +722,7 @@ def schedule_uninstall() -> bool:
 
 def schedule_commands(account: str | None = None) -> dict:
     """启用/停用/查看的具体命令（打印给人执行，程序自己不跑）。"""
-    dest = paths.launch_agents_dir() / f"{LABEL}.plist"
+    dest = private.launch_agents_dir() / f"{LABEL}.plist"
     uid = os.getuid()
     return {
         "plist": str(dest),

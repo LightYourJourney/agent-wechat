@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import paths, store, vector
+from agent_wechat import private, store, vector
 from helpers import mk_row
 
 ACCT = "wxid_t_a1b2"
@@ -27,7 +27,7 @@ class FakeEmbedder:
 def test_chats_in_index_uses_covering_index_and_matches_semantics(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open() as con:
         store.upsert_batch(con, [
@@ -64,7 +64,7 @@ def _trace_connect(trace: list[str]):
 def test_empty_incremental_vector_build_skips_full_table_count(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(vector, "MODEL_CACHE_DIR", home / "models")
     with store.open() as con:
@@ -88,7 +88,7 @@ def test_empty_incremental_vector_build_skips_full_table_count(tmp_path, monkeyp
 def test_incremental_vector_build_still_updates_after_new_message(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(vector, "MODEL_CACHE_DIR", home / "models")
     with store.open() as con:
@@ -106,7 +106,7 @@ def test_incremental_vector_build_still_updates_after_new_message(tmp_path, monk
 def test_empty_incremental_with_skipped_messages_updates_meta(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(vector, "MODEL_CACHE_DIR", home / "models")
     with store.open() as con:

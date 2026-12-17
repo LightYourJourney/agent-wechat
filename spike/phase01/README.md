@@ -5,7 +5,7 @@ Phase 03 复测见 [phase-03-acceptance-report.md](../../docs/audit/phase-03-acc
 
 Phase 01 的其余原型（进程内 SQLCipher、tmutil、嵌入批、FTS 批量）已在 Phase 02 / 03 正式集成进
 `src/`，原型脚本随之删除、未入库——它们猴补丁的接口集成后已经变了，留着只会给出错误的对照。
-对应的正式实现：`decrypt.open_db`、`paths.ensure_home_dirs`、`vector.EMBED_BATCH`、
+对应的正式实现：`decrypt.open_db`、`private.ensure_home_dirs`、`vector.EMBED_BATCH`、
 `store.fts_bulk_begin` / `fts_bulk_finish`。
 
 | 文件 | 内容 |

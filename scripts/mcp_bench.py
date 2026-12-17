@@ -114,7 +114,7 @@ def build_env(tmp: pathlib.Path, chats: int, per_chat: int, groups: int = 0,
     from test_reader_export_pipeline import (  # pyright: ignore[reportMissingImports]
         ACCT, PW, SELF, T0, build_shard, enc_db)
 
-    from agent_wechat import account, keys, paths, store
+    from agent_wechat import account, keys, private, store
     root, home = tmp / "xwechat_files", pathlib.Path(os.environ["AGENT_WECHAT_HOME"])
     friends = [f"bench_friend{i:02d}" for i in range(chats)]
     ds = root / ACCT / "db_storage"
@@ -148,8 +148,8 @@ def build_env(tmp: pathlib.Path, chats: int, per_chat: int, groups: int = 0,
                           _text(lid * 7 + ci * 3), 0)
                          for lid in lids]
                      for ci, f in enumerate(friends)}, users)
-    paths.XWECHAT_FILES = root
-    paths.HOME_DIR = home
+    private.XWECHAT_FILES = root
+    private.HOME_DIR = home
     keys.CACHE_FILE = home / "passphrase.json"
     store.DB_PATH = home / "index.db"
     keys.save_cached_hex(SELF, PW.encode().hex())

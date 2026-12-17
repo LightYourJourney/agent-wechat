@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from agent_wechat import errors, keys, messages, paths, purge, store, sync, tasks, vector
+from agent_wechat import errors, keys, messages, private, purge, store, sync, tasks, vector
 
 from test_reader_export_pipeline import ACCT
 from test_sync_ops import _env
@@ -119,7 +119,7 @@ def _row(chat_id: str, n: int) -> messages.MessageRow:
 def purge_home(monkeypatch, tmp_path):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
@@ -204,7 +204,7 @@ def test_vacuum_keeps_derived_fts_aligned_with_derived_text(tmp_path):
 # ---------------------------------------------------------------- ⑤ purge 的相对路径文案
 
 def test_relative_home_hint_no_longer_blames_an_empty_value():
-    """EA-003 起空值已在 paths 侧回落默认目录；能走到这里的只剩相对路径。"""
+    """EA-003 起空值已在 private 侧回落默认目录；能走到这里的只剩相对路径。"""
     with pytest.raises(errors.PurgeRefused) as ei:
         purge._check_home_is_sane(pathlib.Path("data"))
     assert "空值" not in (ei.value.hint or "")

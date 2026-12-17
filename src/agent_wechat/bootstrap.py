@@ -31,7 +31,7 @@ import tempfile
 import time
 from typing import Callable
 
-from . import account, keys, paths
+from . import account, keys, private
 from .errors import CaptureError
 
 # lldb 捕获脚本的临时文件前缀：核查端（purge 的 tmp_leaks 探测）从这里取值，别写第二份。
@@ -296,7 +296,7 @@ def bootstrap(timeout: int = DEFAULT_TIMEOUT,
     st = account.status()
     if not st.logged_in:
         raise CaptureError("无法确定当前登录账号，请先登录微信")
-    bare = paths.bare_wxid(st.current)  # type: ignore[arg-type]
+    bare = private.bare_wxid(st.current)  # type: ignore[arg-type]
 
     emit(BootstrapProgress("account", bare=bare, pid=st.pid))
     emit(BootstrapProgress("attach"))

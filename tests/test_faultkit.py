@@ -28,7 +28,7 @@ def test_short_write_leaves_partial_then_raises(tmp_path, monkeypatch):
 
 def test_expect_project_error_requires_hint_and_keyword():
     def boom():
-        raise errors.ContainerWriteRefused("拒绝写进容器", hint="换目录")
+        raise errors.PrivateArtifactRefused("拒绝写进容器", hint="换目录")
     expect_project_error(boom, keyword="容器")
 
 

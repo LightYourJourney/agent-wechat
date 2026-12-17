@@ -1,4 +1,4 @@
-"""第三轮审查在 store / exclusions / bootstrap / keys / paths 上确认的修复，每条一个修前会红的用例。"""
+"""第三轮审查在 store / exclusions / bootstrap / keys / private 上确认的修复，每条一个修前会红的用例。"""
 from __future__ import annotations
 
 import sqlite3
@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from agent_wechat import bootstrap, errors, exclusions, keys, messages, paths, store
+from agent_wechat import bootstrap, errors, exclusions, keys, messages, private, store
 
 _REAL = "wxid_abc123def456"
 _MD5 = messages.chat_md5(_REAL)
@@ -15,7 +15,7 @@ _MD5 = messages.chat_md5(_REAL)
 
 @pytest.fixture
 def con(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     c = store.connect(tmp_path / "index.db")
     yield c
     c.close()
@@ -206,16 +206,16 @@ def test_save_cached_hex_no_corrupt_file_for_empty_or_healthy_cache():
     assert not saved.exists()
 
 
-# ---------- 9. paths._name_shape：非 ASCII → ? ----------
+# ---------- 9. private._name_shape：非 ASCII → ? ----------
 
 def test_name_shape_masks_non_ascii_characters():
     """非 ASCII 字符（含中文）修前原样输出，`status` 的 unrecognized 列表会把目录名整个打出来，
     与「只给形状」的隐私说明不符。修后→`?`，ASCII 字母→a、数字→0、ASCII 标点原样。"""
-    assert paths._name_shape("张三_wxid-12.ab@x") == "??_aaaa-00.aa@a"
-    assert paths._name_shape("é٣") == "??"       # 非 ASCII 的字母 / 数字同样遮掉
+    assert private._name_shape("张三_wxid-12.ab@x") == "??_aaaa-00.aa@a"
+    assert private._name_shape("é٣") == "??"       # 非 ASCII 的字母 / 数字同样遮掉
 
 
-# ---------- 10. paths.sweep_stale_tmp：pid 被复用 ----------
+# ---------- 10. private.sweep_stale_tmp：pid 被复用 ----------
 
 def test_sweep_stale_tmp_removes_tmp_whose_pid_was_reused_by_later_process(tmp_path, monkeypatch):
     """只用 `pid_alive` 时，pid 被无关进程复用后残留永不清理（tmp 里可能是密钥缓存半成品）。
@@ -223,10 +223,10 @@ def test_sweep_stale_tmp_removes_tmp_whose_pid_was_reused_by_later_process(tmp_p
     dest = tmp_path / "passphrase.json"
     tmp = tmp_path / "passphrase.json.4242.7.tmp"
     tmp.write_text("half")
-    monkeypatch.setattr(paths, "pid_alive", lambda pid: True)
-    monkeypatch.setattr(paths, "pid_started_after", lambda pid, ts: False)
-    paths.sweep_stale_tmp(dest)
+    monkeypatch.setattr(private, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(private, "pid_started_after", lambda pid, ts: False)
+    private.sweep_stale_tmp(dest)
     assert tmp.exists()                      # 判不出来：保守不清
-    monkeypatch.setattr(paths, "pid_started_after", lambda pid, ts: True)
-    paths.sweep_stale_tmp(dest)
+    monkeypatch.setattr(private, "pid_started_after", lambda pid, ts: True)
+    private.sweep_stale_tmp(dest)
     assert not tmp.exists()

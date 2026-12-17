@@ -9,7 +9,7 @@ import uuid
 
 import pytest
 
-from agent_wechat import errors, exclusions, export, keys, messages, paths, retrieval, store
+from agent_wechat import errors, exclusions, export, keys, messages, private, retrieval, store
 from helpers import mk_row
 from test_reader_export_pipeline import (FRIEND, PW, SELF, T0, build_shard, enc_db,
                                          md5)
@@ -33,8 +33,8 @@ def wx(tmp_path, monkeypatch):
         "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
                       "owner TEXT, ext_buffer BLOB)", []),
     })
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / f"index-{uuid.uuid4().hex[:8]}.db")
     keys.save_cached_hex(SELF, PW.encode().hex())
@@ -146,7 +146,7 @@ def _downgrade_to_v9(db) -> None:
 
 
 def test_v10_migration_rekeys_every_table_and_keeps_ids(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     db = tmp_path / "index.db"
     con = store.connect(db)
     rows = [mk_row(ACCT, FRIEND, i, f"正文{i}", ts=T0 + i) for i in (1, 2, 3)]
@@ -196,7 +196,7 @@ def test_v10_migration_rekeys_every_table_and_keeps_ids(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def con(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     c = store.connect(tmp_path / "index.db")
     yield c

@@ -15,7 +15,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import (appmsg, cli, decrypt, errors, export, mcp_server, media, messages, paths,
+from agent_wechat import (appmsg, cli, decrypt, errors, export, mcp_server, media, messages, private,
                           reader, search, sns_media, store, sync, usecases)
 
 import test_media as tm
@@ -388,7 +388,7 @@ def moments_env(tmp_path, monkeypatch):
 
 
 def _three_posts_with_the_same_emoji() -> None:
-    c = sqlite3.connect(paths.db_storage(mom.ACCT) / "sns" / "sns.db")
+    c = sqlite3.connect(private.db_storage(mom.ACCT) / "sns" / "sns.db")
     for tid in (2, 3):
         c.execute("INSERT INTO SnsTimeLine(tid, user_name, content) VALUES (?,'u',?)",
                   (tid, mom.XML.replace("<id>P1</id>", f"<id>P{tid}</id>")))

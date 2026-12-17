@@ -23,7 +23,7 @@ from agent_wechat import (
     errors,
     mcp_server,
     messages,
-    paths,
+    private,
     purge,
     reader,
     search,
@@ -52,7 +52,7 @@ def _row(acct: str, chat: str, lid: int, content: str, ts: int = 1_700_000_000,
 def test_container_verdict_fail_closed_on_eacces_and_false_on_enametoolong(tmp_path, monkeypatch):
     guard = tmp_path / "com.tencent.xinWeChat"
     guard.mkdir()
-    monkeypatch.setattr(paths, "container_bundle", lambda: guard)
+    monkeypatch.setattr(private, "container_bundle", lambda: guard)
 
     orig_samefile = os.path.samefile
 
@@ -62,20 +62,20 @@ def test_container_verdict_fail_closed_on_eacces_and_false_on_enametoolong(tmp_p
     monkeypatch.setattr(os.path, "samefile", boom_eacces)
     other = tmp_path / "other"
     other.mkdir()
-    assert paths.container_verdict(other) is None
+    assert private.container_verdict(other) is None
 
     def boom_nametoolong(a, b):
         raise OSError(errno.ENAMETOOLONG, "too long")
 
     monkeypatch.setattr(os.path, "samefile", boom_nametoolong)
-    assert paths.container_verdict(other) is False
+    assert private.container_verdict(other) is False
     monkeypatch.setattr(os.path, "samefile", orig_samefile)
 
 
 def test_purge_refuses_wechat_container_and_system_dirs(tmp_path, monkeypatch):
     guard = tmp_path / "com.tencent.xinWeChat"
     (guard / "Data").mkdir(parents=True)
-    monkeypatch.setattr(paths, "container_bundle", lambda: guard)
+    monkeypatch.setattr(private, "container_bundle", lambda: guard)
 
     with pytest.raises(errors.PurgeRefused, match="微信容器"):
         purge._check_home_is_sane(guard / "Data")
@@ -113,7 +113,7 @@ def test_purge_all_with_tasks_claim_does_not_recreate_home_dir(tmp_path, monkeyp
     home = tmp_path / "aw-home"
     home.mkdir(mode=0o700)
     (home / "dummy.txt").write_text("hi", encoding="utf-8")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
     # `--all` 只删「看起来像数据目录」的目录：至少要有一个本工具的文件型产物。
     # 另外两个 import 期绑定的路径（密钥缓存、模型目录）由 conftest 指到临时目录——此前它们
@@ -133,7 +133,7 @@ def test_purge_all_with_tasks_claim_does_not_recreate_home_dir(tmp_path, monkeyp
 def test_purge_verify_chat_ignores_fresh_message_arrived_after_tombstone(tmp_path, monkeypatch):
     home = tmp_path / "aw-home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
 
@@ -173,7 +173,7 @@ def test_cli_purge_rejects_account_without_chat():
 def test_cli_db_under_storage_blocks_traversal(tmp_path, monkeypatch):
     base = tmp_path / "db_storage"
     base.mkdir()
-    monkeypatch.setattr(paths, "db_storage", lambda _acc: base)
+    monkeypatch.setattr(private, "db_storage", lambda _acc: base)
     with pytest.raises(errors.SearchInputError, match="越出"):
         cli._db_under_storage("acct", "../../etc/passwd")
 
@@ -221,7 +221,7 @@ def test_appmsg_filters_fragment_credentials_and_chat_text_rejects_controls():
 def test_search_falls_back_to_like_on_broken_fts_for_long_query(tmp_path, monkeypatch):
     home = tmp_path / "aw-home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
 
     with store.open() as con:
@@ -250,7 +250,7 @@ def test_derived_insert_respects_edited_and_tombstone_and_claim_blocks_zero_evid
 ):
     home = tmp_path / "aw-home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
 
     r1 = _row("acct", "bob", 1, "[image]", msg_type=3)
@@ -304,7 +304,7 @@ def test_whisper_asr_returns_none_on_engine_failure(tmp_path, monkeypatch):
 def test_vector_semantic_search_wraps_dim_mismatch_and_sqlite_error(tmp_path, monkeypatch):
     home = tmp_path / "aw-home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
 
     class _BuildEmb:
@@ -375,7 +375,7 @@ def test_account_cached_pid_does_not_cache_none(monkeypatch):
 
 def test_sync_launchd_plist_escapes_xml_special_chars(tmp_path, monkeypatch):
     odd = tmp_path / "a&b<c>"
-    monkeypatch.setattr(paths, "HOME_DIR", odd)
+    monkeypatch.setattr(private, "HOME_DIR", odd)
     xml_text = sync.launchd_plist(account="acct&1<2>", interval_minutes=15)
     parsed = plistlib.loads(xml_text.encode("utf-8"))
     assert parsed["ProgramArguments"][-1] == "acct&1<2>"
@@ -393,7 +393,7 @@ def test_webui_origin_80_and_mcp_annotations_and_media_empty_kinds(tmp_path, mon
 
     home = tmp_path / "aw-home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
 
     class _FakeCtx:
         account = "acct"

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (cli, errors, exclusions, mcp_server, messages, paths, purge,
+from agent_wechat import (cli, errors, exclusions, mcp_server, messages, private, purge,
                           retrieval, store, tasks, usecases, vector)
 
 from helpers import mk_row, requires_usearch
@@ -66,7 +66,7 @@ class MapEmbedder:
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
     con = vector.connect()
     yield con
@@ -206,7 +206,7 @@ def captured(monkeypatch, tmp_path):
     monkeypatch.setattr(account, "resolve_account", lambda a: ACCT)
     monkeypatch.setattr(reader, "MessageReader", _Reader)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     store.DB_PATH.touch()
 
     def fake(query, **kw):
@@ -248,7 +248,7 @@ def test_hybrid_semantic_leg_relays_vector_degradations(monkeypatch):
 def test_mcp_next_offset_respects_the_candidate_window(monkeypatch, tmp_path):
     """截断时给的 next_offset 照做必须不越过 offset + limit ≤ K_MAX。"""
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     store.DB_PATH.touch()
     hits = [{"chat_id": "c", "ts": 1, "sender": "s", "is_self": False,
              "content": "长" * 4000, "msg_key": f"k{i}", "distance": 0.1} for i in range(10)]
@@ -308,7 +308,7 @@ def _exact(monkeypatch, fn):
 def test_build_writes_ann_with_the_current_state(ann_env):
     idx, meta_path = vector.ann_files(ACCT)
     assert idx.is_file() and meta_path.is_file()
-    assert idx.parent == vector.ann_dir() and idx.parent.parent == paths.HOME_DIR
+    assert idx.parent == vector.ann_dir() and idx.parent.parent == private.HOME_DIR
     meta = _ann_meta()
     assert meta["model"] == vector.MODEL_ID and meta["count"] == N_ANN
     assert meta["token"] == _state_token(ann_env.con) and meta["token"]

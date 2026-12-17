@@ -7,7 +7,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import decrypt, errors, keys, media, paths
+from agent_wechat import decrypt, errors, keys, media, private
 
 # slow：默认 deselect 由 addopts 的 -m 'not slow' 负责（与 test_vector_real 同一机制）；
 # real：真机冒烟的统一入口标记，`-m real` 只跑真实数据路径的用例。
@@ -16,9 +16,9 @@ pytestmark = [pytest.mark.slow, pytest.mark.real]
 
 def _real_account() -> str:
     """取一个已 bootstrap（有 passphrase 缓存）的真实账号；条件不满足时 skip 不是 fail。"""
-    if not paths.XWECHAT_FILES.is_dir():
+    if not private.XWECHAT_FILES.is_dir():
         pytest.skip("本机没有真实微信树")
-    for acct in paths.account_dirs():
+    for acct in private.account_dirs():
         try:
             keys.get_passphrase(acct)
         except keys.KeyNotFound:

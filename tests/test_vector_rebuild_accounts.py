@@ -11,7 +11,7 @@ import hashlib
 
 import pytest
 
-from agent_wechat import errors, messages, paths, store, usecases, vector
+from agent_wechat import errors, messages, private, store, usecases, vector
 
 from test_vector import FakeEmbedder, vec
 
@@ -58,7 +58,7 @@ def _vec_total(con, acct: str | None = None) -> int:
 @pytest.fixture()
 def con(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     c = vector.connect()
     yield c
     c.close()
@@ -178,7 +178,7 @@ def test_rebuild_keeps_partial_path_when_another_account_is_anywhere(con, traced
 def test_build_vector_index_validates_account_against_index(con, monkeypatch):
     store.upsert_batch(con, [_row(1, "甲的第一句")])
     con.commit()
-    monkeypatch.setattr(paths, "account_dirs", lambda: [])     # 微信账号目录一个都没有
+    monkeypatch.setattr(private, "account_dirs", lambda: [])     # 微信账号目录一个都没有
     started: list = []
     monkeypatch.setattr(usecases, "start_vector_build",
                         lambda accounts, rebuild: started.append(accounts) or "tid")
@@ -190,7 +190,7 @@ def test_build_vector_index_validates_account_against_index(con, monkeypatch):
 
 def test_build_vector_index_without_index_reports_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(usecases, "start_vector_build", lambda *a: pytest.fail("不该登记任务"))
     with pytest.raises(errors.IndexMissing):
         usecases.build_vector_index(account=ACCT)
@@ -201,7 +201,7 @@ def test_cli_vector_build_validates_account_against_index(con, monkeypatch):
     from agent_wechat import cli
     store.upsert_batch(con, [_row(1, "甲的第一句")])
     con.commit()
-    monkeypatch.setattr(paths, "account_dirs", lambda: [])
+    monkeypatch.setattr(private, "account_dirs", lambda: [])
     calls: list = []
     monkeypatch.setattr(vector, "build_index", lambda **kw: calls.append(kw) or
                         {"embedded_this_run": 0, "skipped_this_run": 0})

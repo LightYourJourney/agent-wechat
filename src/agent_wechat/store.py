@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import functools
 import os
 import pathlib
@@ -21,9 +20,9 @@ import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
-from . import appmsg, errors, exclusions, messages, migrations, paths
+from . import appmsg, errors, exclusions, messages, migrations, private
 
-DB_PATH = paths.HOME_DIR / "index.db"
+DB_PATH = private.HOME_DIR / "index.db"
 
 
 def db_paths() -> tuple[pathlib.Path, ...]:
@@ -829,67 +828,14 @@ def reset_vector_changes(con: sqlite3.Connection, account: str | None = None) ->
         con.execute("UPDATE vector_ann SET gen=NULL, seq=NULL" + where, args)
 
 
-def _harden_db_perms(*dbs: pathlib.Path) -> None:
-    """把索引库 / 排除清单的文件族收到 0600（**fail-closed**）。父目录 0700 被挡住时通常无感，
-    但 `AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（`_tighten_home_mode` 刻意不改
-    链接目标权限），SQLite 建出的基库与 WAL/SHM 默认 0644 会让同机其他用户读到明文页。
-
-    用 `O_NOFOLLOW` 打开后 `os.fstat` 校验属主、再 `fchmod(0600)`：不跟随符号链接改目标权限
-    （符号链接文件族在 `_refuse_unsafe_db_paths` 已拒绝，这里再做一层 fd 级纵深防御；直接对
-    符号链接调用时 `O_NOFOLLOW` 的 `ELOOP` 不跟随也不改目标，视为已由路径闸门负责）。
-    缺失的文件族（`ENOENT`）跳过；其余打开失败、属主不是当前 euid、`fchmod` 失败一律抛
-    `errors.IndexUnavailable`——静默继续会让明文页暴露给同机其他用户。"""
-    euid = os.geteuid()
-    for db in dbs:
-        for f in (db, pathlib.Path(f"{db}-wal"), pathlib.Path(f"{db}-shm"),
-                  pathlib.Path(f"{db}-journal")):
-            fd = -1
-            try:
-                fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    continue
-                raise errors.IndexUnavailable(
-                    f"无法检查数据库文件权限：{errors.redact(str(exc))}",
-                    hint="确认数据目录下的 index.db / exclusions.db 文件族可读且属于当前用户；"
-                         "修复权限或属主后重试") from exc
-            try:
-                try:
-                    st = os.fstat(fd)
-                except OSError as exc:
-                    raise errors.IndexUnavailable(
-                        f"无法读取数据库文件状态：{errors.redact(str(exc))}",
-                        hint="确认数据目录与索引库文件可用；修复权限后重试") from exc
-                if st.st_uid != euid:
-                    raise errors.IndexUnavailable(
-                        "数据库文件不归当前用户所有："
-                        f"{f.name}",
-                        hint="index.db / exclusions.db 及其 -wal/-shm/-journal 必须属于当前用户；"
-                             "修复属主后重试，或 `agent-wechat purge --index` 后重跑一次导出")
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError as exc:
-                    raise errors.IndexUnavailable(
-                        f"无法把数据库文件权限收紧到 0600：{f.name}：{errors.redact(str(exc))}",
-                        hint="确认文件属主属于当前用户且文件系统可改权限；"
-                             "仍失败可 `agent-wechat purge --index` 后重跑一次导出") from exc
-            finally:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-
-
 def _refuse_unsafe_db_paths(db: pathlib.Path, ex_path: pathlib.Path | None = None) -> None:
     """索引库 / 排除清单文件族的写侧闸门（第四轮加固）。
 
     数据目录本体过了闸，不代表下面的文件不是符号链接：`HOME/index.db` 或
-    `HOME/exclusions.db` 指向微信容器时，`sqlite3.connect` / ATTACH / 迁移 / `_harden_db_perms`
+    `HOME/exclusions.db` 指向微信容器时，`sqlite3.connect` / ATTACH / 迁移 / `harden_file_family`
     会沿着链接写进容器；指向容器外任意文件也会改坏它。因此在打开连接前：
     ① 文件族里任何**已存在**的基库 / WAL / SHM / journal 是符号链接 → 拒绝；
-    ② 基库、排除清单及其文件族解析后落在容器（或判不出来）→ `ContainerWriteRefused`。
+    ② 基库、排除清单及其文件族解析后落在容器（或判不出来）→ `PrivateArtifactRefused`。
     """
     families = [(db, "索引库")]
     if ex_path is not None:
@@ -901,13 +847,13 @@ def _refuse_unsafe_db_paths(db: pathlib.Path, ex_path: pathlib.Path | None = Non
                   pathlib.Path(f"{base}-journal")]
         for f in family:
             if f.is_symlink():
-                raise errors.IndexUnavailable(
+                raise errors.PrivateArtifactRefused(
                     f"{what}路径是符号链接，拒绝使用：{f}",
                     hint="把该符号链接换回普通文件或删掉；数据目录下的数据库文件不能是符号链接")
-        paths.refuse_container_write(base, what=what)
+        private.refuse_container_write(base, what=what)
         for f in family[1:]:
             if f.exists():
-                paths.refuse_container_write(f, what=what)
+                private.refuse_container_write(f, what=what)
 
 
 _readonly_state = threading.local()
@@ -961,9 +907,9 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
         # 只读入口同样要过位置闸门：`AGENT_WECHAT_HOME=/tmp` 等不安全位置不能因为
         # 「文件已经在那儿」就被 rw 打开（名册刷新等仍会写显示名）。这里只校验、不建目录、
         # 不改权限。
-        paths.refuse_unsafe_home_location()
+        private.refuse_unsafe_home_location()
     else:
-        paths.ensure_home_dirs()
+        private.ensure_home_dirs()
     db = pathlib.Path(db_path or DB_PATH)
     ex_path = exclusions.path_for(db)
     _refuse_unsafe_db_paths(db, ex_path)
@@ -972,13 +918,13 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
         if readonly:
             if not db.exists():
                 raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-            con = sqlite3.connect(paths.sqlite_rw_uri(db), uri=True)
+            con = sqlite3.connect(private.sqlite_rw_uri(db), uri=True)
         else:
             con = sqlite3.connect(db)
         con.row_factory = sqlite3.Row
         if readonly:
             if ex_path.exists():
-                con.execute("ATTACH DATABASE ? AS exclusions", (paths.sqlite_ro_uri(ex_path),))
+                con.execute("ATTACH DATABASE ? AS exclusions", (private.sqlite_ro_uri(ex_path),))
             else:
                 con.execute("ATTACH DATABASE ':memory:' AS exclusions")
                 con.executescript(exclusions.SCHEMA)
@@ -1010,8 +956,10 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
             con.execute("PRAGMA secure_delete=FAST")
             _ensure_fts_triggers(con)
             _ensure_fts_secure_delete(con)
-            _harden_db_perms(pathlib.Path(db), pathlib.Path(ex_path))
-    except (errors.SchemaMigrationError, errors.IndexUnavailable):
+            private.harden_file_family(pathlib.Path(db), label="索引库")
+            private.harden_file_family(pathlib.Path(ex_path), label="排除清单")
+    except (errors.SchemaMigrationError, errors.IndexUnavailable,
+            errors.PrivateArtifactRefused):
         # 迁移失败/库太新：**原样抛出**（它的文案已带 scope/version 与可执行动作），
         # 不翻成 IndexUnavailable——「库坏了」与「库太新/迁移没跑完」是两种病。
         # IndexUnavailable 来自 `_heal_fts_bulk`（已是项目异常），同样只关连接、原样抛。
@@ -1076,7 +1024,7 @@ def open_readonly(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Conne
     db = pathlib.Path(db_path or DB_PATH)
     _refuse_unsafe_db_paths(db)
     try:
-        con = sqlite3.connect(paths.sqlite_ro_uri(db), uri=True)
+        con = sqlite3.connect(private.sqlite_ro_uri(db), uri=True)
     except (sqlite3.Error, OSError) as exc:
         raise index_unavailable(exc) from exc
     try:
@@ -1387,7 +1335,7 @@ def fts_bulk_interrupted(con: sqlite3.Connection) -> int:
     # pid 活着还不够：写标记的进程被杀后 pid 可能被别的进程复用（EPERM 也答「活」），
     # 那样标记会一直被当成进行中。进程**晚于标记**启动的，必然不是写标记的那个。
     live = any(_bulk_active > 0 if p == me
-               else paths.pid_alive(p) and not paths.pid_started_after(p, t)
+               else private.pid_alive(p) and not private.pid_started_after(p, t)
                for p, t in rows)
     return 0 if live else len(rows)
 

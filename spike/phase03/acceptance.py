@@ -167,8 +167,8 @@ def main() -> None:
     R: dict = {}
     WORK = make_work_dir()
     try:
-        from_dir = subprocess.run([a.cur_python, "-c", "from agent_wechat import paths, account;"
-                                   "print(paths.db_storage(account.resolve_account(None)))"],
+        from_dir = subprocess.run([a.cur_python, "-c", "from agent_wechat import private, account;"
+                                   "print(private.db_storage(account.resolve_account(None)))"],
                                   capture_output=True, text=True, check=True).stdout.strip()
         subprocess.run(["cp", "-cR", from_dir, str(_work() / "frozen")], check=True)
         log = lambda *x: print(*x, flush=True)                              # noqa: E731

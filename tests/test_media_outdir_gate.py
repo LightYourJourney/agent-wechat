@@ -1,6 +1,6 @@
 """第七轮审查（媒体 / 朋友圈 / out_dir 闸门）修复的回归测试。合成数据、全程离线、不碰真机。
 
-每条的 docstring 写「修前会怎样」。数据目录一律重定向到 tmp（`paths.HOME_DIR` / `HOME`）。
+每条的 docstring 写「修前会怎样」。数据目录一律重定向到 tmp（`private.HOME_DIR` / `HOME`）。
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import test_media as tm
 import test_moments_usecases as tmu
 import test_appmsg_media_regressions as r3
 import test_usecases_media_link as tml
-from agent_wechat import errors, media, messages, paths, usecases
+from agent_wechat import errors, media, messages, private, usecases
 from agent_wechat.usecases.media import _resolve_out
 from moments_fixtures import ACCT, env  # noqa: F401  (共享夹具)
 
@@ -26,13 +26,13 @@ XML = tmu.XML          # `env` 夹具按调用方模块的 XML 取数据
 def test_mcp_gate_and_write_side_agree_on_tilde(env, tmp_path, monkeypatch):
     """修前：闸门 `refuse_mcp_out` 先 `expanduser()` 再判范围，写侧 `_resolve_out` 不展开——
     `out_dir="~/.agent-wechat/x"` 被放行，产物却写进 `<server CWD>/~/.agent-wechat/x`。"""
-    home = env                                       # paths.HOME_DIR = tmp/home
+    home = env                                       # private.HOME_DIR = tmp/home
     monkeypatch.setenv("HOME", str(tmp_path))        # `~` → tmp_path
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     monkeypatch.chdir(cwd)
     out = "~/home/mo"
-    paths.refuse_mcp_out(out)                        # 闸门放行（在数据目录之下）
+    private.refuse_mcp_out(out)                        # 闸门放行（在数据目录之下）
     res = usecases.moments_export(account=ACCT, out_dir=out)
     assert pathlib.Path(res.out_dir) == (home / "mo").resolve()
     assert (home / "mo" / "index.html").is_file()
@@ -58,14 +58,14 @@ def test_container_gate_expands_tilde_too(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     data = tmp_path / "Library/Containers/com.tencent.xinWeChat/Data"
     data.mkdir(parents=True)
-    monkeypatch.setattr(paths, "CONTAINER_DATA", data)
+    monkeypatch.setattr(private, "CONTAINER_DATA", data)
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     monkeypatch.chdir(cwd)
-    with pytest.raises(errors.ContainerWriteRefused):
-        paths.refuse_container_out("~/Library/Containers/com.tencent.xinWeChat/Data/x")
+    with pytest.raises(errors.PrivateArtifactRefused):
+        private.refuse_container_out("~/Library/Containers/com.tencent.xinWeChat/Data/x")
     # `~nouser` 展不开：闸门不在这里误判，交给写侧 `_resolve_out` 报它自己的错
-    paths.refuse_container_out("~no_such_user_zz9/x")
+    private.refuse_container_out("~no_such_user_zz9/x")
 
 
 # ---------------------------------------------------------------- 2. V2 中段截断
@@ -142,7 +142,7 @@ def test_two_posts_with_same_md5_attr_do_not_share_a_file(env):
 def test_legacy_md5_named_artifact_is_still_reused(env):
     """兼容：升级前按 `url@md5` 命名落下的产物照样复用，不重下（CDN 已清理时不丢引用）。"""
     tmu._add_post(tmu._md5_xml(_MD5), tid=2)
-    out_root = paths.HOME_DIR / "moments"
+    out_root = private.HOME_DIR / "moments"
     legacy = media.out_path(out_root, "media", "image", _MON, _MD5, "jpg")
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_bytes(tmu._jpeg())

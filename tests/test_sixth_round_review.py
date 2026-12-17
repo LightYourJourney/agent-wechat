@@ -8,7 +8,7 @@ import pathlib
 
 import pytest
 
-from agent_wechat import (derived, errors, messages, paths, purge, retrieval, store, sync,
+from agent_wechat import (derived, errors, messages, private, purge, retrieval, store, sync,
                           tasks, usecases, webui)
 from agent_wechat.usecases import retrieve as uc_retrieve
 
@@ -24,7 +24,7 @@ def _md5(chat: str) -> str:
 def _container(tmp_path, monkeypatch):
     bundle = tmp_path / "bundle"
     bundle.mkdir(exist_ok=True)
-    monkeypatch.setattr(paths, "CONTAINER_DATA", bundle / "Data")
+    monkeypatch.setattr(private, "CONTAINER_DATA", bundle / "Data")
     return bundle
 
 
@@ -34,8 +34,8 @@ def test_exclusions_journal_is_a_home_marker(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     (home / "exclusions.db-journal").write_text("")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    private.ensure_home_dirs()
     assert home.is_dir()
 
 
@@ -45,14 +45,14 @@ def test_open_append_private_create_false_never_creates_file(tmp_path, monkeypat
     _container(tmp_path, monkeypatch)
     missing = tmp_path / "missing.lock"
     with pytest.raises(FileNotFoundError):
-        paths.open_append_private(missing, create=False)
+        private.open_append_private(missing, create=False)
     assert not missing.exists()
 
 
 def test_tasks_file_lock_create_false_does_not_recreate_lock(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
     tasks.TASKS_FILE.write_text("{}")
     with pytest.raises(errors.HomeUnavailable):
@@ -65,11 +65,11 @@ def test_keys_cache_lock_tightens_existing_lock_mode(tmp_path, monkeypatch):
     _container(tmp_path, monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     lock = home / "passphrase.json.lock"
     lock.write_text("")
     lock.chmod(0o644)
-    with paths.open_append_private(lock) as f:
+    with private.open_append_private(lock) as f:
         assert lock.stat().st_mode & 0o777 == 0o600
         assert not f.closed
 
@@ -79,7 +79,7 @@ def test_keys_cache_lock_context_enforces_0600(tmp_path, monkeypatch):
     _container(tmp_path, monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     lock = keys.lock_file()
     lock.write_text("")
@@ -140,7 +140,7 @@ def test_message_context_cross_denied_chat_does_not_leak_chat_id(tmp_path, monke
 def test_derived_delete_deny_does_not_echo_chat_id(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     key = f"{ACCT}|{_md5(CHAT)}|message_0.db|1|1700000000"
     did = f"{key}|ocr"
     with store.open() as con:
@@ -170,17 +170,17 @@ def test_schedule_install_and_uninstall_refuse_container_dir(tmp_path, monkeypat
     bundle = _container(tmp_path, monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     container_agents = bundle / "Library" / "LaunchAgents"
-    monkeypatch.setattr(paths, "launch_agents_dir", lambda: container_agents)
-    with pytest.raises(errors.ContainerWriteRefused):
+    monkeypatch.setattr(private, "launch_agents_dir", lambda: container_agents)
+    with pytest.raises(errors.PrivateArtifactRefused):
         sync.schedule_install()
     assert not container_agents.exists()
 
     container_agents.mkdir(parents=True)
     dest = container_agents / f"{sync.LABEL}.plist"
     dest.write_text("keep")
-    with pytest.raises(errors.ContainerWriteRefused):
+    with pytest.raises(errors.PrivateArtifactRefused):
         sync.schedule_uninstall()
     assert dest.read_text() == "keep"
 
@@ -188,10 +188,10 @@ def test_schedule_install_and_uninstall_refuse_container_dir(tmp_path, monkeypat
 def test_schedule_uninstall_removes_dangling_symlink(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     agents = tmp_path / "LaunchAgents"
     agents.mkdir()
-    monkeypatch.setattr(paths, "launch_agents_dir", lambda: agents)
+    monkeypatch.setattr(private, "launch_agents_dir", lambda: agents)
     dest = agents / f"{sync.LABEL}.plist"
     dest.symlink_to(tmp_path / "does-not-exist")
     assert sync.schedule_uninstall() is True
@@ -231,7 +231,7 @@ def test_ann_left_only_checks_given_accounts(tmp_path, monkeypatch):
     _container(tmp_path, monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     other = "wxid_other_account"
     con = vector.connect()
@@ -254,7 +254,7 @@ def test_ann_left_only_checks_given_accounts(tmp_path, monkeypatch):
 def _vector_env(tmp_path, monkeypatch):
     from agent_wechat import vector
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     con = vector.connect()
     try:
         store.upsert_batch(con, [messages.make_row(

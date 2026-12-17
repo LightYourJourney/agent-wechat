@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_wechat import (account, errors, export, media, messages, mcp_server, moments,
-                          paths, reader, store, tasks, usecases)
+                          private, reader, store, tasks, usecases)
 # 合成微信目录（真实 sqlcipher 解密链路；路径全部指向 tmp_path，绝不碰真实数据）
 from test_reader_export_pipeline import ACCT, drift_tree, env, wechat  # noqa: F401
 
@@ -31,7 +31,7 @@ def _index_exists(monkeypatch):
     from agent_wechat import store
     if not store.DB_PATH.exists():
         with monkeypatch.context() as m:
-            m.setattr(paths, "ensure_home_dirs", lambda: None)
+            m.setattr(private, "ensure_home_dirs", lambda: None)
             with store.open():
                 pass
 
@@ -42,7 +42,7 @@ BOGUS = "wxid_does_not_exist_0000"
 @pytest.fixture(autouse=True)
 def _no_real_accounts(monkeypatch):
     """不依赖开发机上的真实微信账号目录，保证「不存在的 account」确定不存在。"""
-    monkeypatch.setattr(paths, "account_dirs", lambda: [])
+    monkeypatch.setattr(private, "account_dirs", lambda: [])
 
 
 def _call(fn, **kwargs):
@@ -331,10 +331,10 @@ def test_search_history_envelope_carries_degraded_key(env, tmp_path, monkeypatch
     否则「显示名变少了」对 agent 不可见。走真实链路（漂移的 contact.db）。"""
     root = tmp_path / "wx"
     drift_tree(root, ACCT, drop_table="chat_room")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     # 本模块的 autouse 夹具把 account_dirs 钉成空（「不存在的账号确定不存在」），
     # 这条要解析合成账号，故覆盖回真实扫描（后打的 patch 生效在前，teardown 逆序）。
-    monkeypatch.setattr(paths, "account_dirs", lambda: [ACCT])
+    monkeypatch.setattr(private, "account_dirs", lambda: [ACCT])
     with store.open():         # 只读入口不建表：测试夹具自己建好空索引库
         pass
     res = mcp_server.search_history(query="会议记录", account=ACCT)
@@ -358,7 +358,7 @@ def test_the_export_tools_declare_out_dir_and_pass_it_through(monkeypatch):
     import inspect
 
     # 本用例钉的是「透传」，不是放行范围：把 /tmp 显式放行（MCP 默认只许写数据目录）
-    monkeypatch.setenv(paths.MCP_OUT_ROOTS_ENV, "/tmp")
+    monkeypatch.setenv(private.MCP_OUT_ROOTS_ENV, "/tmp")
     seen: dict = {}
 
     def fake_media(contact, **kw):
@@ -642,7 +642,7 @@ def test_export_chat_envelope_has_paths_counts_and_no_body(monkeypatch):
                 "运行 `agent-wechat appmsg rebuild` 补齐"),))
 
     monkeypatch.setattr(usecases, "chat_export", fake_chat_export)
-    monkeypatch.setenv(paths.MCP_OUT_ROOTS_ENV, "/tmp")       # 透传用例：显式放行 /tmp
+    monkeypatch.setenv(private.MCP_OUT_ROOTS_ENV, "/tmp")       # 透传用例：显式放行 /tmp
     res = _call(mcp_server.export_chat, contact="张三", months="2026-08, 2026-09",
                 limit=10, format="md, html", out_dir="/tmp/out", account="acct")
     assert res == {"chat_id": "wxid_target", "out_dir": "/tmp/c/4f2a",
@@ -1049,7 +1049,7 @@ def test_patching_collect_degradations_at_package_level_reaches_chat_context():
         usecases.collect_degradations = real
 
 
-# ---------- MCP 的 out_dir 放行范围（paths.refuse_mcp_out） ----------
+# ---------- MCP 的 out_dir 放行范围（private.refuse_mcp_out） ----------
 
 _OUT_TOOLS = (
     (lambda **kw: mcp_server.export_chat(contact="张三", **kw), "chat_export"),
@@ -1070,13 +1070,13 @@ def _trap_usecases(monkeypatch):
 def test_mcp_out_dir_outside_the_data_dir_is_refused(tmp_path, monkeypatch):
     """聊天正文进得了 Agent 的上下文——一条消息就能诱导它把明文导出到同步盘。MCP 默认
     只放行数据目录；四个写/定位产物的工具同一道闸，被拒时是 error 信封、不走到 usecase。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
-    monkeypatch.delenv(paths.MCP_OUT_ROOTS_ENV, raising=False)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
+    monkeypatch.delenv(private.MCP_OUT_ROOTS_ENV, raising=False)
     _trap_usecases(monkeypatch)
     outside = tmp_path / "icloud-ish"
     for tool, _name in _OUT_TOOLS:
         res = _call(tool, out_dir=str(outside))
-        assert "error" in res and paths.MCP_OUT_ROOTS_ENV in res.get("hint", ""), res
+        assert "error" in res and private.MCP_OUT_ROOTS_ENV in res.get("hint", ""), res
 
 
 def test_mcp_out_dir_symlink_pointing_outside_is_refused(tmp_path, monkeypatch):
@@ -1085,27 +1085,27 @@ def test_mcp_out_dir_symlink_pointing_outside_is_refused(tmp_path, monkeypatch):
     home.mkdir()
     (tmp_path / "elsewhere").mkdir()
     (home / "link").symlink_to(tmp_path / "elsewhere")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.delenv(paths.MCP_OUT_ROOTS_ENV, raising=False)
-    with pytest.raises(errors.OutDirRefused):
-        paths.refuse_mcp_out(str(home / "link" / "x"))
-    paths.refuse_mcp_out(str(home / "real" / "x"))           # 同一目录下的真目录照常放行
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.delenv(private.MCP_OUT_ROOTS_ENV, raising=False)
+    with pytest.raises(errors.PrivateArtifactRefused):
+        private.refuse_mcp_out(str(home / "link" / "x"))
+    private.refuse_mcp_out(str(home / "real" / "x"))           # 同一目录下的真目录照常放行
 
 
 def test_mcp_out_dir_inside_home_or_an_allowed_root_passes(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     allowed = tmp_path / "allowed"
-    monkeypatch.setenv(paths.MCP_OUT_ROOTS_ENV, f"{tmp_path / 'other'}:{allowed}")
+    monkeypatch.setenv(private.MCP_OUT_ROOTS_ENV, f"{tmp_path / 'other'}:{allowed}")
     for target in (tmp_path / "home" / "media" / "x", allowed / "sub", None, ""):
-        paths.refuse_mcp_out(None if target is None else str(target))   # 不抛即放行
+        private.refuse_mcp_out(None if target is None else str(target))   # 不抛即放行
 
 
 def test_mcp_out_roots_reject_relative_entries(tmp_path, monkeypatch):
     """相对条目会按 MCP server 的 CWD 解析——那个 CWD 由客户端决定，放行范围不许随它漂。"""
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
-    monkeypatch.setenv(paths.MCP_OUT_ROOTS_ENV, "exports")
-    with pytest.raises(errors.OutDirRefused):
-        paths.refuse_mcp_out(str(tmp_path / "home" / "x"))
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setenv(private.MCP_OUT_ROOTS_ENV, "exports")
+    with pytest.raises(errors.PrivateArtifactRefused):
+        private.refuse_mcp_out(str(tmp_path / "home" / "x"))
 
 
 def test_get_message_parts_lists_the_keys_it_did_not_answer(monkeypatch):

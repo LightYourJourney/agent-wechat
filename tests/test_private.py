@@ -1,9 +1,10 @@
-"""paths 的路径契约测试。
+"""private 的路径与私有产物原语契约测试。
 
 C8 修正：`key_info_db` 的 docstring 写的是 `key_info.db`（明文 SQLite），实现却返回
 `key_info.dat`——两个文件在真实目录里同时存在且语义不同（.dat 是每次登录重写的
 单个 blob，.db 是带 -wal/-shm 的明文 SQLite）。以 docstring 为准修正为 `.db`。
 """
+import os
 import pathlib
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import errors, paths
+from agent_wechat import errors, private
 from helpers import patch_atomic_failure
 
 ACC = "wxid_testacct01_ab12"
@@ -19,10 +20,10 @@ BARE = "wxid_testacct01"
 
 
 def test_key_info_db_points_at_dot_db():
-    p = paths.key_info_db(ACC)
+    p = private.key_info_db(ACC)
     assert p.name == "key_info.db"
-    assert p == paths.XWECHAT_FILES / "all_users" / "login" / BARE / "key_info.db"
-    assert p != paths.key_info_dat(ACC)          # 与 app_data 的 .dat 不是同一份
+    assert p == private.XWECHAT_FILES / "all_users" / "login" / BARE / "key_info.db"
+    assert p != private.key_info_dat(ACC)          # 与 app_data 的 .dat 不是同一份
 
 
 def test_account_dirs_distinguishes_unreadable_from_absent(tmp_path, monkeypatch):
@@ -34,17 +35,17 @@ def test_account_dirs_distinguishes_unreadable_from_absent(tmp_path, monkeypatch
     """
     root = tmp_path / "xwechat_files"
     (root / ACC / "db_storage").mkdir(parents=True)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
-    assert paths.account_dirs() == [ACC]
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    assert private.account_dirs() == [ACC]
 
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "nope")
-    assert paths.account_dirs() == []                  # 真不在 = 正常形态
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "nope")
+    assert private.account_dirs() == []                  # 真不在 = 正常形态
 
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     root.chmod(0o000)
     try:
         with pytest.raises(errors.HomeUnavailable) as ei:
-            paths.account_dirs()
+            private.account_dirs()
         assert "完全磁盘访问权限" in (ei.value.hint or "")
     finally:
         root.chmod(0o700)                              # 别让 pytest 的清理失败
@@ -57,22 +58,22 @@ def test_shard_and_db_probes_distinguish_unreadable_from_absent(tmp_path, monkey
     (db_root / "message" / "message_0.db").write_bytes(b"")
     (db_root / "contact").mkdir()
     (db_root / "contact" / "contact.db").write_bytes(b"")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "xwechat_files")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "xwechat_files")
 
-    assert [p.name for p in paths.message_shards(ACC)] == ["message_0.db"]
+    assert [p.name for p in private.message_shards(ACC)] == ["message_0.db"]
     # `*/*.db` 覆盖 db_storage 下所有子目录：contact 与 message 两处都算
-    assert paths.all_dbs(ACC) == [db_root / "contact" / "contact.db",
+    assert private.all_dbs(ACC) == [db_root / "contact" / "contact.db",
                                 db_root / "message" / "message_0.db"]
 
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "missing")
-    assert paths.message_shards(ACC) == [] and paths.all_dbs(ACC) == []
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "missing")
+    assert private.message_shards(ACC) == [] and private.all_dbs(ACC) == []
 
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "xwechat_files")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "xwechat_files")
     message_dir = db_root / "message"
     message_dir.chmod(0o000)
     try:
         with pytest.raises(errors.HomeUnavailable):
-            paths.message_shards(ACC)
+            private.message_shards(ACC)
     finally:
         message_dir.chmod(0o700)
 
@@ -87,63 +88,63 @@ def test_time_machine_excluded_queries_the_real_state(tmp_path, monkeypatch):
     """
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths.shutil, "which", lambda name: "/usr/bin/tmutil")
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private.shutil, "which", lambda name: "/usr/bin/tmutil")
     seen = []
-    monkeypatch.setattr(paths.subprocess, "run", lambda argv, **kw: (
+    monkeypatch.setattr(private.subprocess, "run", lambda argv, **kw: (
         seen.append(argv), SimpleNamespace(returncode=0, stdout="[Excluded] /tmp/x\n"))[1])
 
     # 真实形状：tmutil 的原文整段（含路径）——与 purge 的 `tmutil isexcluded` 核查同口径
-    assert paths.time_machine_excluded() == "[Excluded] /tmp/x"
+    assert private.time_machine_excluded() == "[Excluded] /tmp/x"
     assert seen == [["tmutil", "isexcluded", str(home)]], "只读查询，参数是 isexcluded"
 
     # 三种「判不出来」：非零退出 / 探测抛错 / 没有 tmutil —— 一律 None，不许当成「没排除」
-    monkeypatch.setattr(paths.subprocess, "run",
+    monkeypatch.setattr(private.subprocess, "run",
                         lambda argv, **kw: SimpleNamespace(returncode=1, stdout=""))
-    assert paths.time_machine_excluded() is None
-    monkeypatch.setattr(paths.subprocess, "run",
+    assert private.time_machine_excluded() is None
+    monkeypatch.setattr(private.subprocess, "run",
                         lambda argv, **kw: (_ for _ in ()).throw(TimeoutError()))
-    assert paths.time_machine_excluded() is None
-    monkeypatch.setattr(paths.shutil, "which", lambda name: None)
-    assert paths.time_machine_excluded() is None
+    assert private.time_machine_excluded() is None
+    monkeypatch.setattr(private.shutil, "which", lambda name: None)
+    assert private.time_machine_excluded() is None
 
     # 目录还没建：谈不上排除（不查、不印）
-    monkeypatch.setattr(paths.shutil, "which", lambda name: "/usr/bin/tmutil")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "nope")
-    assert paths.time_machine_excluded() is None
+    monkeypatch.setattr(private.shutil, "which", lambda name: "/usr/bin/tmutil")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "nope")
+    assert private.time_machine_excluded() is None
 
 
 def test_ensure_home_dirs_tries_the_exclusion_but_never_blocks(tmp_path, monkeypatch):
     """首次建目录仍是**唯一**的排除时机，所以那条 `addexclusion` 保留（尽力而为）；
     但它的成败不再当状态——失败不许挡住任何命令，也不该被报成「没排除」。"""
     home = tmp_path / "home"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", False)
-    monkeypatch.setattr(paths.shutil, "which", lambda name: "/usr/bin/tmutil")
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", False)
+    monkeypatch.setattr(private.shutil, "which", lambda name: "/usr/bin/tmutil")
     ran = []
-    monkeypatch.setattr(paths.subprocess, "run", lambda argv, **kw: ran.append(argv) or (
+    monkeypatch.setattr(private.subprocess, "run", lambda argv, **kw: ran.append(argv) or (
         SimpleNamespace(returncode=0, stdout=f"[Included] {home}\n")))
-    paths.ensure_home_dirs()
+    private.ensure_home_dirs()
     assert ran == [["tmutil", "isexcluded", str(home)], ["tmutil", "addexclusion", str(home)]]
     assert home.is_dir()
 
     # 失败形态（超时）：照常返回，目录照旧可用
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", False)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", False)
 
     def _boom(argv, **kw):
         raise TimeoutError("tmutil 卡住")
-    monkeypatch.setattr(paths.subprocess, "run", _boom)
-    paths.ensure_home_dirs()
+    monkeypatch.setattr(private.subprocess, "run", _boom)
+    private.ensure_home_dirs()
     assert home.is_dir()
 
     # 没有 tmutil：便宜路径，连子进程都不起。**探针用「记录」而不是「抛」**——实现的
     # `except Exception: pass` 会把抛出来的 AssertionError 一起吞掉，那条断言就永远不红
     # （变异 M5 实测如此）。
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", False)
-    monkeypatch.setattr(paths.shutil, "which", lambda name: None)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", False)
+    monkeypatch.setattr(private.shutil, "which", lambda name: None)
     calls = []
-    monkeypatch.setattr(paths.subprocess, "run", lambda *a, **k: calls.append(a))
-    paths.ensure_home_dirs()
+    monkeypatch.setattr(private.subprocess, "run", lambda *a, **k: calls.append(a))
+    private.ensure_home_dirs()
     assert home.is_dir()
     assert calls == [], f"tmutil 都不在，不该起子进程：{calls}"
 
@@ -153,20 +154,20 @@ def test_ensure_home_dirs_skips_addexclusion_when_already_excluded(tmp_path, mon
     此前每个进程都付满 10s 超时（CLI 每次调用、MCP 每会话首次调用）。
     判不出来（isexcluded 非零退出）时照旧尝试排除：宁可慢，不漏排除。"""
     home = tmp_path / "home"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", False)
-    monkeypatch.setattr(paths.shutil, "which", lambda name: "/usr/bin/tmutil")
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", False)
+    monkeypatch.setattr(private.shutil, "which", lambda name: "/usr/bin/tmutil")
     ran = []
-    monkeypatch.setattr(paths.subprocess, "run", lambda argv, **kw: ran.append(argv) or (
+    monkeypatch.setattr(private.subprocess, "run", lambda argv, **kw: ran.append(argv) or (
         SimpleNamespace(returncode=0, stdout=f"[Excluded]  {home}\n")))
-    paths.ensure_home_dirs()
+    private.ensure_home_dirs()
     assert ran == [["tmutil", "isexcluded", str(home)]], "已排除：只查不排"
 
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", False)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", False)
     ran.clear()
-    monkeypatch.setattr(paths.subprocess, "run", lambda argv, **kw: ran.append(argv) or (
+    monkeypatch.setattr(private.subprocess, "run", lambda argv, **kw: ran.append(argv) or (
         SimpleNamespace(returncode=1, stdout="")))
-    paths.ensure_home_dirs()
+    private.ensure_home_dirs()
     assert ran[-1] == ["tmutil", "addexclusion", str(home)], "判不出来：照旧尝试排除"
 
 
@@ -183,13 +184,13 @@ def test_all_dbs_does_not_swallow_a_subdirectory_eacces(tmp_path, monkeypatch):
     (db_root / "message" / "message_0.db").write_bytes(b"")
     (db_root / "contact").mkdir()
     (db_root / "contact" / "contact.db").write_bytes(b"")
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "xwechat_files")
-    assert len(paths.all_dbs(ACC)) == 2
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "xwechat_files")
+    assert len(private.all_dbs(ACC)) == 2
 
     (db_root / "message").chmod(0o000)
     try:
         with pytest.raises(errors.HomeUnavailable) as ei:
-            paths.all_dbs(ACC)
+            private.all_dbs(ACC)
         assert "完全磁盘访问权限" in (ei.value.hint or "")
     finally:
         (db_root / "message").chmod(0o700)
@@ -199,9 +200,9 @@ def test_ensure_home_dirs_rejects_a_relative_home(tmp_path, monkeypatch):
     """EA-003：相对路径的 HOME_DIR 会让密钥缓存与明文索引落到**当前工作目录**——
     `ensure_home_dirs` 是路径的收口处，必须在这里拦下（项目异常 + hint）。"""
     monkeypatch.chdir(tmp_path)          # 相对路径关进 tmp——变异时也不许脏仓库 CWD
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path("relative/home"))
-    with pytest.raises(errors.HomeUnavailable) as ei:
-        paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("relative/home"))
+    with pytest.raises(errors.PrivateArtifactRefused) as ei:
+        private.ensure_home_dirs()
     assert "绝对路径" in str(ei.value)
     assert not (tmp_path / "relative").exists(), "判据必须在 mkdir 之前拦住"
 
@@ -217,8 +218,8 @@ def test_agent_wechat_home_empty_uses_the_default():
     env = {**os.environ, "AGENT_WECHAT_HOME": ""}
     r = subprocess.run(
         [sys.executable, "-c",
-         "import sys; sys.path.insert(0, 'src'); from agent_wechat import paths;"
-         "print(paths.HOME_DIR)"],
+         "import sys; sys.path.insert(0, 'src'); from agent_wechat import private;"
+         "print(private.HOME_DIR)"],
         capture_output=True, text=True, env=env, cwd=str(_pl.Path.cwd()))
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == str(_pl.Path.home() / ".agent-wechat")
@@ -234,25 +235,25 @@ def test_ensure_home_dirs_raises_project_error_on_symlink_loop(tmp_path, monkeyp
     「core 只抛 AgentWeChatError 子类」。"""
     a = tmp_path / "a"; b = tmp_path / "b"
     a.symlink_to(b); b.symlink_to(a)
-    monkeypatch.setattr(paths, "HOME_DIR", a)
-    with pytest.raises(errors.HomeUnavailable) as ei:
-        paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", a)
+    with pytest.raises(errors.PrivateArtifactRefused) as ei:
+        private.ensure_home_dirs()
     assert "不可用" in str(ei.value)
 
 
 def test_every_home_dir_path_owner_goes_through_the_gate():
     """EA-003 的收口项（T16 之后补）：**模块级的 `HOME_DIR` 派生常量**——那条路径的 owner
-    ——必须自己调用 `paths.ensure_home_dirs()`。
+    ——必须自己调用 `private.ensure_home_dirs()`。
 
     判据是「谁拥有这条路径，谁负责过闸」：owner 是唯一知道该往哪写的人。此前 `vector`
     （`HOME_DIR/models` 的 owner）不调它，只靠 `store.open()` **间接**过关——相对
     `AGENT_WECHAT_HOME` 那条确实会被拦住，但那是**传递性**保证：换一条不碰索引的入口，
     `MODEL_CACHE_DIR.mkdir()` 就会把模型落到进程的当前工作目录（EA-003 的原形态）。
 
-    **豁免只有一个**：`paths.py` 自己（闸门的实现与 `HOME_DIR` 的定义处）。零豁免表是刻意的
+    **豁免只有一个**：`private.py` 自己（闸门的实现与 `HOME_DIR` 的定义处）。零豁免表是刻意的
     ——名单一旦要维护，「新 owner 忘了登记」就重新变成可能，而这条护栏要防的正是那个。
 
-    **它覆盖不到的面**（写清楚，免得被读成全覆盖）：就地拼 `paths.HOME_DIR / "x"` 而**不**建
+    **它覆盖不到的面**（写清楚，免得被读成全覆盖）：就地拼 `private.HOME_DIR / "x"` 而**不**建
     模块常量的新写者。判据只认「模块级常量」这个形态——它是本仓四种 owner 的**共同**形态，
     而按行为驱动每个写入口成本高得多。
     """
@@ -274,13 +275,13 @@ def test_every_home_dir_path_owner_goes_through_the_gate():
                     return True
         return False
 
-    root = pathlib.Path(paths.__file__).parent
+    root = pathlib.Path(private.__file__).parent
     owners = {}
     for f in sorted(root.glob("*.py")):
-        m = re.search(r"^[A-Z_]+ = paths\.HOME_DIR", f.read_text(), re.M)
+        m = re.search(r"^[A-Z_]+ = private\.HOME_DIR", f.read_text(), re.M)
         if m:
             owners[f.name] = f
-    # `paths.py` 不在里面是对的：它**定义** `HOME_DIR`（`pathlib.Path(...)`），不是从它派生。
+    # `private.py` 不在里面是对的：它**定义** `HOME_DIR`（`pathlib.Path(...)`），不是从它派生。
     assert set(owners) == {"keys.py", "store.py", "tasks.py", "vector.py"}, \
         f"owner 名单变了，先核一遍再改这条：{sorted(owners)}"
     missing = [n for n, f in owners.items() if not _calls_the_gate(f)]
@@ -290,7 +291,7 @@ def test_every_home_dir_path_owner_goes_through_the_gate():
 def test_pid_alive_covers_every_verdict(monkeypatch):
     """B 阶段（T14）：`pid_alive` 是「孤儿任务收割」的判据（`tasks._harvest`）与解密清扫
     的判活判据，但**没有一条直接用例**——13 个变异体（含「删掉 `os.kill` 让一切 pid 都算活着」）
-    在 `test_paths.py` 下全绿。
+    在 `test_private.py` 下全绿。
 
     五种输入各钉一头：非 int / 非正数 → False；活进程 → True；已死 → False；
     权限不足（别人的进程）→ True；pid 溢出 C long → True（判不出来 ⇒ 保守算活着）。
@@ -300,32 +301,32 @@ def test_pid_alive_covers_every_verdict(monkeypatch):
     import sys
 
     for bad in ("123", None, 0, -1, True, 3.5):
-        assert paths.pid_alive(bad) is False, bad
+        assert private.pid_alive(bad) is False, bad
 
     alive = subprocess.Popen([sys.executable, "-c", "pass"])
     try:
-        assert paths.pid_alive(alive.pid) is True
+        assert private.pid_alive(alive.pid) is True
     finally:
         alive.wait()
-    assert paths.pid_alive(alive.pid) is False, "已退出的进程必须判死"
+    assert private.pid_alive(alive.pid) is False, "已退出的进程必须判死"
 
-    monkeypatch.setattr(paths.os, "kill",
+    monkeypatch.setattr(private.os, "kill",
                         lambda *a: (_ for _ in ()).throw(PermissionError(1, "not mine")))
-    assert paths.pid_alive(4242) is True, "PermissionError = 别人的进程 = 活着"
+    assert private.pid_alive(4242) is True, "PermissionError = 别人的进程 = 活着"
 
-    monkeypatch.setattr(paths.os, "kill",
+    monkeypatch.setattr(private.os, "kill",
                         lambda *a: (_ for _ in ()).throw(OverflowError("too big")))
-    assert paths.pid_alive(10 ** 20) is True, "OverflowError = 判不出来 = 保守算活着"
+    assert private.pid_alive(10 ** 20) is True, "OverflowError = 判不出来 = 保守算活着"
 
-    monkeypatch.setattr(paths.os, "kill",
+    monkeypatch.setattr(private.os, "kill",
                         lambda *a: (_ for _ in ()).throw(ProcessLookupError()))
-    assert paths.pid_alive(4242) is False
+    assert private.pid_alive(4242) is False
 
-    monkeypatch.setattr(paths.os, "kill", lambda *a: None)
-    assert paths.pid_alive(os.getpid()) is True
+    monkeypatch.setattr(private.os, "kill", lambda *a: None)
+    assert private.pid_alive(os.getpid()) is True
 
 
-# ---------- B 复核后的真缺口（§5.4）：paths ----------
+# ---------- B 复核后的真缺口（§5.4）：private ----------
 
 def test_container_verdict_returns_none_when_it_cannot_resolve(tmp_path, monkeypatch):
     """容器路径解析不出来 ⇒ None（不是抛、也不是 False）——写闸门靠这个 None 判「别写」。"""
@@ -333,32 +334,32 @@ def test_container_verdict_returns_none_when_it_cannot_resolve(tmp_path, monkeyp
     loop.symlink_to(loop)
     # 判据根是 bundle（`CONTAINER_DATA.parent`）：把它整体放进环里，
     # `container_bundle()` 才会解析失败。
-    monkeypatch.setattr(paths, "CONTAINER_DATA", loop / "Data")
-    assert paths.container_verdict(tmp_path / "x") is None
+    monkeypatch.setattr(private, "CONTAINER_DATA", loop / "Data")
+    assert private.container_verdict(tmp_path / "x") is None
 
 
 def test_container_verdict_treats_an_ancestor_as_inside(tmp_path, monkeypatch):
     """祖先链：`/` 这种「容器在它下面」的路径同样算「会写进容器」。"""
-    monkeypatch.setattr(paths, "CONTAINER_DATA", tmp_path / "Data")
+    monkeypatch.setattr(private, "CONTAINER_DATA", tmp_path / "Data")
     (tmp_path / "Data").mkdir()
-    assert paths.container_verdict(tmp_path) is True
-    assert paths.container_verdict("/") is True
+    assert private.container_verdict(tmp_path) is True
+    assert private.container_verdict("/") is True
 
 
 def test_container_verdict_is_false_when_the_container_does_not_exist(
         tmp_path, monkeypatch):
     """容器不在 ⇒ 没有可写进去的东西（不是「判不出来」，是确定的 False）。"""
-    monkeypatch.setattr(paths, "CONTAINER_DATA", tmp_path / "nope" / "Data")
-    assert paths.container_verdict(tmp_path / "out") is False
+    monkeypatch.setattr(private, "CONTAINER_DATA", tmp_path / "nope" / "Data")
+    assert private.container_verdict(tmp_path / "out") is False
     # 但**祖先**仍然是「会写进容器」——容器此刻不在不代表将来也不在
-    assert paths.container_verdict(tmp_path) is True
+    assert private.container_verdict(tmp_path) is True
 
 
 def test_ensure_home_dirs_works_when_the_container_is_absent(tmp_path, monkeypatch):
     """容器目录不存在时不许把它当成「解析失败」而拒绝写（`strict=False` 那处）。"""
-    monkeypatch.setattr(paths, "CONTAINER_DATA", tmp_path / "nope" / "Data")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
-    paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "CONTAINER_DATA", tmp_path / "nope" / "Data")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
+    private.ensure_home_dirs()
     assert (tmp_path / "home").is_dir()
 
 
@@ -368,10 +369,10 @@ def test_ensure_home_dirs_names_the_unresolvable_guard(tmp_path, monkeypatch):
     loop = tmp_path / "loop"
     loop.symlink_to(loop)
     # 同上：判据根是 bundle，环要套在 `CONTAINER_DATA.parent` 上。
-    monkeypatch.setattr(paths, "CONTAINER_DATA", loop / "Data")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
-    with pytest.raises(errors.ContainerWriteRefused, match="无法确认容器目录的位置"):
-        paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "CONTAINER_DATA", loop / "Data")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
+    with pytest.raises(errors.PrivateArtifactRefused, match="无法确认容器目录的位置"):
+        private.ensure_home_dirs()
 
 
 def test_the_time_machine_exclusion_is_attempted_once_per_process(tmp_path, monkeypatch):
@@ -379,57 +380,57 @@ def test_the_time_machine_exclusion_is_attempted_once_per_process(tmp_path, monk
     calls = []
     # 默认值本身也是契约：每进程一次（`_tm_exclusion_checked` 初值 False）
     probe = subprocess.run([sys.executable, "-c",
-                            "import agent_wechat.paths as p; print(p._tm_exclusion_checked)"],
+                            "import agent_wechat.private as p; print(p._tm_exclusion_checked)"],
                            capture_output=True, text=True)
     assert probe.stdout.strip() == "False", probe.stdout
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", False)
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
-    monkeypatch.setattr(paths.shutil, "which", lambda _n: "/usr/bin/tmutil")
-    monkeypatch.setattr(paths.subprocess, "run", lambda *a, **k: calls.append(a))
-    paths.ensure_home_dirs()
-    paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "_tm_exclusion_checked", False)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private.shutil, "which", lambda _n: "/usr/bin/tmutil")
+    monkeypatch.setattr(private.subprocess, "run", lambda *a, **k: calls.append(a))
+    private.ensure_home_dirs()
+    private.ensure_home_dirs()
     assert len(calls) == 1, calls
 
 
 def test_account_dirs_ignores_entries_that_are_not_accounts(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path)
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path)
     (tmp_path / "wxid_testacct01_ab12" / "db_storage").mkdir(parents=True)
     (tmp_path / "not-an-account").mkdir()
     (tmp_path / "wxid_x").write_bytes(b"")          # 名字像但不是目录
-    assert paths.account_dirs() == ["wxid_testacct01_ab12"]
+    assert private.account_dirs() == ["wxid_testacct01_ab12"]
 
 
 def test_account_dirs_accepts_custom_wechat_id(tmp_path, monkeypatch):
     """issue #1：设过微信号的账号，目录名不以 `wxid_` 开头（形如 `custom-id_ab12`）。
     只认 `wxid_` 时这类用户「本机账号：（无）」，后面所有命令都起不来。同级的非账号目录
     （all_users / Backup / WMPF）没有 `_hex4` 尾巴，仍不得混进来。"""
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path)
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path)
     for name in ("wxid_testacct01_ab12", "custom-id_99_c0d1"):
         (tmp_path / name / "db_storage").mkdir(parents=True)
     for name in ("all_users", "Backup", "WMPF"):
         (tmp_path / name).mkdir()
-    assert paths.account_dirs() == ["custom-id_99_c0d1", "wxid_testacct01_ab12"]
-    assert paths.bare_wxid("custom-id_99_c0d1") == "custom-id_99"
+    assert private.account_dirs() == ["custom-id_99_c0d1", "wxid_testacct01_ab12"]
+    assert private.bare_wxid("custom-id_99_c0d1") == "custom-id_99"
 
 
 def test_account_dirs_rejects_lookalikes_and_reports_their_shape(tmp_path, monkeypatch):
     """`_hex4` 尾巴挡不住 `Backup_2024` 这类同级目录（4 位数字也是 hex）；微信号也不会数字
     开头。账号目录另要求有 db_storage/。没认成账号的子目录供排障：已知名原样，其余只给形状。"""
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path)
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path)
     (tmp_path / "custom-id_99_c0d1" / "db_storage").mkdir(parents=True)
     (tmp_path / "2024abc_ab12" / "db_storage").mkdir(parents=True)   # 数字开头
     for name in ("Backup_2024", "Backup", ".hidden"):
         (tmp_path / name).mkdir()
-    assert paths.account_dirs() == ["custom-id_99_c0d1"]
-    assert paths.unrecognized_dirs() == ["0000aaa_aa00", "Backup", "aaaaaa_0000"]
+    assert private.account_dirs() == ["custom-id_99_c0d1"]
+    assert private.unrecognized_dirs() == ["0000aaa_aa00", "Backup", "aaaaaa_0000"]
 
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "nope")
-    assert paths.unrecognized_dirs() is None                         # 数据目录不存在
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "nope")
+    assert private.unrecognized_dirs() is None                         # 数据目录不存在
 
 
 def test_pid_one_is_alive(tmp_path):
     """`pid <= 0` 的边界：1 是 init，必须是「活着」（`<= 1` 会把它判死）。"""
-    assert paths.pid_alive(1) is True
+    assert private.pid_alive(1) is True
 
 
 def test_pid_alive_sends_signal_zero_not_sighup(tmp_path):
@@ -457,7 +458,7 @@ def test_pid_alive_sends_signal_zero_not_sighup(tmp_path):
     assert stdout is not None                 # PIPE 一定给，只为类型检查收窄
     try:
         assert stdout.readline().strip() == "ready"
-        assert paths.pid_alive(child.pid) is True
+        assert private.pid_alive(child.pid) is True
         time.sleep(0.2)                       # 投递是异步的：留一点时间
         assert not marker.exists(), "探活不许投递 SIGHUP"
     finally:
@@ -467,20 +468,20 @@ def test_pid_alive_sends_signal_zero_not_sighup(tmp_path):
 
 
 def test_time_machine_excluded_reports_none_when_it_cannot_tell(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "missing")
-    assert paths.time_machine_excluded() is None      # 目录还不存在
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "missing")
+    assert private.time_machine_excluded() is None      # 目录还不存在
 
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths.shutil, "which", lambda _n: "/usr/bin/tmutil")
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private.shutil, "which", lambda _n: "/usr/bin/tmutil")
 
     class _R:
         returncode = 1
         stdout = "[Excluded] /x\n"
 
-    monkeypatch.setattr(paths.subprocess, "run", lambda *a, **k: _R())
-    assert paths.time_machine_excluded() is None, "非零退出 ⇒ 判不出来"
+    monkeypatch.setattr(private.subprocess, "run", lambda *a, **k: _R())
+    assert private.time_machine_excluded() is None, "非零退出 ⇒ 判不出来"
 
     class _OK:
         returncode = 0
@@ -492,8 +493,8 @@ def test_time_machine_excluded_reports_none_when_it_cannot_tell(tmp_path, monkey
         seen.update(k)
         return _OK()
 
-    monkeypatch.setattr(paths.subprocess, "run", _run)
-    got = paths.time_machine_excluded()
+    monkeypatch.setattr(private.subprocess, "run", _run)
+    got = private.time_machine_excluded()
     assert got == "[Excluded] /x", got
     assert seen.get("text") is True, "`text=True` 被关掉会返回 bytes"
 
@@ -503,20 +504,20 @@ def test_an_existing_loose_data_dir_is_tightened_to_0700(tmp_path, monkeypatch):
     home = tmp_path / "aw"
     home.mkdir(mode=0o755)
     home.chmod(0o755)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
-    paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", True)
+    private.ensure_home_dirs()
     assert home.stat().st_mode & 0o777 == 0o700
 
 
 def test_the_user_home_itself_is_rejected(tmp_path, monkeypatch):
     """数据目录就是 `$HOME` 本身（或其祖先）时拒绝：绝不把主目录当数据目录或收紧权限。"""
     tmp_path.chmod(0o755)
-    monkeypatch.setattr(paths.pathlib.Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
-    with pytest.raises(errors.HomeUnavailable, match="用户主目录"):
-        paths.ensure_home_dirs()
+    monkeypatch.setattr(private.pathlib.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", True)
+    with pytest.raises(errors.PrivateArtifactRefused, match="用户主目录"):
+        private.ensure_home_dirs()
     assert tmp_path.stat().st_mode & 0o777 == 0o755
 
 
@@ -527,9 +528,9 @@ def test_a_symlinked_data_dir_is_not_chmodded_through(tmp_path, monkeypatch):
     target.chmod(0o755)
     link = tmp_path / "aw"
     link.symlink_to(target)
-    monkeypatch.setattr(paths, "HOME_DIR", link)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
-    paths.ensure_home_dirs()
+    monkeypatch.setattr(private, "HOME_DIR", link)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", True)
+    private.ensure_home_dirs()
     assert target.stat().st_mode & 0o777 == 0o755
 
 
@@ -539,12 +540,12 @@ def test_atomic_write_leaves_the_existing_file_untouched_on_failure(tmp_path, mo
     import stat as stat_mod
 
     dest = tmp_path / "f.bin"
-    paths.atomic_write(dest, b"old")
+    private.atomic_write(dest, b"old")
     assert stat_mod.S_IMODE(dest.stat().st_mode) == 0o600
     patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("f.bin."),
                          exc=OSError(28, "No space left on device"), partial=True)
     with pytest.raises(OSError):
-        paths.atomic_write(dest, b"new content")
+        private.atomic_write(dest, b"new content")
     assert dest.read_bytes() == b"old"
     assert [p.name for p in tmp_path.iterdir()] == ["f.bin"], "tmp 残骸没抹掉"
 
@@ -565,7 +566,7 @@ def test_atomic_write_flushes_the_data_before_the_rename(tmp_path, monkeypatch):
         return real_replace(src, dst)
     monkeypatch.setattr(os, "fsync", fsync)
     monkeypatch.setattr(os, "replace", replace)
-    paths.atomic_write(tmp_path / "f.bin", b"data")
+    private.atomic_write(tmp_path / "f.bin", b"data")
     assert [c[0] for c in calls] == ["fsync", "replace"]
     assert calls[1][1] == b"data"
 
@@ -576,14 +577,14 @@ def test_pid_started_after_tells_a_reused_pid_from_the_original(tmp_path):
     import os
     import time
     now = int(time.time())
-    assert paths.pid_started_after(os.getppid(), now) is False
+    assert private.pid_started_after(os.getppid(), now) is False
     p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
-        assert paths.pid_started_after(p.pid, now - 600) is True
+        assert private.pid_started_after(p.pid, now - 600) is True
     finally:
         p.kill()
         p.wait()
-    assert paths.pid_started_after(p.pid, now - 600) is False
+    assert private.pid_started_after(p.pid, now - 600) is False
 
 
 def test_sweep_stale_tmp_only_reclaims_dead_pids(tmp_path, monkeypatch):
@@ -592,8 +593,8 @@ def test_sweep_stale_tmp_only_reclaims_dead_pids(tmp_path, monkeypatch):
     other = tmp_path / "tasks.json.111.tmp"
     for p in (dead, live, other):
         p.write_text("x")
-    monkeypatch.setattr(paths, "pid_alive", lambda pid: pid == 222)
-    paths.sweep_stale_tmp(dest)
+    monkeypatch.setattr(private, "pid_alive", lambda pid: pid == 222)
+    private.sweep_stale_tmp(dest)
     assert not dead.exists() and live.exists() and other.exists()
 
 
@@ -605,7 +606,7 @@ def test_two_threads_writing_the_same_file_do_not_trip_over_each_other(tmp_path)
 
     def write():
         try:
-            paths.atomic_write(dest, b"x" * 2_000_000)
+            private.atomic_write(dest, b"x" * 2_000_000)
         except OSError as exc:
             errs.append(exc)
     for _ in range(20):
@@ -624,36 +625,36 @@ def test_sweep_stale_tmp_reads_the_pid_out_of_a_thread_qualified_name(tmp_path, 
     dead, live = tmp_path / "passphrase.json.111.7.tmp", tmp_path / "passphrase.json.222.7.tmp"
     for p in (dead, live):
         p.write_text("x")
-    monkeypatch.setattr(paths, "pid_alive", lambda pid: pid == 222)
-    paths.sweep_stale_tmp(dest)
+    monkeypatch.setattr(private, "pid_alive", lambda pid: pid == 222)
+    private.sweep_stale_tmp(dest)
     assert not dead.exists() and live.exists()
 
 
 def test_status_reuses_the_exclusion_state_ensure_home_dirs_just_read(tmp_path, monkeypatch):
     """`status` 此前对同一目录查两遍 `tmutil isexcluded`（`ensure_home_dirs` 一次、自己一次）。"""
     home = tmp_path / "home"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", False)
-    monkeypatch.setattr(paths.shutil, "which", lambda name: "/usr/bin/tmutil")
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", False)
+    monkeypatch.setattr(private.shutil, "which", lambda name: "/usr/bin/tmutil")
     ran = []
-    monkeypatch.setattr(paths.subprocess, "run", lambda argv, **kw: ran.append(argv) or (
+    monkeypatch.setattr(private.subprocess, "run", lambda argv, **kw: ran.append(argv) or (
         SimpleNamespace(returncode=0, stdout=f"[Excluded]  {home}\n")))
-    paths.ensure_home_dirs()
-    assert paths.time_machine_state() == f"[Excluded]  {home}"
+    private.ensure_home_dirs()
+    assert private.time_machine_state() == f"[Excluded]  {home}"
     assert ran == [["tmutil", "isexcluded", str(home)]]
 
 
 def test_status_queries_again_when_ensure_home_dirs_had_to_add_the_exclusion(tmp_path, monkeypatch):
     """刚跑过 addexclusion（结果可能没生效）就不复用那次的 `[Included]`：重查真实状态。"""
     home = tmp_path / "home"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", False)
-    monkeypatch.setattr(paths.shutil, "which", lambda name: "/usr/bin/tmutil")
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", False)
+    monkeypatch.setattr(private.shutil, "which", lambda name: "/usr/bin/tmutil")
     ran = []
-    monkeypatch.setattr(paths.subprocess, "run", lambda argv, **kw: ran.append(argv) or (
+    monkeypatch.setattr(private.subprocess, "run", lambda argv, **kw: ran.append(argv) or (
         SimpleNamespace(returncode=0, stdout=f"[Included] {home}\n")))
-    paths.ensure_home_dirs()
-    paths.time_machine_state()
+    private.ensure_home_dirs()
+    private.time_machine_state()
     assert [a[1] for a in ran] == ["isexcluded", "addexclusion", "isexcluded"]
 
 
@@ -666,9 +667,9 @@ def test_db_files_are_0600_even_under_a_symlinked_loose_home(tmp_path, monkeypat
     target.chmod(0o755)
     link = tmp_path / "aw"
     link.symlink_to(target)
-    monkeypatch.setattr(paths, "HOME_DIR", link)
+    monkeypatch.setattr(private, "HOME_DIR", link)
     monkeypatch.setattr(store, "DB_PATH", link / "index.db")
-    monkeypatch.setattr(paths, "_tm_exclusion_checked", True)
+    monkeypatch.setattr(private, "_tm_exclusion_checked", True)
     with store.open():
         pass
     for p in (store.DB_PATH, exclusions.path_for(store.DB_PATH)):
@@ -680,6 +681,104 @@ def test_atomic_write_sweeps_a_dead_process_tmp_before_writing(tmp_path, monkeyp
     dest = tmp_path / "out.txt"
     stale = tmp_path / f"{dest.name}.424242.7.tmp"
     stale.write_text("half-written plaintext")
-    monkeypatch.setattr(paths, "pid_alive", lambda _pid: False)
-    paths.atomic_write(dest, b"new", mode=0o600)
+    monkeypatch.setattr(private, "pid_alive", lambda _pid: False)
+    private.atomic_write(dest, b"new", mode=0o600)
     assert dest.read_bytes() == b"new" and not stale.exists()
+
+
+# ================================================================ 私有产物原语：统一接口直测
+
+def _mode(p: pathlib.Path) -> int:
+    return p.stat().st_mode & 0o777
+
+
+def test_harden_file_family_tightens_family_and_skips_missing(tmp_path):
+    base = tmp_path / "index.db"
+    family = (base, pathlib.Path(f"{base}-wal"), pathlib.Path(f"{base}-shm"),
+              pathlib.Path(f"{base}-journal"))
+    for f in family:
+        f.write_bytes(b"x")
+        f.chmod(0o644)
+    private.harden_file_family(base, label="索引库")
+    assert [_mode(f) for f in family] == [0o600] * 4
+    # 缺失的基库不报错、也不建文件
+    private.harden_file_family(tmp_path / "missing.db", label="排除清单")
+    assert not (tmp_path / "missing.db").exists()
+
+
+def test_harden_file_family_does_not_follow_a_symlink(tmp_path):
+    victim = tmp_path / "victim.db"
+    victim.write_bytes(b"x")
+    victim.chmod(0o644)
+    link = tmp_path / "index.db"
+    link.symlink_to(victim)
+    private.harden_file_family(link, label="索引库")
+    assert _mode(victim) == 0o644
+
+
+def test_harden_file_family_owner_mismatch_raises_private_refused(tmp_path, monkeypatch):
+    base = tmp_path / "index.db"
+    base.write_bytes(b"x")
+    real_uid = os.geteuid()
+    monkeypatch.setattr(private.os, "geteuid", lambda: real_uid + 1)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
+        private.harden_file_family(base, label="索引库")
+
+
+def test_harden_file_family_fchmod_failure_raises_private_refused(tmp_path, monkeypatch):
+    base = tmp_path / "index.db"
+    base.write_bytes(b"x")
+
+    def boom(_fd, _mode):
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(private.os, "fchmod", boom)
+    with pytest.raises(errors.PrivateArtifactRefused, match="收紧到 0600") as ei:
+        private.harden_file_family(base, label="排除清单")
+    assert ei.value.hint
+
+
+def test_open_append_private_owner_mismatch_raises_private_refused(tmp_path, monkeypatch):
+    p = tmp_path / "lock"
+    real_uid = os.geteuid()
+    monkeypatch.setattr(private.os, "geteuid", lambda: real_uid + 1)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
+        private.open_append_private(p)
+    assert not p.exists() or p.stat().st_size == 0
+
+
+def test_open_append_private_rejects_symlink_with_private_refused(tmp_path):
+    target = tmp_path / "victim"
+    target.write_text("keep", encoding="utf-8")
+    link = tmp_path / "link.lock"
+    link.symlink_to(target)
+    with pytest.raises(errors.PrivateArtifactRefused, match="符号链接"):
+        private.open_append_private(link)
+    assert target.read_text(encoding="utf-8") == "keep"
+
+
+def test_ensure_tree_security_refusals_raise_private_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(private, "CONTAINER_DATA", tmp_path / "bundle" / "Data")
+    out = tmp_path / "out"
+    out.mkdir(mode=0o700)
+    real_uid = os.geteuid()
+    monkeypatch.setattr(private.os, "geteuid", lambda: real_uid + 1)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不属于当前用户"):
+        private.ensure_tree(out)
+
+
+def test_ensure_tree_symlinked_component_raises_private_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(private, "CONTAINER_DATA", tmp_path / "bundle" / "Data")
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    (root / "link").symlink_to(other)
+    with pytest.raises(errors.PrivateArtifactRefused, match="符号链接"):
+        private.ensure_tree(root, "link")
+
+
+def test_ensure_tree_illegal_part_stays_media_output_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(private, "CONTAINER_DATA", tmp_path / "bundle" / "Data")
+    with pytest.raises(errors.MediaOutputError, match="非法输出路径段"):
+        private.ensure_tree(tmp_path / "out", "..")

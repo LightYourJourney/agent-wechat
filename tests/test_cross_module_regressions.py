@@ -4,7 +4,7 @@ A. purge --chat 与**同步执行**的导出（媒体 / 会话）之间的竞态
    以及索引库不在时 `purge --chat --yes` 漏查总目录页。
 B. sync 源侧重试：失败那次已提交/已跳过的行由 `export.run_export` 的 `on_partial` 报回。
 C. `message_content` 源级降级的友好文案。
-D. 只读 sqlite URI 的百分号转义（`paths.sqlite_ro_uri`）。
+D. 只读 sqlite URI 的百分号转义（`private.sqlite_ro_uri`）。
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from agent_wechat import (cli, errors, exclusions, export, media, messages, paths, purge, reader,
+from agent_wechat import (cli, errors, exclusions, export, media, messages, private, purge, reader,
                           search, store, sync, tasks, usecases, vector)
 from agent_wechat.usecases import _core
 
@@ -225,7 +225,7 @@ def _make_db(p) -> None:
 def test_sqlite_ro_uri_opens_the_named_file_read_only(odd_dir, tmp_path):
     db = odd_dir / "index.db"
     _make_db(db)
-    con = sqlite3.connect(paths.sqlite_ro_uri(db), uri=True)
+    con = sqlite3.connect(private.sqlite_ro_uri(db), uri=True)
     try:
         assert con.execute("SELECT x FROM t").fetchall() == [(1,)]
         with pytest.raises(sqlite3.OperationalError, match="readonly"):

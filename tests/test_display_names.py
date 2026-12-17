@@ -6,7 +6,7 @@
 """
 import pytest
 
-from agent_wechat import paths, search, store, vector
+from agent_wechat import private, search, store, vector
 from helpers import mk_row
 
 
@@ -14,13 +14,13 @@ from helpers import mk_row
 def db(tmp_path, monkeypatch):
     """一个建好表的临时索引库路径。
 
-    隔离 `HOME_DIR` 是硬要求：`store.connect` 会调 `paths.ensure_home_dirs()`，
+    隔离 `HOME_DIR` 是硬要求：`store.connect` 会调 `private.ensure_home_dirs()`，
     那会对真实 `~/.agent-wechat` 做 mkdir 并调一次 `tmutil addexclusion`。
     返回路径而不是连接——测试自己用 `store.open()`，那会在退出时提交，
     后续 `search.search` 开的新连接才看得到数据。
     """
     home = tmp_path / "home"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open():
         pass

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_wechat import account as account_mod
-from agent_wechat import errors, keys, messages, paths, store, sync, tasks, vector
+from agent_wechat import errors, keys, messages, private, store, sync, tasks, vector
 
 from test_reader_export_pipeline import ACCT, FRIEND, PW, SELF, T0, build_shard, enc_db
 from test_vector import FakeEmbedder
@@ -45,13 +45,13 @@ def _env(tmp_path, monkeypatch, texts=("甲一", "乙二")):
     wx, home = root / "xwechat_files", root / "home"
     home.mkdir(parents=True, mode=0o700)
     _build_account(wx, ACCT, texts)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
     monkeypatch.setattr(vector, "MODEL_CACHE_DIR", home / "models")
-    monkeypatch.setattr(paths, "launch_agents_dir", lambda: home / "LaunchAgents")
+    monkeypatch.setattr(private, "launch_agents_dir", lambda: home / "LaunchAgents")
     keys.save_cached_hex(SELF, PW.encode().hex())
     fake = account_mod.AccountStatus(running=True, current=ACCT, accounts=[ACCT], pid=1)
     monkeypatch.setattr(sync.account_mod, "status", lambda: fake)
@@ -76,7 +76,7 @@ def test_sync_exports_records_state_and_writes_a_safe_log(tmp_path, monkeypatch)
         assert st["status"] == "ok"
         assert st["started_at"] == st["finished_at"] == 1000
 
-    log = (paths.HOME_DIR / "sync.log").read_text()
+    log = (private.HOME_DIR / "sync.log").read_text()
     rec = json.loads(log.splitlines()[0])
     assert rec["exported"] == 2 and rec["account"] == ACCT
     assert "甲一" not in log, "日志不许出现消息正文"
@@ -91,7 +91,7 @@ def test_sync_records_terminal_state_before_releasing_lock_and_task_record(tmp_p
 
     def probe(res, stats=None):
         seen["running"] = [t.get("kind") for t in tasks.running()]
-        lock = paths.HOME_DIR / sync.LOCK_NAME
+        lock = private.HOME_DIR / sync.LOCK_NAME
         with open(lock, "a") as f:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -155,8 +155,8 @@ def test_disk_low_stops_before_writing(tmp_path, monkeypatch):
 
 def test_a_second_sync_process_is_refused(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch)
-    paths.ensure_home_dirs()
-    holder = open(paths.HOME_DIR / sync.LOCK_NAME, "a")
+    private.ensure_home_dirs()
+    holder = open(private.HOME_DIR / sync.LOCK_NAME, "a")
     fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
         res = sync.run_sync(ACCT)
@@ -289,12 +289,12 @@ def test_logs_clean_previews_then_removes_all_three(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch)
     sync.run_sync(ACCT)
     for name in (sync.LOG_NAME, *sync.LAUNCHD_LOGS):
-        (paths.HOME_DIR / name).write_text("{}")
+        (private.HOME_DIR / name).write_text("{}")
     preview = sync.clean_logs(yes=False)
     assert preview["would_remove"] == 3
     assert sync.log_path().exists(), "预览不许删"
     assert sync.clean_logs(yes=True)["removed"] == 3
-    assert not any((paths.HOME_DIR / n).exists() for n in (sync.LOG_NAME, *sync.LAUNCHD_LOGS))
+    assert not any((private.HOME_DIR / n).exists() for n in (sync.LOG_NAME, *sync.LAUNCHD_LOGS))
 
 
 def test_schedule_generates_installs_and_removes_without_launchctl(tmp_path, monkeypatch):
@@ -375,8 +375,8 @@ def test_a_too_small_interval_is_a_project_error():
 
 def test_a_real_sigkill_releases_the_lock(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch)
-    paths.ensure_home_dirs()
-    lock = paths.HOME_DIR / sync.LOCK_NAME
+    private.ensure_home_dirs()
+    lock = private.HOME_DIR / sync.LOCK_NAME
     code = ("import fcntl,sys,time;"
             "f=open(sys.argv[1],'a');fcntl.flock(f,fcntl.LOCK_EX);"
             "print('ready',flush=True);time.sleep(60)")
@@ -414,8 +414,8 @@ def test_degradations_reach_the_result_without_paths(tmp_path, monkeypatch):
 def test_concurrent_run_does_not_overwrite_the_last_real_state(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch)
     assert sync.run_sync(ACCT).ok
-    paths.ensure_home_dirs()
-    holder = open(paths.HOME_DIR / sync.LOCK_NAME, "a")
+    private.ensure_home_dirs()
+    holder = open(private.HOME_DIR / sync.LOCK_NAME, "a")
     fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
         assert sync.run_sync(ACCT).status == "concurrent"

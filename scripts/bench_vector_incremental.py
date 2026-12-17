@@ -26,7 +26,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from agent_wechat import paths, store, vector  # noqa: E402
+from agent_wechat import private, store, vector  # noqa: E402
 from helpers import mk_row  # noqa: E402
 
 ACCT = "wxid_t_a1b2"
@@ -63,7 +63,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="bench-vector-inc-") as td:
         home = pathlib.Path(td) / "home"
         home.mkdir(mode=0o700)
-        paths.HOME_DIR = home
+        private.HOME_DIR = home
         store.DB_PATH = home / "index.db"
         vector.MODEL_CACHE_DIR = home / "models"
         with store.open() as con:

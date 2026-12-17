@@ -12,7 +12,7 @@ import pathlib
 
 import pytest
 
-from agent_wechat import errors, media, messages, paths, store, usecases
+from agent_wechat import errors, media, messages, private, store, usecases
 
 TS = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
 MON = datetime.datetime.fromtimestamp(TS).strftime("%Y-%m")
@@ -65,13 +65,13 @@ class _FakeCtx:
 def idx(tmp_path, monkeypatch):
     """建一个只有 messages 的索引；返回 (con, 行列表)。
 
-    必须隔离 `HOME_DIR`：`store.connect` 会调 `paths.ensure_home_dirs()`，不隔离就会在
+    必须隔离 `HOME_DIR`：`store.connect` 会调 `private.ensure_home_dirs()`，不隔离就会在
     真实 `~/.agent-wechat` 下建目录（本仓库有夹具写到真实数据上的前科）。
 
     连接的生命周期由本夹具持有（与 test_store.py 的 `con` 夹具同一个口径）：不 close 会把
     文件句柄与 `-wal`/`-shm` 留给下一个测试。
     """
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     con = store.connect(tmp_path / "index.db")
     rows = [_row(1, messages.TYPE_TEXT),          # → none
             _row(2, messages.TYPE_IMAGE),         # 无 ref → gone
@@ -99,7 +99,7 @@ def test_four_states_are_all_reachable(tmp_path, monkeypatch, idx):
     (d / ("c" * 32 + ".jpg")).write_bytes(b"x")
     # 3 号消息：本体在微信树里
     wx = tmp_path / "wx"
-    monkeypatch.setattr("agent_wechat.paths.XWECHAT_FILES", wx)
+    monkeypatch.setattr("agent_wechat.private.XWECHAT_FILES", wx)
     img = wx / ACCT / "msg/attach" / CM / MON / "Img"
     img.mkdir(parents=True)
     (img / ("b" * 32 + ".dat")).write_bytes(b"x")
@@ -136,7 +136,7 @@ def test_by_kind_breakdown_excludes_none_state(tmp_path, monkeypatch, idx):
     d.mkdir(parents=True)
     (d / ("c" * 32 + ".jpg")).write_bytes(b"x")           # 4 号：已导出
     wx = tmp_path / "wx"
-    monkeypatch.setattr(paths, "XWECHAT_FILES", wx)
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
     img = wx / ACCT / "msg/attach" / CM / MON / "Img"
     img.mkdir(parents=True)
     (img / ("b" * 32 + ".dat")).write_bytes(b"x")         # 3 号：本体在，未导出
@@ -190,7 +190,7 @@ def test_default_keys_answers_the_chat_media_types(tmp_path, monkeypatch, idx):
     也是本文件里唯一一条会走到 chat_md5 过滤的用例。纯文本那条必须不在内。
     """
     con, rows = idx
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")   # 空树：本体一律不在
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")   # 空树：本体一律不在
     monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     res = usecases.message_media(
         "wxid_x", out_dir=str(tmp_path / "media"), account=ACCT,
@@ -207,7 +207,7 @@ def test_default_keys_does_not_leak_other_chats(tmp_path, monkeypatch, idx):
     夹具里那条 `chat_md5` 是本会话的；换一个 chat_id 问，答案必须是空。
     """
     con, _rows = idx
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
     res = usecases.message_media(
         "wxid_other", out_dir=str(tmp_path / "media"), account=ACCT,
         _ctx=_FakeCtx(chat_id="wxid_other"), _con=con)
@@ -224,7 +224,7 @@ def test_reader_drift_reaches_degraded_as_typed_values(tmp_path, monkeypatch, id
     """
     con, rows = idx
     drift = errors.SchemaDrift("messages", "message_0.db", "Msg_deadbeef", ("local_id",))
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
     res = usecases.message_media(
         "wxid_x", keys=[rows[0]["msg_key"]], out_dir=str(tmp_path / "media"),
         account=ACCT, _ctx=_FakeCtx(drift=(drift,)), _con=con)
@@ -277,7 +277,7 @@ def test_months_filter_applies_before_limit(tmp_path, monkeypatch, idx):
     月份一律由 media.month_of 推出，不硬编码月份串。
     """
     con, _rows = idx
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
     monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     ts_new = TS + 32 * 86400
     assert media.month_of(ts_new) != media.month_of(TS)      # 夹具自证：两条确实跨月
@@ -294,7 +294,7 @@ def test_months_filter_applies_before_limit(tmp_path, monkeypatch, idx):
 def test_truncated_flags_early_stop_in_both_branches(tmp_path, monkeypatch, idx):
     """limit 截断了答案要如实上报：`keys` 分支与整会话分支都置位，没截断则不置位。"""
     con, rows = idx
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
     monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     one = usecases.message_media(
         "wxid_x", keys=[rows[0]["msg_key"]], out_dir=str(tmp_path / "media"),
@@ -314,7 +314,7 @@ def test_keys_from_another_chat_are_dropped(tmp_path, monkeypatch, idx):
     """keys 必须按解析出的会话收窄：不加 chat_md5 那一滤，别的会话的媒体会被冠上本会话的
     chat_id 报出去（agent 常常是拿一个未加过滤的 keys 列表来问的）。"""
     con, rows = idx
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
     monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     foreign_cm = messages.md5_of("wxid_other")
     foreign = messages.row_key(ACCT, foreign_cm, "message_0.db", 99, TS)
@@ -331,7 +331,7 @@ def test_relative_out_dir_is_answered_absolute(tmp_path, monkeypatch, idx):
     否则 MCP 客户端拿到的是用不了的相对路径。"""
     con, rows = idx
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
     monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     d = tmp_path / "media" / CM / "image" / MON
     d.mkdir(parents=True)
@@ -366,7 +366,7 @@ def test_corrupt_index_is_a_project_error_not_a_bare_sqlite_one(tmp_path, monkey
     逃到 CLI 是一整个 traceback、逃到 MCP 只剩「内部错误: …」。这里**必须**走生产路径
     （不注入 `_con`）——畸形文件是在 `store.connect` 的 `executescript(SCHEMA)` 里炸的。
     """
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     (tmp_path / "index.db").write_bytes(b"not a sqlite database at all")
     with pytest.raises(errors.IndexUnavailable) as ei:
@@ -385,7 +385,7 @@ def test_many_keys_are_queried_in_batches(tmp_path, monkeypatch, idx):
     规模刻意超过该上限：不分批时这条**必红**（而不是「恰好也能过」）。
     """
     con, rows = idx
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")   # 空微信树：本体一律不在
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")   # 空微信树：本体一律不在
     monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     n = 32766 + 4                                   # 单条语句装不下的规模
     keys = ([r["msg_key"] for r in rows]
@@ -422,7 +422,7 @@ def test_sticker_message_is_a_covered_kind_not_none(tmp_path, monkeypatch, idx):
     """
     mon = monkeypatch  # 便于对齐本文件其它用例的命名习惯
     wx = tmp_path / "wx"
-    mon.setattr(paths, "XWECHAT_FILES", wx)
+    mon.setattr(private, "XWECHAT_FILES", wx)
     mon.setattr(usecases, "_voice_keys_for", lambda acct: frozenset(), raising=False)
     # 本机有那份 md5 命名的文件（`Persist` 那一支）
     p = wx / ACCT / "business/emoticon/Persist" / STICKER_MD5[:2] / STICKER_MD5
@@ -459,7 +459,7 @@ def test_sticker_without_md5_is_gone_not_guessed(tmp_path, monkeypatch, idx):
     不许按 ts 猜一个路径出来。实测索引里确实有拿不到 ref 的媒体消息
     （image 259 条），这条路径不是假想。
     """
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
     monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset(), raising=False)
     con, rows = idx
     rows.append(_row(9, messages.TYPE_STICKER))
@@ -482,7 +482,7 @@ def test_default_keys_include_sticker_messages(tmp_path, monkeypatch, idx):
     「不是媒体」。
     """
     con, rows = idx
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
     monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     rows.append(_row(13, messages.TYPE_STICKER))       # 刻意**不写** media_refs 行
     store.upsert_batch(con, rows[-1:])
@@ -538,7 +538,7 @@ def test_a_key_count_exactly_equal_to_the_limit_is_not_truncated(tmp_path, monke
     `else` 分支保持 `>=`（那条路的 SQL 自己截断了，取回正好 lim 条时确实可能还有更多）。
     """
     con, rows = idx
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path / "wx")
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
     monkeypatch.setattr(usecases, "_voice_keys_for", lambda acct: frozenset())
     keys = [r["msg_key"] for r in rows]
     exact = usecases.message_media(

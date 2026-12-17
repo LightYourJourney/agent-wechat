@@ -4,12 +4,12 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import errors, paths, store, vector
+from agent_wechat import errors, private, store, vector
 
 
 @pytest.fixture(autouse=True)
 def _isolate_model_cache(tmp_path, monkeypatch):
-    """EA-064：`vector.MODEL_CACHE_DIR` 是 **import 期绑定**（`paths.HOME_DIR / "models"`），
+    """EA-064：`vector.MODEL_CACHE_DIR` 是 **import 期绑定**（`private.HOME_DIR / "models"`），
     conftest 那三道闸管不到它——本文件里任何走到 `FastEmbedEmbedder._ensure()` 的用例都会对
     **真实** `~/.agent-wechat/models` 执行 `mkdir`。
 
@@ -42,7 +42,7 @@ def test_store_vector_schema_dim_matches_model_dim():
 
 def test_connect_creates_vector_tables(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)   # 否则 store.connect 会对真实目录 mkdir + tmutil
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)   # 否则 store.connect 会对真实目录 mkdir + tmutil
     con = vector.connect()
     try:
         ver = con.execute("SELECT vec_version()").fetchone()[0]
@@ -58,7 +58,7 @@ def test_connect_creates_vector_tables(tmp_path, monkeypatch):
 def test_connect_wraps_extension_load_failure_in_vector_error(tmp_path, monkeypatch):
     """扩展加载失败必须是 VectorError（带可执行的修复指引），且不留半配置连接。"""
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     opened = []
     real_connect = store.connect
 
@@ -182,7 +182,7 @@ class FakeEmbedder:
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)   # 隔离真实 ~/.agent-wechat
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)   # 隔离真实 ~/.agent-wechat
     con = vector.connect()          # 需 sqlite-vec 与 Row：断言直接查 vec_messages、按列名取值
     yield con
     con.close()
@@ -860,7 +860,7 @@ def test_semantic_search_rejects_non_positive_limit(env):
 def test_cmd_vector_build_prints_progress(tmp_path, monkeypatch, capsys):
     from agent_wechat import cli
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     con = store.connect()
     store.upsert_batch(con, [mk_row("acct", "chatA", 1, "明天开评审会")])
     con.close()

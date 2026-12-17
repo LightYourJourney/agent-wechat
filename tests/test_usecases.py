@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (account, cli, errors, keys, mcp_server, messages, paths, reader,
+from agent_wechat import (account, cli, errors, keys, mcp_server, messages, private, reader,
                           search, sns_media, store, tasks, usecases, vector)
 # 合成微信目录（真实 sqlcipher 解密链路；路径全部指向 tmp_path，绝不碰真实数据）
 from test_reader_export_pipeline import ACCT, FRIEND, env, wechat  # noqa: F401
@@ -81,9 +81,9 @@ def stub(monkeypatch, tmp_path):
     monkeypatch.setattr(reader, "MessageReader", _StubReader)
     # 检索用例现在会先 _refresh_roster → store.open()：不隔离 DB_PATH 就会碰真实索引库
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    # store.connect() 还会经 paths.ensure_home_dirs() 建目录（并 shell 出 tmutil）：
+    # store.connect() 还会经 private.ensure_home_dirs() 建目录（并 shell 出 tmutil）：
     # HOME_DIR 同样要隔离，否则 media_export 开索引库时会在真实 ~/.agent-wechat 下动土
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     return seen
 
 
@@ -477,7 +477,7 @@ def test_media_export_refuses_a_purged_chat(stub, monkeypatch):
     called = []
     monkeypatch.setattr(media, "derive_keys", lambda a: called.append(1))   # 图片取件的第一步
 
-    paths.HOME_DIR.mkdir(parents=True, exist_ok=True)
+    private.HOME_DIR.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(":memory:")
     # 清单的位置与墓碑写入端同源：`store.connect()` ATTACH 的是 `path_for(DB_PATH)`
     # （本夹具把它指到 tmp_path，`HOME_DIR` 在 tmp_path/home——两者在这里确实分叉）。
@@ -502,14 +502,14 @@ def test_account_status_rejects_an_unknown_explicit_account(monkeypatch):
     from types import SimpleNamespace
     monkeypatch.setattr(account, "status", lambda: SimpleNamespace(
         running=True, pid=1, current="wxid_testacct01_ab12", accounts=["wxid_testacct01_ab12"]))
-    monkeypatch.setattr(paths, "account_dirs", lambda: ["wxid_testacct01_ab12"])
+    monkeypatch.setattr(private, "account_dirs", lambda: ["wxid_testacct01_ab12"])
     with pytest.raises(errors.AccountNotFound, match="wxid_abc123def456"):
         usecases.account_status("wxid_abc123def456")
 
 
 def test_account_status_reports_the_data_dir_diagnosis(tmp_path, monkeypatch):
     """issue #1：MCP 也要拿得到「数据目录在不在、哪些子目录没认成账号」（只给形状）。"""
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path)
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path)
     monkeypatch.setattr(account, "wechat_pid", lambda: None)
     from agent_wechat.usecases import chat as uc_chat
     monkeypatch.setattr(uc_chat, "index_snapshot", lambda: ({}, []))
@@ -727,7 +727,7 @@ def test_search_hits_carry_msg_key(tmp_path, monkeypatch):
     """
     from agent_wechat import messages
     acct, cm = "wxid_testacct01_ab12", "a" * 32
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     con = store.connect()
     store.upsert_batch(con, [{
@@ -960,7 +960,7 @@ def test_media_export_refuses_when_the_exclusion_list_is_unreadable(stub, monkey
     """
     from agent_wechat import exclusions, media
     _unique(stub)
-    paths.HOME_DIR.mkdir(parents=True, exist_ok=True)
+    private.HOME_DIR.mkdir(parents=True, exist_ok=True)
     exclusions.path_for(store.DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     exclusions.path_for(store.DB_PATH).write_bytes(b"")          # 有文件、无表
     monkeypatch.setattr(media, "derive_keys", lambda a: None)

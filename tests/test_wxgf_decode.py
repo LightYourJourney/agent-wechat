@@ -41,11 +41,11 @@ def test_wxgf_degraded_note_once_per_export_across_months(tmp_path, monkeypatch)
 
     import test_media as tm
     import test_media_ffmpeg_regressions as r9
-    from agent_wechat import paths
+    from agent_wechat import private
 
     root, account, cm = tm.make_media_tree(tmp_path, monkeypatch)
     r9._fake_ffmpeg(monkeypatch, r9._DEC_NO_HEVC)
-    attach = paths.XWECHAT_FILES / account / "msg/attach" / cm
+    attach = private.XWECHAT_FILES / account / "msg/attach" / cm
     (attach / "2026-10" / "Img").mkdir(parents=True)
     shutil.copy(attach / "2026-09" / "Img" / "c0de.dat", attach / "2026-10" / "Img" / "c0de.dat")
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["image"],

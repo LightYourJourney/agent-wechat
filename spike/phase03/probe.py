@@ -1,6 +1,6 @@
 """Phase 03 探针：在**被测版本自己的 venv** 里运行（改动前 / 改动后各用各的解释器）。
 
-与版本无关：只用两个版本都有的接口（`paths.db_storage`、`cli.main`、`usecases.recent_messages`、
+与版本无关：只用两个版本都有的接口（`private.db_storage`、`cli.main`、`usecases.recent_messages`、
 `vector.build_index` / `_SELECT_PAGE`）。不打印任何正文——stdout 只给编排器算哈希。
 
     probe.py cli <agent-wechat 参数…>          # 跑一条真实 CLI 命令
@@ -21,10 +21,10 @@ import time
 
 def _freeze() -> None:
     """两个版本读**同一份冻结源**（APFS 克隆）：微信在跑，不冻结就比不了产物。"""
-    from agent_wechat import paths
+    from agent_wechat import private
     frozen = os.environ.get("AW_FROZEN")
     if frozen:
-        paths.db_storage = lambda account: pathlib.Path(frozen)   # type: ignore[assignment]
+        private.db_storage = lambda account: pathlib.Path(frozen)   # type: ignore[assignment]
 
 
 def _rss_mb() -> float:
@@ -75,8 +75,8 @@ def cmd_warm(chats: list[str], repeat: int, threads: int) -> None:
 
 def cmd_vector(mod: int) -> None:
     _freeze()
-    from agent_wechat import paths, vector
-    paths._tm_exclusion_checked = True
+    from agent_wechat import private, vector
+    private._tm_exclusion_checked = True
     vector._SELECT_PAGE = vector._SELECT_PAGE.replace("AND id > ?", f"AND id > ? AND id % {mod} = 0")
     t = time.perf_counter()
     r = vector.build_index(rebuild=True)

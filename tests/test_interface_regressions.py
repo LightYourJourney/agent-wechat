@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from agent_wechat import (account, cli, decrypt, errors, keys, mcp_server, messages, paths,
+from agent_wechat import (account, cli, decrypt, errors, keys, mcp_server, messages, private,
                           store, usecases, webui)
 from agent_wechat.usecases import _core, media, retrieve
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
@@ -99,7 +99,7 @@ def _stub_decrypt_env(tmp_path, monkeypatch):
     db.parent.mkdir(parents=True)
     db.write_bytes(b"x")
     monkeypatch.setattr(account, "resolve_account", lambda a: ACCT)
-    monkeypatch.setattr(paths, "db_storage", lambda acc: db.parent)
+    monkeypatch.setattr(private, "db_storage", lambda acc: db.parent)
     monkeypatch.setattr(keys, "get_passphrase", lambda acc: b"p" * 32)
     monkeypatch.setattr(decrypt, "open_db", lambda d, pp: _BrokenCon())
 
@@ -203,7 +203,7 @@ _NEEDS_INDEX = {
 @pytest.mark.parametrize("tool", sorted(_NEEDS_INDEX))
 def test_index_reading_tools_do_not_create_the_index(tool, wx):  # noqa: F811
     """修前：空数据目录下调这些 readOnlyHint 工具会凭空建出 index.db / -wal / -shm / exclusions.db。"""
-    home = paths.HOME_DIR
+    home = private.HOME_DIR
     before = {p.name for p in home.iterdir()}
     assert not store.DB_PATH.exists()
     res = _call(tool, _NEEDS_INDEX[tool])

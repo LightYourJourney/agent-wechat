@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from agent_wechat import (errors, exclusions, export, mcp_server, messages, paths, retrieval,
+from agent_wechat import (errors, exclusions, export, mcp_server, messages, private, retrieval,
                           store, usecases)
 from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, SELF, T0, md5, wx  # noqa: F401  （夹具）
@@ -231,7 +231,7 @@ def test_more_targets_than_the_cap_is_flagged_not_silent(wx, monkeypatch):
 
 def test_recent_text_has_no_msg_key_but_non_text_keeps_key_and_type(wx):
     # (local_id, type, sender rowid, create_time, 正文, ...)：sender 2 = 本人，type 3 = 图片
-    build_shard(paths.XWECHAT_FILES, ACCT, "message_0.db",
+    build_shard(private.XWECHAT_FILES, ACCT, "message_0.db",
                 {FRIEND: [(1, 1, 1, BASE + 1, "文字", 0), (2, 3, 1, BASE + 2, None, 0),
                           (3, 1, 2, BASE + 3, "我说", 0)]}, [FRIEND, SELF])
     export.run_export(ACCT)

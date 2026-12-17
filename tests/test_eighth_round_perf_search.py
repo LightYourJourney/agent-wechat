@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from agent_wechat import exclusions, paths, search, store
+from agent_wechat import exclusions, private, search, store
 from helpers import mk_row
 
 ACCT = "wxid_t_a1b2"
@@ -14,7 +14,7 @@ FRIEND = "wxid_friend01"
 def indexed(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     with store.open() as con:
         store.upsert_batch(con, [

@@ -8,7 +8,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
 from .. import (appmsg, chatview, errors, exclusions, export, keys, media, messages,
-                migrations, msgextra, paths, reader, retrieval, search, store, tasks)
+                migrations, msgextra, private, reader, retrieval, search, store, tasks)
 from .. import account as acc_mod
 from .. import chat_index as index_html
 from ._core import (LIMIT_RECENT, Degradation, ExportPlan,
@@ -133,12 +133,12 @@ def account_status(account: str | None = None) -> dict:
     """
     st = acc_mod.status()
     acct = acc_mod.resolve_account(account) if account else st.current
-    ready = bool(acct and keys.load_cached_hex(paths.bare_wxid(acct)))
+    ready = bool(acct and keys.load_cached_hex(private.bare_wxid(acct)))
     index, schema_notes = index_snapshot()
     out = {"wechat_running": st.running, "current_account": st.current,
            "accounts": st.accounts, "key_ready": ready, "index": index,
            "schema_notes": schema_notes,
-           "data_dir": {"path": str(paths.XWECHAT_FILES), "exists": st.data_dir_exists,
+           "data_dir": {"path": str(private.XWECHAT_FILES), "exists": st.data_dir_exists,
                         "unrecognized": st.unrecognized}}
     if scope := deny_notes():          # 配置正常时不占篇幅
         out["scope_notes"] = scope
@@ -208,7 +208,7 @@ def warm_up(account: str | None = None) -> None:
     联系人表进跨调用缓存（按名字解析会话要扫它）。"""
     r = pkg_context(account).reader
     r.prewarm_keys()
-    paths.ensure_home_dirs()
+    private.ensure_home_dirs()
     r.contacts(limit=None)
 
 
@@ -372,7 +372,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
     `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
     """
     if out_dir:
-        paths.refuse_container_out(out_dir)
+        private.refuse_container_out(out_dir)
     ctx = pkg_context(account)
     chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
@@ -784,17 +784,17 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
     里的自定义 `--out`（以及导出根还不存在时）不占记录、保持零依赖。
     """
     if out_dir:
-        paths.refuse_container_out(out_dir)
+        private.refuse_container_out(out_dir)
     # 与 `chat_export` 同款绝对化：`--out` 给相对路径时，`out_dir`/`file` 才是能直接打开、
     # 也能与 `chat export` 对齐的路径。
     out_root = _resolve_out(out_dir)
     try:
-        home_root = paths.HOME_DIR.resolve()
+        home_root = private.HOME_DIR.resolve()
     except (OSError, RuntimeError, ValueError) as exc:
         # 符号链接环 / 权限 / 超长路径：判不出导出根是否在 HOME 的销毁面里就 fail-closed，
         # 不让裸 RuntimeError / OSError 穿出 core（CLI 会印 traceback、MCP 报内部错误）。
         raise errors.HomeUnavailable(
-            f"数据目录无法解析，无法确认导出目录是否在销毁范围内：{paths.HOME_DIR}",
+            f"数据目录无法解析，无法确认导出目录是否在销毁范围内：{private.HOME_DIR}",
             hint=f"{exc}；请检查 AGENT_WECHAT_HOME 是否为符号链接环或不可读") from exc
     if not out_root.is_relative_to(home_root) or not out_root.exists():
         # 不在 purge 的删除面（HOME_DIR）里，或导出根都还没有：没有要互斥的写盘，保持零依赖。
@@ -894,9 +894,9 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
             messages=row[2] if row else None,  # 查不到时**未知**：`None`，不是 0 条
             has_md="index.md" in names,
             has_html="index.html" in names))
-    target = media.ensure_tree(out_root) / "index.html"
+    target = private.ensure_tree(out_root) / "index.html"
     try:
-        paths.atomic_write(target, index_html.render(entries).encode("utf-8"))  # 不留半截页
+        private.atomic_write(target, index_html.render(entries).encode("utf-8"))  # 不留半截页
     except OSError as exc:
         # 单个产物写失败**不吞**（与 `chatview.write` 的多产物取舍不同）：这里只有一个文件，
         # 吞掉就是「退出码 0、什么都没有」，而索引页正是用户唯一的入口（同 moments_export）。

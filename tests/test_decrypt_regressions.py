@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import bootstrap, decrypt, errors, keys, paths, reader, usecases
+from agent_wechat import bootstrap, decrypt, errors, keys, private, reader, usecases
 from agent_wechat.errors import CaptureError
 from test_decrypt_pipeline import build_fake_wechat_db
 from test_msg_key_v10 import ACCT, wx  # noqa: F401  （夹具）
@@ -39,7 +39,7 @@ def _chat_rows(enc, pp):
 def test_home_with_uri_metacharacters_opens_the_right_file_read_only(tmp_path, monkeypatch, backend):
     enc, pp = build_fake_wechat_db(tmp_path)
     home = tmp_path / ODD / "home"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     if backend == "cli":
         monkeypatch.setenv(decrypt.BACKEND_ENV, "cli")
     rows = _chat_rows(enc, pp)
@@ -71,7 +71,7 @@ def test_open_plain_escapes_the_path_and_stays_read_only(tmp_path):
 
 def test_cli_backend_survives_a_single_quote_in_the_home_dir(tmp_path, monkeypatch):
     enc, pp = build_fake_wechat_db(tmp_path)
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "it's" / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "it's" / "home")
     monkeypatch.setenv(decrypt.BACKEND_ENV, "cli")
     assert len(_chat_rows(enc, pp)) == 10
 
@@ -158,7 +158,7 @@ def test_a_wrong_key_is_still_a_key_mismatch(tmp_path):
 def test_one_corrupt_zstd_frame_is_a_placeholder_with_a_visible_degradation(wx):  # noqa: F811
     import zstandard
     from agent_wechat import export, store
-    build_shard(paths.XWECHAT_FILES, ACCT, "message_0.db", {FRIEND: [
+    build_shard(private.XWECHAT_FILES, ACCT, "message_0.db", {FRIEND: [
         (1, 1, 1, T0 + 1, "第一条", 0),
         (2, 1, 1, T0 + 2, b"\x28\xb5\x2f\xfdgarbage", 4),                 # 坏帧
         (3, 1, 1, T0 + 3, zstandard.compress("第三条".encode())[:-3], 4),  # 截断帧
@@ -181,7 +181,7 @@ def test_one_corrupt_zstd_frame_is_a_placeholder_with_a_visible_degradation(wx):
 # ---------- 5. 群前缀：自己发的不剥；能解出发送者时只在 head 等于它时剥 ----------
 
 def test_group_prefix_is_only_stripped_when_it_names_the_resolved_sender(wx):  # noqa: F811
-    build_shard(paths.XWECHAT_FILES, ACCT, "message_0.db", {GROUP: [
+    build_shard(private.XWECHAT_FILES, ACCT, "message_0.db", {GROUP: [
         (1, 1, 2, T0 + 1, "提醒:\n明天开会", 0),          # 自己发的：真机从不带前缀
         (2, 1, 1, T0 + 2, f"{FRIEND}:\n收到", 0),         # 别人发的：head == Name2Id 解出的发送者
         (3, 1, 1, T0 + 3, "备注:\n别削我", 0),            # 解出了发送者但 head 对不上：不剥
@@ -218,7 +218,7 @@ def test_before_ts_paging_treats_null_create_time_as_zero(wx):  # noqa: F811
 
 def test_raw_contents_bad_frame_is_message_content_degrade(wx):  # noqa: F811
     from agent_wechat import messages
-    build_shard(paths.XWECHAT_FILES, ACCT, "message_0.db", {FRIEND: [
+    build_shard(private.XWECHAT_FILES, ACCT, "message_0.db", {FRIEND: [
         (1, 1, 1, T0 + 1, b"\x28\xb5\x2f\xfdgarbage", 4)]}, [FRIEND, SELF])
     r = reader.MessageReader(ACCT)
     key = (messages.chat_md5(FRIEND), 1)

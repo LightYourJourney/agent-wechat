@@ -5,12 +5,12 @@
 
 **映射说明**（计划允许「API 名以仓库实际为准」，此处逐条核对过，无替换）：
 C-1 `usecases.MONTH_RE` + `media.month_bounds`；C-2 `appmsg.parse`；C-3 `messages.chat_md5`
-/ `messages.degraded_chat_id`；C-4 `paths.in_wechat_container`；C-5 `chat_md._esc_md`；
+/ `messages.degraded_chat_id`；C-4 `private.in_wechat_container`；C-5 `chat_md._esc_md`；
 C-6 `reader._type_name`。
 """
 from hypothesis import given, settings, strategies as st
 
-from agent_wechat import appmsg, chat_md, errors, media, messages, paths, reader
+from agent_wechat import appmsg, chat_md, errors, media, messages, private, reader
 
 N = 100
 s = settings(max_examples=N, deadline=None)
@@ -59,9 +59,9 @@ def test_chat_md5_idempotent(text):
 @s
 def test_path_predicate_monotone(text):
     """C-4：容器内 ⇒ 所有子路径内（闸门的单调性——它按「祖先链」判，必须闭合）。"""
-    base = paths.CONTAINER_DATA / text
-    if paths.in_wechat_container(base):
-        assert paths.in_wechat_container(base / "x")
+    base = private.CONTAINER_DATA / text
+    if private.in_wechat_container(base):
+        assert private.in_wechat_container(base / "x")
 
 
 @given(st.text())

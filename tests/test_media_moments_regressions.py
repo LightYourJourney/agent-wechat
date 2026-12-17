@@ -15,7 +15,7 @@ import test_media as tm
 import test_moments_usecases as tmu
 import test_appmsg_media_regressions as r3
 import test_media_outdir_gate as r7
-from agent_wechat import errors, media, messages, paths, usecases
+from agent_wechat import errors, media, messages, private, usecases
 from moments_fixtures import ACCT, env  # noqa: F401  (共享夹具)
 
 XML = tmu.XML          # `env` 夹具按调用方模块的 XML 取数据
@@ -130,8 +130,8 @@ def _v1_garbage() -> bytes:
 
 def _key_tree(tmp_path, monkeypatch, dats: list[tuple[str, bytes]]):
     root, account = tm.make_tree(tmp_path, monkeypatch)
-    (paths.CONTAINER / "app_data/net/kvcomm/key_999999_1.statistic").write_bytes(b"")
-    img = paths.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
+    (private.CONTAINER / "app_data/net/kvcomm/key_999999_1.statistic").write_bytes(b"")
+    img = private.XWECHAT_FILES / account / "msg/attach" / ("a" * 32) / "2026-03" / "Img"
     samples = r3._put(img, dats)
     monkeypatch.setattr(media, "_attach_dats", lambda acct: iter(samples))
     return account
@@ -194,7 +194,7 @@ def _video_src(tmp_path, monkeypatch, body: bytes):
     root, account = tm.make_tree(tmp_path, monkeypatch)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     fk = "ac" * 16
-    vdir = paths.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
+    vdir = private.XWECHAT_FILES / account / "msg/video" / media.month_of(ts)
     vdir.mkdir(parents=True)
     (vdir / f"{fk}.mp4").write_bytes(body)
     (vdir / f"{fk}_thumb.jpg").write_bytes(b"t" * 8)
@@ -240,7 +240,7 @@ _JPG = b"\xff\xd8\xff" + bytes(64) + b"\xff\xd9"     # 收了尾的最小 JPEG
 
 
 def _legacy(kind: str, stem: str, mtime: float) -> pathlib.Path:
-    p = media.out_path(paths.HOME_DIR / "moments", "media", kind, _MON, stem, "jpg")
+    p = media.out_path(private.HOME_DIR / "moments", "media", kind, _MON, stem, "jpg")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(b"\xff\xd8\xff" + b"someone-else" + b"\xff\xd9")
     os.utime(p, (mtime, mtime))

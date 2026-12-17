@@ -9,15 +9,15 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import decrypt, keys, paths
+from agent_wechat import decrypt, keys, private
 
 pytestmark = [pytest.mark.slow, pytest.mark.real]
 
 
 def _real_account() -> str:
-    if not paths.XWECHAT_FILES.is_dir():
+    if not private.XWECHAT_FILES.is_dir():
         pytest.skip("本机没有真实微信树")
-    for acct in paths.account_dirs():
+    for acct in private.account_dirs():
         try:
             keys.get_passphrase(acct)
         except keys.KeyNotFound:
@@ -42,7 +42,7 @@ def _digest(con) -> dict[str, str]:
 def test_inproc_and_cli_backends_agree_on_every_real_db(monkeypatch):
     acct = _real_account()
     pp = keys.get_passphrase(acct)
-    dbs = paths.all_dbs(acct)
+    dbs = private.all_dbs(acct)
     assert dbs
     for db in dbs:
         # 每个库先冻结一份快照：微信在跑，两次读取之间可能进新消息

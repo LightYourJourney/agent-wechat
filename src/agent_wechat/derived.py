@@ -28,7 +28,7 @@ import subprocess
 import time
 import uuid
 
-from . import errors, exclusions, media, messages, paths, search, store, tasks
+from . import errors, exclusions, media, messages, private, search, store, tasks
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MIN_FREE_BYTES = 50 * 1024 * 1024
@@ -144,8 +144,8 @@ def _default_whisper_model() -> pathlib.Path | None:
     env = os.environ.get("AGENT_WECHAT_WHISPER_MODEL")
     if env:
         return pathlib.Path(env)
-    for cand in ((paths.HOME_DIR / "models" / "ggml-base.bin",)
-                 + paths.whisper_model_candidates()):
+    for cand in ((private.HOME_DIR / "models" / "ggml-base.bin",)
+                 + private.whisper_model_candidates()):
         if cand.exists():
             return cand
     return None
@@ -161,11 +161,11 @@ def default_asr() -> WhisperCliAsr:
 
 @contextlib.contextmanager
 def _lock() -> Iterator[None]:
-    paths.ensure_home_dirs()
-    lock = paths.HOME_DIR / LOCK_NAME
-    paths.refuse_container_write(lock, what="派生锁")
+    private.ensure_home_dirs()
+    lock = private.HOME_DIR / LOCK_NAME
+    private.refuse_container_write(lock, what="派生锁")
     try:
-        f = paths.open_append_private(lock)
+        f = private.open_append_private(lock)
     except OSError as exc:
         raise errors.HomeUnavailable(
             f"无法建立派生锁：{exc}", hint="检查 AGENT_WECHAT_HOME 的权限") from exc
@@ -185,7 +185,7 @@ def _lock() -> Iterator[None]:
 
 def _free_bytes() -> int:
     try:
-        return shutil.disk_usage(paths.HOME_DIR).free
+        return shutil.disk_usage(private.HOME_DIR).free
     except OSError:
         return 0
 

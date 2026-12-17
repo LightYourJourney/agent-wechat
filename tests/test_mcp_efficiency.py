@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from agent_wechat import mcp_server, paths
+from agent_wechat import mcp_server, private
 from mcp.types import CallToolResult, TextContent
 
 
@@ -97,7 +97,7 @@ def test_non_json_text_passes_through(monkeypatch):
 
 def test_end_to_end_envelope_is_unchanged_apart_from_whitespace(tmp_path, monkeypatch):
     """经 SDK 真实链路：错误信封仍是 `json.loads(content[0].text)` 可读的同一个 dict。"""
-    monkeypatch.setattr(paths, "XWECHAT_FILES", tmp_path)        # 不读开发机上的真实账号目录
+    monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path)        # 不读开发机上的真实账号目录
     r = asyncio.run(mcp_server.server.call_tool(
         "get_recent_messages", {"contact": "张三", "account": "wxid_does_not_exist_0000"}))
     text = r.content[0].text

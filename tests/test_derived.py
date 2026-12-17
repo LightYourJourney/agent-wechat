@@ -11,7 +11,7 @@ import pathlib
 
 import pytest
 
-from agent_wechat import derived, errors, exclusions, media, messages, paths, retrieval, store
+from agent_wechat import derived, errors, exclusions, media, messages, private, retrieval, store
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -52,8 +52,8 @@ def _row(lid: int, msg_type: int, content: str | None):
 
 def _env(tmp_path, monkeypatch, *, export_image=True, export_voice=True):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
-    monkeypatch.setattr(paths, "launch_agents_dir", lambda: tmp_path / "LaunchAgents")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "launch_agents_dir", lambda: tmp_path / "LaunchAgents")
     out = tmp_path / "media"
     monkeypatch.setattr(media, "export_root", lambda: out)
     with store.open() as con:
@@ -136,8 +136,8 @@ def test_size_duration_and_batch_limits(tmp_path, monkeypatch):
 
 def test_concurrent_ingest_is_refused(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch)
-    paths.ensure_home_dirs()
-    holder = open(paths.HOME_DIR / derived.LOCK_NAME, "a")
+    private.ensure_home_dirs()
+    holder = open(private.HOME_DIR / derived.LOCK_NAME, "a")
     fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
         with pytest.raises(errors.DerivedBusy):
@@ -501,7 +501,7 @@ def test_ingest_refused_during_purge_leaves_no_lock_file(tmp_path, monkeypatch):
         "started_at": int(time.time()), "updated_at": int(time.time())}}))
     with pytest.raises(errors.TaskBusy, match="正在销毁"):
         derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr())
-    assert not (paths.HOME_DIR / derived.LOCK_NAME).exists()
+    assert not (private.HOME_DIR / derived.LOCK_NAME).exists()
 
 
 def test_ingest_translates_sqlite_errors_to_project_errors(tmp_path, monkeypatch):

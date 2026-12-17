@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 import sqlite_vec
 
-from agent_wechat import errors, exclusions, messages, paths, store, vector
+from agent_wechat import errors, exclusions, messages, private, store, vector
 
 # 会话 id 的两种形态都要过一遍（`messages.chat_md5` 就这两条分支）：
 # - victim 用**退化形态** `md5:<hex>`：它是 `chat_md5` 与 `md5_of` 唯一分道扬镳的地方
@@ -19,7 +19,7 @@ KEEPER_MD5 = messages.md5_of(KEEPER)
 
 @pytest.fixture(autouse=True)
 def _temp_index(monkeypatch, tmp_path):
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     (tmp_path / "home").mkdir(parents=True, exist_ok=True)
     con = store.connect(tmp_path / "index.db")
     _seed(con)

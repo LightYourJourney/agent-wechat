@@ -31,7 +31,7 @@ import sqlite3
 import sys
 import time
 
-from agent_wechat import account, decrypt, errors, keys, paths
+from agent_wechat import account, decrypt, errors, keys, private
 
 
 def _stat(db: pathlib.Path) -> tuple:
@@ -63,7 +63,7 @@ def main() -> int:
     if not acct:
         print("判不出当前登录账号：用 --account 指定", file=sys.stderr)
         return 2
-    shards = paths.message_shards(acct)
+    shards = private.message_shards(acct)
     if not shards:
         print("该账号没有消息分片", file=sys.stderr)
         return 2

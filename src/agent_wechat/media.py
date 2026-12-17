@@ -40,7 +40,7 @@ from typing import IO, Literal
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import decrypt, errors, exclusions, messages, paths, store
+from . import decrypt, errors, exclusions, messages, private, store
 from . import keys as keys_mod
 
 # 可选依赖：缺 pilk 只意味着语音出原始 .slk（能力级降级），不是导入失败。
@@ -136,7 +136,7 @@ def _kvcomm_codes() -> list[str]:
     就是能力级的（拿不到 code 会在验证阶段归到 MediaKeyError）。
     """
     codes: list[str] = []
-    for base in (paths.CONTAINER, paths.CONTAINER.parent):
+    for base in (private.CONTAINER, private.CONTAINER.parent):
         for sub in _KVCOMM_SUBDIRS:
             d = base / sub
             if not d.is_dir():
@@ -162,7 +162,7 @@ def _attach_dats(account: str) -> list[pathlib.Path]:
     `derive_keys` 也不再是 `next(iter(...))`）。
     读不了 = 没有样本，落回 derive_keys 既有的「无样本」MediaKeyError。
     """
-    return _safe_iter(paths.XWECHAT_FILES / account / "msg/attach", "*/*/Img/*.dat")
+    return _safe_iter(private.XWECHAT_FILES / account / "msg/attach", "*/*/Img/*.dat")
 
 
 # 验证门用的 V2 样本个数上限：只拿一个样本时，恰好是截断/损坏的 dat 会让所有 code 都解不开，
@@ -263,7 +263,7 @@ def derive_keys(account: str) -> MediaKeys:
             "没有可用的 kvcomm 密钥码",
             hint="图片解密不可用；语音/视频不受影响。检查微信容器下 app_data/net/kvcomm "
                  "是否有 key_<数字>_… 文件（微信未登录过或刚更新时可能暂缺）")
-    bare = paths.bare_wxid(account)
+    bare = private.bare_wxid(account)
     for code in codes:
         keys = MediaKeys(
             xor_key=xor_key,
@@ -346,7 +346,7 @@ def resolve_image(account: str, chat_md5: str, ts: int, file_key: str) -> pathli
     """消息 → dat 文件。月份按本地时区，miss 自动试相邻月；后缀 _hd/_h > 裸名 > _b/_t。"""
     mon = month_of(ts)
     for m in (mon, _shift_month(mon, -1), _shift_month(mon, 1)):
-        d = paths.XWECHAT_FILES / account / "msg/attach" / chat_md5 / m / "Img"
+        d = private.XWECHAT_FILES / account / "msg/attach" / chat_md5 / m / "Img"
         if not d.is_dir():
             continue
         for suf in _SUFFIX_PRIORITY:
@@ -404,7 +404,7 @@ def resolve_video(account: str, ts: int, file_key: str) -> tuple[pathlib.Path, b
     回退缩略图，导出侧不会把半截视频当本体、被 `already(accept_thumb=False)` 永久占位。"""
     mon = month_of(ts)
     for m in (mon, _shift_month(mon, -1), _shift_month(mon, 1)):
-        d = paths.XWECHAT_FILES / account / "msg/video" / m
+        d = private.XWECHAT_FILES / account / "msg/video" / m
         if not d.is_dir():
             continue
         for name in (f"{file_key}.mp4", f"{file_key}_raw.mp4"):
@@ -431,7 +431,7 @@ def resolve_sticker(account: str, md5: str) -> tuple[pathlib.Path, bool] | None:
     **这里只做定位，不解密**（本机文件的加密方案两轮 spike 均未破，spec 附录 C/E.4）。
     唯一的调用方拿它判「本机有没有那份加密副本」，用于 `degraded` 文案。
     """
-    root = paths.XWECHAT_FILES / account / "business/emoticon"
+    root = private.XWECHAT_FILES / account / "business/emoticon"
     p = root / "Persist" / md5[:2] / md5
     if p.is_file():
         return (p, False)
@@ -667,7 +667,7 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool | None:
     """wxgf（HEVC 容器）→ 首帧 JPEG，原子落到 dest（必需：微信目录只读）。
 
     dest 由调用方算成 out_root 下的终路径。HEVC 流走 stdin、JPEG 走 **stdout**（`image2pipe`）
-    交回本进程，再由 `paths.atomic_write` 以 0600 落盘：
+    交回本进程，再由 `private.atomic_write` 以 0600 落盘：
     - 此前让 ffmpeg 直写 dest——路径里有 `%d` 时（`--out` 指向的目录名可以是任何东西）
       ffmpeg 把它当图像序列模板，转码静默失败；
     - ffmpeg 直写的文件权限跟 umask，本进程被杀后还会留下一个权限没收紧的明文图。
@@ -702,7 +702,7 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool | None:
     if not jpeg.startswith(b"\xff\xd8\xff"):
         return False
     try:
-        paths.atomic_write(dest, jpeg)
+        private.atomic_write(dest, jpeg)
     except OSError:
         # 落盘失败只能算「这次没转成」（Ruling 21）：裸 OSError 逃出去会击穿 core 的错误契约，
         # 而调用方对 False 的处置是完整的（回退存 .wxgf 容器）。atomic_write 失败不留残骸。
@@ -710,124 +710,18 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool | None:
     return True
 
 
-def _tighten_dir_fd(fd: int, path: pathlib.Path) -> None:
-    """对已打开的目录 fd 校验属主并收紧到 0700；失败直接报 `MediaOutputError`。"""
-    try:
-        st = os.fstat(fd)
-    except OSError as exc:
-        raise errors.MediaOutputError(
-            f"输出目录不可用：{path}",
-            hint=f"{exc}；请检查该路径的权限与磁盘空间") from exc
-    if st.st_uid != os.geteuid():
-        raise errors.MediaOutputError(
-            f"输出目录不属于当前用户：{path}",
-            hint="用 --out 指向自己拥有的目录（共享目录或其他用户的目录不收）")
-    try:
-        os.fchmod(fd, 0o700)
-    except OSError as exc:
-        raise errors.MediaOutputError(
-            f"输出目录权限无法收紧到 0700：{path}",
-            hint=f"{exc}；请检查目录属主与权限，或改用自己拥有的目录") from exc
-
-
-def _safe_part(part: str) -> str:
-    """校验导出路径单段，拒绝空段、`.`/`..`、路径分隔符与 NUL，防止路径穿越。"""
-    if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
-        raise errors.MediaOutputError(f"非法输出路径段：{part!r}")
-    return part
-
-
 def export_root() -> pathlib.Path:
     """导出根：`--out` 省略时全部产物的落点（`HOME_DIR/media`）。
 
     **调用时求值，不做模块常量**——这不是风格问题：`purge` 的产物清单靠 monkeypatch
-    `paths.HOME_DIR` 把路径重定向到临时目录（`tests/test_purge.py` 的红线 fixture），
+    `private.HOME_DIR` 把路径重定向到临时目录（`tests/test_purge.py` 的红线 fixture），
     而 import 时绑定值的常量会让那条保护静默失效，后果是测试去删真实数据。
     同款先例：`store.db_paths()`、`decrypt.tmp_dir()`。
 
     存在的第二个理由：路径的唯一来源必须在拥有它的模块里。`purge.py` 与用例层
     各拼一遍 `HOME_DIR / "media"` 就是第二份来源——拥有者演进时它不会跟着演进。
     """
-    return paths.HOME_DIR / "media"
-
-
-def ensure_tree(root: pathlib.Path, *parts: str) -> pathlib.Path:
-    """逐级建目录并**逐级收紧到 0700**，返回最终路径（Ruling 11 + 第三轮 fd 级加固）。
-
-    **公开名**（原 `_ensure_tree`）：同一条「逐级 0700」现在也服务于**非媒体产物**
-    （`chatview.write` 的会话时间线、`moments_export` 的 HTML），复制一份就是第二份真相。
-    名字里的 `MediaOutputError` 因此涵盖非媒体产物——改名会波及既有消费点，不值当（裁定 11）。
-
-    **fd 级实现**：从 `/` 起逐级 `mkdir(dir_fd=…)` + `open(O_DIRECTORY | O_NOFOLLOW, dir_fd=…)`，
-    不对已经解析过的路径逐段重走，也不跟随任何一级符号链接；root 本身及以下每一级都校验
-    属主是当前用户，`fchmod(0700)` 失败或属主不符直接抛 `MediaOutputError`（不再静默继续写）。
-    中间级与 root 在同一次打开过程中收紧；既有的无关文件不动。
-
-    mkdir / 打开 / 属主 / 权限失败 → MediaOutputError：输出根建不出来或权限收不紧的意思是
-    整次导出不可用，裸 OSError 不得穿透 core 层的错误契约。
-    """
-    # 默认根（HOME/media 等）与子目录都可能是符号链接：解析后落进微信容器时必须在 mkdir/chmod
-    # 之前拒绝（否则会经由链接在容器里建目录、改权限、写明文——只读红线）。
-    paths.refuse_container_out(root)
-    try:
-        resolved = pathlib.Path(root).expanduser().resolve(strict=False)
-    except (RuntimeError, ValueError) as exc:
-        raise errors.MediaOutputError(
-            f"输出路径解析不了（符号链接环？含 NUL？）：{root}",
-            hint="换一个正常的目录重试（CLI 的 --out / MCP 的 out_dir）") from exc
-    except OSError as exc:
-        raise errors.MediaOutputError(
-            f"输出路径不可用：{exc.strerror or type(exc).__name__}",
-            hint="请检查该路径的权限与磁盘空间，或用 --out 指定一个可写目录") from exc
-    safe_parts = tuple(_safe_part(part) for part in parts)
-    full = resolved.joinpath(*safe_parts)
-    components = full.parts[1:]                 # 去掉绝对路径的根 `/`
-    root_depth = len(resolved.parts) - 1        # root 本身在 components 里的深度
-    fd = -1
-    try:
-        try:
-            fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
-        except OSError as exc:
-            raise errors.MediaOutputError(
-                f"无法打开根目录以创建输出目录：{full}",
-                hint=f"{exc}；请检查文件描述符上限与系统状态") from exc
-        for idx, name in enumerate(components, start=1):
-            try:
-                os.mkdir(name, 0o700, dir_fd=fd)
-            except FileExistsError:
-                pass
-            except OSError as exc:
-                raise errors.MediaOutputError(
-                    f"输出目录不可用：{full}",
-                    hint=f"{exc}；请检查该路径的权限与磁盘空间，或用 --out 指定一个可写目录"
-                ) from exc
-            try:
-                nfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            except OSError as exc:
-                raise errors.MediaOutputError(
-                    f"输出目录越出目标根或含符号链接：{full}",
-                    hint="改用不经过符号链接的输出目录") from exc
-            old_fd, fd = fd, -1
-            try:
-                os.close(old_fd)
-            except OSError as exc:
-                try:
-                    os.close(nfd)
-                except OSError:
-                    pass
-                raise errors.MediaOutputError(
-                    f"输出目录不可用：{full}",
-                    hint=f"{exc}；请检查文件描述符上限与磁盘状态") from exc
-            fd = nfd
-            if idx >= root_depth:
-                _tighten_dir_fd(fd, full)
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass            # 收尾关闭失败不掩盖原异常
-    return full
+    return private.HOME_DIR / "media"
 
 
 def _safe_iter(d: pathlib.Path, pattern: str | None = None) -> list[pathlib.Path]:
@@ -848,7 +742,7 @@ def out_path(out_root: pathlib.Path, cm: str, kind: str, mon: str,
              stem: str, ext: str) -> pathlib.Path:
     """导出终路径的**纯计算**——不建目录、不写盘、不 stat。"""
     for seg in (cm, kind, mon, stem):
-        _safe_part(seg)
+        private.safe_part(seg)
     if ext and (ext in (".", "..") or "/" in ext or "\\" in ext or "\x00" in ext):
         raise errors.MediaOutputError(f"非法输出扩展名：{ext!r}")
     return out_root / cm / kind / mon / f"{stem}.{ext}"
@@ -886,7 +780,7 @@ def _dest(out_root: pathlib.Path, cm: str, kind: str, mon: str,
     """导出终路径（`out_root/cm/kind/mon` 逐级 0700，含已存在的 out_root）。
     与 _save 共用：wxgf 转码要先拿路径才能直写。
     路径拼法取自 `out_path`（探测侧的同源对应物）。"""
-    ensure_tree(out_root, cm, kind, mon)
+    private.ensure_tree(out_root, cm, kind, mon)
     return out_path(out_root, cm, kind, mon, stem, ext)
 
 
@@ -900,9 +794,9 @@ def save_artifact(out_root: pathlib.Path, rel_dir: str, kind: str, mon: str,
         # 原子落盘（0600：导出的是明文媒体）。此前直接截断终路径再写：断电留下的半截文件会被
         # `already()` 当成品永久跳过；`force` 重导时写失败，旧的好产物先被截断再被删掉。
         if isinstance(data, pathlib.Path):
-            paths.atomic_copy(data, p)
+            private.atomic_copy(data, p)
         else:
-            paths.atomic_write(p, data)
+            private.atomic_write(p, data)
     except OSError:
         return None
     return p
@@ -1097,7 +991,7 @@ def export_media(account: str, chat_ids: list[str], *, kinds: list[str],
     """
     _refuse_purged(account, chat_ids)
     report = MediaReport()
-    out_root = ensure_tree(pathlib.Path(out_dir) if out_dir else export_root())
+    out_root = private.ensure_tree(pathlib.Path(out_dir) if out_dir else export_root())
     report.out_dir = str(out_root)
     # 一次 stat 复核：ensure_tree 已强制收紧到 0700，这里兜住建树之后运行期间的权限变化；
     # 没验证到（目录被换掉 / 没权限）同样如实上报——只报一次、带路径，不按文件刷屏。
@@ -1327,7 +1221,7 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
         wxgf_warned = False      # once-flag：一次导出只说一次（此前按月重置，多月份时重复）
         for chat in chat_ids:
             cm = messages.chat_md5(chat)
-            base = paths.XWECHAT_FILES / st.account / "msg/attach" / cm
+            base = private.XWECHAT_FILES / st.account / "msg/attach" / cm
             if not base.is_dir():
                 continue
             for month_dir in _safe_iter(base):
@@ -1440,14 +1334,14 @@ class _ImageProbe:
         k = (out, cm, m)
         if k not in self._dirs:
             d = (out_path(self.out_root, cm, "image", m, "x", "x").parent if out
-                 else paths.XWECHAT_FILES / self.account / "msg/attach" / cm / m / "Img")
+                 else private.XWECHAT_FILES / self.account / "msg/attach" / cm / m / "Img")
             self._dirs[k] = (d, _listing(d))
         return self._dirs[k]
 
     @staticmethod
     def _plain(file_key: str) -> bool:
         try:
-            _safe_part(file_key)
+            private.safe_part(file_key)
         except errors.MediaOutputError:
             return False
         return file_key.isascii()
@@ -1627,7 +1521,7 @@ def _export_videos_by_account_scan(st: _ExportState, chat_ids: list[str], *,
         st.report.degraded.append("视频为账号级枚举，无法归属具体会话；请逐个会话导出")
         return
     cm = messages.chat_md5(chat_ids[0])
-    vbase = paths.XWECHAT_FILES / st.account / "msg/video"
+    vbase = private.XWECHAT_FILES / st.account / "msg/video"
     # 不在入口判 full()：此刻只是「上限已到」，还没看见任何条目——真要有视频被跳过，
     # 下面两个循环里的逐项检查会如实置位 truncated（此处置位会把「一个视频都没剩」
     # 也说成「已提前收手」）。
@@ -1718,7 +1612,7 @@ def _wav_bytes(pcm: bytes, rate: int = 24000) -> bytes:
 def _voice_db_paths(account: str) -> list[pathlib.Path]:
     """语音库分片（`db_storage/message/media_*.db`）。走 `_safe_iter`：目录读不了 = 没有
     分片可导，不能让惰性 glob 的 OSError 逃出 core 层（同 Ruling 12/16 的规矩）。"""
-    return _safe_iter(paths.db_storage(account) / "message", "media_*.db")
+    return _safe_iter(private.db_storage(account) / "message", "media_*.db")
 
 
 def voice_body_keys(account: str) -> frozenset[tuple[str, int, int]] | None:

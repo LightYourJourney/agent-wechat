@@ -22,7 +22,7 @@ from collections import Counter
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
-from agent_wechat import mcp_server, paths, store  # noqa: E402
+from agent_wechat import mcp_server, private, store  # noqa: E402
 
 CHAT = "wxid_friend01"
 
@@ -126,7 +126,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="bench-media-budget-") as td:
         home = pathlib.Path(td) / "home"
         home.mkdir(mode=0o700)
-        paths.HOME_DIR = home
+        private.HOME_DIR = home
         store.DB_PATH = home / "index.db"
         with store.open():
             pass                     # `@_needs_index` 需要一条空索引；全程临时目录

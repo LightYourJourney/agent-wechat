@@ -11,7 +11,7 @@ import re
 
 import pytest
 
-from agent_wechat import errors, migrations, paths, purge, retrieval, store, vector
+from agent_wechat import errors, migrations, private, purge, retrieval, store, vector
 
 from helpers import mk_row, requires_usearch
 from test_semantic_search_ann import (ACCT, CHAT_A, CHAT_B, E0, N_ANN, T0, T1, MapEmbedder,  # noqa: F401
@@ -432,7 +432,7 @@ def test_vector_status_reports_ann_state_per_account(ann_env, monkeypatch):
 def test_vector_status_shape_has_ann_without_an_index(tmp_path, monkeypatch, capsys):
     from agent_wechat import cli
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     with pytest.raises(SystemExit):
         cli.main(["vector-status"])
     out = json.loads(capsys.readouterr().out)
@@ -505,10 +505,10 @@ def test_doc_text_keeps_text_quotes(quote):
 def _seed_queue(tmp_path, monkeypatch, n):
     import hashlib
 
-    from agent_wechat import messages, paths, store
+    from agent_wechat import messages, private, store
     from test_vector import FakeEmbedder
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     md5 = hashlib.md5(b"other@chatroom").hexdigest()
     rows = [messages.make_row(account="acct_q", chat_md5=md5, chat_id="other@chatroom",
                               shard="message_0.db", local_id=i, ts=1700000000 + i, msg_type=1,

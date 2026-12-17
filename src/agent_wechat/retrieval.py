@@ -22,7 +22,7 @@ import re
 import sqlite3
 import time
 
-from . import appmsg, derived, errors, exclusions, messages, paths, search, store, vector
+from . import appmsg, derived, errors, exclusions, messages, private, search, store, vector
 
 RRF_K = 60                     # RRF 常数：k 越大，头部排名差的影响越小
 DEFAULT_LIMIT = 20
@@ -106,7 +106,7 @@ def custom_id_pattern(account: str) -> re.Pattern[str] | None:
     `zhangsan` 也遮（多遮半个词好过漏遮）。长的排前面，免得 `abc_def` 只遮掉 `abc`。
     读不了索引就只剩本账号自己的——遮盖是尽力而为，不该把检索打挂。
     """
-    ids = {paths.bare_wxid(account)}
+    ids = {private.bare_wxid(account)}
     try:
         with store.open_readonly() as con:
             ids.update(r[0] for r in con.execute(

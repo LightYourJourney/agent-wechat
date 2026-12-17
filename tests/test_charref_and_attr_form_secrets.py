@@ -8,7 +8,7 @@ import zlib
 
 import pytest
 
-from agent_wechat import appmsg, msgextra, paths, reader
+from agent_wechat import appmsg, msgextra, private, reader
 from test_msg_key_v10 import wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import ACCT, FRIEND, SELF, T0, build_shard
 
@@ -36,7 +36,7 @@ def test_extras_feed_survives_a_location_with_an_overlong_charref(wx):  # noqa: 
     wx([(1, T0 + 1, "占位")])            # 夹具：合成目录 + 密钥缓存；分片下面按需重建
     bad = f'<msg><location x="1" y="2" label="{_LONG_DEC}" poiname="甲"/></msg>'
     good = '<msg><location x="3" y="4" label="乙地" poiname="乙"/></msg>'
-    build_shard(paths.XWECHAT_FILES, ACCT, "message_0.db",
+    build_shard(private.XWECHAT_FILES, ACCT, "message_0.db",
                 {FRIEND: [(1, 48, 1, T0 + 1, bad, 0), (2, 48, 1, T0 + 2, good, 0)]},
                 [FRIEND, SELF])
     got = list(reader.MessageReader(ACCT).iter_extras_input())

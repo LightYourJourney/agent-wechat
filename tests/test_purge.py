@@ -1,6 +1,6 @@
 """purge 的单元测试。**本文件每个测试都不得指向真实 ~/.agent-wechat。**
 
-红线在下面的 autouse fixture 里：它把四个路径常量与 paths.HOME_DIR 全部指向 tmp_path，
+红线在下面的 autouse fixture 里：它把四个路径常量与 private.HOME_DIR 全部指向 tmp_path，
 并断言 artifacts() 解析出的路径确实不在真实数据目录下。写成 autouse 而不是单个测试函数
 是有意的——单独跑本文件里任何一个测试时，保护都必须生效（spec §7）。
 """
@@ -12,12 +12,12 @@ import uuid
 import pytest
 import sqlite_vec
 
-from agent_wechat import (cli, decrypt, errors, exclusions, keys, messages, paths, purge,
+from agent_wechat import (cli, decrypt, errors, exclusions, keys, messages, private, purge,
                           store, tasks, vector)
 
-# 导入时取值：此刻 autouse fixture 尚未 patch，paths.HOME_DIR 就是真实路径。
-# 不重述 paths 的解析逻辑（它读 AGENT_WECHAT_HOME）——那正是 purge.py 明令禁止的第二份来源。
-REAL_HOME = paths.HOME_DIR
+# 导入时取值：此刻 autouse fixture 尚未 patch，private.HOME_DIR 就是真实路径。
+# 不重述 private 的解析逻辑（它读 AGENT_WECHAT_HOME）——那正是 purge.py 明令禁止的第二份来源。
+REAL_HOME = private.HOME_DIR
 
 
 # ---------- `purge --chat` 的夹具助手 ----------
@@ -65,7 +65,7 @@ class _BrokenExclusions:
         raise sqlite3.DatabaseError("disk I/O error（桩）")
 
     def path(self) -> pathlib.Path:
-        return paths.HOME_DIR / "exclusions.db"
+        return private.HOME_DIR / "exclusions.db"
 
 
 def _load_vec(con) -> None:
@@ -98,7 +98,7 @@ def _install_vector_index(con) -> None:
 def _never_touch_real_home(monkeypatch, tmp_path):
     """红线：把全部路径常量指向 tmp_path，并断言不在真实数据目录下。"""
     home = tmp_path / "home"
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
@@ -432,7 +432,7 @@ def test_execute_all_refuses_symlink_inside_home(tmp_path, monkeypatch):
     (real / "secret.db").write_bytes(b"plaintext" * 100)
     home = tmp_path / "home"; home.mkdir(parents=True)
     (home / "leaked.db").symlink_to(real / "secret.db")     # HOME_DIR 顶层的符号链接
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.execute(purge.plan(frozenset(), all_=True))
     assert "符号链接" in str(ei.value)
@@ -452,7 +452,7 @@ def test_execute_all_allows_intra_tree_symlink(tmp_path, monkeypatch):
     snap = home / "models" / "snapshots" / "rev1"
     snap.mkdir(parents=True)
     (snap / "model.onnx").symlink_to(blob)      # 树内链接：不得拒绝
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     r = purge.execute(purge.plan(frozenset(), all_=True))
     assert r.failed == ()
     assert not home.exists()                    # 整棵树连同 blob 一起没了
@@ -465,7 +465,7 @@ def test_execute_all_refuses_symlink_loop(tmp_path, monkeypatch):
     home = tmp_path / "home"; home.mkdir(parents=True)
     a, b = home / "a", home / "b"
     a.symlink_to(b); b.symlink_to(a)          # a ↔ b
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.execute(purge.plan(frozenset(), all_=True))
     assert "符号链接" in str(ei.value)
@@ -474,7 +474,7 @@ def test_execute_all_refuses_symlink_loop(tmp_path, monkeypatch):
 
 def test_execute_all_tolerates_symlinked_home_ancestor(tmp_path, monkeypatch):
     """home 的**祖先**是符号链接时（macOS 上 /tmp → /private/tmp，$TMPDIR 与 mktemp -d
-    给出的路径同理），link.resolve() 给的是真路径而 paths.HOME_DIR 未解析——两边形态不同
+    给出的路径同理），link.resolve() 给的是真路径而 private.HOME_DIR 未解析——两边形态不同
     会让树内链接被误判为逃逸、整片拒绝。home 自身不是链接，故 is_symlink() 那道闸门不触发，
     只有 home 也解析过才判得对。"""
     real_parent = tmp_path / "real"; real_parent.mkdir()
@@ -486,7 +486,7 @@ def test_execute_all_tolerates_symlinked_home_ancestor(tmp_path, monkeypatch):
     blob.write_bytes(b"weights")
     (base / "snapshots").mkdir()
     (base / "snapshots" / "m.onnx").symlink_to(blob)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     r = purge.execute(purge.plan(frozenset(), all_=True))
     assert r.failed == ()
     assert not (real_parent / "home").exists()  # 整棵树被删掉
@@ -499,7 +499,7 @@ def test_execute_all_refuses_nested_symlink(tmp_path, monkeypatch):
     (real / "secret.db").write_bytes(b"plaintext" * 100)
     home = tmp_path / "home"; (home / "models").mkdir(parents=True)
     (home / "models" / "link.db").symlink_to(real / "secret.db")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.execute(purge.plan(frozenset(), all_=True))
     assert "符号链接" in str(ei.value)
@@ -514,7 +514,7 @@ def test_execute_all_refuses_symlinked_home(tmp_path, monkeypatch):
     real = tmp_path / "real-home"; real.mkdir()
     (real / "index.db").write_bytes(b"x" * 100)
     link = tmp_path / "home-link"; link.symlink_to(real)
-    monkeypatch.setattr(paths, "HOME_DIR", link)
+    monkeypatch.setattr(private, "HOME_DIR", link)
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.execute(purge.plan(frozenset(), all_=True))
     assert "符号链接" in str(ei.value)
@@ -662,9 +662,9 @@ def test_tmutil_probe_captures_text_output(monkeypatch):
 
 def test_execute_refuses_when_home_is_root(monkeypatch):
     """闸门在 execute 里也要有一道，且是第一句：CLI 是「先 plan → 再 execute」，plan 到
-    execute 之间 paths.HOME_DIR 可能已被改指（或首次 plan 走的不是这条路径），到那时就只剩
+    execute 之间 private.HOME_DIR 可能已被改指（或首次 plan 走的不是这条路径），到那时就只剩
     「已经开始删」了。测试文件里那道 autouse 红线保护不了这条——它保护的是测试自己。"""
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path("/"))
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("/"))
     p = purge.PurgePlan(all_=False, items=(), loose=())
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.execute(p)
@@ -709,7 +709,7 @@ def test_plan_refuses_when_home_parent_unsearchable(tmp_path, monkeypatch):
     _IGNORED_ERRNOS 不含 EACCES，实测确认）——「在不在」都判不出来，与「不可读」同归一类。"""
     parent = tmp_path / "sealed"; parent.mkdir()
     home = parent / "home"; home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     os.chmod(parent, 0o000)
     try:
         with pytest.raises(errors.PurgeRefused) as ei:
@@ -729,7 +729,7 @@ def test_plan_refuses_home_with_symlinked_ancestor(tmp_path, monkeypatch):
     real = tmp_path / "realhome"; real.mkdir()
     link = tmp_path / "linkhome"; link.symlink_to(real, target_is_directory=True)
     monkeypatch.setenv("HOME", str(link))
-    monkeypatch.setattr(paths, "HOME_DIR", link)
+    monkeypatch.setattr(private, "HOME_DIR", link)
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.plan(frozenset({"keys"}))
     assert "用户主目录" in str(ei.value)
@@ -743,7 +743,7 @@ def test_plan_refuses_symlink_loop_home(tmp_path, monkeypatch):
     这也是「core 层一律抛 AgentWeChatError 子类」那条约定的违反。"""
     a = tmp_path / "a"; b = tmp_path / "b"
     a.symlink_to(b); b.symlink_to(a)
-    monkeypatch.setattr(paths, "HOME_DIR", a)
+    monkeypatch.setattr(private, "HOME_DIR", a)
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.plan(frozenset({"keys"}))
     assert "无法解析" in str(ei.value)
@@ -759,7 +759,7 @@ def test_plan_refuses_sudo_users_home(tmp_path, monkeypatch):
     real_home = pathlib.Path.home()        # 必须在改 $HOME 之前取；REAL_HOME 是数据目录不是家目录
     monkeypatch.setenv("HOME", str(tmp_path / "rootlike"))   # 模拟 sudo 下的 $HOME
     monkeypatch.setenv("SUDO_UID", str(os.getuid()))
-    monkeypatch.setattr(paths, "HOME_DIR", real_home)        # 发起者（本进程用户）的家目录
+    monkeypatch.setattr(private, "HOME_DIR", real_home)        # 发起者（本进程用户）的家目录
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.plan(frozenset({"keys"}))
     assert "用户主目录" in str(ei.value)
@@ -1660,7 +1660,7 @@ def test_write_tombstone_goes_through_the_owning_module(monkeypatch):
 
 def test_plan_has_no_second_source_for_the_tree():
     """EA-031：`plan(home=…)` 与 `execute`/`verify` 操作的不是同一棵树——计划给 A 出的表，
-    执行删的是 `paths.HOME_DIR`（`execute` 只吃 plan、树却写死取全局）。今天全仓零调用方，
+    执行删的是 `private.HOME_DIR`（`execute` 只吃 plan、树却写死取全局）。今天全仓零调用方，
     所以是埋着的雷。
 
     照同模块 `plan_chat` 的先例**删掉入参**（那处的 `home` 也是同样理由删的：「导出根的
@@ -1680,9 +1680,9 @@ def test_execute_chat_refuses_when_home_is_root(monkeypatch):
 
     照 `test_execute_refuses_when_home_is_root` 的写法手搭 `ChatPlan`：闸门必须是
     `execute_chat` 的**第一条语句**（在链接闸门与占用检查之前——顺序与 `execute()` 一致，
-    否则坏树下 `_escaping_links` 读 `paths.HOME_DIR` 当基准，判据本身就失真）。
+    否则坏树下 `_escaping_links` 读 `private.HOME_DIR` 当基准，判据本身就失真）。
     """
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path("/"))
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("/"))
     entry = purge.ChatEntry("a", VICTIM, VICTIM_MD5,
                             {"messages": 0, "vectors": 0, "parts": 0, "refs": 0,
                              "display_names": 0},
@@ -1706,7 +1706,7 @@ def test_execute_all_allows_intra_tree_file_symlink(tmp_path, monkeypatch):
     home = tmp_path / "home"; home.mkdir(parents=True)
     (home / "passphrase.json").symlink_to(home / "real-keys.json")   # 树内目标
     (home / "real-keys.json").write_text("{}")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     r = purge.execute(purge.plan(frozenset(), all_=True))
     assert r.failed == ()
     assert not home.exists(), "整棵树该被删掉（链接与目标都在树内）"
@@ -1719,7 +1719,7 @@ def test_execute_all_still_refuses_a_file_symlink_leaving_the_tree(tmp_path, mon
     (real / "keys.json").write_text("secret")
     home = tmp_path / "home"; home.mkdir(parents=True)
     (home / "passphrase.json").symlink_to(real / "keys.json")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.execute(purge.plan(frozenset(), all_=True))
     assert "符号链接" in str(ei.value)
@@ -1742,7 +1742,7 @@ def test_execute_refuses_a_hardlinked_artifact(tmp_path, monkeypatch):
     outside = tmp_path / "keep-index.db"
     outside.write_bytes(b"P" * 4096)
     os.link(outside, home / "index.db")               # nlink=2，不是符号链接
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.execute(purge.plan(frozenset({"index"})))
     assert "硬链接" in str(ei.value)
@@ -1755,7 +1755,7 @@ def test_execute_allows_a_normal_artifact(tmp_path, monkeypatch):
     上永远跑不起来（实测本机 `~/.agent-wechat` 32,151 个文件 `nlink` 全为 1）。"""
     home = tmp_path / "home"; home.mkdir(parents=True)
     (home / "index.db").write_bytes(b"x" * 100)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     r = purge.execute(purge.plan(frozenset({"index"})))
     assert r.failed == ()
     assert not (home / "index.db").exists()
@@ -1769,7 +1769,7 @@ def test_execute_all_refuses_a_hardlinked_file_in_the_tree(tmp_path, monkeypatch
     home = tmp_path / "home" / "models"
     home.mkdir(parents=True)
     os.link(outside, home / "weight.bin")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.execute(purge.plan(frozenset(), all_=True))
     assert "硬链接" in str(ei.value)
@@ -1792,7 +1792,7 @@ def test_a_dangling_dir_symlink_is_reported_not_silently_counted_as_removed(tmp_
     """
     home = tmp_path / "home"; home.mkdir(parents=True)
     (home / "media").symlink_to("/nonexistent/target")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     plan = purge.plan(frozenset({"media"}))
     try:
         r = purge.execute(plan)
@@ -1819,7 +1819,7 @@ def test_execute_all_does_not_count_a_failed_path_as_removed(tmp_path, monkeypat
     (home / "dangling.db").symlink_to("/nonexistent/target")
     (home / "keep.txt").write_text("x")
     home.chmod(0o500)                                  # 可读可进入、不可写
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     try:
         r = purge.execute(purge.plan(frozenset(), all_=True))
     finally:
@@ -1860,7 +1860,7 @@ def test_verify_reports_snapshots_from_tmutil(monkeypatch, tmp_path):
 
     monkeypatch.setattr(purge, "_run", fake_run)
     home = tmp_path / "home"; home.mkdir()
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     rep = purge.verify(purge.plan(frozenset({"keys"})))
     assert rep.snapshots.count("com.apple.TimeMachine") == 2
     assert ["tmutil", "listlocalsnapshots", "/"] in calls
@@ -1920,7 +1920,7 @@ def test_the_refusal_message_survives_redaction_when_there_are_many_entries(tmp_
     home = tmp_path / "home"; home.mkdir()
     for i in range(8):
         os.link(outside, home / f"f{i}.bin")
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     with pytest.raises(errors.PurgeRefused) as ei:
         purge.execute(purge.plan(frozenset(), all_=True))
     shown = errors.to_text(ei.value)
@@ -2193,7 +2193,7 @@ def test_user_homes_survives_a_sudo_uid_that_cannot_be_resolved(monkeypatch):
 
 def test_plan_chat_refuses_an_insane_home(tmp_path, monkeypatch):
     """`HOME_DIR` 是 `/` 时不许出计划（会删整机）。"""
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path("/"))
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("/"))
     with pytest.raises(errors.PurgeRefused):
         purge.plan_chat([{"account": "a", "chat_id": "c"}])
 
@@ -2211,7 +2211,7 @@ def test_undo_chat_defaults_to_preview(tmp_path, monkeypatch):
     """`apply` 默认 False：不带 `--undo --yes` 时只数、不改（误删救援路径最怕默认动手）。"""
     home = tmp_path / "home"
     home.mkdir(parents=True)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     from agent_wechat import exclusions
     import sqlite3 as _sq
     md5 = messages.chat_md5("wxid_testacct01_ab12")
@@ -2252,7 +2252,7 @@ def test_escaping_links_reports_a_root_link_that_escapes(tmp_path):
     d.symlink_to(out)
     entry = purge.ChatEntry("acct", "wxid_testacct01_ab12", "md5", {}, 0, d, True, 0)
     plan = purge.ChatPlan(entries=(entry,))
-    assert purge._escaping_links(plan, paths.HOME_DIR) == [d]
+    assert purge._escaping_links(plan, private.HOME_DIR) == [d]
 
 
 def test_plan_chat_does_not_measure_through_a_symlinked_export_dir(tmp_path, monkeypatch):
@@ -2260,7 +2260,7 @@ def test_plan_chat_does_not_measure_through_a_symlinked_export_dir(tmp_path, mon
     home = tmp_path / "home"
     home.mkdir(parents=True)
     (home / "passphrase.json").write_text("{}")     # 数据目录文件型标记（新闸门）
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     real = tmp_path / "real"
     real.mkdir()
     (real / "big.bin").write_bytes(b"x" * 4096)

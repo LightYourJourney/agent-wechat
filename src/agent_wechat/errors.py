@@ -221,23 +221,15 @@ class IndexMissing(IndexUnavailable):
     """
 
 
-class ContainerWriteRefused(AgentWeChatError):
-    """落点落在微信容器的可写范围（`paths.container_bundle()` 及其所有祖先，含 `/`）
-    → 拒绝写入。两处触发：`--out`（四个入口）与 `AGENT_WECHAT_HOME`（`ensure_home_dirs`）。
+class PrivateArtifactRefused(AgentWeChatError):
+    """私有产物的安全/策略拒绝，拒绝继续写入。
 
-    与 MediaOutputError 的分界：那个是**真写不动**（只读目录 / 磁盘满）；这个是
-    **策略拒绝**——目标目录往往完全可写，拒绝的理由是落点选在了微信自己的容器里
-    （SECURITY.md §3 的只读宣称：五个 `--out` 例外都带容器路径判据）。故 message
-    已含被拒范围本身，hint 只给可执行动作（换一个容器之外的目录）。
-    """
-
-
-class OutDirRefused(AgentWeChatError):
-    """MCP 的 `out_dir` 不在放行范围内（`paths.refuse_mcp_out`）→ 拒绝写入。
-
-    与 `ContainerWriteRefused` 同属**策略拒绝**（目标往往完全可写），但判据不同：那个只认
-    微信容器，这个只给 MCP 入口用、放行面是数据目录 + `AGENT_WECHAT_MCP_OUT_ROOTS`。
-    与 `MediaOutputError`（真写不动）分开，用户才知道该去改配置而不是查磁盘。
+    覆盖：微信容器写闸门、MCP `out_dir` 放行范围、数据目录位置闸门、符号链接、属主不符、
+    0600/0700 权限收紧失败，以及 `ensure_tree` 的同类安全拒绝。
+    与 MediaOutputError / HomeUnavailable 的分界：后两者是**真写不动**的 I/O 故障（只读目录、
+    磁盘满、mkdir / open 失败）；本类是**策略或安全拒绝**——目标往往完全可写，拒绝的理由是
+    落点或文件形态违反只读红线 / 私有产物规则（SECURITY.md §3 的只读宣称）。message 已含被拒
+    范围或产物名，hint 只给可执行动作（换一个容器之外的目录、修复属主或配置）。
     """
 
 

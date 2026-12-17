@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from agent_wechat import errors, exclusions, messages, paths, retrieval, store, vector
+from agent_wechat import errors, exclusions, messages, private, retrieval, store, vector
 
 ACCT = "wxid_testacct01_ab12"
 CHAT_A = "wxid_friend01"
@@ -73,7 +73,7 @@ SEED = [
 
 def _env(tmp_path, monkeypatch, *, with_vector: bool = True):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path)
     monkeypatch.setattr(vector, "MODEL_CACHE_DIR", tmp_path / "models")
     monkeypatch.delenv("AGENT_WECHAT_DENY", raising=False)
     # 查询侧也走同一个主题 embedder（否则会去加载真实模型）

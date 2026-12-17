@@ -12,7 +12,7 @@ import shutil
 
 import pytest
 
-from agent_wechat import (cli, decrypt, errors, export, keys, media, messages, paths, purge,
+from agent_wechat import (cli, decrypt, errors, export, keys, media, messages, private, purge,
                           store, sync, tasks, usecases)
 
 import test_media as tm
@@ -27,7 +27,7 @@ def _tree_copy(env, tmp_path, monkeypatch):
     """模块级夹具是共享的：要改库就先拷一份，再把路径常量指过去。"""
     root = tmp_path / "wx"
     shutil.copytree(env.wx, root)
-    monkeypatch.setattr(paths, "XWECHAT_FILES", root)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
     return root
 
 

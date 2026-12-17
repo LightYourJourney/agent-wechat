@@ -5,7 +5,7 @@ import zlib
 
 import pytest
 
-from agent_wechat import messages, msgextra, paths, store, usecases
+from agent_wechat import messages, msgextra, private, store, usecases
 
 # 真机四种形态（值全部换成合成值，结构逐字取自实测）
 _LOC_DECL = ('<?xml version="1.0"?>\n<msg><location x="39.9" y="116.4" scale="1" '
@@ -82,7 +82,7 @@ def con(tmp_path, monkeypatch):
     指错路径就是把 DDL 写进用户真实的 index.db（与 `test_chat_export` 同一条红线）。"""
     db = tmp_path / "index.db"
     monkeypatch.setattr(store, "DB_PATH", db)
-    monkeypatch.setattr(paths, "HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
     (tmp_path / "home").mkdir()
     c = store.connect(db)
     yield c

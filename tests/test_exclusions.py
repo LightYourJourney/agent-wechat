@@ -1,21 +1,21 @@
 """exclusions 模块的单元测试。**不得指向真实 ~/.agent-wechat**（红线同 test_purge.py）。"""
 import pytest
 
-from agent_wechat import exclusions, paths
+from agent_wechat import exclusions, private
 
 
 @pytest.fixture(autouse=True)
 def _never_touch_real_home(monkeypatch, tmp_path):
     """红线（同 `tests/test_purge.py` 的 autouse fixture）：**每一个**测试都不得指向真实数据。
 
-    `store.DB_PATH` 必须单独 patch：它是 `paths.HOME_DIR / "index.db"`，在**导入时**就绑定了，
-    只 patch `paths.HOME_DIR` 对它无效——而 `store.open()` 走的就是它。本文件里
+    `store.DB_PATH` 必须单独 patch：它是 `private.HOME_DIR / "index.db"`，在**导入时**就绑定了，
+    只 patch `private.HOME_DIR` 对它无效——而 `store.open()` 走的就是它。本文件里
     `run_export` / `store.open()` 这类调用会因此落到真实的 `~/.agent-wechat/index.db` 上。
     """
     from agent_wechat import store
     home = tmp_path / "home"
     home.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     # 断言查的是**结果**，不是「patch 了哪些常量」——漏 patch 的那一刻就要当场红
     assert store.DB_PATH.is_relative_to(tmp_path)
@@ -26,7 +26,7 @@ def _never_touch_real_home(monkeypatch, tmp_path):
 def test_path_is_call_time_and_follows_home_dir():
     """重定向 HOME_DIR 之后路径必须跟着走——import 时绑定值的常量会让红线 fixture 静默失效。"""
     before = exclusions.path()
-    assert before.parent == paths.HOME_DIR
+    assert before.parent == private.HOME_DIR
     assert exclusions.path().name == "exclusions.db"
 
 

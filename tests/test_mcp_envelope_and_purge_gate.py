@@ -10,13 +10,13 @@ import types
 
 import pytest
 
-from agent_wechat import (appmsg, bootstrap, cli, errors, keys, paths, purge, reader, store,
+from agent_wechat import (appmsg, bootstrap, cli, errors, keys, private, purge, reader, store,
                           sync, tasks, vector, webui)
 
 
 def _redirect(home: pathlib.Path, monkeypatch) -> pathlib.Path:
     """purge 会碰的路径全部跟着 `home` 走。"""
-    monkeypatch.setattr(paths, "HOME_DIR", home)
+    monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
@@ -113,9 +113,9 @@ def test_bootstrap_prints_an_absolute_path_for_a_relative_home(monkeypatch, caps
 
 def test_schedule_install_refusal_leaves_no_launch_agents_dir(tmp_path, monkeypatch):
     la = tmp_path / "Library" / "LaunchAgents"
-    monkeypatch.setattr(paths, "launch_agents_dir", lambda: la)
-    monkeypatch.setattr(paths, "HOME_DIR", pathlib.Path("relative-home"))
-    with pytest.raises(errors.HomeUnavailable, match="绝对路径"):
+    monkeypatch.setattr(private, "launch_agents_dir", lambda: la)
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("relative-home"))
+    with pytest.raises(errors.PrivateArtifactRefused, match="绝对路径"):
         sync.schedule_install()
     assert not la.exists() and not la.parent.exists()
 
@@ -133,14 +133,14 @@ _SIG = ("/x/message_0.db", 1, 2, 3)
 
 def test_forget_on_a_missing_file_writes_a_fresh_epoch():
     """文件不在时也落一个新计数：否则「不在」= 0，与常驻进程记着的初始 0 相等。"""
-    paths.HOME_DIR.mkdir(parents=True)
+    private.HOME_DIR.mkdir(parents=True)
     reader.forget_hints(["a" * 32])
     data = json.loads(reader.hints_path().read_text())
     assert data["entries"] == [] and data["epoch"] > 10**15
 
 
 def test_unsaved_entries_of_a_purged_chat_are_not_written_back_when_no_file_existed():
-    paths.HOME_DIR.mkdir(parents=True)
+    private.HOME_DIR.mkdir(parents=True)
     victim = "b" * 32
     reader._empty_before[(_SIG, victim)] = 5          # 常驻进程学到、还没存盘（记着计数 0）
     # 另一个进程 purge --chat：模拟为只动文件、不动本进程内存
@@ -154,7 +154,7 @@ def test_unsaved_entries_of_a_purged_chat_are_not_written_back_when_no_file_exis
 
 
 def test_save_hints_on_a_malformed_file_drops_unsaved_and_resets():
-    paths.HOME_DIR.mkdir(parents=True)
+    private.HOME_DIR.mkdir(parents=True)
     reader.hints_path().write_text("{ broken")
     reader._empty_before[(_SIG, "c" * 32)] = 5
     reader._save_hints()
@@ -188,7 +188,9 @@ def test_purge_all_renames_back_when_the_directory_was_swapped(tmp_path, monkeyp
     home = _redirect(tmp_path / "home", monkeypatch)
     home.mkdir()
     (home / "index.db").write_bytes(b"x")
-    monkeypatch.setattr(os, "fstat", lambda fd: types.SimpleNamespace(st_dev=-1, st_ino=-1))
+    monkeypatch.setattr(os, "fstat",
+                        lambda fd: types.SimpleNamespace(st_dev=-1, st_ino=-1,
+                                                         st_uid=os.geteuid()))
     rep = purge.execute(purge.plan(frozenset(), all_=True))
     assert any("被替换" in why for _, why in rep.failed)
     assert (home / "index.db").exists(), "身份不符时一个字节都不删"
@@ -296,7 +298,7 @@ def test_derived_search_translates_a_broken_exclusions_probe(monkeypatch):
     import sqlite3
 
     from agent_wechat import derived, search
-    paths.HOME_DIR.mkdir(parents=True)
+    private.HOME_DIR.mkdir(parents=True)
     with store.open():
         pass
 
@@ -336,8 +338,8 @@ def test_frontend_takes_the_token_on_hashchange_and_tolerates_storage_errors():
 # ---------- 回归审查：翻页提示 / 任务补写 / 系统目录判定 ----------
 
 def test_hints_are_not_written_into_the_wechat_container(monkeypatch):
-    paths.HOME_DIR.mkdir(parents=True)
-    monkeypatch.setattr(paths, "_write_gate_refuses", lambda _p: True)
+    private.HOME_DIR.mkdir(parents=True)
+    monkeypatch.setattr(private, "_write_gate_refuses", lambda _p: True)
     reader._empty_before[(_SIG, "d" * 32)] = 5
     reader._save_hints()
     reader.forget_hints(["d" * 32])
