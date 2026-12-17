@@ -25,14 +25,37 @@ import signal
 import sqlite3
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 PROBE = HERE / "probe.py"
-WORK = pathlib.Path.home() / ".aw-p3" / "work"
 REAL_HOME = pathlib.Path.home() / ".agent-wechat"
 CFGS = ("base", "cur_cli", "cur")
+# 每次运行创建的私有（0700）临时工作目录；在 main() 里用 make_work_dir() 初始化并保证清理。
+WORK: pathlib.Path | None = None
+
+
+def make_work_dir() -> pathlib.Path:
+    """创建仅当前用户可访问（0700）的临时工作目录。
+
+    落在系统临时目录（`tempfile.gettempdir()`），不依赖 `~/.agent-wechat/tmp` 是否可用；
+    不再使用固定的 `~/.aw-p3/work`（该位置既非 0700，又会跨运行残留真实库与密钥副本）。
+    """
+    return pathlib.Path(tempfile.mkdtemp(prefix="aw-p3-"))
+
+
+def cleanup_work_dir(work: pathlib.Path | None) -> None:
+    """尽力删除工作目录及其中的真实库 / passphrase.json 副本 / chat_id 清单。"""
+    if work is not None:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _work() -> pathlib.Path:
+    if WORK is None:
+        raise RuntimeError("工作目录尚未初始化（只能由 main() 设置）")
+    return WORK
 
 
 class TmpWatch(threading.Thread):
@@ -70,7 +93,7 @@ def _time_l(stderr: str) -> dict:
 
 def run(py: str, args: list[str], *, cfg: str, home: pathlib.Path, path: str | None = None,
         timeout: float = 3600) -> dict:
-    env = {**os.environ, "AGENT_WECHAT_HOME": str(home), "AW_FROZEN": str(WORK / "frozen")}
+    env = {**os.environ, "AGENT_WECHAT_HOME": str(home), "AW_FROZEN": str(_work() / "frozen")}
     env.pop("AGENT_WECHAT_DECRYPT", None)
     if cfg == "cur_cli":
         env["AGENT_WECHAT_DECRYPT"] = "cli"
@@ -98,7 +121,7 @@ def med(xs: list[float]) -> float:
 
 
 def fresh_home(name: str) -> pathlib.Path:
-    h = WORK / name
+    h = _work() / name
     shutil.rmtree(h, ignore_errors=True)
     h.mkdir(mode=0o700, parents=True)
     shutil.copy2(REAL_HOME / "passphrase.json", h / "passphrase.json")
@@ -128,6 +151,7 @@ def index_digest(home: pathlib.Path) -> dict:
 
 
 def main() -> None:
+    global WORK
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-python", required=True)
     ap.add_argument("--cur-python", required=True)
@@ -141,21 +165,21 @@ def main() -> None:
     want = lambda sec: not only or sec in only                              # noqa: E731
     PY = {"base": a.base_python, "cur_cli": a.cur_python, "cur": a.cur_python}
     R: dict = {}
-    shutil.rmtree(WORK, ignore_errors=True)
-    WORK.mkdir(parents=True, mode=0o700)
-    from_dir = subprocess.run([a.cur_python, "-c", "from agent_wechat import paths, account;"
-                               "print(paths.db_storage(account.resolve_account(None)))"],
-                              capture_output=True, text=True, check=True).stdout.strip()
-    subprocess.run(["cp", "-cR", from_dir, str(WORK / "frozen")], check=True)
-    log = lambda *x: print(*x, flush=True)                                  # noqa: E731
-
-    def _clean(cfg: str) -> pathlib.Path:
-        home = WORK / f"clean_{cfg}"
-        if not (home / "index.db").exists():
-            home = fresh_home(f"clean_{cfg}")
-            run(PY[cfg], ["cli", "export", "--account", a.account], cfg=cfg, home=home)
-        return home
+    WORK = make_work_dir()
     try:
+        from_dir = subprocess.run([a.cur_python, "-c", "from agent_wechat import paths, account;"
+                                   "print(paths.db_storage(account.resolve_account(None)))"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["cp", "-cR", from_dir, str(_work() / "frozen")], check=True)
+        log = lambda *x: print(*x, flush=True)                              # noqa: E731
+
+        def _clean(cfg: str) -> pathlib.Path:
+            home = _work() / f"clean_{cfg}"
+            if not (home / "index.db").exists():
+                home = fresh_home(f"clean_{cfg}")
+                run(PY[cfg], ["cli", "export", "--account", a.account], cfg=cfg, home=home)
+            return home
+
         # ---- 1. 启动 ----
         if want("startup"):
             R["startup"] = {}
@@ -185,11 +209,11 @@ def main() -> None:
                 log("export", cfg, {k: r.get(k) for k in ("rc", "real", "user", "sys", "rss_mb", "tmp_peak_mb",
                                                           "plain_peak_mb", "index", "incremental",
                                                           "full_on_populated")})
-            con = sqlite3.connect(WORK / "home_cur" / "index.db")
+            con = sqlite3.connect(_work() / "home_cur" / "index.db")
             chats = [r[0] for r in con.execute(
                 "SELECT chat_id FROM messages GROUP BY chat_id ORDER BY count(*) DESC LIMIT 3")]
             con.close()
-            (WORK / "chats.json").write_text(json.dumps(chats))
+            (_work() / "chats.json").write_text(json.dumps(chats))
 
         # ---- 3. 冷进程读取（真实 HOME：已排除 Time Machine，就是用户的日常形态）----
         if want("recent_cold"):
@@ -215,8 +239,8 @@ def main() -> None:
         if want("recent_warm"):
             R["recent_warm"] = {}
             for cfg in CFGS:
-                seq = run(PY[cfg], ["warm", str(WORK / "chats.json"), "5", "1"], cfg=cfg, home=REAL_HOME)
-                par = run(PY[cfg], ["warm", str(WORK / "chats.json"), "3", "8"], cfg=cfg, home=REAL_HOME)
+                seq = run(PY[cfg], ["warm", str(_work() / "chats.json"), "5", "1"], cfg=cfg, home=REAL_HOME)
+                par = run(PY[cfg], ["warm", str(_work() / "chats.json"), "3", "8"], cfg=cfg, home=REAL_HOME)
                 R["recent_warm"][cfg] = {"seq": seq.get("probe"), "par8": par.get("probe"),
                                          "par_tmp_peak_mb": par["tmp_peak_mb"], "par_plain_peak_mb": par["plain_peak_mb"]}
                 log("recent_warm", cfg, R["recent_warm"][cfg])
@@ -236,7 +260,7 @@ def main() -> None:
             R["search"] = {}
             qs = ["的时候", "明天", "好的", "会议", "哈哈哈"]
             for cfg in ("base", "cur"):
-                home = WORK / f"home_{cfg}"
+                home = _work() / f"home_{cfg}"
                 ws, shas = [], []
                 for q in qs:
                     for _ in range(3):
@@ -252,7 +276,7 @@ def main() -> None:
         if want("vector"):
             R["vector"] = {}
             for cfg in ("cur", "base"):
-                r = run(PY[cfg], ["vector", str(a.vector_mod)], cfg=cfg, home=WORK / f"home_{cfg}", timeout=7200)
+                r = run(PY[cfg], ["vector", str(a.vector_mod)], cfg=cfg, home=_work() / f"home_{cfg}", timeout=7200)
                 R["vector"][cfg] = {**(r.get("probe") or {}), "cpu_s": round(r.get("user", 0) + r.get("sys", 0), 1),
                                     "time_rss_mb": r.get("rss_mb"), "rc": r["rc"], "err": r.get("err")}
                 log("vector", cfg, R["vector"][cfg])
@@ -262,7 +286,7 @@ def main() -> None:
             R["kill"] = {}
             for cfg in ("base", "cur"):
                 home = fresh_home(f"kill_{cfg}")
-                env = {**os.environ, "AGENT_WECHAT_HOME": str(home), "AW_FROZEN": str(WORK / "frozen")}
+                env = {**os.environ, "AGENT_WECHAT_HOME": str(home), "AW_FROZEN": str(_work() / "frozen")}
                 env.pop("AGENT_WECHAT_DECRYPT", None)
                 if cfg not in R.get("export", {}):            # 单跑本节：自己做一次干净导出当对照
                     R.setdefault("export", {})[cfg] = {"index": index_digest(_clean(cfg))}
@@ -309,7 +333,8 @@ def main() -> None:
                 R["no_cli"][cfg] = {"rc": r["rc"], "err": r.get("err", "")[:80]}
             log("no_cli", R["no_cli"])
     finally:
-        shutil.rmtree(WORK, ignore_errors=True)
+        cleanup_work_dir(WORK)
+        WORK = None
     for cfg in CFGS:
         R.get("recent_cold", {}).get(cfg, {}).pop("shas", None)
     out = HERE / "results" / "acceptance.json"

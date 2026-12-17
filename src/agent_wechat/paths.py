@@ -306,7 +306,7 @@ def _require_guard_resolvable() -> None:
 
 
 def refuse_container_out(p: str | pathlib.Path) -> None:
-    """`p` 在微信容器内 → `ContainerWriteRefused`。四个 `--out` 入口的共享闸门。
+    """`p` 在微信容器内 → `ContainerWriteRefused`。五个 `--out` 入口的共享闸门。
 
     **在写之前叫停**：不静默改写路径、也不「警告后照写」——`--out` 是用户显式指定的
     落点，悄悄换地方会让「产物到底在哪」不可预期（判据见 `in_wechat_container`）。
@@ -351,7 +351,15 @@ def mcp_out_roots() -> tuple[pathlib.Path, ...]:
         raw = raw.strip()
         if not raw:
             continue
-        root = pathlib.Path(raw).expanduser()
+        try:
+            root = pathlib.Path(raw).expanduser()
+        except (RuntimeError, OSError, ValueError) as exc:
+            # `~nouser` 在这里抛 RuntimeError（其余是路径含非法字符 / 主目录查不到）——
+            # core 契约只抛项目异常，且要明确指向环境变量配置而不是让 traceback 穿透。
+            raise OutDirRefused(
+                f"{MCP_OUT_ROOTS_ENV} 的条目无法展开为路径：{raw}",
+                hint=f"检查 {MCP_OUT_ROOTS_ENV} 的配置：每条须是绝对路径，或用 ~ 表示当前用户"
+                     f"主目录（如 ~/Desktop/wechat-export），不要写不存在的用户名；{exc}") from exc
         if not root.is_absolute():
             raise OutDirRefused(
                 f"{MCP_OUT_ROOTS_ENV} 的条目必须是绝对路径：{raw}",

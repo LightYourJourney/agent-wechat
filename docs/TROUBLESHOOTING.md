@@ -236,7 +236,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | 状态 | 含义 | 处置 |
 |---|---|---|
 | `no_new` / `ok` | 没有/有新增 | 无需处理 |
-| `partial` | 有消息分片读不了、被跳过（解不开，或页校验失败且本轮重试过一次仍失败），其余分片照常同步。**算成功**（`ok: true`、退出码 0），但 `detail`、`skipped_shards`、`sync_state` 与 `sync.log` 都点名是哪个库，`doctor` 的 `problems` 里有一条；被跳过的库水位线不动，恢复后下一轮补齐 | 偶发一次不用管（多是微信正在写）；每轮都出现就看是哪个库：页校验失败持续出现检查磁盘 / 该库是否损坏，「解不开」重新 bootstrap |
+| `partial` | 有消息分片读不了、被跳过（解不开，或页校验失败且本轮重试过一次仍失败），其余分片照常同步。**算成功**（`ok: true`、退出码 0），但 `detail`、`skipped_shards`、`sync_state` 与 `sync.log` 都点名是哪个库（`doctor` 需带 `--account <账号>` 才显示 `sync_state` 与 `problems` 里的这条）；被跳过的库水位线不动，恢复后下一轮补齐 | 偶发一次不用管（多是微信正在写）；每轮都出现就看是哪个库：页校验失败持续出现检查磁盘 / 该库是否损坏，「解不开」重新 bootstrap |
 | `wechat_not_running` | 未给 `--account` 且微信未登录 | 登录微信，或显式给本机账号 |
 | `key_missing` | 该账号没有 passphrase 缓存 | 完成一次性引导（需要 sudo，必须由人执行） |
 | `account_not_found` | 显式 `--account` 指向不存在的目录 | 用 `status` 看已有账号，或省略该参数 |
@@ -246,7 +246,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | `vector_unavailable` | 消息已同步，向量阶段失败（含**没装**可选组件 `[semantic]` 的情形） | 没装语义检索组件时先装：`uv sync --extra semantic`（或 INSTALL.md §2.1 的安装方式）；否则准备本地模型缓存后重跑 `vector-build` |
 | `vector_busy` | 消息已同步；另一个向量构建（MCP `build_vector_index` / CLI `vector-build`）正持有构建锁，本轮跳过向量阶段。**算成功**（`ok: true`、退出码 0） | 不用处理，下一轮会补上；想立刻补就等那个构建结束后跑 `vector-build` |
 | `disk_low` | 可用空间 < 200 MB | 清理磁盘 |
-| `concurrent` | 另一个同步在跑（全局锁），或正在执行 `purge` | 等它结束；`doctor` 看 `sync_state`（本次不覆盖） |
+| `concurrent` | 另一个同步在跑（全局锁），或正在执行 `purge` | 等它结束；`doctor --account <账号>` 看 `sync_state`（本次不覆盖） |
 | `disk_error` | 磁盘错误（EIO/ENOSPC 等） | 修磁盘/权限后重跑 |
 | `failed` | 未预期异常（详情带类型） | 看 `detail` 后重跑；持续失败请报 issue |
 

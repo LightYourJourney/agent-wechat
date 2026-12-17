@@ -13,7 +13,7 @@
 权限原则，也让 MCP Server 可以安全常驻。
 
 另一条硬约束：**只读微信数据**。代码中不存在任何对微信容器目录的写路径；
-默认一切产物落在 `~/.agent-wechat/`（0700）；四个 `--out` 例外见 SECURITY.md §1 与 §6。
+默认一切产物落在 `~/.agent-wechat/`（0700）；五个 `--out` 例外见 SECURITY.md §1 与 §6。
 
 ## 2. 模块划分
 
@@ -105,7 +105,8 @@ codesign 重签名微信（去 Hardened Runtime）
 苹果公开系统符号 `CCKeyDerivationPBKDF`——断它不需要逆向微信二进制，是公开资料中
 跨版本最稳的路线。我们曾系统排查过磁盘路线（`key_info.db` 明文库内 56 个被包裹的
 blob，66,752 次 raw-key + 1,402 次 passphrase 候选全部未通过 HMAC 验证），确认
-纯文件解析不可行，spike 脚本留档于 `spike/`。
+纯文件解析不可行，相关探索与探针留档于 `spike/`（`phase01/` 的 Rust/PyO3 原生解码对照基准，
+带 README；`phase03/` 的验收探测；`probe_keyinfo.py` / `probe_snapshot_race.py` 等）。
 
 ### 3.3 近期读取（在线路径，亚秒级）
 

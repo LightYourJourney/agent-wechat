@@ -211,7 +211,13 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT,
     timeout = int(timeout)
     if timeout <= 0:
         raise CaptureError(f"timeout 必须为正整数（收到 {timeout}）")
-    fd, sp = tempfile.mkstemp(suffix=".lldb", prefix=TMP_PREFIX)
+    try:
+        fd, sp = tempfile.mkstemp(suffix=".lldb", prefix=TMP_PREFIX)
+    except OSError as exc:
+        # mkstemp 失败时没有 fd / 文件可清理；裸 OSError（ENOSPC/EACCES 等）不许穿透 core 契约。
+        raise CaptureError(
+            "无法创建 lldb 捕获脚本的临时文件",
+            hint=f"{exc}；请确认临时目录（$TMPDIR）可写、磁盘有空间后重试") from exc
     try:
         with os.fdopen(fd, "w") as f:
             f.write(script)

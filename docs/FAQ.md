@@ -107,7 +107,7 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 `media/<会话md5>/`、`tasks.json` 里指名该会话的已结束任务记录、翻页提示缓存 `shard_hints.json` 里该会话的条目），**不是微信里
 的记录**（微信目录只读）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，那个人的
 动态与互动仍可能留在其中）。那批内容的 `msg_key` 会写进 `~/.agent-wechat/exclusions.db`，
-所以重跑 `export --full` / `appmsg rebuild` / `media rebuild-refs` 都不会把它们带回来，而删除
+所以重跑 `export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建都不会把它们带回来，而删除
 之后新来的消息照常进索引。**删除是永久的，但保证的是「索引里没有存活行 + `msg_key` 已入排除
 清单」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`。
 `--undo` 只解除排除、**不直接恢复数据**：`purge --chat` 同时删掉了该会话的水位线，若之后未再同步，

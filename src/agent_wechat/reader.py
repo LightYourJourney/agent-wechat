@@ -924,8 +924,18 @@ class MessageReader:
         **只给 `recent` 用**。不要挂到 `_decode_row` 或 `iter_all` 上：那条路径的产物
         要写进索引库，而索引库侧是由查询时的 join 统一覆盖的——在这里换名会让新导出
         存名字、存量存 wxid，两边分道扬镳（spec §6、§7）。
+
+        名册是**富化**：`contact.db` 缺失 / 解不开 / 没权限时回落原消息列表，不让整个
+        `recent` 失败（与 `_display_or_id` 同一判据）。`SchemaDrift` 已由逐源 `_check`
+        记进 `_drift`；其它源级失败记成 source note，随既有的 degraded 通道出去。
         """
-        mapping = {(c, k): d for c, k, d in self.roster_for(chat_id)}
+        try:
+            mapping = {(c, k): d for c, k, d in self.roster_for(chat_id)}
+        except errors.SchemaDrift:
+            return msgs
+        except (errors.AgentWeChatError, sqlite3.Error):
+            self._record_source_degrade("roster", "contact/contact.db")
+            return msgs
         out: list[Message] = []
         for m in msgs:
             name = mapping.get((chat_id, m.sender_id or ""))

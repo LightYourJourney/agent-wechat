@@ -6,7 +6,7 @@ import sqlite3
 
 from typing import TYPE_CHECKING
 
-from .. import appmsg, errors, exclusions, messages, store
+from .. import appmsg, errors, exclusions, messages, migrations, store, vector
 from ._core import NeedConfirm, in_flight, pkg_call, pkg_context
 
 if TYPE_CHECKING:
@@ -81,6 +81,26 @@ def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] |
             # ——计划 0 条、核查 ✅，那些行原样留着。判据含退化 id（只剩 `md5:<hex>` 的账号）。
             # 只读作用域：解析销毁目标与 dry-run / `--undo` 预览同一口径，不建库、不迁移。
             with store.readonly_scope(), store.open() as con:
+                version = migrations.version_if_table_exists(
+                    con, scope=migrations.SCOPE_MAIN)
+                if version < store.SCHEMA_VERSION:
+                    # 只读路径不迁移旧库；缺新表时查询会以泛化的「读不出来」失败。提前拒绝，
+                    # 给出唯一可执行动作（先让写路径升级 schema）。
+                    raise errors.PurgeRefused(
+                        f"索引库 schema 较旧（v{version}，本程序需要 v{store.SCHEMA_VERSION}）："
+                        "销毁目标解析走只读路径，不自动迁移旧库",
+                        hint="先运行 `agent-wechat export --full`（或 `agent-wechat sync`）"
+                             "升级索引 schema，再重试本命令")
+                if not vector.load(con) and any(
+                        store.has_table(con, t) for t in ("vec_messages", "vec_chunks")):
+                    # 向量表在、扩展加载失败：`store.accounts_holding_chat` 对
+                    # `_vec_exec` 的 PurgeRefused 是 suppress 的，静默跳过会让只在向量表里
+                    # 有副本的账号漏出目标解析（计划 0 条、核查 ✅）。这里响亮拒绝。
+                    raise errors.PurgeRefused(
+                        "无法访问向量表：索引含向量数据，但 sqlite-vec 扩展加载失败",
+                        hint="装过向量索引的库要 sqlite-vec 才能解析销毁目标：在本工具的仓库"
+                             "目录重跑 `uv sync`（要语义检索时用 `uv sync --extra semantic`，"
+                             "见 docs/INSTALL.md）后重试")
                 accts = set(store.accounts_holding_chat(con, chat_id))
                 accts |= {r[0] for r in con.execute(
                     "SELECT account FROM exclusions.excluded WHERE chat_md5=?", (md5,))}

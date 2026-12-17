@@ -660,6 +660,9 @@ def launchd_plist(*, account: str | None = None,
         "ProgramArguments": args,
         "StartInterval": int(interval_minutes) * 60,
         "RunAtLoad": False,
+        # launchd 在 Python 之外创建 StandardOutPath / StandardErrorPath；不写 Umask 时按默认
+        # 0644 落盘，日志里的账号/错误信封会对同机其他用户可读。
+        "Umask": 0o077,
         "StandardOutPath": str(paths.HOME_DIR / LAUNCHD_LOGS[0]),
         "StandardErrorPath": str(paths.HOME_DIR / LAUNCHD_LOGS[1]),
     }
@@ -671,6 +674,32 @@ def launchd_plist(*, account: str | None = None,
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False).decode("utf-8")
 
 
+def _prepare_launchd_log(path: pathlib.Path) -> None:
+    """以 0600 预建/收紧 launchd 日志（launchd 自己在 Python 之外打开这两个路径）。
+
+    `O_NOFOLLOW` 不跟随符号链接；已存在文件先校验属主再 `fchmod(0600)`。容器写闸拒绝照旧
+    （`ContainerWriteRefused`）；其余打开/属主/收紧失败翻成 `HomeUnavailable`。"""
+    paths.refuse_container_write(path, what="launchd 日志")
+    fd = -1
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            raise PermissionError(f"日志文件不归当前用户所有：{path.name}")
+        os.fchmod(fd, 0o600)
+    except OSError as exc:
+        raise errors.HomeUnavailable(
+            f"无法准备 launchd 日志：{exc}",
+            hint="检查数据目录下 sync.launchd.out.log / sync.launchd.err.log 的权限与属主，"
+                 "或删掉后重试") from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def schedule_install(*, account: str | None = None,
                      interval_minutes: int = 360) -> pathlib.Path:
     """写 plist 到真实家目录的 `~/Library/LaunchAgents/`。**不加载**（默认不启用）。"""
@@ -679,6 +708,10 @@ def schedule_install(*, account: str | None = None,
     body = launchd_plist(account=account, interval_minutes=interval_minutes)
     # LaunchAgents 目录本身可能是符号链接（指向微信容器时不许把 plist 写进去）。
     paths.refuse_container_write(paths.launch_agents_dir(), what="LaunchAgents 目录")
+    # 先把两个日志以 0600 建好/收紧：launchd 启动进程时只会打开已存在的文件沿用权限，
+    # 否则会按自身默认（0644）创建。放在建目录/写 plist 之前，准备失败不留半截安装。
+    for name in LAUNCHD_LOGS:
+        _prepare_launchd_log(paths.HOME_DIR / name)
     try:
         paths.launch_agents_dir().mkdir(parents=True, exist_ok=True)
         paths.atomic_write(dest, body, mode=0o600)

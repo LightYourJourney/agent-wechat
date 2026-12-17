@@ -64,10 +64,10 @@ mode=fts total=2
   [1789045400] wxid_abc123def456 小李: 周末爬山的那天记得带水
 ```
 
-> 发送者一列显示人名（群昵称优先，其次备注、昵称）；`is_self=1` 表示本人发送。
+> 发送者一列显示人名（群昵称优先，其次备注、昵称）；`is_self` 为布尔值（`retrieve` / `context` 的 JSON 原样给出），CLI 文本里本人消息显示为「我」。
 > 名册来自索引库的 `display_names` 表——改完备注或群名片后**不需要重新导出**，
 > 查询前会自动刷新（默认 900 秒一次）。
-> `recent` 命令的输出中本人消息显示为 `我:`。
+> `recent` / `search` / `semantic` 的输出中本人消息的发送者显示为 `我`。
 
 > 微信升级改了库结构时，受影响的能力会降级并在 stderr 给出一行说明（如「显示名暂不可用」）；
 > 需要人工对照结构时跑 `agent-wechat inspect`。
@@ -493,7 +493,8 @@ agent-wechat extras rebuild
 - **字段是白名单**（只留 `x`/`y`/`label`/`poiname`… 与 `username`/`nickname`/`alias`…）：
   真机同族的 `antispamticket`（加好友凭据）、`brandHomeUrl`（最长 2,487 字符）等**原始 XML
   照常存进 `msg_extras`（可重跑重新解析）**，但不解析、不进产物与信封——认不出来的属性不进
-  产物，少一个字段是看得见的缺失、多一个凭据不是。
+  产物，少一个字段是看得见的缺失、多一个凭据不是。白名单属性的**值**另过同一套过滤：
+  凭据参数、属性或 XML 标记、长 Base64 块（≥128 字符）以及超长值（>2000 字符）同样剔除。
 - **没跑过这条命令时产物里什么都不印**（不是印「未知」）：这一族**没有** `msg_parts` 那种
   「回填过没有」的可判定状态（表空与「本来就没有位置/名片」在库里分不开），所以也不发降级
   公告——那样会在绝大多数会话上报假警。
@@ -887,7 +888,7 @@ WAL 库以只读方式 ATTACH 时 SQLite 可能留下空的 `-wal` / `-shm` 辅�
   XML 内容不会进入索引。**贴纸例外**：它的正文是可读标识 `[贴纸:名称]` /
   `[贴纸#md5前8位]`（源 XML 里没有合法 md5 时回落 `[sticker]`），而 `media_hint`
   仍是 `[sticker]`
-- 时间一律为 unix 秒；`is_self=1` 表示本人发送
+- 时间一律为 unix 秒；`is_self` 为布尔值（CLI 文本中本人消息显示为「我」）
 
 
 ## 10. 同步与定时（Phase 04）
@@ -901,9 +902,9 @@ agent-wechat logs clean --yes       # 清理 sync.log 与 launchd out/err（默�
 
 - `sync` **不会**自动 bootstrap、不会下载模型、不会联网：向量阶段只用本地模型缓存，
   缓存缺失就报 `vector_unavailable`（消息仍已同步）；另一个向量构建正在进行时记为 `vector_busy`（本轮跳过向量、算成功、退出码 0，下一轮补上）。
-  有消息分片读不了被跳过（其余照常同步）时记为 `partial`：算成功、退出码 0，但 `detail` / `skipped_shards`、
-  `doctor` 的 `sync_state` 与 `problems`、`sync.log` 都点名是哪个库（第十轮审查；此前记成 `ok` / `no_new`，
-  只在那一次的 JSON 里提一句）。
+  有消息分片读不了被跳过（其余照常同步）时记为 `partial`：算成功、退出码 0，但 `detail` / `skipped_shards` /
+  `sync.log`（以及带 `--account <账号>` 时的 `doctor` `sync_state` / `problems`）都点名是哪个库（第十轮审查；
+  此前记成 `ok` / `no_new`，只在那一次的 JSON 里提一句）。
   `exported` 是本轮**新插入**的消息行数，重扫或改写已有行不计。
 - 调度只写 `~/Library/LaunchAgents/com.agent-wechat.sync.plist`，启用/停用命令打印给你自己执行。
   数据目录不是默认的 `~/.agent-wechat`（设了 `AGENT_WECHAT_HOME`）时，生成的 plist 会带

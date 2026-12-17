@@ -162,7 +162,7 @@ agent-wechat/
 ├── security/              提交前安全扫描（scan.py）、allowlist 与 git hooks
 ├── .github/               CI 工作流（workflows/ci.yml）与安全策略（SECURITY.md）
 ├── skills/                随仓库分发的 Claude Code Skill（wechat-reply）
-├── spike/                 密钥可行性探索脚本（一次性，留档）
+├── spike/                 开发期探索与基准留档（密钥可行性、Rust/PyO3 原生解码对照、验收探测；一次性）
 └── docs/
     ├── INSTALL.md         安装与配置
     ├── USAGE.md           使用指南
@@ -174,6 +174,7 @@ agent-wechat/
     ├── TROUBLESHOOTING.md 故障排查
     ├── FAQ.md             常见问题
     ├── schema-4.1.13.md   微信库结构实测记录
+    ├── audit/             Phase 00–03 审计与验收报告
     ├── CHANGELOG.md       版本记录
     └── CONTRIBUTING.md    贡献指南
 ```

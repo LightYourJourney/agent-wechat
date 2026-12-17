@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import os
 import pathlib
@@ -826,27 +827,56 @@ def reset_vector_changes(con: sqlite3.Connection, account: str | None = None) ->
 
 
 def _harden_db_perms(*dbs: pathlib.Path) -> None:
-    """把索引库 / 排除清单的文件族收到 0600（尽力而为）。父目录 0700 被挡住时通常无感，
+    """把索引库 / 排除清单的文件族收到 0600（**fail-closed**）。父目录 0700 被挡住时通常无感，
     但 `AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（`_tighten_home_mode` 刻意不改
     链接目标权限），SQLite 建出的基库与 WAL/SHM 默认 0644 会让同机其他用户读到明文页。
 
-    用 `O_NOFOLLOW` 打开后 `fchmod`：不跟随符号链接改目标权限（符号链接文件族在
-    `_refuse_unsafe_db_paths` 已拒绝，这里再做一层 fd 级纵深防御）。"""
+    用 `O_NOFOLLOW` 打开后 `os.fstat` 校验属主、再 `fchmod(0600)`：不跟随符号链接改目标权限
+    （符号链接文件族在 `_refuse_unsafe_db_paths` 已拒绝，这里再做一层 fd 级纵深防御；直接对
+    符号链接调用时 `O_NOFOLLOW` 的 `ELOOP` 不跟随也不改目标，视为已由路径闸门负责）。
+    缺失的文件族（`ENOENT`）跳过；其余打开失败、属主不是当前 euid、`fchmod` 失败一律抛
+    `errors.IndexUnavailable`——静默继续会让明文页暴露给同机其他用户。"""
+    euid = os.geteuid()
     for db in dbs:
         for f in (db, pathlib.Path(f"{db}-wal"), pathlib.Path(f"{db}-shm"),
                   pathlib.Path(f"{db}-journal")):
             fd = -1
             try:
                 fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    continue
+                raise errors.IndexUnavailable(
+                    f"无法检查数据库文件权限：{errors.redact(str(exc))}",
+                    hint="确认数据目录下的 index.db / exclusions.db 文件族可读且属于当前用户；"
+                         "修复权限或属主后重试") from exc
+            try:
+                try:
+                    st = os.fstat(fd)
+                except OSError as exc:
+                    raise errors.IndexUnavailable(
+                        f"无法读取数据库文件状态：{errors.redact(str(exc))}",
+                        hint="确认数据目录与索引库文件可用；修复权限后重试") from exc
+                if st.st_uid != euid:
+                    raise errors.IndexUnavailable(
+                        "数据库文件不归当前用户所有："
+                        f"{f.name}",
+                        hint="index.db / exclusions.db 及其 -wal/-shm/-journal 必须属于当前用户；"
+                             "修复属主后重试，或 `agent-wechat purge --index` 后重跑一次导出")
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError as exc:
+                    raise errors.IndexUnavailable(
+                        f"无法把数据库文件权限收紧到 0600：{f.name}：{errors.redact(str(exc))}",
+                        hint="确认文件属主属于当前用户且文件系统可改权限；"
+                             "仍失败可 `agent-wechat purge --index` 后重跑一次导出") from exc
             finally:
-                if fd >= 0:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def _refuse_unsafe_db_paths(db: pathlib.Path, ex_path: pathlib.Path | None = None) -> None:
@@ -924,7 +954,12 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     这条收口方式不因此改变。
     """
     readonly = in_readonly_scope()
-    if not readonly:
+    if readonly:
+        # 只读入口同样要过位置闸门：`AGENT_WECHAT_HOME=/tmp` 等不安全位置不能因为
+        # 「文件已经在那儿」就被 rw 打开（名册刷新等仍会写显示名）。这里只校验、不建目录、
+        # 不改权限。
+        paths.refuse_unsafe_home_location()
+    else:
         paths.ensure_home_dirs()
     db = pathlib.Path(db_path or DB_PATH)
     ex_path = exclusions.path_for(db)

@@ -24,8 +24,8 @@ import time
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
-from . import (bootstrap, decrypt, errors, exclusions, keys, media, messages, moments, paths,
-               reader, store, tasks, vector)
+from . import (bootstrap, decrypt, errors, exclusions, keys, media, messages, migrations, moments,
+               paths, reader, store, tasks, vector)
 
 _run = subprocess.run          # 模块级替换点（同 account._run）：测试注入桩
 
@@ -1157,6 +1157,22 @@ def verify(plan: PurgePlan, *, parts_accounts: Iterable[str] | None = None) -> R
 
 # ---------- 会话级销毁（`purge --chat`）：计划 → 执行 → 核查 ----------
 
+def _require_current_schema(con: sqlite3.Connection) -> None:
+    """只读路径（plan / verify）不迁移旧 schema：提前拒绝并给出可执行的重建命令。
+
+    旧库缺表时查询会在半路抛泛化的 `sqlite3.OperationalError`，外层只能翻成「读不出来」；
+    用户看不出该跑什么。版本检查把「索引 schema 较旧」与库损坏/权限问题分开，且不写库、
+    不迁移（保持 plan_chat / verify_chat 的只读承诺）。
+    """
+    version = migrations.version_if_table_exists(con, scope=migrations.SCOPE_MAIN)
+    if version < store.SCHEMA_VERSION:
+        raise errors.PurgeRefused(
+            f"索引库 schema 较旧（v{version}，本程序需要 v{store.SCHEMA_VERSION}）："
+            "销毁计划 / 核查走只读路径，不自动迁移旧库",
+            hint="先运行 `agent-wechat export --full`（或 `agent-wechat sync`）"
+                 "升级索引 schema，再重试本命令")
+
+
 def _root_cause(exc: BaseException) -> BaseException:
     """EA-074：`store.connect()` 已把建立段的 sqlite 错误翻成 `IndexUnavailable`——
     这里把**最深那层病因**取回来，让外层 `raise ... from` 的 `__cause__` 仍指向原始
@@ -1343,6 +1359,7 @@ def plan_chat(resolved: list[dict]) -> ChatPlan:
         entries = []
         for item in resolved:
             with store.readonly_scope(), _open_index() as con:
+                _require_current_schema(con)
                 counts = store.chat_row_counts(con, item["account"], item["chat_id"])
             md5 = messages.chat_md5(item["chat_id"])
             d = chat_export_dir(item["chat_id"])      # 与 CLI 那条路同一个出处（见本函数）
@@ -1711,6 +1728,7 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
         leftover = []
         for e in plan.entries:
             with store.readonly_scope(), _open_index() as con:
+                _require_current_schema(con)
                 # 若本会话已立碑，只数「墓碑里有、库里还在」的残留（删除之后并发新到的消息不算残留）；
                 # 若根本没写进任何墓碑（例如删除前即被拒绝），则全量统计，让核查如实报出未删行。
                 has_tombstone = exclusions.count_chat(con, e.account, messages.chat_md5(e.chat_id)) > 0

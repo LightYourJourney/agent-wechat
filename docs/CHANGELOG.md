@@ -3,6 +3,12 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 第八轮全量审查·阶段 A（2026-12-17）
+
+- 安全：只读入口（`store.readonly_scope()`）打开索引前同样过数据目录位置闸门（只校验、不建目录不改权限），提示缓存落盘前也过同一闸门；`launchd` plist 增加 `Umask=0o077`，`schedule install` 预先以 0600 创建/收紧两个 launchd 日志；索引库与排除清单文件族的权限收紧改为 fail-closed（`O_NOFOLLOW`、校验属主、`fchmod` 失败翻 `IndexUnavailable`），可写 `exclusions.standalone()` 退出前同样收紧文件族；`security/scan.py` 只跳过仓库根的 `uv.lock`，并扫描文件相对路径（`scan_repo` 与 diff 新侧路径）中的形状泄漏；`spike/phase03/acceptance.py` 改 0700 临时工作目录并保证 `finally` 清理，`spike/probe_keyinfo.py` 临时快照目录清理移入 `finally`。
+- 正确性：`contact.db` 缺失/解密失败/无权限时 `recent` 与 `chat export` 回落（发送者保留 wxid、显示名回落 chat_id）并记降级，不再整体失败；`purge --chat` 目标解析连接加载 sqlite-vec，向量表存在而扩展加载失败时明确拒绝，孤儿向量账号不再漏删；`bootstrap` 的 `mkstemp` 失败与 `paths.mcp_out_roots` 的 `expanduser` 失败翻成项目异常；`tasks.status` 排序容忍非整数 `started_at`；`purge --chat` 只读路径（计划/核查/目标解析）遇旧 schema 提前以 `PurgeRefused` 拒绝并提示 `export --full` / `sync` 重建，不写库不迁移。
+- 文档校正：`USAGE` / `FAQ` / `TROUBLESHOOTING` / `SECURITY` / `ARCHITECTURE` / `README` 同步 `is_self` 口径、五条重建路径、`doctor --account` 显示范围、`msg_extras` 值过滤、五个 `--out` 例外与 `spike/`、`docs/audit/` 说明。
+
 ### 第七轮全量审查（2026-12-17）
 
 - 安全：`launchd_plist` / `schedule_install` 先过数据目录位置闸门与两个日志路径的容器写闸（`StandardOutPath` / `StandardErrorPath` 由 launchd 在进程启动前打开，绕得过 Python 写闸门）；`msgextra` 白名单属性的值补上 `appmsg` 字段表同一套凭据过滤（属性 / XML 标记、长 Base64 块）与 2000 字符上限；`chat_export` 的会话目录名改用 `messages.chat_md5` 派生并校验单段形态（索引列被改坏为 `../` 或绝对路径时不逃出导出根）；工作台 `/api/diagnostics` 的 `engines.*.error` 同样走 `_scrub_abs_paths`。

@@ -568,5 +568,10 @@ def status(task_id: str | None = None) -> dict | list:
             return task
         # EA-081：外部写入的记录可能缺 started_at——排序不许裸 KeyError 把整条列表打挂
         # （与「坏文件不能让注册表整体不可用」同一立场：其余记录仍要答得出来）。
-        return sorted(_tasks.values(), key=lambda t: t.get("started_at") or 0,
-                      reverse=True)[:10]
+        # 非 int（损坏 JSON 里的字符串 / null / bool）同样归一成 0：混合类型 sorted 会抛
+        # TypeError，同样把整条列表打挂。
+        def _started_key(t: dict) -> int:
+            v = t.get("started_at")
+            return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+        return sorted(_tasks.values(), key=_started_key, reverse=True)[:10]

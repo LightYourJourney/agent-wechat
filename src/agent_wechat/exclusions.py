@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import os
 import pathlib
 import sqlite3
 import time
@@ -47,6 +49,53 @@ def path_for(db_path: pathlib.Path) -> pathlib.Path:
     才能让排除表也落在 tmp 里。生产上两者一致——`store.DB_PATH` 就是 `HOME_DIR/index.db`。
     """
     return db_path.parent / "exclusions.db"
+
+
+def _harden_file_family(p: pathlib.Path) -> None:
+    """把排除清单文件族收紧到 0600（fail-closed；与 `store._harden_db_perms` 同口径）。
+
+    为什么在本模块写一份局部实现：`store` 已 import `exclusions`，反向 import 会成环。
+    对已存在文件以 `O_NOFOLLOW` 打开后校验属主并 `fchmod(0600)`；`ENOENT` 跳过，
+    符号链接的 `ELOOP` 不跟随也不改目标（入口闸门已拒绝符号链接），其余失败/属主不符翻成
+    `errors.IndexUnavailable`。"""
+    euid = os.geteuid()
+    for f in (p, pathlib.Path(f"{p}-wal"), pathlib.Path(f"{p}-shm"),
+              pathlib.Path(f"{p}-journal")):
+        fd = -1
+        try:
+            fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                continue
+            raise errors.IndexUnavailable(
+                f"无法检查排除清单文件权限：{errors.redact(str(exc))}",
+                hint="确认数据目录下的 exclusions.db 及其 -wal/-shm/-journal 可读且属于当前用户；"
+                     "修复权限或属主后重试") from exc
+        try:
+            try:
+                st = os.fstat(fd)
+            except OSError as exc:
+                raise errors.IndexUnavailable(
+                    f"无法读取排除清单文件状态：{errors.redact(str(exc))}",
+                    hint="确认排除清单文件可用；修复权限后重试") from exc
+            if st.st_uid != euid:
+                raise errors.IndexUnavailable(
+                    f"排除清单文件不归当前用户所有：{f.name}",
+                    hint="exclusions.db 及其 -wal/-shm/-journal 必须属于当前用户；"
+                         "修复属主后重试")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as exc:
+                raise errors.IndexUnavailable(
+                    f"无法把排除清单文件权限收紧到 0600：{f.name}：{errors.redact(str(exc))}",
+                    hint="确认文件属主属于当前用户且文件系统可改权限；修复后重试") from exc
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 @contextlib.contextmanager
@@ -112,7 +161,11 @@ def standalone(db_path: pathlib.Path | None = None, *,
     try:
         yield con
     finally:
-        con.close()
+        try:
+            if not readonly:
+                _harden_file_family(p)
+        finally:
+            con.close()
 
 
 def add_from_messages(con: sqlite3.Connection, account: str, chat_id: str) -> int:

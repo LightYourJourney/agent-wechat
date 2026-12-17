@@ -67,7 +67,8 @@ PATH_EXEMPT_FILES = frozenset({".mcp.json", ".codex/config.toml"})
 
 # 生成的依赖锁：内容是第三方包元数据，没有一处是本项目的。实测 `uv.lock` 单独贡献
 # 47 个手机号形假阳性（52 个手机号值里的 47 个）。跳过它不是网开一面——那里面
-# 本来就不可能有本项目流出的标识。
+# 本来就不可能有本项目流出的标识。**只跳过仓库根的 `uv.lock`**：任意子目录里的
+# 同名文件不是这份生成的锁，照扫（按 `Path(rel).name` 判断会把 `foo/uv.lock` 一起吞掉）。
 SKIP_NAMES = frozenset({"uv.lock"})
 
 FIXTURE_KEYWORDS = ("test", "fake", "dummy", "sample", "example", "placeholder",
@@ -108,6 +109,17 @@ def path_exempt(rel: str, shape: str) -> bool:
     47 个未登记。这条判据的测试也按那个教训写——两处任一漏掉都会红。
     """
     return shape == "path" and rel in PATH_EXEMPT_FILES
+
+
+def path_hits(rel: str) -> list[tuple[str, int, str, str]]:
+    """文件相对路径本身也过形状扫描（路径没有行号，记 0）。同样走 `path_exempt`。
+
+    只扫文件内容会漏掉「把标识直接当文件名 / 目录名」的泄漏；`scan_repo()` 与
+    `staged_added_lines()` 的新侧路径共用这一份判据。
+    """
+    return [(rel, 0, shape, value)
+            for _start, _end, shape, value in hits_in_text(rel)
+            if not path_exempt(rel, shape)]
 
 
 HOOKS_PATH_VALUE = "security/hooks"
@@ -291,9 +303,10 @@ def _read(path: Path) -> str | None:
 def scan_repo() -> list[tuple[str, int, str, str]]:
     """→ [(relpath, lineno, shape, value)]。
 
-    **只跳过 `security/allowlist.txt` 与 `SKIP_NAMES` 里的生成文件**：前者是
+    **只跳过 `security/allowlist.txt` 与仓库根 `SKIP_NAMES` 里的生成文件**：前者是
     「已批准的占位符」的注册表，扫它会让
     §4.3 的不变式 1（清单项必须在仓库里出现）**永远为真**——那是假护栏。
+    文件相对路径本身也过 `hits_in_text` + `path_exempt`（行号 0）。
 
     另有一条**按 (文件, 形状)** 的豁免（`path_exempt`）：CONTRIBUTING §4 那两个
     功能性本机配置的路径形不报——它们的真实路径是运行这台机器所需，且没有
@@ -307,11 +320,14 @@ def scan_repo() -> list[tuple[str, int, str, str]]:
     skip = {ALLOWLIST_PATH.resolve()}
     out = []
     for rel in _tracked_files():
-        if Path(rel).name in SKIP_NAMES:
+        if rel in SKIP_NAMES:
             continue
         path = REPO_ROOT / rel
         if path.resolve() in skip:
             continue
+        # 文件相对路径本身也在扫描面里（例如把标识当文件名）；即使文件二进制 / 读不了，
+        # 路径仍然会被报出。
+        out.extend(path_hits(rel))
         text = _read(path)
         if text is None:
             continue
@@ -444,6 +460,9 @@ def _b_side_path(token: str) -> str | None:
 def staged_added_lines(diff_text: str | None = None) -> list[tuple[str, int, str]]:
     """→ [(relpath, lineno, text)]，**只含新增行**（spec §4.4：不必为文件旧账负责）。
 
+    另外：新侧文件路径（`+++ b/...`）本身命中形状时也会产出一条 `(path, 0, path)`
+    （行号 0 表示路径，不是某一行内容）；路径过 `path_exempt`，与内容同一判据。
+
     **`+++ ` 只在「本文件的第一个 hunk 之前」才算文件头。**
 
     订正（2026-09-29，Task 5 审阅）：原先只判「上一行是 `--- `」，**不够**——hunk 体内
@@ -501,10 +520,13 @@ def staged_added_lines(diff_text: str | None = None) -> list[tuple[str, int, str
             # EA-010：与二进制点名行共用 `_b_side_path`——引号 + 八进制转义都要还原。
             path = _b_side_path(line[4:])
             if path is not None:
-                if Path(path).name in SKIP_NAMES:
+                if path in SKIP_NAMES:
                     path = None       # 与 scan_repo() 同一条规则，别让两条路各说各话
                 elif not (REPO_ROOT / path).exists():
                     raise ScannerError("diff 里的路径解析不出来：%r" % path)
+                elif path_hits(path):
+                    # 新侧文件路径本身也过形状扫描（经 path_exempt）；行号记 0 表示路径。
+                    out.append((path, 0, path))
             continue
         if line.startswith("@@"):
             m = _HUNK.match(line)
