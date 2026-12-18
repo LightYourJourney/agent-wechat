@@ -675,6 +675,10 @@ def test_build_vector_index_translates_account_to_accounts(monkeypatch, tmp_path
     """
     # 显式账号要先过存在性校验（看本地索引里有没有该账号的消息）
     from helpers import mk_row
+    from test_vector import FakeEmbedder
+    # 不装 [semantic] 时 vector.build_index 拿到默认 embedder 就先报「未安装 fastembed」，
+    # 与行内容无关；换成假 embedder，基础安装（CI base-install）下也照样跑到任务完成
+    monkeypatch.setattr(vector, "default_embedder", FakeEmbedder)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
     with store.open() as con:
         # 一条不可嵌入的图片消息：账号校验看索引有行，但任务执行不碰嵌入模型

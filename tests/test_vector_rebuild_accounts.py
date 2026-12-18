@@ -191,6 +191,9 @@ def test_build_vector_index_validates_account_against_index(con, monkeypatch):
     store.upsert_batch(con, [_row(1, "[image]", msg_type=3)])
     con.commit()
     monkeypatch.setattr(private, "account_dirs", lambda: [])     # 微信账号目录一个都没有
+    # 不装 [semantic] 时 vector.build_index 拿到默认 embedder 就先报「未安装 fastembed」，
+    # 与行内容无关；换成假 embedder，基础安装（CI base-install）下也照样跑到任务完成
+    monkeypatch.setattr(vector, "default_embedder", FakeEmbedder)
     res = usecases.build_vector_index(account=ACCT)
     assert res["status"] == "running" and res["task_id"]
     st = _wait_done(res["task_id"])

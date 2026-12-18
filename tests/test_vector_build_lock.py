@@ -110,7 +110,10 @@ def _wait_done(tid, timeout=10.0):
     raise AssertionError(f"任务 {tid} 未在 {timeout}s 内结束")
 
 
-def test_build_vector_index_rejects_unknown_account(con):
+def test_build_vector_index_rejects_unknown_account(con, monkeypatch):
+    # 不装 [semantic] 时 vector.build_index 拿到默认 embedder 就先报「未安装 fastembed」，
+    # 与行内容无关；换成假 embedder，基础安装（CI base-install）下也照样跑到任务完成
+    monkeypatch.setattr(vector, "default_embedder", FakeEmbedder)
     # 不可嵌入的图片行：账号校验看索引有行，但任务执行不碰嵌入模型
     store.upsert_batch(con, [_row("wxid_testacct01_ab12", CHAT, 1, "[image]", msg_type=3)])
     con.commit()
