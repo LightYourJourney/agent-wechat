@@ -1,0 +1,24 @@
+tests/test_reliability_07.py
+  s_b885f4d47f0229::t_2d7d494e4fe20b 132-133
+  s_b885f4d47f0229::t_3237cf2ba6a899 119-131,134-179
+docs/TOOLS.md
+  s_b885f4d47f0229::t_785179302be7f7 374-376
+CONTEXT.md
+  s_b885f4d47f0229::t_785179302be7f7 121
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "34184cc521ef8e79ebf516a0de6ce1c77521e804",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
