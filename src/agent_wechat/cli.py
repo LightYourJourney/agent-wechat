@@ -1194,9 +1194,9 @@ _CHAT_TABLES = (
 def _chat_export_dirs(plan: purge.ChatPlan) -> dict:
     """导出物目录 → (体积, 计划时是否存在)，**按目录去重**。
 
-    跨账号 purge 里多条 entry 共享同一个 `media/<md5>/`（目录按会话 md5 分，与账号无关），
-    逐条累加会把同一个目录算两遍——而这一行是用户据以判断「删了能省多少」的唯一来源。
-    去重口径与核查侧的 `ChatResidue.export_dirs` 一致。
+    导出物目录是账号级的（`media/<账号目录>/<md5>/`），各账号各一个；按目录去重只是兜底
+    （同一账号的同一目录若被两条 entry 指到，逐条累加会算两遍——这一行是用户据以判断
+    「删了能省多少」的唯一来源）。去重口径与核查侧的 `ChatResidue.export_dirs` 一致。
     """
     seen: dict = {}
     for e in plan.entries:
@@ -1204,10 +1204,22 @@ def _chat_export_dirs(plan: purge.ChatPlan) -> dict:
     return seen
 
 
-def _render_chat_plan(plan: purge.ChatPlan, query: str) -> None:
+def _render_account_scope(accounts: list[str], other: tuple[str, ...], all_accounts: bool) -> None:
+    """账号范围（01-C）：用户必须当场看见「这次动的是哪几个账号」，范围之外还有谁。"""
+    if all_accounts:
+        print(f"账号范围：**全部账号**（--all-accounts，{len(accounts)} 个：{'、'.join(accounts)}）")
+    else:
+        print(f"账号范围：仅 {'、'.join(accounts)}（--account 或当前登录账号）")
+    if other:
+        print(f"⚠️ 该会话在另外 {len(other)} 个账号里也有数据，**不在本次范围内、一个字节不动**："
+              f"{'、'.join(other)}；要一并销毁请加 --all-accounts。")
+
+
+def _render_chat_plan(plan: purge.ChatPlan, query: str, *, all_accounts: bool = False) -> None:
     # 第一行印**解析真身**：这个项目栽过一次（61% 的会话按真名解析会静默落到裸 id），而销毁
     # 不可逆——用户必须当场看见删的是谁，且一个会话名可能对应多个账号的同一份副本。
     print(f"将删除（会话：{query} → {plan.entries[0].chat_id}）：")
+    _render_account_scope([e.account for e in plan.entries], plan.other_accounts, all_accounts)
     for e in plan.entries:
         # 账号为空串 = 索引里没有任何账号有这个会话（`purge_chat_targets` 的「空集也回一条」，
         # 为的是这条会话的导出物仍进计划）。此时没有账号块可印，但下面的导出物那一行照常
@@ -1224,16 +1236,23 @@ def _render_chat_plan(plan: purge.ChatPlan, query: str) -> None:
         print(f"  导出物  {d}   {_human_size(size) if exists else '—':>10}   "
               f"解密后的图/视频/语音，及可直接打开的 chat/index.html"
               f"{'' if exists else '（不存在）'}")
-    if plan.index_page is not None:
-        print(f"  总目录页  {plan.index_page}   列着该会话，"
+    for page in plan.index_pages:
+        print(f"  总目录页  {page}   列着该会话，"
               + ("**是符号链接，不会删除**（删名字不删内容）——请自行处理"
-                 if plan.index_page.is_symlink()
+                 if page.is_symlink()
                  else "一并删除（重跑 `agent-wechat chat index` 即重建，不含已删会话）"))
+    legacy = [*plan.legacy_dirs, *([plan.legacy_index_page] if plan.legacy_index_page else [])]
+    for d in legacy:
+        # 旧布局（`media/<md5>/`）归属不明：只有跨账号授权才删，否则明说「没动」。
+        print(f"  旧布局  {d}   归属账号不明（旧版按会话 md5 共享），"
+              + ("--all-accounts 已授权，一并删除" if plan.include_legacy
+                 else "**不在本次范围内，不会删除**；确认只属于本次账号后可手工处理，"
+                      "或加 --all-accounts 一并销毁"))
     print(f"  随后列入永久排除：{sum(e.tombstone for e in plan.entries):,} 条"
           "（**新消息不受影响**，照常进索引）")
     # 这段警告不是客套：`moments/` 是一份 HTML 装所有人，没有按会话切分的目录结构，删掉
     # 会话后那个人的动态与互动仍可能躺在里面——不说清楚，用户会以为清干净了（spec §3.1）。
-    print("\n⚠️ 不在本范围内：朋友圈导出（moments/ 是一份 HTML 装所有人，不按会话分目录）"
+    print("\n⚠️ 不在本范围内：朋友圈导出（moments/<账号目录>/ 是一份 HTML 装该账号所有人，不按会话分目录）"
           "——\n   那个人的动态与互动**仍可能留在其中**。")
     # 这一句是 spec §5.3 点名要求写进计划表的（原文：「另一侧无法阻止，所以计划表要写明：
     # 执行期间正在跑的导出任务会因写锁而失败」）。它说的是**本命令对别人做了什么**：
@@ -1269,6 +1288,7 @@ def _render_chat_residue(res: purge.ChatResidue) -> str:
     """核查结果的文案（展示归入口层：此前是 `ChatResidue.render()`，住在 core 里）。"""
     lines = [f"  ❌ 计划内仍未删除：{x}" for x in res.leftover]
     lines += [f"  ❌ 导出目录仍在：{d}" for d in res.export_dirs]
+    lines += [f"  ℹ️ 旧布局目录未动（归属不明，不在本次范围内）：{d}" for d in res.legacy_untouched]
     if res.tombstone_ok:
         lines.append(f"  ✅ 排除清单：{res.tombstone_written} 条（不可逆性已建立）")
     else:
@@ -1314,7 +1334,8 @@ def _cmd_purge_excluded() -> int:
 
 def _cmd_purge_chat(args: argparse.Namespace) -> int:
     from . import purge, store, usecases
-    targets = usecases.purge_chat_targets(args.chat, account=args.account)
+    targets = usecases.purge_chat_targets(args.chat, account=args.account,
+                                          all_accounts=args.all_accounts)
     if isinstance(targets, usecases.NeedConfirm):
         return _need_confirm(args.chat, targets)
     if not targets:
@@ -1327,7 +1348,7 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
             f"解析不出会话「{args.chat}」的销毁目标",
             hint="索引与排除清单里都没有它——这不是预期形态，请报告这个形状")
     if args.undo:
-        return _cmd_purge_chat_undo(targets, yes=args.yes)
+        return _cmd_purge_chat_undo(targets, yes=args.yes, all_accounts=args.all_accounts)
     if not store.DB_PATH.exists():
         # 索引库不在（`purge --index` 之后）+ 有墓碑 → targets 是「只剩墓碑」的那些账号。
         # 删除这条路会让 `plan_chat` 的 `store.open()` 把刚删掉的索引连 schema 建回来；
@@ -1335,9 +1356,14 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
         # 在用例（`purge_chat_without_index`），这里只渲染与给退出码。
         print(f"索引库不在（{store.DB_PATH}）——没有活消息可删；"
               "要解除排除请加 --undo。", file=sys.stderr)
-        res = usecases.purge_chat_without_index(targets, apply=args.yes)
+        res = usecases.purge_chat_without_index(targets, apply=args.yes,
+                                                include_legacy=args.all_accounts)
         # **导出物与索引库无关**：它落在 `media/<会话md5>/` 下，索引库不在并不会让它消失。
         # 不说这句，用户会把「没有活消息可删」读成「这个会话在本工具里什么都不剩了」（M-3）。
+        if res.legacy:
+            print("旧布局目录（归属不明，不在本次范围内，未动）："
+                  + "、".join(str(p) for p in res.legacy)
+                  + "；确认后手工处理，或加 --all-accounts 一并纳入。", file=sys.stderr)
         if res.left:
             dirs = "、".join(str(p) for p in res.left)
             print(f"该会话的导出物仍在盘上：{dirs}——索引库不在，本命令不会动它；"
@@ -1353,8 +1379,8 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
         if res.residue:
             print("核查：仍有指名该会话的痕迹：" + "；".join(res.residue), file=sys.stderr)
         return 0 if res.ok else 1
-    plan = purge.plan_chat(targets)
-    _render_chat_plan(plan, args.chat)
+    plan = purge.plan_chat(targets, include_legacy=args.all_accounts)
+    _render_chat_plan(plan, args.chat, all_accounts=args.all_accounts)
     if not args.yes:
         print("\n未删除任何文件。加 --yes 执行。")
         return 0
@@ -1381,7 +1407,7 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-def _cmd_purge_chat_undo(targets: list[dict], *, yes: bool) -> int:
+def _cmd_purge_chat_undo(targets: list[dict], *, yes: bool, all_accounts: bool = False) -> int:
     """撤销：从排除清单里移出该会话。**只删墓碑，不立刻恢复数据**——这句话必须印在输出里。
 
     没有它，`--undo` 会被读成「恢复」：用户撤销后当下看不到消息回来，会以为工具坏了
@@ -1398,6 +1424,10 @@ def _cmd_purge_chat_undo(targets: list[dict], *, yes: bool) -> int:
     from . import purge
     per = purge.undo_chat(targets, apply=yes)
     n = sum(e.count for e in per)
+    # 撤销的账号范围与销毁同一口径（同一个 `purge_chat_targets`）：只解除被选账号的墓碑
+    _render_account_scope([e.account for e in per if e.account],
+                          tuple(targets[0].get("other_accounts", ())) if targets else (),
+                          all_accounts)
     print(f"将解除排除：{n} 条")
     for e in per:
         if e.account:      # 空串 = 索引里没有它、清单里也没有（同 _render_chat_plan）
@@ -1631,7 +1661,11 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--undo", action="store_true",
                     help="从排除清单里移出该会话（**不立刻恢复数据**；之后普通 export 通常可重扫回来，视水位线而定）")
     sp.add_argument("--excluded", action="store_true", help="列出排除清单的规模")
-    sp.add_argument("--account", help="解析会话名用的账号（省略＝当前登录的那个）")
+    sp.add_argument("--account", help="与 --chat 同用：解析会话名的账号，**也是清理范围**——只清这个账号"
+                                      "（省略＝当前登录的那个）")
+    sp.add_argument("--all-accounts", action="store_true",
+                    help="与 --chat 同用：跨账号清理——索引 / 排除清单里持有该会话的全部账号，"
+                         "连同旧布局（归属不明）的导出目录；缺省只清一个账号")
     sp.add_argument("--yes", action="store_true", help="真正执行删除")
     sp.set_defaults(fn=cmd_purge)
 
@@ -1734,7 +1768,11 @@ def main(argv: list[str] | None = None) -> None:
         # `--all` 问「删哪一类文件」。混着给一律退 2——`purge --chat X --media` 若被接受，
         # 用户以为只删了那个会话，实际把整棵 media/ 清空了（不可逆）。
         if args.account and not args.chat:
-            p.error("--account 只与 --chat 同用（用来解析会话名），具名范围 / --all / --excluded 均作用于整个数据目录")
+            p.error("--account 只与 --chat 同用（用来解析会话名并限定清理的账号），"
+                    "具名范围 / --all / --excluded 均作用于整个数据目录")
+        if args.all_accounts and not args.chat:
+            p.error("--all-accounts 只与 --chat 同用（跨账号清理某个会话）；"
+                    "具名范围 / --all 本来就覆盖全部账号")
         if args.excluded:
             # `--yes` 也是「其它 flag」（spec §3 的字面要求：与其它 flag 同给时退 2）：
             # 这条命令一次查询、什么都不改，带 `--yes` 只说明用户以为它会动手——那种误解

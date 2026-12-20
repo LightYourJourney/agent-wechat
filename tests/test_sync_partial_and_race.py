@@ -30,6 +30,7 @@ from test_quote_aux_index import (_aux, _key, _queue, _requeue_env, _write_quote
                                  env)
 from test_source_gone_marks import _marks
 from test_sync_audit import SHARD, _base, _rows
+from helpers import acct_root
 
 
 # ---------------------------------------------------------------- 1. 并发导出不误标
@@ -350,8 +351,8 @@ def test_image_missing_honours_suffixed_and_adjacent_month_artifacts(tmp_path, m
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     out = root / "home" / "media"
     for mon, name in (("2026-09", "f00d_hd.jpg"), ("2026-08", "abcd.jpg")):
-        (out / cm / "image" / mon).mkdir(parents=True, exist_ok=True)
-        (out / cm / "image" / mon / name).write_bytes(b"x")
+        (acct_root(out, account) / cm / "image" / mon).mkdir(parents=True, exist_ok=True)
+        (acct_root(out, account) / cm / "image" / mon / name).write_bytes(b"x")
     con_ = p1b._image_index(account, chat, [(4, ts, "f00d"), (6, ts, "abcd"), (7, ts, "dead")])
     try:
         rep = media.export_media(account, [chat], kinds=["image"], months=["2026-09"],
@@ -435,7 +436,7 @@ def test_a_downloaded_emoji_is_reused_for_later_posts(moments_env, monkeypatch):
     res = mom._run(account=mom.ACCT, with_media=True, fetch=lambda m: mom.JPEG)
     assert calls == [(mom.EMOJI_URL, mom.GIF_MD5)]
     assert res.report.comment_media_downloaded == 6
-    emo = list((moments_env / "moments" / "media" / "comment_emoji").rglob("*.gif"))
+    emo = list((acct_root(moments_env / "moments") / "media" / "comment_emoji").rglob("*.gif"))
     assert len(emo) == 3 and all(p.read_bytes() == mom.GIF for p in emo), "每条动态各落一份"
     assert hashlib.md5(f"3\0emoji\0{mom.GIF_MD5}".encode()).hexdigest() in {p.stem for p in emo}
 

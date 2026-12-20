@@ -11,6 +11,7 @@ import pytest
 import test_media as tm
 import test_media_moments_regressions as r8
 from agent_wechat import media
+from helpers import acct_root
 
 _REAL_FIND_FFMPEG = media._find_ffmpeg     # `make_media_tree` 会把它钉成 None，这里留一份原函数
 
@@ -173,7 +174,7 @@ def test_ffmpeg_without_hevc_decoder_saves_raw_wxgf_with_notice(tmp_path, monkey
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["image"],
                              months=["2026-09"], out_dir=out)
     assert rep.image.failed == 0 and rep.image.ok == 2, rep.image
-    assert (out / cm / "image" / "2026-09" / "c0de.wxgf").exists()
+    assert (acct_root(out, account) / cm / "image" / "2026-09" / "c0de.wxgf").exists()
     assert "wxgf 图未转 JPEG（无 ffmpeg 或转码失败），存原容器" in rep.degraded
     assert not any("hevc" in a for c in calls for a in c), calls   # 没去转码
     probes = sum("-decoders" in c for c in calls)
@@ -190,7 +191,7 @@ def test_ffmpeg_with_hevc_decoder_attempts_conversion(tmp_path, monkeypatch):
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["image"],
                              months=["2026-09"], out_dir=out)
     assert any(c[c.index("-f") + 1] == "hevc" for c in calls if "-f" in c), calls
-    assert (out / cm / "image" / "2026-09" / "c0de.jpg").exists(), rep
+    assert (acct_root(out, account) / cm / "image" / "2026-09" / "c0de.jpg").exists(), rep
     assert not any("wxgf" in d for d in rep.degraded), rep.degraded
 
 

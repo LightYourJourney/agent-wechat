@@ -15,6 +15,7 @@ from agent_wechat import (account, cli, decrypt, derived, errors, exclusions, ke
                           sns_media, store, sync, tasks, usecases)
 from agent_wechat.usecases import _core
 from test_reader_export_pipeline import PW as WX_PW, SELF as WX_SELF, enc_db
+from helpers import acct_root
 
 ACCT = "wxid_t_a1b2"
 CHAT = "wxid_friend01"
@@ -285,16 +286,23 @@ def test_cli_derived_and_memory_readonly_do_not_create_index(tmp_path, monkeypat
 
 # ================================================================ 6. chat index 墓碑与缺账号
 
-def test_chat_index_does_not_need_account_resolution_without_index(tmp_path, monkeypatch):
+def test_chat_index_without_index_needs_no_current_account_but_a_named_one(tmp_path, monkeypatch):
+    """索引库不在：不开库、按 md5 回落。产物按账号分目录（ADR-0004）后，要找到账号目录就得
+    知道账号——显式 `--account` 即可（不依赖微信是否在运行）；而导出根下一个账号目录都没有时
+    仍然零依赖、不解析账号。"""
     out = tmp_path / "media"
     cm = ((__import__("hashlib")).md5(b"wxid_testacct02").hexdigest())
-    (out / cm / "chat").mkdir(parents=True)
-    (out / cm / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
+    (acct_root(out, ACCT) / cm / "chat").mkdir(parents=True)
+    (acct_root(out, ACCT) / cm / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "missing" / "index.db")
-    monkeypatch.setattr(account, "resolve_account",
-                        lambda a: pytest.fail("索引不存在时不该解析账号"))
-    res = usecases.chat_index(out_dir=str(out))
+    monkeypatch.setattr(account, "resolve_account", lambda a: a)
+    res = usecases.chat_index(out_dir=str(out), account=ACCT)
     assert res.chats == 1 and "md5:" in pathlib.Path(res.file).read_text(encoding="utf-8")
+    assert not (tmp_path / "missing").exists(), "不许把索引库建出来"
+    monkeypatch.setattr(account, "resolve_account",
+                        lambda a: pytest.fail("没有任何账号目录时不该解析账号"))
+    empty = usecases.chat_index(out_dir=str(tmp_path / "nothing-exported"))
+    assert empty.file is None and empty.chats == 0
 
 
 def test_chat_index_excludes_tombstoned_messages(tmp_path, monkeypatch):
@@ -312,8 +320,8 @@ def test_chat_index_excludes_tombstoned_messages(tmp_path, monkeypatch):
         exclusions.add(con, [(keys[0], ACCT, md5)])
         con.commit()
     out = tmp_path / "media"
-    (out / md5 / "chat").mkdir(parents=True)
-    (out / md5 / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
+    (acct_root(out, ACCT) / md5 / "chat").mkdir(parents=True)
+    (acct_root(out, ACCT) / md5 / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
     res = usecases.chat_index(out_dir=str(out), account=ACCT)
     page = pathlib.Path(res.file).read_text(encoding="utf-8")
     assert ">1 条<" in page

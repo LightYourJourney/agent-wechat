@@ -18,7 +18,7 @@ import zstandard
 from agent_wechat import (errors, export, keys, messages, private, reader, search, store,
                           usecases, vector)
 
-from helpers import ext_buffer, member, mk_row
+from helpers import acct_root, ext_buffer, member, mk_row
 
 PW = "0123456789abcdef0123456789abcdef"   # 文本 passphrase；sqlcipher 默认 KDF 与 keys.derive_key 一致
 ACCT = "wxid_t_a1b2"
@@ -760,7 +760,7 @@ def test_chat_export_renders_media_blocks_without_stubs(env, tmp_path):
 
     out = tmp_path / "out"
     usecases.chat_export(chat_id, out_dir=str(out), account=ACCT)
-    html = (out / chat_md5 / "chat" / "index.html").read_text(encoding="utf-8")
+    html = (acct_root(out, ACCT) / chat_md5 / "chat" / "index.html").read_text(encoding="utf-8")
     # F1：断言必须**落在媒体块本身**——`"media" in html`/`"ph" in html` 会命中静态 CSS
     # （chat_html.py 的 `.media img{…}` / `.ph{…}` 无条件输出），整段调用删掉也照样绿。
     # 媒体块的可判别形态：`<div class="ph">[图片 · <理由>]</div>`（四态里的某一句）。

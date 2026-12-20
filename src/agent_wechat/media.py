@@ -40,7 +40,7 @@ from typing import IO, Literal
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import decrypt, errors, exclusions, messages, private, store
+from . import artifacts, decrypt, errors, exclusions, messages, private, store
 from . import keys as keys_mod
 
 # 可选依赖：缺 pilk 只意味着语音出原始 .slk（能力级降级），不是导入失败。
@@ -828,12 +828,25 @@ def is_thumbnail(path: str | pathlib.Path) -> bool:
     return pathlib.Path(path).stem.endswith("_thumb")
 
 
-def exported_path(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
+def exported_path(out_root: pathlib.Path, *, account: str, chat_md5: str, kind: str, ts: int,
                   file_key: str | None = None,
                   local_id: int | None = None) -> pathlib.Path | None:
     """已导出产物的路径；没导出过返回 None。**纯探测，不建目录、不写盘。**
 
-    布局与 `_dest` 同源：`{out_root}/{chat_md5}/{kind}/{YYYY-MM}/{stem}.{ext}`，
+    `out_root` 是用户的输出根；**只在该账号自己的目录里找**（`artifacts.account_root`，ADR-0004）：
+    另一个账号的同名产物、旧布局（`{out_root}/{chat_md5}/`，归属不明）都不算「已导出」。
+    其余见 `_exported_in`。
+    """
+    return _exported_in(artifacts.account_root(out_root, account), chat_md5=chat_md5, kind=kind,
+                        ts=ts, file_key=file_key, local_id=local_id)
+
+
+def _exported_in(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
+                 file_key: str | None = None,
+                 local_id: int | None = None) -> pathlib.Path | None:
+    """`exported_path` 的实体；`out_root` 在这里是**账号根**（`{用户根}/{ns}`）。
+
+    布局与 `_dest` 同源：`{账号根}/{chat_md5}/{kind}/{YYYY-MM}/{stem}.{ext}`，
     而**月份窗口与候选名都按写盘方的原样**枚举（导出从不改名：写盘用的就是源文件的
     stem），月份外层、候选内层，首个命中即返回：
     - image: 月份 `_month_window(ts)`；`file_key` + `_SUFFIX_PRIORITY`（与 `resolve_image` 同序），扩展名逐个试 `_EXPORT_EXTS`
@@ -991,8 +1004,14 @@ def export_media(account: str, chat_ids: list[str], *, kinds: list[str],
     """
     _refuse_purged(account, chat_ids)
     report = MediaReport()
-    out_root = private.ensure_tree(pathlib.Path(out_dir) if out_dir else export_root())
+    base_root = private.ensure_tree(pathlib.Path(out_dir) if out_dir else export_root())
+    # 账号根：本次所有读写、探测都在 `{输出根}/{ns}` 之下（ADR-0004）——同一联系人在另一个
+    # 账号下的产物是另一棵树，互不覆盖、互不冒充「已导出」。
+    out_root = private.ensure_tree(base_root, artifacts.account_namespace(account))
     report.out_dir = str(out_root)
+    if (note := artifacts.legacy_notice(base_root, account,
+                                        (messages.chat_md5(c) for c in chat_ids))):
+        report.degraded.append(note)
     # 一次 stat 复核：ensure_tree 已强制收紧到 0700，这里兜住建树之后运行期间的权限变化；
     # 没验证到（目录被换掉 / 没权限）同样如实上报——只报一次、带路径，不按文件刷屏。
     try:
@@ -1018,12 +1037,13 @@ def export_media(account: str, chat_ids: list[str], *, kinds: list[str],
         _export_voices(st, chat_ids)
     if "sticker" in kinds:
         _export_stickers(st, chat_ids, con=con, with_cdn=with_cdn)
-    _discard_if_purged_meanwhile(account, chat_ids, out_root)
+    _discard_if_purged_meanwhile(account, chat_ids, base_root)
     return report
 
 
 def _discard_if_purged_meanwhile(account: str, chat_ids: list[str], out_root: pathlib.Path) -> None:
-    """导出**期间**被 `purge --chat` 销毁的会话：删掉它在默认导出根下的目录，然后拒绝。
+    """导出**期间**被 `purge --chat` 销毁的会话：删掉它在默认导出根下**该账号目录**里的会话目录，然后拒绝。
+    `out_root` 是用户的输出根（不是账号根）。
 
     入口那道 `_refuse_purged` 只判一次，而导出要跑几分钟：purge 在中途删完 `media/<md5>/`、
     核查报 ✅ 之后，这边照样把剩下的明文媒体写回去。常规入口（`usecases.media_export`）现在会
@@ -1044,7 +1064,7 @@ def _discard_if_purged_meanwhile(account: str, chat_ids: list[str], out_root: pa
         return
     if out_root.resolve() == export_root().resolve():
         for chat_id in gone:
-            d = out_root / messages.chat_md5(chat_id)
+            d = artifacts.chat_dir(out_root, account, messages.chat_md5(chat_id))
             if not d.is_symlink():
                 shutil.rmtree(d, ignore_errors=True)
     raise errors.ScopeDenied(
@@ -1064,7 +1084,7 @@ class _ExportState:
                  want: set[str] | None, max_files: int, force: bool,
                  progress: Callable[[int], None] | None) -> None:
         self.account = account
-        self.out_root = out_root
+        self.out_root = out_root          # **账号根**（`{输出根}/{ns}`），不是用户给的输出根
         self.report = report
         self.want = want
         self.max_files = max_files
@@ -1360,8 +1380,8 @@ class _ImageProbe:
 
     def has_artifact(self, cm: str, ts: int, file_key: str) -> bool:
         if not self._plain(file_key):
-            return exported_path(self.out_root, chat_md5=cm, kind="image", ts=ts,
-                                 file_key=file_key) is not None
+            return _exported_in(self.out_root, chat_md5=cm, kind="image", ts=ts,
+                                file_key=file_key) is not None
         fk = _fold(file_key)
         for m in _month_window(ts):
             d, got = self._list(True, cm, m)

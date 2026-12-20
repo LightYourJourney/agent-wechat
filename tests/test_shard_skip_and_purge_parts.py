@@ -19,6 +19,7 @@ import test_media as tm
 from test_reader_export_pipeline import (ACCT, FRIEND, GROUP, PW, SELF, T0,  # noqa: F401
                                          build_shard, env, md5, wechat)
 from test_sync_ops import _env as sync_env
+from helpers import acct_root
 
 
 # ---------------------------------------------------------------- 1. 单库解密失败跳过该库
@@ -347,7 +348,7 @@ def test_image_missing_counts_referenced_images_absent_on_disk(tmp_path, monkeyp
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     old = int(datetime.datetime(2026, 5, 15, 12, 0).timestamp())
     out = root / "home" / "media"
-    done = out / cm / "image" / "2026-09"
+    done = acct_root(out, account) / cm / "image" / "2026-09"
     done.mkdir(parents=True)
     (done / "f00d.jpg").write_bytes(b"x")
     con = _image_index(account, chat, [

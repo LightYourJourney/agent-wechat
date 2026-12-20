@@ -9,6 +9,7 @@ import socket
 
 from agent_wechat import media, sns_media, usecases
 from moments_fixtures import ACCT, build_env
+from helpers import acct_root
 
 GIF = b"GIF89a" + bytes(32)
 GIF_MD5 = hashlib.md5(GIF).hexdigest()
@@ -61,7 +62,7 @@ def test_offline_reexport_reuses_artifacts_without_network(tmp_path, monkeypatch
     first = _run(with_media=True, fetch=lambda m: JPEG)
     assert first.report.media_downloaded == 1
     assert first.report.comment_media_downloaded == 2
-    root = home / "moments"
+    root = acct_root(home / "moments")
     body = next((root / "media" / "image").rglob("*.jpg")).relative_to(root)
     emo = next((root / "media" / "comment_emoji").rglob("*.gif")).relative_to(root)
     cimg = next((root / "media" / "comment_image").rglob("*.jpg")).relative_to(root)

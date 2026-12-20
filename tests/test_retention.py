@@ -335,11 +335,6 @@ def test_search_hints_do_not_advise_plain_purge():
 # 这些措辞是「把 purge --index 当成修复手段」的旧说法，全仓不许再出现
 _MISLEADING = ("清掉索引库", "purge --index 后重跑", "purge --index 删掉再重跑", "purge --index 整个删掉",
                "仍失败可删掉排除清单")
-# 01-C 持有的三处（`usecases/memory.py::purge_chat_targets`、`purge.py::plan_chat` / `verify_chat`
-# 的 hint）还留着旧说法，本分块（01-A）不动那几个函数；合并时改用 `errors.INDEX_REPAIR_HINT`
-# 并删掉这个豁免。
-_PENDING = {("usecases/memory.py", "purge --index 删掉再重跑"),
-            ("purge.py", "purge --index 删掉再重跑")}
 
 
 def test_no_source_file_tells_users_to_purge_index_as_a_repair():
@@ -347,7 +342,7 @@ def test_no_source_file_tells_users_to_purge_index_as_a_repair():
     for p in SRC.rglob("*.py"):
         rel = p.relative_to(SRC).as_posix()
         txt = p.read_text(encoding="utf-8")
-        bad += [f"{rel}: {m}" for m in _MISLEADING if m in txt and (rel, m) not in _PENDING]
+        bad += [f"{rel}: {m}" for m in _MISLEADING if m in txt]
     assert not bad, bad
 
 

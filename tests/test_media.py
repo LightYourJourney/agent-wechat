@@ -10,7 +10,7 @@ import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from agent_wechat import errors, media, messages, private, store
-from helpers import patch_atomic_failure
+from helpers import acct_root, patch_atomic_failure
 
 
 FAKE_KEY = b"0123456789abcdef"          # 16 ASCII 字节（aesKey 的形态，非真实密钥）
@@ -248,10 +248,10 @@ def test_export_media_images_and_videos(tmp_path, monkeypatch):
                              months=["2026-09"], out_dir=out)
     assert rep.image.ok == 2 and rep.image.failed == 0
     assert rep.video.ok == 1 and rep.video.thumb == 1
-    saved = list((out / cm / "image" / "2026-09").iterdir())
+    saved = list((acct_root(out, account) / cm / "image" / "2026-09").iterdir())
     assert {p.suffix for p in saved} == {".jpg", ".wxgf"}     # 解出 jpg；wxgf 原容器
-    assert any(p.suffix == ".jpg" for p in (out / cm / "video" / "2026-09").iterdir())
-    assert (out / cm / "video" / "2026-09" / "abcd.mp4").read_bytes() == mp4_like(b"m" * 32)
+    assert any(p.suffix == ".jpg" for p in (acct_root(out, account) / cm / "video" / "2026-09").iterdir())
+    assert (acct_root(out, account) / cm / "video" / "2026-09" / "abcd.mp4").read_bytes() == mp4_like(b"m" * 32)
 
 
 def test_export_media_key_error_degrades_not_raises(tmp_path, monkeypatch):
@@ -279,9 +279,9 @@ def test_export_media_report_carries_actual_out_dir(tmp_path, monkeypatch):
     root, account = make_tree(tmp_path, monkeypatch)
     out = root / "somewhere" / "out"
     rep = media.export_media(account, ["c@chatroom"], kinds=["video"], out_dir=out)
-    assert rep.out_dir == str(out)
+    assert rep.out_dir == str(acct_root(out, account))      # 账号根（ADR-0004）：{--out}/{账号目录}
     rep = media.export_media(account, ["c@chatroom"], kinds=["video"])   # 省略 --out
-    assert rep.out_dir == str(root / "home" / "media")                   # = HOME_DIR/media
+    assert rep.out_dir == str(acct_root(root / "home" / "media", account))   # = HOME_DIR/media/{账号目录}
 
 
 def test_export_media_max_files_truncates(tmp_path, monkeypatch):
@@ -491,7 +491,7 @@ def test_export_media_multi_chat_skips_video(tmp_path, monkeypatch):
                              months=["2026-09"], out_dir=out)
     assert rep.video.ok == 0 and rep.video.thumb == 0
     assert "视频为账号级枚举，无法归属具体会话；请逐个会话导出" in rep.degraded
-    assert list(out.iterdir()) == []              # 一个会话目录都不建（更别说两份视频）
+    assert list(acct_root(out, account).iterdir()) == []   # 一个会话目录都不建（更别说两份视频）
 
 
 # ---------- 视频的 refs 驱动归属（spec §4.7） ----------
@@ -583,7 +583,7 @@ def test_a_thumbnail_does_not_block_the_video_body_that_shows_up_later(
     (vdir / f"{fk}.mp4").write_bytes(mp4_like(b"m" * 64))
     third = run()
     assert third.video.ok == 1, third.video
-    assert (out / messages.md5_of("wxid_a") / "video" / mon / f"{fk}.mp4").exists()
+    assert (acct_root(out, account) / messages.md5_of("wxid_a") / "video" / mon / f"{fk}.mp4").exists()
 
 
 def test_one_video_referenced_twice_counts_once(tmp_path, monkeypatch):
@@ -724,7 +724,7 @@ def test_video_export_thumb_keeps_source_stem(tmp_path, monkeypatch):
     cm = messages.md5_of("wxid_a")
     assert (out / cm / "video" / media.month_of(ts)
             / f"{fk}_thumb.jpg").read_bytes() == b"thumb-bytes"
-    assert media.exported_path(out, chat_md5=cm, kind="video", ts=ts,
+    assert media.exported_path(out.parent, account=account, chat_md5=cm, kind="video", ts=ts,
                                file_key=fk) is not None
 
 
@@ -837,9 +837,9 @@ def test_export_media_tree_is_0700_all_the_way(tmp_path, monkeypatch):
     media.export_media(account, ["c@chatroom"], kinds=["video"], months=[mon])   # 默认 out_root
     out = private.HOME_DIR / "media"
     cm = hashlib.md5("c@chatroom".encode()).hexdigest()
-    for p in (out, out / cm, out / cm / "video", out / cm / "video" / mon):
+    for p in (out, acct_root(out, account) / cm, acct_root(out, account) / cm / "video", acct_root(out, account) / cm / "video" / mon):
         assert _mode(p) == 0o700, p
-    assert _mode(out / cm / "video" / mon / "abcd.mp4") == 0o600
+    assert _mode(acct_root(out, account) / cm / "video" / mon / "abcd.mp4") == 0o600
 
 
 def test_export_media_tightens_existing_out_root(tmp_path, monkeypatch):
@@ -856,9 +856,9 @@ def test_export_media_tightens_existing_out_root(tmp_path, monkeypatch):
     mon = _video_fixture(account, int(datetime.datetime(2026, 9, 15, 12, 0).timestamp()))
     media.export_media(account, ["c@chatroom"], kinds=["video"], months=[mon], out_dir=out)
     cm = hashlib.md5("c@chatroom".encode()).hexdigest()
-    for p in (out, out / cm, out / cm / "video", out / cm / "video" / mon):
+    for p in (out, acct_root(out, account) / cm, acct_root(out, account) / cm / "video", acct_root(out, account) / cm / "video" / mon):
         assert _mode(p) == 0o700, p
-    assert _mode(out / cm / "video" / mon / "abcd.mp4") == 0o600
+    assert _mode(acct_root(out, account) / cm / "video" / mon / "abcd.mp4") == 0o600
     assert (out / "keep.txt").read_text() == "x"    # 只收紧权限，不动既有文件
 
 
@@ -974,7 +974,7 @@ def test_export_media_voice_silk_to_wav(tmp_path, monkeypatch):
     assert rep.voice.ok == 1 and rep.voice.raw_only == 0
     assert rep.degraded == []                         # 成功路径不得出现「语音分片打不开」
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    wavs = list((out / cm / "voice" / mon).iterdir())
+    wavs = list((acct_root(out, account) / cm / "voice" / mon).iterdir())
     assert len(wavs) == 1 and wavs[0].name == f"{ts}_7.wav"
     assert wavs[0].read_bytes()[:4] == b"RIFF"
     # 头是导出侧自己封的（Ruling 19）：wave 模块能解析 = 结构合法，且参数确为单声道 16-bit 24kHz
@@ -983,7 +983,7 @@ def test_export_media_voice_silk_to_wav(tmp_path, monkeypatch):
         assert f.getnchannels() == 1 and f.getsampwidth() == 2 and f.getframerate() == 24000
         assert f.getnframes() == 4800                 # 0.2s × 24kHz
     assert _mode(wavs[0]) == 0o600                    # 明文媒体只有属主可读（经 save_artifact）
-    for p in (out, out / cm, out / cm / "voice", out / cm / "voice" / mon):
+    for p in (out, acct_root(out, account) / cm, acct_root(out, account) / cm / "voice", acct_root(out, account) / cm / "voice" / mon):
         assert _mode(p) == 0o700, p
 
 
@@ -1005,7 +1005,7 @@ def test_export_media_voice_month_filter(tmp_path, monkeypatch):
                              months=[mon], out_dir=root / "home" / "media")
     assert rep.voice.ok == 1                          # 上个月那条被月份过滤掉
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    got = {p.name for p in (root / "home" / "media" / cm / "voice" / mon).iterdir()}
+    got = {p.name for p in (acct_root(root / "home" / "media", account) / cm / "voice" / mon).iterdir()}
     assert got == {f"{ts}_7.wav"}
 
 
@@ -1026,7 +1026,7 @@ def test_export_media_voice_slk_fallback(tmp_path, monkeypatch):
     assert len(rep.degraded) == 1                     # 一次导出一条，不按文件刷屏
     assert any("slk" in d or "语音" in d for d in rep.degraded)
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    slks = list((out / cm / "voice" / mon).iterdir())
+    slks = list((acct_root(out, account) / cm / "voice" / mon).iterdir())
     assert len(slks) == 1 and slks[0].suffix == ".slk"
     assert slks[0].read_bytes()[:10] == blob[:10]     # 原始形态（\x02 前缀保留）
     assert _mode(slks[0]) == 0o600
@@ -1050,7 +1050,7 @@ def test_export_media_voice_respects_max_files(tmp_path, monkeypatch):
                              months=[mon], out_dir=out, max_files=1)
     assert rep.voice.ok == 1 and rep.truncated is True
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    assert [p.name for p in (out / cm / "voice" / mon).iterdir()] == [f"{ts}_7.wav"]
+    assert [p.name for p in (acct_root(out, account) / cm / "voice" / mon).iterdir()] == [f"{ts}_7.wav"]
 
 
 # ---------- 撞上限后继续扫描：remaining 计数 ----------
@@ -1393,7 +1393,7 @@ def test_wxgf_jpeg_chmod_failure_falls_back_to_container(tmp_path, monkeypatch):
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["image"],
                              months=["2026-09"], out_dir=out)
     assert rep.image.ok == 1                         # 回退存 .wxgf 成功
-    assert [p.name for p in (out / cm / "image" / "2026-09").iterdir()] == ["c0de.wxgf"]
+    assert [p.name for p in (acct_root(out, account) / cm / "image" / "2026-09").iterdir()] == ["c0de.wxgf"]
     assert rep.degraded == ["wxgf 图未转 JPEG（无 ffmpeg 或转码失败），存原容器"]
 
 
@@ -1418,7 +1418,7 @@ def test_export_media_voice_present_in_two_shards_exports_both(tmp_path, monkeyp
                              months=[mon], out_dir=out)
     assert rep.voice.ok == 2
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    assert {p.name for p in (out / cm / "voice" / mon).iterdir()} == {f"{ts}_7.wav", f"{ts}_8.wav"}
+    assert {p.name for p in (acct_root(out, account) / cm / "voice" / mon).iterdir()} == {f"{ts}_7.wav", f"{ts}_8.wav"}
 
 
 # ---------- Ruling 23a：语音分片的 OSError 归口 ----------
@@ -1456,7 +1456,7 @@ def test_export_media_voice_unreadable_shard_is_skipped(tmp_path, monkeypatch):
                              months=[mon], out_dir=out)
     assert rep.voice.ok == 1
     cm = hashlib.md5("chatA@chatroom".encode()).hexdigest()
-    assert {p.name for p in (out / cm / "voice" / mon).iterdir()} == {f"{ts}_8.wav"}
+    assert {p.name for p in (acct_root(out, account) / cm / "voice" / mon).iterdir()} == {f"{ts}_8.wav"}
 
 
 # ---------- 终审 Fix 1：语音分片打不开必须可见 ----------
@@ -1522,24 +1522,26 @@ def test_export_media_unwritable_out_dir_raises_media_output_error(tmp_path, mon
 
 def test_exported_path_image_globs_any_ext(tmp_path):
     """image 的扩展名不定（jpg/png/gif/webp/wxgf），必须 glob 而不是写死。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     d = root / ("a" * 32) / "image" / "2026-09"
     d.mkdir(parents=True)
     (d / "beef.png").write_bytes(b"x")
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
-    got = media.exported_path(root, chat_md5="a" * 32, kind="image", ts=ts,
+    got = media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="a" * 32, kind="image", ts=ts,
                               file_key="beef")
     assert got is not None and got.name == "beef.png"
 
 
 def test_exported_path_image_ignores_unlisted_ext(tmp_path):
     """不能 glob 到什么算什么：非媒体扩展名（如 .dat）不得被认成产物。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     d = root / ("a" * 32) / "image" / "2026-09"
     d.mkdir(parents=True)
     (d / "beef.dat").write_bytes(b"x")
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
-    assert media.exported_path(root, chat_md5="a" * 32, kind="image", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="a" * 32, kind="image", ts=ts,
                                file_key="beef") is None
 
 
@@ -1547,13 +1549,14 @@ def test_exported_path_image_suffixed_source_stem(tmp_path):
     """写盘用的是**源 dat 的 stem**（导出不改名，见 `_save(..., dat.stem, ext, ...)`）：
     `K` 的产物可能是 `K_hd.png`，而 `resolve_image` 的优先级又把 `_hd` 排在裸名之前
     —— 两者同时存在时同样以 `_hd` 胜（只探裸 K 会返回错的那份，甚至返回 None）。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     d = root / ("e" * 32) / "image" / "2026-09"
     d.mkdir(parents=True)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     (d / "beef.jpg").write_bytes(b"x")
     (d / "beef_hd.png").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5="e" * 32, kind="image", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="e" * 32, kind="image", ts=ts,
                                file_key="beef").name == "beef_hd.png"
 
 
@@ -1561,25 +1564,27 @@ def test_exported_path_image_prev_month_is_in_window(tmp_path):
     """产物可能落在**上月**：写盘用的是源目录的月名（`mon = month_dir.name`），而源目录
     可能比消息 ts 的月份早一个月 —— 这正是 `resolve_image` 有 ±1 回退的理由。窗口塌成
     单月，这条就红。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     cm = "h" * 32
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     d = root / cm / "image" / media._shift_month(media.month_of(ts), -1)
     d.mkdir(parents=True)
     (d / "beef.jpg").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5=cm, kind="image", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5=cm, kind="image", ts=ts,
                                file_key="beef") == d / "beef.jpg"
 
 
 def test_exported_path_image_next_month_is_in_window(tmp_path):
     """另一侧同样在窗口里（`resolve_*` 的窗口是 当月→上月→下月，不是单侧）。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     cm = "i" * 32
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     d = root / cm / "image" / media._shift_month(media.month_of(ts), 1)
     d.mkdir(parents=True)
     (d / "beef.jpg").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5=cm, kind="image", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5=cm, kind="image", ts=ts,
                                file_key="beef") == d / "beef.jpg"
 
 
@@ -1588,94 +1593,101 @@ def test_exported_path_video_is_mp4_only(tmp_path):
 
     诱饵是必需的 —— 只造 mp4 再断言拿到 mp4，改成分支回退 jpg 也照样绿。
     """
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     d = root / ("b" * 32) / "video" / "2026-09"
     d.mkdir(parents=True)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     (d / "cafe.jpg").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5="b" * 32, kind="video", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="b" * 32, kind="video", ts=ts,
                                file_key="cafe") is None
     (d / "cafe.mp4").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5="b" * 32, kind="video", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="b" * 32, kind="video", ts=ts,
                                file_key="cafe").name == "cafe.mp4"
 
 
 def test_exported_path_video_thumb_is_fallback_and_mp4_wins(tmp_path):
     """缩略图是**最后**的候选：只有它时返回它（无缝体时导出写下的就是它），
     本体与它同在时必须是本体。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     d = root / ("g" * 32) / "video" / "2026-09"
     d.mkdir(parents=True)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     (d / "cafe_thumb.jpg").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5="g" * 32, kind="video", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="g" * 32, kind="video", ts=ts,
                                file_key="cafe").name == "cafe_thumb.jpg"
     (d / "cafe.mp4").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5="g" * 32, kind="video", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="g" * 32, kind="video", ts=ts,
                                file_key="cafe").name == "cafe.mp4"
 
 
 def test_exported_path_video_raw_variant(tmp_path):
     """`_raw.mp4` 是真实语料里的变体（`resolve_video` 也认它）；导出不改名，
     所以它的产物就叫 `K_raw.mp4` —— 只探裸 K 会漏掉真正存在的那份。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     d = root / ("f" * 32) / "video" / "2026-09"
     d.mkdir(parents=True)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     (d / "cafe_raw.mp4").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5="f" * 32, kind="video", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="f" * 32, kind="video", ts=ts,
                                file_key="cafe").name == "cafe_raw.mp4"
 
 
 def test_exported_path_voice_wav_wins_over_slk(tmp_path):
     """pilk 缺失时导出的是 .slk；两者都在时 .wav 优先。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     d = root / ("c" * 32) / "voice" / "2026-09"
     d.mkdir(parents=True)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     (d / f"{ts}_7.slk").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5="c" * 32, kind="voice", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="c" * 32, kind="voice", ts=ts,
                                local_id=7).name == f"{ts}_7.slk"
     (d / f"{ts}_7.wav").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5="c" * 32, kind="voice", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="c" * 32, kind="voice", ts=ts,
                                local_id=7).name == f"{ts}_7.wav"
 
 
 def test_exported_path_voice_has_no_month_window(tmp_path):
     """语音**不**做 ±1：写盘用的就是 `month_of(create_time)`（`_export_voices_from`），
     与消息 ts 同源（实测 400/400 相等）—— 给它加上窗口就成了「认别的月的产物」。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     cm = "j" * 32
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     d = root / cm / "voice" / media._shift_month(media.month_of(ts), -1)
     d.mkdir(parents=True)
     (d / f"{ts}_7.wav").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5=cm, kind="voice", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5=cm, kind="voice", ts=ts,
                                local_id=7) is None
 
 
 def test_exported_path_missing_returns_none(tmp_path):
     """目录不存在、文件不存在 —— 一律 None，不抛。"""
-    root = tmp_path / "nowhere"
+    out = tmp_path / "nowhere"
+    root = acct_root(out)
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
-    assert media.exported_path(root, chat_md5="d" * 32, kind="image", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="d" * 32, kind="image", ts=ts,
                                file_key="dead") is None
-    assert media.exported_path(root, chat_md5="d" * 32, kind="voice", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5="d" * 32, kind="voice", ts=ts,
                                local_id=1) is None
 
 
 def test_exported_path_missing_args_are_guarded_not_lucky(tmp_path):
     """参数不全 → None。**诱饵文件真实存在**，所以这条断言真在测 guard：
     去掉 file_key/local_id 的判空，函数就会去匹配 `None.jpg` / `{ts}_None.wav` 并命中。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     cm = "d" * 32
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     (root / cm / "image" / "2026-09").mkdir(parents=True)
     (root / cm / "voice" / "2026-09").mkdir(parents=True)
     (root / cm / "image" / "2026-09" / "None.jpg").write_bytes(b"x")
     (root / cm / "voice" / "2026-09" / f"{ts}_None.wav").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5=cm, kind="image", ts=ts) is None
-    assert media.exported_path(root, chat_md5=cm, kind="voice", ts=ts) is None
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5=cm, kind="image", ts=ts) is None
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5=cm, kind="voice", ts=ts) is None
 
 
 # ---------- 语音本体存在集合（spec: 2026-09-16-media-message-link §2.3） ----------
@@ -1818,7 +1830,7 @@ def test_export_media_video_remaining_equals_the_files_a_resume_adds(tmp_path, m
         (vdir / f"{stem}.mp4").write_bytes(mp4_like(b"m" * 8))
         (vdir / f"{stem}_thumb.jpg").write_bytes(b"t" * 8)
     out = root / "home" / "media"
-    chat_dir = out / hashlib.md5("c@chatroom".encode()).hexdigest() / "video" / mon
+    chat_dir = acct_root(out, account) / hashlib.md5("c@chatroom".encode()).hexdigest() / "video" / mon
 
     def files_on_disk() -> int:
         return sum(1 for p in chat_dir.rglob("*") if p.is_file()) if chat_dir.is_dir() else 0
@@ -2037,11 +2049,11 @@ def test_exported_path_sticker_uses_month_of_not_window(tmp_path):
     ts = 1780000000                                  # 2026-09
     mon = media.month_of(ts)
     md5 = "d0f46ed3ce8bac33df5f7055656d8bd9"
-    assert media.exported_path(tmp_path, chat_md5="c" * 32, kind="sticker",
+    assert media.exported_path(tmp_path, account="wxid_testacct01_ab12", chat_md5="c" * 32, kind="sticker",
                                ts=ts, file_key=md5, local_id=1) is None
-    (tmp_path / ("c" * 32) / "sticker" / mon).mkdir(parents=True)
-    (tmp_path / ("c" * 32) / "sticker" / mon / f"{md5}.gif").write_bytes(b"x")
-    p = media.exported_path(tmp_path, chat_md5="c" * 32, kind="sticker",
+    (acct_root(tmp_path) / ("c" * 32) / "sticker" / mon).mkdir(parents=True)
+    (acct_root(tmp_path) / ("c" * 32) / "sticker" / mon / f"{md5}.gif").write_bytes(b"x")
+    p = media.exported_path(tmp_path, account="wxid_testacct01_ab12", chat_md5="c" * 32, kind="sticker",
                             ts=ts, file_key=md5, local_id=1)
     assert p is not None and p.name == f"{md5}.gif"
 
@@ -2050,11 +2062,11 @@ def test_exported_path_sticker_uses_month_of_not_window(tmp_path):
     # 用窗口的真实失败模式是**假阳性**：去 2026-08 捞到本该属于别的月的文件。
     # 判别法：把实现换成 `_month_window(ts)`，下面这一条立刻变红。
     adj = media._shift_month(mon, -1)
-    d2 = tmp_path / ("c" * 32) / "sticker" / adj
+    d2 = acct_root(tmp_path) / ("c" * 32) / "sticker" / adj
     d2.mkdir(parents=True)
     (d2 / f"{md5}.png").write_bytes(b"x")
-    (tmp_path / ("c" * 32) / "sticker" / mon / f"{md5}.gif").unlink()
-    assert media.exported_path(tmp_path, chat_md5="c" * 32, kind="sticker",
+    (acct_root(tmp_path) / ("c" * 32) / "sticker" / mon / f"{md5}.gif").unlink()
+    assert media.exported_path(tmp_path, account="wxid_testacct01_ab12", chat_md5="c" * 32, kind="sticker",
                                ts=ts, file_key=md5, local_id=1) is None
 
 
@@ -2557,7 +2569,7 @@ def test_sticker_export_sources_credentials_from_another_month(tmp_path, monkeyp
         "候选池只收了同月的消息——别月那条带凭据的消息没被交出去"
     assert len(fetched) == 1
     assert rep.sticker.ok == 1, "9 月那条没有靠 8 月的候选拿到凭据"
-    assert (out / cm / "sticker" / "2026-09" / f"{md5}.png").exists()
+    assert (acct_root(out, account) / cm / "sticker" / "2026-09" / f"{md5}.png").exists()
 
 
 @pytest.mark.parametrize("host", ["vweixinf.tc.qq.com", "wxapp.tc.qq.com",
@@ -2638,7 +2650,7 @@ def test_sticker_wxgf_transcodes_to_jpeg(tmp_path, monkeypatch):
                                  out_dir=out, con=con, with_cdn=True)
     finally:
         con.close()
-    names = sorted(p.name for p in (out / cm / "sticker" / "2026-09").iterdir())
+    names = sorted(p.name for p in (acct_root(out, account) / cm / "sticker" / "2026-09").iterdir())
     assert names == [f"{md5}.jpg"], f"wxgf 没转成 jpeg：{names}"
     assert rep.sticker.ok == 1
     assert rep.degraded == []          # 转成功了就不该公告
@@ -2666,7 +2678,7 @@ def test_sticker_wxgf_without_transcode_saves_container_and_says_so(tmp_path, mo
                                  out_dir=out, con=con, with_cdn=True)
     finally:
         con.close()
-    names = sorted(p.name for p in (out / cm / "sticker" / "2026-09").iterdir())
+    names = sorted(p.name for p in (acct_root(out, account) / cm / "sticker" / "2026-09").iterdir())
     assert names == [f"{md5}.wxgf"]
     assert rep.sticker.ok == 1                       # 原容器保留了，算导出来了
     assert rep.degraded == ["wxgf 贴纸未转 JPEG（无 ffmpeg 或转码失败），存原容器"]
@@ -2851,14 +2863,15 @@ def test_wxgf_transcode_reports_success_and_writes_dest(tmp_path, monkeypatch):
 def test_exported_path_video_without_file_key_and_unknown_kind_are_none(tmp_path):
     """video 分支的 `file_key is None` 与「未知 kind」两个 None：去掉任一条，函数会拿着
     `None` 去拼路径、探测永不存在的文件，把「参数不全」伪装成「没导出过」。"""
-    root = tmp_path / "out"
+    out = tmp_path / "out"
+    root = acct_root(out)
     cm = "d" * 32
     ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
     # 诱饵：去掉 guard 后函数会去匹配 `None.mp4` 并命中，所以这条断言真在测 guard
     (root / cm / "video" / "2026-09").mkdir(parents=True)
     (root / cm / "video" / "2026-09" / "None.mp4").write_bytes(b"x")
-    assert media.exported_path(root, chat_md5=cm, kind="video", ts=ts) is None
-    assert media.exported_path(root, chat_md5=cm, kind="nope", ts=ts,
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5=cm, kind="video", ts=ts) is None
+    assert media.exported_path(out, account="wxid_testacct01_ab12", chat_md5=cm, kind="nope", ts=ts,
                                file_key="k") is None
 
 
@@ -3501,7 +3514,7 @@ def test_export_media_matrix__all_kinds_at_once(tmp_path, monkeypatch):
     assert _counts_tuple(rep.video) == (1, 0, 0, 0), rep.video
     assert _counts_tuple(rep.voice) == (0, 0, 0, 0), rep.voice
     assert rep.truncated is False
-    assert rep.out_dir == str(out)
+    assert rep.out_dir == str(acct_root(out, account))
 
 
 @pytest.mark.parametrize("kinds", [["image"], ["video"], ["voice"]])
@@ -3612,6 +3625,6 @@ def test_a_purge_during_the_export_does_not_leave_media_behind(tmp_path, monkeyp
     with store.open() as con, pytest.raises(errors.ScopeDenied, match="导出期间"):
         media.export_media(account, [chat], kinds=["video"], con=con,
                            progress=purge_after_the_first_file)
-    left = media.export_root() / cm
+    left = acct_root(media.export_root(), account) / cm
     assert not left.exists() or not any(p.is_file() for p in left.rglob("*")), \
         [str(p) for p in left.rglob("*")]

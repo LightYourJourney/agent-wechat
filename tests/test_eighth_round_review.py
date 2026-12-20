@@ -420,7 +420,7 @@ import sqlite_vec
 from agent_wechat import (bootstrap, errors, keys, messages, private, purge, store, tasks,
                           usecases, vector)
 from agent_wechat.usecases import memory
-from helpers import mk_row
+from helpers import acct_root, mk_row
 from test_reader_export_pipeline import (ACCT, FRIEND, PW, T0, build_shard, enc_db,
                                          env, wechat)  # noqa: F401
 
@@ -486,7 +486,7 @@ def test_purge_chat_targets_finds_a_vector_only_orphan(tmp_path, monkeypatch):
     _insert_vector_orphan()
 
     targets = memory.purge_chat_targets("小李", account=ACCT)
-    assert targets == [{"account": ACCT, "chat_id": FRIEND}]
+    assert [(t["account"], t["chat_id"]) for t in targets] == [(ACCT, FRIEND)]
 
     plan = purge.plan_chat(targets)
     assert plan.entries[0].counts["vectors"] == 1

@@ -7,6 +7,7 @@ import pytest
 
 from agent_wechat import cli, private
 from moments_fixtures import ACCT, _passthrough, env  # noqa: F401  (EA-117 共享夹具)
+from helpers import acct_root
 
 XML = """<SnsDataItem><TimelineObject><id>P1</id><username>u</username>
 <createTime>1735689600</createTime><contentDesc>正文</contentDesc>
@@ -27,7 +28,7 @@ def test_moments_export_parses_and_reports(env, capsys):
     assert ei.value.code == 0
     out = capsys.readouterr().out
     # 产物路径必须打出来（用户照着打开），且默认落在 $AGENT_WECHAT_HOME/moments。
-    assert f"产物：{env}/moments/index.html" in out
+    assert f"产物：{acct_root(env / 'moments')}/index.html" in out
     assert "已导出 1 条动态" in out
 
 

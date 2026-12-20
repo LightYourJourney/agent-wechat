@@ -25,6 +25,7 @@ from agent_wechat import (account, errors, export, keys, media, messages, mcp_bu
 from test_reader_export_pipeline import (ACCT, FRIEND, PW, SELF, T0, build_shard, drift_tree,
                                          enc_db, env, wechat)  # noqa: F401
 from test_media import FAKE_XOR, build_v2_dat, jpeg_like, _silk_blob
+from helpers import acct_root
 
 
 @pytest.fixture(autouse=True)
@@ -459,9 +460,9 @@ def test_the_export_tools_declare_out_dir_and_pass_it_through(monkeypatch, tmp_p
     monkeypatch.setenv(private.MCP_OUT_ROOTS_ENV, str(tmp_path))
     mres = _call(mcp_server.export_chat_media, contact="张三", kinds="image",
                  out_dir=str(custom_root), account=ACCT)
-    assert mres["out_dir"] == str(custom_root), mres
+    assert mres["out_dir"] == str(acct_root(custom_root, ACCT)), mres
     ores = _call(mcp_server.export_moments, out_dir=str(custom_root), account=ACCT)
-    assert ores["out_dir"] == str(custom_root), ores
+    assert ores["out_dir"] == str(acct_root(custom_root, ACCT)), ores
     for tool in (mcp_server.export_chat_media, mcp_server.export_moments):
         assert "out_dir" in inspect.signature(tool).parameters, tool.__name__
 
@@ -587,7 +588,7 @@ def test_get_message_media_envelope_shape(monkeypatch, tmp_path):
         store.upsert_media_refs(con, [(row["msg_key"], "image", fk, None)])
         con.commit()
     out_root = tmp_path / "home" / "media"
-    p = media.out_path(out_root, cm, "image", media.month_of(ts), fk, "jpg")
+    p = media.out_path(acct_root(out_root, ACCT), cm, "image", media.month_of(ts), fk, "jpg")
     p.parent.mkdir(parents=True)
     p.write_bytes(b"x")
     res = mcp_server.get_message_media(contact="张三", out_dir=str(out_root), account=ACCT)
@@ -635,7 +636,7 @@ def test_get_message_media_by_kind_breakdown(monkeypatch, tmp_path):
         store.upsert_batch(con, rows)
         store.upsert_media_refs(con, [(rows[2]["msg_key"], "image", fk_img, None)])
         con.commit()
-    p = media.out_path(out_root, cm, "image", media.month_of(t0 + 3), fk_img, "jpg")
+    p = media.out_path(acct_root(out_root, ACCT), cm, "image", media.month_of(t0 + 3), fk_img, "jpg")
     p.parent.mkdir(parents=True)
     p.write_bytes(b"x")
     _write_media_db(private.XWECHAT_FILES, ACCT, [
@@ -733,7 +734,7 @@ def test_export_chat_envelope_has_paths_counts_and_no_body(monkeypatch, tmp_path
     res = _call(mcp_server.export_chat, contact="张三", months="2026-08, 2026-09",
                 limit=10, format="md, html", out_dir=str(out), account=ACCT)
     assert res["chat_id"] == FRIEND
-    assert res["out_dir"] == str(out.resolve() / cm)
+    assert res["out_dir"] == str(acct_root(out.resolve(), ACCT) / cm)
     assert {pathlib.Path(f).suffix for f in res["files"]} == {".html", ".md"}
     assert all(pathlib.Path(f).exists() for f in res["files"])
     assert res["counts"] == {"text": 2, "appmsg": 8}

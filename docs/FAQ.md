@@ -104,9 +104,9 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 只删某一个会话：`agent-wechat purge --chat 小李`（预览）→ `--yes`（执行）——它删的是**本工具里的
 副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、
 同会话事实主张与证据、该会话的导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行）、
-`media/<会话md5>/`、`tasks.json` 里指名该会话的已结束任务记录、翻页提示缓存 `shard_hints.json` 里该会话的条目），**不是微信里
+`media/<账号目录>/<会话md5>/`、`tasks.json` 里指名该会话的已结束任务记录、翻页提示缓存 `shard_hints.json` 里该会话的条目），**不是微信里
 的记录**（微信目录只读）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，那个人的
-动态与互动仍可能留在其中）。那批内容的 `msg_key` 会写进 `~/.agent-wechat/exclusions.db`，
+动态与互动仍可能留在其中）。**缺省只清一个账号**（`--account` 或当前登录账号），别的账号里的同一会话不动，要跨账号加 `--all-accounts`。那批内容的 `msg_key` 会写进 `~/.agent-wechat/exclusions.db`，
 所以重跑 `export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建都不会把它们带回来，而删除
 之后新来的消息照常进索引。**删除是永久的，但保证的是「索引里没有存活行 + `msg_key` 已入排除
 清单」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`（它是数据销毁，会同时删掉

@@ -24,6 +24,7 @@ from agent_wechat.usecases import _core
 from test_cli import _isolate
 from test_reader_export_pipeline import ACCT, FRIEND, PW, T0, enc_db
 from test_sync_ops import _env
+from helpers import acct_root
 
 CHAT = "victim@chatroom"
 
@@ -185,10 +186,10 @@ def test_purge_chat_yes_without_index_counts_the_index_page(tmp_path, monkeypatc
     home = _isolate(tmp_path, monkeypatch)
     md5 = messages.chat_md5("victim")
     with store.open() as con:
-        exclusions.add(con, [(f"a|{md5}|message_0.db|1", "a", md5)])
+        exclusions.add(con, [(f"{ACCT}|{md5}|message_0.db|1", ACCT, md5)])
     (home / "index.db").unlink()
-    (home / "media").mkdir()
-    page = home / "media" / "index.html"
+    acct_root(home / "media", ACCT).mkdir(parents=True)
+    page = acct_root(home / "media", ACCT) / "index.html"
     page.write_text(f'<a href="{md5}/chat/index.html">victim</a>', encoding="utf-8")
     _wx_contact(tmp_path, monkeypatch, [("victim", "小李")])
     with pytest.raises(SystemExit) as ei:

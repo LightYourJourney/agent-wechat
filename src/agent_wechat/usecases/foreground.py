@@ -63,10 +63,12 @@ class IndexlessChatPurge:
 
     活消息一条都没有，删除路线（`plan_chat` / `execute_chat`）又要开索引、会把刚删的 index.db
     连 schema 建回来，所以这一支**不删导出物**，只说清楚还剩什么、清能清的痕迹。"""
-    left: tuple[pathlib.Path, ...]     # 仍在盘上的导出物（会话导出目录 / 总目录页）
+    left: tuple[pathlib.Path, ...]     # 仍在盘上的导出物（各账号的会话导出目录 / 总目录页；跨账号授权时含旧布局）
     unknown: tuple[str, ...]           # 判不出还在不在的（附原因）
     applied: bool                      # 是否 --yes
     residue: tuple[str, ...] = ()      # 清痕迹后核查仍在的（只在真的清过时有）
+    # 旧布局（`media/<md5>/`，归属不明）里本会话的目录——**不在本次授权范围内**，只提示、不算阻塞
+    legacy: tuple[pathlib.Path, ...] = ()
 
     @property
     def blocked(self) -> bool:
@@ -78,35 +80,53 @@ class IndexlessChatPurge:
         return not self.blocked and not self.residue
 
 
-def purge_chat_without_index(targets: Iterable[dict], *, apply: bool) -> IndexlessChatPurge:
+def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
+                             include_legacy: bool = False) -> IndexlessChatPurge:
     """判据全走 purge 的那一份（`chat_export_dir` / `name_there` / `index_page_listing`）：
     不跟随符号链接、不把 EACCES 吞成「不在」，入口不另写一套存活判据。
+
+    只看**被选账号**（`targets` 的账号）的导出物；旧布局目录（归属不明）仅 `include_legacy`
+    （= `--all-accounts`）才算在内，否则放进 `legacy` 提示。
 
     `apply` 且导出物都不在时，清掉任务注册表与翻页提示缓存里指名该会话的条目（USAGE「按会话
     销毁」承诺的两处痕迹；都不开索引，过与有索引时同一道在飞任务闸门），再按 `verify_chat`
     的口径重读一遍：`forget_chat_traces` 失败不抛，不核查就等于对着残留报成功。"""
     from .. import purge      # 惰性：只有这一支要它，别让每个 usecases 使用者都载入销毁模块
+    targets = list(targets)
     chat_ids = [t["chat_id"] for t in targets]
+    accounts = {t["account"] for t in targets}
     left: list[pathlib.Path] = []
     unknown: list[str] = []
-    for chat_id in chat_ids:
-        d = purge.chat_export_dir(chat_id)
+    for t in targets:
+        d = purge.chat_export_dir(t["account"], t["chat_id"])
         try:
             if purge.name_there(d):
                 left.append(d)
         except OSError as exc:
             unknown.append(f"{d}（{exc}）")
-    # 总目录页（`media/index.html`）里该会话那一行也是导出物：会话 id 与条数还在上面
+    # 总目录页（`media/<账号目录>/index.html`）里该会话那一行也是导出物：会话 id 与条数还在上面
     try:
-        page = purge.index_page_listing(chat_ids)
-        if page is not None:
-            left.append(page)
+        for account in dict.fromkeys(t["account"] for t in targets):
+            page = purge.index_page_listing(
+                account, (t["chat_id"] for t in targets if t["account"] == account))
+            if page is not None:
+                left.append(page)
+        legacy = list(purge.legacy_export_dirs(chat_ids))
+        legacy_page = purge.legacy_index_page_listing(chat_ids)
+        if legacy_page is not None:
+            legacy.append(legacy_page)
     except errors.PurgeRefused as exc:
         unknown.append(str(exc))
+        legacy = []
+    if include_legacy:
+        left += legacy
+        legacy = []
     res = IndexlessChatPurge(left=tuple(dict.fromkeys(left)),
-                             unknown=tuple(dict.fromkeys(unknown)), applied=apply)
+                             unknown=tuple(dict.fromkeys(unknown)), applied=apply,
+                             legacy=tuple(legacy))
     if not apply or res.blocked:
         return res
-    purge.forget_chat_traces_gated(chat_ids)
+    purge.forget_chat_traces_gated(chat_ids, accounts)
     return IndexlessChatPurge(left=res.left, unknown=res.unknown, applied=True,
-                              residue=tuple(purge.chat_trace_residue(chat_ids)))
+                              residue=tuple(purge.chat_trace_residue(chat_ids, accounts)),
+                              legacy=res.legacy)

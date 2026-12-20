@@ -14,6 +14,7 @@ import sys
 import pytest
 
 from agent_wechat import cli, derived, messages, private, store
+from helpers import acct_root
 from test_cli import ACCT, _contact_tree, _isolate
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -22,18 +23,18 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # ---------- 1. purge --chat：索引库不在、导出物还在盘上 ----------
 
 def _no_index_with_export(tmp_path, monkeypatch) -> pathlib.Path:
-    """排除清单里有墓碑、索引库已被删（模拟 `purge --index`）、`media/<md5>/` 还在。"""
+    """排除清单里有墓碑、索引库已被删（模拟 `purge --index`）、`media/<账号目录>/<md5>/` 还在。"""
     from agent_wechat import exclusions, messages, store
     home = _isolate(tmp_path, monkeypatch)
     md5 = messages.chat_md5("victim")
     with store.open() as con:
-        exclusions.add(con, [(f"a|{md5}|message_0.db|1", "a", md5)])
+        exclusions.add(con, [(f"{ACCT}|{md5}|message_0.db|1", ACCT, md5)])
     (home / "index.db").unlink()
-    d = home / "media" / md5 / "chat"
+    d = acct_root(home / "media", ACCT) / md5 / "chat"
     d.mkdir(parents=True)
     (d / "index.html").write_text("解密出的明文", encoding="utf-8")
     _contact_tree(tmp_path, monkeypatch, "victim")
-    return home / "media" / md5
+    return acct_root(home / "media", ACCT) / md5
 
 
 def test_purge_chat_yes_without_index_fails_when_export_is_left(tmp_path, monkeypatch, capsys):
@@ -77,7 +78,7 @@ def test_chat_export_fails_when_a_requested_format_was_not_written(
         tmp_path, monkeypatch, capsys, blocked, expect):
     """写失败（例：目标名被目录占住 → atomic_write 替换失败）→ 点名没写成的格式并退 1。"""
     out = _chat_export_env(tmp_path, monkeypatch)
-    root = out / messages.chat_md5("wxid_otherchat") / "chat"
+    root = acct_root(out, ACCT) / messages.chat_md5("wxid_otherchat") / "chat"
     for fmt in blocked:
         (root / f"index.{fmt}").mkdir(parents=True)
     with pytest.raises(SystemExit) as ei:
@@ -98,7 +99,7 @@ def test_chat_export_all_written_exits_zero(tmp_path, monkeypatch, capsys):
     assert ei.value.code == 0
     cap = capsys.readouterr()
     assert "没写成" not in cap.err
-    root = out / messages.chat_md5("wxid_otherchat") / "chat"
+    root = acct_root(out, ACCT) / messages.chat_md5("wxid_otherchat") / "chat"
     assert (root / "index.html").is_file() and (root / "index.md").is_file()
 
 

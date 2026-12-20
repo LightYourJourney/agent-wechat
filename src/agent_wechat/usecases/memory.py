@@ -6,7 +6,8 @@ import sqlite3
 
 from typing import TYPE_CHECKING
 
-from .. import appmsg, errors, exclusions, messages, migrations, store, vector
+from .. import (appmsg, artifacts, errors, exclusions, media, messages, migrations, private, store,
+                vector)
 from . import _core
 from ._core import NeedConfirm, in_flight
 
@@ -43,11 +44,19 @@ def _report_degraded(ctx: ChatContext,
         on_degraded(found)
 
 
-def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] | NeedConfirm:
-    """会话名 → 每个**索引里（或排除清单里）有它**的账号各一条 `{account, chat_id}`（EA-092：无 `chat_md5`）。
+def purge_chat_targets(contact: str, account: str | None = None, *,
+                       all_accounts: bool = False) -> list[dict] | NeedConfirm:
+    """会话名 → 要清理的账号各一条 `{account, chat_id}`（EA-092：无 `chat_md5`）。
 
-    **空集也回一条**（`account` 为空串，见下），所以调用方拿到的列表恒非空：会话名解析
-    不出会抛 `ContactNotFound`、有歧义会回 `NeedConfirm`，两者都不走这条路。
+    **账号范围（01-C）**——`account` 与清理范围、联系人解析的关系：
+    - 缺省 / `account=A`：联系人用当前账号 / A 的通讯录解析，清理范围**只有这一个账号**；
+    - `all_accounts=True`：跨账号清理，范围是索引 / 排除清单里持有该会话的**全部**账号，加上磁盘上
+      有该会话账号目录的账号；`account` 此时只决定用哪个账号的通讯录解析联系人名。
+    范围之外也有该会话数据的账号，附在每条目标的 `other_accounts` 里（入口据此提示，不动它们）。
+    此前 `--account` 只管联系人解析、清理却一律展开成「所有账号」，用户以为只动了一个账号。
+
+    列表恒非空：被选账号总在（索引里没有它的行时各项计数为 0，但它的导出物目录照样进计划）；
+    会话名解析不出会抛 `ContactNotFound`、有歧义会回 `NeedConfirm`，两者都不走这条路。
 
     `chat_md5` 在**函数内部**用它查排除清单（**`messages.chat_md5()`**，不是 `messages.md5_of()`——后者对退化形态
     （`md5:<hex>`，`degraded_chat_id` 的产物）会**再哈希一次**，得到一个错的 md5。
@@ -55,8 +64,8 @@ def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] |
     「0 行、目录不存在」一片 ✅（spec §5.1 第 1 步、终审 D1）。返回给调用方的**不含**
     `chat_md5`（按 `purge_chat_targets` 的返回契约——消费者要 md5 自行派生，EA-092）。
 
-    跨账号：隐私不是按账号分的，凡是索引里有这个会话的账号都要删；`chat_md5` 与账号无关，
-    所以 `media/<chat_md5>/` 天然是共享的。
+    导出物目录是账号级的（`media/<账号目录>/<chat_md5>/`，ADR-0004），`chat_md5` 与账号无关
+    只是它的下一级目录名。
 
     **`exclusions.excluded` 那一支不能省**：`--undo` 的存在理由就是「一次误删之后」
     （spec §5.6），而那时这个会话在 `messages` 里**一条都不剩**——只按 messages 找会话的话，
@@ -70,7 +79,8 @@ def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] |
     那一支走 `exclusions.standalone()`（`:memory:` + ATTACH），同样不落文件。
     """
     contact = _core.need_text("contact", contact)
-    chat_id = _core.ChatContext(account, fresh=True).resolve(contact, prefer_exact=False)
+    ctx = _core.ChatContext(account, fresh=True)
+    chat_id = ctx.resolve(contact, prefer_exact=False)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     md5 = messages.chat_md5(chat_id)
@@ -118,18 +128,17 @@ def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] |
         raise errors.PurgeRefused(
             f"读不出会话「{contact}」的销毁目标：{exc}",
             hint="确认 index.db 可读、且没有别的进程正在写它（导出任务 / MCP server）；"
-                 "库损坏（file is not a database 等）时先 purge --index 删掉再重跑 export"
+                 "库损坏（file is not a database 等）时：" + errors.INDEX_REPAIR_HINT
         ) from (exc.__cause__ or exc)
-    if not rows:
-        # 空集**不是「无事可做」**，恰好相反：索引里没有活行，不代表 `media/<md5>/` 不在盘上
-        # ——`purge --index` 之后逐会话重建的那个窗口里，解密出的图片/语音/HTML 还摊在盘上，
-        # 而命令会报一句「没有可删的东西」退 0（spec §5.7 只要求「不写墓碑」，没要求跳过
-        # 计划与核查）。所以这里回一条**账号为空**的目标，让计划 → 执行 → 核查照常走一遍：
-        # 导出物只取决于 chat_md5、与账号无关，于是计划表印得出那一行、`--yes` 删得掉它。
-        # 索引侧各项恒为 0 且不会误伤——`account` 是账号目录名，生产上不可能为空，所以
-        # `account=''` / 前缀 `'|md5|'` 一个真实行都命不中；墓碑也因此自然为 0 条。
-        return [{"account": "", "chat_id": chat_id}]
-    return [{"account": r[0], "chat_id": chat_id} for r in rows]
+    # 磁盘上有该会话账号目录的账号也算「持有」：`purge --index` 之后索引里没有行，导出物仍在盘上
+    held = {r[0] for r in rows}
+    export_root = media.export_root()
+    for a in private.account_dirs():
+        if a not in held and artifacts.chat_dir(export_root, a, md5).exists():
+            held.add(a)
+    selected = (sorted(held) or [ctx.account]) if all_accounts else [ctx.account]
+    others = tuple(a for a in sorted(held) if a not in selected)
+    return [{"account": a, "chat_id": chat_id, "other_accounts": others} for a in selected]
 
 
 @in_flight("rebuild")
