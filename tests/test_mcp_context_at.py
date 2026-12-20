@@ -218,13 +218,19 @@ def test_budget_trimming_keeps_every_anchor(wx, monkeypatch):
 
 
 def test_more_targets_than_the_cap_is_flagged_not_silent(wx, monkeypatch):
+    """ADR-0005：目标多于上限时只给前 3 个、不给 after 邻居（它们本来也是后面的目标），
+    next_cursor（与同一个 at 一起传）续取剩下的——不再把后面的目标静默当成 after 邻居。"""
     wx([(1, T0, "x")])
-    _index(_chat({off: f"第{off}秒" for off in (1, 2, 3, 4, 5)}))
+    _index(_chat({off: f"第{off}秒" for off in (1, 2, 3, 4, 5)} | {70: "后一"}))
     monkeypatch.setattr(retrieval, "AT_MAX_ANCHORS", 3)
     res = _ctx(at=AT, before=0, after=5)
-    assert res["truncated"] is True and "多于 3 条" in res["hint"]
-    assert [bool(m.get("target")) for m in res["messages"]] == [True, True, True, False, False]
-    assert [m["content"] for m in res["messages"]] == [f"第{o}秒" for o in (1, 2, 3, 4, 5)]
+    assert res["truncated"] is True and "多于 3 条" in res["hint"] and "over_budget" not in res
+    assert [m["content"] for m in res["messages"]] == [f"第{o}秒" for o in (1, 2, 3)]
+    assert all(m.get("target") for m in res["messages"])
+    nxt = _ctx(at=AT, before=0, after=5, cursor=res["next_cursor"])
+    assert [m["content"] for m in nxt["messages"]] == ["第4秒", "第5秒", "后一"]
+    assert [bool(m.get("target")) for m in nxt["messages"]] == [True, True, False]
+    assert nxt["truncated"] is False and "next_cursor" not in nxt
 
 
 # ---------- get_recent_messages：文字无键，非文字保留 ----------
