@@ -889,8 +889,8 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
                    "unanswered": unanswered[:uk], "parts": parts[:kp],
                    "extras": extras[:ke]}
         actions: list[str] = []
-        omitted_parts = [messages.short_key(p["msg_key"]) for p in parts[kp:]]
-        omitted_extras = [messages.short_key(e["msg_key"]) for e in extras[ke:]]
+        omitted_parts = [mcp_budget.short_key(p["msg_key"]) for p in parts[kp:]]
+        omitted_extras = [mcp_budget.short_key(e["msg_key"]) for e in extras[ke:]]
         if omitted_parts:
             payload["omitted_keys"] = omitted_parts
         if omitted_extras:

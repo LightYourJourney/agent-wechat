@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import functools
 import itertools
 import json
 import time
@@ -69,6 +70,12 @@ def when(ts: int) -> str:
         return ""
 
 
+# 短键是键串的纯函数，而预算判定会把同一批消息反复渲染（`fit_axes` 每次判定一次完整响应、每条都过
+# `for_agent`）：profiling（500 keys 的 get_message_media）里 `short_key` 占约三成时间，缓存后消失。
+# 有界（最近用到的 8192 个，约 1 MB），不会随会话长度增长。
+short_key = functools.lru_cache(maxsize=8192)(messages.short_key)
+
+
 def for_agent(obj: Any) -> Any:
     """返回值交给 Agent 前的两处形态调整（只动消息条目，其余原样）：
 
@@ -77,17 +84,19 @@ def for_agent(obj: Any) -> Any:
     - 带 `msg_key` 的条目在 `time` / `ts` 后面补一个 `when`（本机时间，到分钟）：只有 unix 秒时
       模型要自己换算日期，评测里出现过为此去找 Bash 的情况。
     """
+    # 标量（字符串 / 数字 / None）不下钻：预算判定每次整份渲染都要走这里，逐个标量调一次函数
+    # 是 profiling 里 `for_agent` 的主要开销（500 keys 的 get_message_media 一次约 70 万次调用）。
     if isinstance(obj, list):
-        return [for_agent(x) for x in obj]
+        return [for_agent(x) if isinstance(x, (dict, list)) else x for x in obj]
     if not isinstance(obj, dict):
         return obj
     is_msg = isinstance(obj.get("msg_key"), str)
     out: dict[str, Any] = {}
     for k, v in obj.items():
         if k in ("msg_key", "ref_msg_key") and isinstance(v, str):
-            out[k] = messages.short_key(v)
+            out[k] = short_key(v)
             continue
-        out[k] = for_agent(v)
+        out[k] = for_agent(v) if isinstance(v, (dict, list)) else v
         if (is_msg and k in ("time", "ts") and isinstance(v, int) and not isinstance(v, bool)
                 and v > 0 and "when" not in obj and (w := when(v))):
             out["when"] = w
