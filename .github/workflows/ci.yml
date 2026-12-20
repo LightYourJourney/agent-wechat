@@ -57,3 +57,17 @@ jobs:
       - run: uv run --frozen --no-sync python -m pytest tests -q
         env:
           AGENT_WECHAT_HOME: ${{ runner.temp }}/aw-home-base
+  # 打包与发布面（Phase 08）：版本一致性、`uv build`（sdist → wheel）、包内容、隔离 venv 里只装这份 wheel 后的冒烟
+  # （`agent-wechat --help`、`agent-wechat-mcp` 干净退出、MCP 恰好注册 15 个工具）。
+  # 判据全在 scripts/check_package.py（本地同一入口：`python scripts/check_package.py`），它自己的红绿由
+  # tests/test_check_package.py 钉住。不需要 sqlcipher：只装 wheel 的运行时依赖、不跑解密链路。
+  # 脚本只用标准库，所以 `--no-project`：不为它 sync 整个开发环境。
+  package:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv run --no-project --python 3.12 python scripts/check_package.py

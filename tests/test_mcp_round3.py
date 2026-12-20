@@ -212,10 +212,14 @@ def test_warm_up_loads_the_model_offline_only(monkeypatch):
 
 
 def test_a_failing_warm_up_is_swallowed(probes, monkeypatch):
+    reached: list[int] = []
+
     def boom(*_a):
+        reached.append(1)
         raise RuntimeError("模型坏了")
     monkeypatch.setattr(vector, "warm_up_if_ready", boom)
     mcp_server._warm_up()                                       # 不抛（用例预热取钥失败 + 向量预热失败）
+    assert reached == [1], "预热根本没走到被注入失败的那一步：本用例没有在测「失败被吞掉」"
 
 
 def test_key_warm_up_failing_does_not_skip_the_model(probes, monkeypatch):

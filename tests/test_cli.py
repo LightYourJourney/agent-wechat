@@ -2262,12 +2262,15 @@ def test_decrypt_out_absolute_path_is_written_there_and_chmods_0600(tmp_path, mo
     assert str(target) in capsys.readouterr().out
 
 
-def test_decrypt_out_plaintext_never_exists_with_group_or_other_bits(tmp_path, monkeypatch):
-    """先写后 chmod 的窗口：明文以 umask 权限（0644）落盘、随后才收紧——`--out` 指向共享目录
-    时别的本地用户在窗口里读得到整库明文。判据：**任何时刻**盘上带明文的文件都没有 g/o 位
-    （在每次 chmod 之前扫一遍目标目录；修前 chmod 前那一刻正是 0644）。"""
+def _watched_decrypt_out(tmp_path, monkeypatch):
+    """`decrypt --out` 的现场：明文来自桩，`--out` 指向一个「共享目录」，并在**落盘过程的每个关键点**
+    （fsync / replace / chmod 之前）扫一遍目标目录，记下带明文却有 g/o 位的文件。
+
+    返回 `(outdir, lax, seen)`：`lax` 是违规记录，`seen` 是被扫到的「含明文的文件」次数——
+    后者用来证明观察点真的在路上（此前观察的是 `Path.chmod`，而 `atomic_copy` 建出时就是 0600、
+    根本不再调它：观察点从不触发，`lax == []` 恒真，用例静默失去意义）。
+    """
     import os as _os
-    import pathlib as _pl
     db = tmp_path / "message" / "message_0.db"
     db.parent.mkdir(parents=True)
     db.write_bytes(b"x")
@@ -2287,14 +2290,32 @@ def test_decrypt_out_plaintext_never_exists_with_group_or_other_bits(tmp_path, m
     monkeypatch.setattr(decrypt, "decrypted", lambda d, pp: _Ctx())
     outdir = tmp_path / "shared"
     lax: list[str] = []
-    orig_chmod = _pl.Path.chmod
+    seen: list[int] = []
 
-    def watching_chmod(self, mode, **kw):
+    def scan():
         for p in outdir.rglob("*"):
-            if p.is_file() and b"SECRET" in p.read_bytes() and p.stat().st_mode & 0o077:
-                lax.append(f"{p.name}:{oct(p.stat().st_mode & 0o777)}")
-        return orig_chmod(self, mode, **kw)
-    monkeypatch.setattr(_pl.Path, "chmod", watching_chmod)
+            if p.is_file() and b"SECRET" in p.read_bytes():
+                seen.append(1)
+                if p.stat().st_mode & 0o077:
+                    lax.append(f"{p.name}:{oct(p.stat().st_mode & 0o777)}")
+
+    def watching(real):
+        def wrapper(*a, **kw):
+            scan()
+            return real(*a, **kw)
+        return wrapper
+
+    for name in ("fsync", "replace", "chmod", "fchmod"):
+        monkeypatch.setattr(_os, name, watching(getattr(_os, name)))
+    return outdir, lax, seen
+
+
+def test_decrypt_out_plaintext_never_exists_with_group_or_other_bits(tmp_path, monkeypatch):
+    """先写后 chmod 的窗口：明文以 umask 权限（0644）落盘、随后才收紧——`--out` 指向共享目录
+    时别的本地用户在窗口里读得到整库明文。判据：**任何时刻**盘上带明文的文件都没有 g/o 位
+    （在 fsync / replace / chmod 之前各扫一遍目标目录；修前 chmod 前那一刻正是 0644）。"""
+    import os as _os
+    outdir, lax, seen = _watched_decrypt_out(tmp_path, monkeypatch)
     old = _os.umask(0o022)
     try:
         with pytest.raises(SystemExit) as ei:
@@ -2303,7 +2324,29 @@ def test_decrypt_out_plaintext_never_exists_with_group_or_other_bits(tmp_path, m
         _os.umask(old)
     assert ei.value.code == 0
     assert (outdir / "m0.db").read_bytes() == b"SECRET"
+    assert seen, "观察点一次都没扫到含明文的文件：本用例没有在观察任何东西"
     assert lax == [], f"明文曾以宽权限落盘：{lax}"
+
+
+def test_the_plaintext_watcher_does_catch_a_write_then_chmod_regression(tmp_path, monkeypatch):
+    """负对照：把落盘换回「先按 umask 写、再 chmod」的旧做法，上面的观察必须报出 0644——
+    否则「lax 为空」不能证明什么。"""
+    import os as _os
+    import shutil as _sh
+    outdir, lax, seen = _watched_decrypt_out(tmp_path, monkeypatch)
+
+    def naive_copy(src, dest, *, mode=0o600):
+        _sh.copyfile(src, dest)                 # 按 umask 建出（0644）
+        _os.chmod(dest, mode)                   # 之后才收紧：窗口就在这两行之间
+    monkeypatch.setattr(private, "atomic_copy", naive_copy)
+    old = _os.umask(0o022)
+    try:
+        with pytest.raises(SystemExit):
+            cli.main(["decrypt", "message_0.db", "--out", str(outdir / "m0.db")])
+    finally:
+        _os.umask(old)
+    assert lax and lax[0].endswith(":0o644"), lax
+
 
 def test_core_index_hints_name_no_entry_specific_commands():
     """F4（复审补强）：`usecases` 里四条 IndexUnavailable hint 只给**中立动作**，
