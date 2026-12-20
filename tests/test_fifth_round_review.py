@@ -16,6 +16,7 @@ from agent_wechat import (derived, errors, exclusions, keys, media, messages, pr
                           search, store, sync, tasks, usecases, vector)
 from agent_wechat.usecases import _core
 from test_reader_export_pipeline import PW, build_shard, enc_db
+from helpers import acct_root
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -298,9 +299,9 @@ def test_voice_null_create_time_is_normalized_to_zero(tmp_path, monkeypatch):
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["voice"], out_dir=out,
                              months=["1970-01"])
     assert rep.voice.raw_only == 1 and rep.voice.failed == 0
-    p = out / cm / "voice" / "1970-01" / "0_7.slk"
+    p = acct_root(out, account) / cm / "voice" / "1970-01" / "0_7.slk"
     assert p.exists()
-    assert media.exported_path(out, chat_md5=cm, kind="voice", ts=None, local_id=7) == p
+    assert media.exported_path(out, account=account, chat_md5=cm, kind="voice", ts=None, local_id=7) == p
 
 
 # ================================================================ 8. derived 退化会话过滤
@@ -361,7 +362,9 @@ def test_delete_chat_with_empty_account_skips_vector_state(tmp_path, monkeypatch
         assert con.execute("SELECT token FROM vector_state WHERE account='real'").fetchone()[0] == "tok"
 
 
-def test_execute_chat_empty_account_does_not_drop_ann(tmp_path, monkeypatch):
+def test_execute_chat_account_without_any_rows_does_not_drop_ann(tmp_path, monkeypatch):
+    """被选账号在索引里对该会话一行都没有（只为删导出物）：不碰账号级向量产物（ADR-0004 之后
+    不再有 `account=""` 的占位目标，判据改为「该账号对本会话的各项计数全 0」）。"""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(private, "HOME_DIR", home)
@@ -371,10 +374,10 @@ def test_execute_chat_empty_account_does_not_drop_ann(tmp_path, monkeypatch):
     with store.open():
         pass
     md5 = messages.chat_md5(CHAT)
-    entry = purge.ChatEntry("", CHAT, md5,
+    entry = purge.ChatEntry("acct_noindex", CHAT, md5,
                            {"messages": 0, "vectors": 0, "parts": 0, "refs": 0,
                             "display_names": 0},
-                           0, home / "media" / md5, False, 0)
+                           0, acct_root(home / "media", "acct_noindex") / md5, False, 0)
     purge.execute_chat(purge.ChatPlan((entry,)))
     assert calls == []
 

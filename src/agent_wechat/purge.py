@@ -22,8 +22,9 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from . import artifacts as layout
 from . import (bootstrap, decrypt, errors, exclusions, keys, media, messages, migrations, moments,
                private, reader, store, tasks, vector)
 
@@ -1206,8 +1207,9 @@ def _open_index() -> Iterator[sqlite3.Connection]:
 class ChatEntry:
     """一个账号下、某个会话的待删账（导出物是**逐条**的）。
 
-    跨账号 purge 时多条 entry 会指向**同一个** `media/<md5>/`：目录按会话 md5 分，
-    与账号无关（spec §5.1 第 1 步）。所以删除/核查都得幂等，且不许只看第一条。
+    导出物目录是**账号级**的（`media/<账号目录>/<md5>/`，ADR-0004）：跨账号 purge 的多条
+    entry 各指向自己账号的目录，互不共享。旧布局的 `media/<md5>/`（归属不明）不属于任何一条
+    entry，见 `ChatPlan.legacy_dirs`。
     """
     account: str
     chat_id: str
@@ -1222,8 +1224,16 @@ class ChatEntry:
 @dataclass(frozen=True)
 class ChatPlan:
     entries: tuple[ChatEntry, ...]
-    # 默认导出根的 `chat index` 总目录页——**列着本会话时**才进删除面（见 `index_page_listing`）。
-    index_page: pathlib.Path | None = None
+    # 各账号的 `chat index` 总目录页（`media/<账号目录>/index.html`）——**列着本会话时**才进删除面
+    # （见 `index_page_listing`）。`include_legacy` 时再加旧布局的总目录页（若列着本会话）。
+    index_pages: tuple[pathlib.Path, ...] = ()
+    # 旧布局（`media/<md5>/`，归属不明）里本会话的目录，与列着本会话的旧总目录页。
+    # **只有 `include_legacy`（= `--all-accounts`）才进删除面**；否则只在计划与核查里单列、绝不动。
+    legacy_dirs: tuple[pathlib.Path, ...] = ()
+    legacy_index_page: pathlib.Path | None = None
+    include_legacy: bool = False
+    # 索引 / 排除清单 / 磁盘上也有本会话、但**不在本次范围内**的账号（只提示，不动）。
+    other_accounts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1240,6 +1250,8 @@ class ChatResidue:
     tombstone_written: int
     tombstone_expected: int
     export_dirs: tuple[pathlib.Path, ...]   # 核查时**仍在**的导出目录（去重）；核查文案（`cli._render_chat_residue`）要印它们
+    # 不在本次范围内、核查时仍在的旧布局目录（归属不明，故意没删）：只提示，不算残留
+    legacy_untouched: tuple[pathlib.Path, ...] = ()
 
     @property
     def export_still_there(self) -> bool:
@@ -1273,37 +1285,27 @@ def name_there(p: pathlib.Path) -> bool:
     return True
 
 
-def chat_export_dir(chat_id: str) -> pathlib.Path:
-    """该会话的导出物目录：`media.export_root() / md5(chat_id)`。
+def chat_export_dir(account: str, chat_id: str) -> pathlib.Path:
+    """该账号下该会话的导出物目录：`media.export_root() / <账号目录> / md5(chat_id)`。
 
     **公开**：入口层也要走它。`purge --chat` 有一条**索引库不在**的路（`purge --index`
     之后），那条路上不能调 `plan_chat`——它开 `store.open()`，会把刚删掉的索引连 schema
     当场建回来；于是 CLI 此前自己拼了一遍同样的路径，`ChatEntry.export_dir` 成了同一件事
-    的第二个说法。导出根的拥有者仍是 `media.export_root()`、会话 md5 的拥有者仍是
-    `messages.chat_md5`，本函数只是把这两个**既有的**单一来源合成一处。
+    的第二个说法。导出根的拥有者仍是 `media.export_root()`、账号目录与会话目录的拼法归
+    `artifacts`、会话 md5 的拥有者仍是 `messages.chat_md5`，本函数只是把这些**既有的**单一
+    来源合成一处。
     """
-    return media.export_root() / messages.chat_md5(chat_id)
+    return layout.chat_dir(media.export_root(), account, messages.chat_md5(chat_id))
 
 
-def index_page_listing(chat_ids: Iterable[str]) -> pathlib.Path | None:
-    """默认导出根的总目录页（`chat index` 写的 `media/index.html`）若列着这些会话，返回它。
+def legacy_export_dirs(chat_ids: Iterable[str]) -> tuple[pathlib.Path, ...]:
+    """旧布局（`media/<md5>/`，不分账号、归属不明）里这些会话的目录。只列名字还在的（含符号链接）。"""
+    return tuple(layout.legacy_chat_dirs(
+        media.export_root(), (messages.chat_md5(c) for c in chat_ids)))
 
-    **公开**（此前叫 `_index_page_listing`、收 md5 集合）：`purge --chat` 在索引库不在的那条路
-    上也要把这一页算进残留，而那条路不能调 `plan_chat`（理由见 `chat_export_dir`）——与
-    `name_there` / `chat_export_dir` 同一个理由：入口层与计划用**同一个**判据。会话 md5 在这里
-    就地派生（同 `chat_export_dir`），调用方不必自己拼。
 
-    那一页按 `chat_md5` 列出每个已导出会话（会话 id、条数、指向 `<md5>/chat/` 的链接）：
-    `media/<md5>/` 删掉之后，这一行还留着会话 id 与条数。整页由 `chat index` 从磁盘现状
-    重新生成，所以删掉它没有损失——重跑一次即重建（不含已删会话）。自定义 `--out` 根本
-    模块无从得知，不在范围内（SECURITY.md 写明）。
-
-    **符号链接也进计划**（`execute_chat` 不删它）：删链接只是删名字、内容还在别处，正是本
-    模块到处在防的 false-clean。让它进删除面，核查才会把它报成残留，而不是静默放过。
-    读不出来（EACCES 等）**同样不静默**：判不出「列没列着该会话」，按 fail-closed 拒绝，
-    并用一条点明对象的文案（别落进 `plan_chat` 兜底那句「读取索引失败」）。
-    """
-    page = media.export_root() / "index.html"
+def _page_listing(page: pathlib.Path, chat_ids: Iterable[str]) -> pathlib.Path | None:
+    """`page` 这一页若列着这些会话，返回它（读不出来 fail-closed，理由见 `index_page_listing`）。"""
     if not page.is_file():
         return None
     try:
@@ -1313,6 +1315,55 @@ def index_page_listing(chat_ids: Iterable[str]) -> pathlib.Path | None:
             f"总目录页读不出来，未生成销毁计划：{page}（{exc}）",
             hint="确认该文件可读（它由 `chat index` 生成，删掉后重跑即重建）") from exc
     return page if any(messages.chat_md5(c) in text for c in chat_ids) else None
+
+
+def index_page_listing(account: str, chat_ids: Iterable[str]) -> pathlib.Path | None:
+    """默认导出根下**该账号**的总目录页（`chat index` 写的 `media/<账号目录>/index.html`）若列着这些会话，返回它。
+
+    **公开**（此前叫 `_index_page_listing`、收 md5 集合）：`purge --chat` 在索引库不在的那条路
+    上也要把这一页算进残留，而那条路不能调 `plan_chat`（理由见 `chat_export_dir`）——与
+    `name_there` / `chat_export_dir` 同一个理由：入口层与计划用**同一个**判据。会话 md5 在这里
+    就地派生（同 `chat_export_dir`），调用方不必自己拼。
+
+    那一页按 `chat_md5` 列出每个已导出会话（会话 id、条数、指向 `<md5>/chat/` 的链接）：
+    `media/<账号目录>/<md5>/` 删掉之后，这一行还留着会话 id 与条数。整页由 `chat index` 从磁盘现状
+    重新生成，所以删掉它没有损失——重跑一次即重建（不含已删会话）。自定义 `--out` 根本
+    模块无从得知，不在范围内（SECURITY.md 写明）。
+
+    **符号链接也进计划**（`execute_chat` 不删它）：删链接只是删名字、内容还在别处，正是本
+    模块到处在防的 false-clean。让它进删除面，核查才会把它报成残留，而不是静默放过。
+    读不出来（EACCES 等）**同样不静默**：判不出「列没列着该会话」，按 fail-closed 拒绝，
+    并用一条点明对象的文案（别落进 `plan_chat` 兜底那句「读取索引失败」）。
+    """
+    return _page_listing(layout.index_page(media.export_root(), account), chat_ids)
+
+
+def legacy_index_page_listing(chat_ids: Iterable[str]) -> pathlib.Path | None:
+    """旧布局的总目录页（`media/index.html`，可能列着多个账号的会话）若列着这些会话，返回它。"""
+    return _page_listing(layout.legacy_index_page(media.export_root()), chat_ids)
+
+
+def _export_roots(plan: ChatPlan) -> tuple[pathlib.Path, ...]:
+    """本次计划**会删**的导出目录：各账号目录；`include_legacy` 时再加旧布局目录。去重保序。"""
+    dirs = [e.export_dir for e in plan.entries]
+    if plan.include_legacy:
+        dirs += plan.legacy_dirs
+    return tuple(dict.fromkeys(dirs))
+
+
+def _live_index_pages(plan: ChatPlan) -> tuple[pathlib.Path, ...]:
+    """**当下**列着本会话的总目录页（各账号页；`include_legacy` 时含旧页）。计划到执行之间别的进程
+    可能刚 `chat index` 建出它，所以执行与核查都重算而不用计划里的旧值。"""
+    pages = []
+    for account in dict.fromkeys(e.account for e in plan.entries):
+        page = index_page_listing(account, (e.chat_id for e in plan.entries if e.account == account))
+        if page is not None:
+            pages.append(page)
+    if plan.include_legacy:
+        page = legacy_index_page_listing(e.chat_id for e in plan.entries)
+        if page is not None:
+            pages.append(page)
+    return tuple(pages)
 
 
 def _check_export_root_is_sane() -> None:
@@ -1330,7 +1381,7 @@ def _check_export_root_is_sane() -> None:
             hint="请先修正父目录权限后重试")
 
 
-def plan_chat(resolved: list[dict]) -> ChatPlan:
+def plan_chat(resolved: list[dict], *, include_legacy: bool = False) -> ChatPlan:
     """**纯只读**：只算将删什么，不建库、不迁移、不改权限、不改任何已有文件——库连接在
     `store.readonly_scope()` 里打开（缺 `exclusions.db` 时用内存空表，旧 schema 不升级）。
     WAL 库以只读方式 ATTACH 时 SQLite 可能留下空的 `-wal` / `-shm` 辅助文件（不是数据
@@ -1352,6 +1403,11 @@ def plan_chat(resolved: list[dict]) -> ChatPlan:
 
     `home` 参数**没有过调用方**（全仓 grep 为零），已删：导出根的拥有者是
     `media.export_root()`，本模块开篇那条「不得自己拼字面量」禁的正是这种第二份来源。
+
+    **账号范围（01-C）由 `resolved` 定，不由本函数扩大**：计划只含传进来的那些账号；
+    `resolved[0]["other_accounts"]`（`purge_chat_targets` 附带的「有该会话但不在本次范围内」的
+    账号）原样带进 `ChatPlan.other_accounts` 供入口提示。旧布局（`media/<md5>/`，归属不明）
+    只有 `include_legacy`（= `--all-accounts` 的跨账号授权）才进删除面，否则只列出、绝不动。
     """
     _check_home_is_sane(private.HOME_DIR)
     _check_export_root_is_sane()
@@ -1362,12 +1418,16 @@ def plan_chat(resolved: list[dict]) -> ChatPlan:
                 _require_current_schema(con)
                 counts = store.chat_row_counts(con, item["account"], item["chat_id"])
             md5 = messages.chat_md5(item["chat_id"])
-            d = chat_export_dir(item["chat_id"])      # 与 CLI 那条路同一个出处（见本函数）
+            d = chat_export_dir(item["account"], item["chat_id"])   # 与 CLI 那条路同一个出处（见本函数）
             exists = d.exists()
             entries.append(ChatEntry(
                 item["account"], item["chat_id"], md5, counts, counts["messages"],
                 d, exists, _tree_size(d) if exists and not d.is_symlink() else 0))
-        index_page = index_page_listing(e.chat_id for e in entries)
+        chat_ids = [e.chat_id for e in entries]
+        base = ChatPlan(
+            tuple(entries), (), legacy_export_dirs(chat_ids), legacy_index_page_listing(chat_ids),
+            include_legacy, tuple(resolved[0].get("other_accounts", ())) if resolved else ())
+        pages = _live_index_pages(base)
     except (sqlite3.Error, OSError, errors.IndexUnavailable, errors.SchemaMigrationError) as exc:
         # 索引打不开/读不了（损坏、权限、被别的进程占着）时，裸 `sqlite3.DatabaseError` /
         # `sqlite3.OperationalError` 会一路逃到 CLI 的 `except AgentWeChatError` 之外——
@@ -1382,7 +1442,7 @@ def plan_chat(resolved: list[dict]) -> ChatPlan:
             hint="确认 index.db 可读、且没有别的进程正在写它（导出任务 / MCP server）；"
                  "库损坏（file is not a database 等）时先 purge --index 删掉再重跑 export"
         ) from _root_cause(exc)
-    return ChatPlan(tuple(entries), index_page)
+    return replace(base, index_pages=pages)
 
 
 def _write_tombstone(con: sqlite3.Connection, account: str, chat_id: str) -> int:
@@ -1415,8 +1475,8 @@ def _escaping_links(plan: ChatPlan, _home: pathlib.Path | None = None) -> list[p
     保留可选参数 `_home` 兼容既有单测调用签名。
     """
     out: list[pathlib.Path] = []
-    # 跨账号的多条 entry 共享同一个 `media/<md5>/`：同一棵树只扫一遍、同一个链接只报一次。
-    roots = tuple(dict.fromkeys(e.export_dir for e in plan.entries))
+    # 本次要删的各目录（账号目录；`include_legacy` 时含旧布局目录）：同一棵树只扫一遍。
+    roots = _export_roots(plan)
     for d in roots:
         if d.is_symlink():
             # 根是链接时不再往下走：`os.walk` 会**跟随**它，列出来的全是目标的内部条目。
@@ -1439,7 +1499,7 @@ def _hardlinked_entries(plan: ChatPlan) -> list[pathlib.Path]:
     名字按定义在树外才构成问题；在树内的情形见 `--all` 那条的取舍说明）。
     """
     out: list[pathlib.Path] = []
-    for d in dict.fromkeys(e.export_dir for e in plan.entries):
+    for d in _export_roots(plan):
         if d.is_symlink():
             continue              # 根是链接时 `os.walk` 会跟随它，列出来的是目标的内部条目
         out += [p for p in _tree_entries(d) if _has_another_name(p)]
@@ -1454,11 +1514,35 @@ def _link_target(link: pathlib.Path) -> str:
         return f"（读不出指向：{exc}）"
 
 
+def _remove_export_dir(d: pathlib.Path) -> bool:
+    """删一个导出目录，返回「这个名字现在不在了」。**幂等**：目录不在了也算成功（沿用既有约定
+    「计划生成后已被删掉」= 成功）。部分失败不抛：返回 False，由调用方逐条报告、退 1。"""
+    try:
+        shutil.rmtree(d)
+        return True
+    except FileNotFoundError:
+        # 「不在了」有两种：真的删掉了（幂等成功），以及 `d` 是**悬空符号链接**
+        # ——`rmtree` 会**跟随**它、报 FileNotFoundError，而链接本身原封不动。后者必须报
+        # False：它是残留，报成功就是「说删了、东西还在」，随后核查还会跟着说干净。
+        #
+        # 这次 re-check **自己抛的 OSError 不会被下面那个兄弟处理器接住**：Python 里
+        # 处理器内抛出的异常不走同一 try 的同级 handler。所以就地兜住、按同一口径记 False
+        # ——否则父目录在这两步之间变得不可搜索（EACCES）或不再是目录（NotADirectoryError）
+        # 时，同一个错误从 `rmtree` 来是 `removed = False`、从 `lstat` 来却是裸 OSError
+        # 穿透出去（违反「core 层只抛项目异常」）。
+        try:
+            return not name_there(d)
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
 def execute_chat(plan: ChatPlan) -> tuple[ChatReport, ...]:
     """占一条 `purge_chat` 在飞任务记录后执行（见 `_execute_chat_locked`）。
 
     记录的意义是与 `chat index` 互斥：它先登记 `chat_index` 再检查 `running()`，这里先登记
-    `purge_chat` 再检查 `running()`——两边都看得到对方，不可能一个在删 `media/<md5>/` 与
+    `purge_chat` 再检查 `running()`——两边都看得到对方，不可能一个在删 `media/<账号目录>/<md5>/` 与
     总目录页、另一个在枚举后把旧会话写回索引页。
 
     HOME 那道闸必须在**登记之前**：登记会先 `ensure_home_dirs()`，HOME 指到容器目录时那里
@@ -1484,7 +1568,8 @@ def _refuse_if_running(own_task: str) -> None:
             hint="等任务结束后重试（进度可用 MCP 的 `get_task_status` 查）")
 
 
-def forget_chat_traces_gated(chat_ids: Iterable[str]) -> None:
+def forget_chat_traces_gated(chat_ids: Iterable[str],
+                             accounts: Iterable[str] | None = None) -> None:
     """索引库不在时的 `purge --chat --yes`：与 `execute_chat` 同一道 claim + 在飞任务闸门，
     再清 `forget_chat_traces` 那两处痕迹。数据目录不在就没有痕迹可清，也不建它。"""
     ids = list(chat_ids)
@@ -1493,7 +1578,7 @@ def forget_chat_traces_gated(chat_ids: Iterable[str]) -> None:
     _check_home_is_sane(private.HOME_DIR)
     with tasks.claim("purge_chat") as own:
         _refuse_if_running(own)
-        forget_chat_traces(ids)
+        forget_chat_traces(ids, accounts)
 
 
 def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...]:
@@ -1515,7 +1600,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
     # 导出/向量任务正在往 `media/<md5>/` 落文件时与本函数交叉。
     _refuse_if_running(own_task)
     # 在飞任务检查通过后再重算总目录页：plan 到 execute 之间别的进程可能刚 `chat index` 建出它。
-    index_page = index_page_listing(e.chat_id for e in plan.entries)
+    index_pages = _live_index_pages(plan)
     # 逃逸链接与硬链接闸门：**必须在任何删除/提交之前**。
     try:
         links = _escaping_links(plan)
@@ -1597,8 +1682,9 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             # 该账号的 ANN 文件里有这个会话的向量（int8 量化）：删向量的同时删掉它（token 已在
             # `store.delete_chat` 里换过，下一次向量构建按删后的向量重建）。删不掉由核查报出。
-            # 空账号（索引与排除清单里都没有活行，只为删导出物而设的目标）不碰任何账号级向量产物。
-            if e.account:
+            # 索引里该账号对本会话一行都没有（只为删导出物而设的目标）时不碰任何账号级向量产物：
+            # 否则会无谓地让这个账号的整份 ANN 作废、下次重建。
+            if e.account and any(e.counts.values()):
                 # `drop_ann` 的容器写闸会抛 `PrivateArtifactRefused`（AgentWeChatError，非
                 # OSError）：删行已提交，这里漏接会跳过导出物删除与后续账号，核查也跑不到。
                 # 吞掉并继续——核查的 ANN 残留一项会把它报出来。
@@ -1628,31 +1714,10 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                 hint="`database is locked` → 有别的进程正在写索引（导出任务 / MCP server），"
                      "等它结束后重试；库损坏（file is not a database 等）→ 先 purge --index "
                      "删掉索引，再重跑 export") from exc
-        # 删**这条 entry 自己的**导出物目录。**幂等**：目录不在了也算成功（沿用既有约定
-        # 「计划生成后已被删掉」= 成功）——跨账号的两条 entry 共享同一个 `media/<md5>/`，
-        # 第一条把它删掉之后，第二条看到的就是「不存在」，那必须报 True：
-        # 否则一次正常的跨账号 purge 会以「导出物没删掉」退 1（假失败）。
+        # 删**这条 entry 自己的**导出物目录（`media/<账号目录>/<md5>/`，账号级、不与别的账号共享）。
         # 判据取**当下**的文件系统，不用计划时刻的 `e.export_exists`：plan → --yes 之间
         # 目录可能被删掉、也可能被重新导出出来，后者同样该删（本命令要的正是它消失）。
-        try:
-            shutil.rmtree(e.export_dir)
-            removed = True
-        except FileNotFoundError:
-            # 「不在了」有两种：真的删掉了（幂等成功），以及 `media/<md5>` 是**悬空符号链接**
-            # ——`rmtree` 会**跟随**它、报 FileNotFoundError，而链接本身原封不动。后者必须报
-            # False：它是残留，报成功就是「说删了、东西还在」，随后核查还会跟着说干净。
-            #
-            # 这次 re-check **自己抛的 OSError 不会被下面那个兄弟处理器接住**：Python 里
-            # 处理器内抛出的异常不走同一 try 的同级 handler。所以就地兜住、按同一口径记 False
-            # ——否则父目录在这两步之间变得不可搜索（EACCES）或不再是目录（NotADirectoryError）
-            # 时，同一个错误从 `rmtree` 来是 `removed = False`、从 `lstat` 来却是裸 OSError
-            # 穿透出去（违反「core 层只抛项目异常」）。
-            try:
-                removed = not name_there(e.export_dir)
-            except OSError:
-                removed = False
-        except OSError:
-            removed = False          # 部分失败继续：按既有约定逐条报告、退 1
+        removed = _remove_export_dir(e.export_dir)
         # tombstone 报的是**本次真正新写进去的条数**（两阶段之和，见 _write_tombstone），
         # 既不是计划值、也不是「该会话当前被挡住的条数」：
         #  · 计划值会让「写入失败」照样报成功（测试用桩把写入变成 0 时，计划值仍是 N）；
@@ -1661,16 +1726,22 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
         #「当前被挡住的条数」是核查那一侧的事（`ChatResidue.tombstone_written`），
         # 它读的是排除清单的实际条数——核查才是证明不可逆性的那个字段。
         out.append(ChatReport(e.account, deleted, written, removed))
-    if index_page is not None and not index_page.is_symlink():
-        # 失败不抛（同导出目录的「部分失败继续」）：核查会把还在的那一页列进 leftover。
-        # 符号链接**不删**：删名字不删内容（见 `index_page_listing`），留给核查去报。
-        with contextlib.suppress(FileNotFoundError, OSError):
-            index_page.unlink()
-    forget_chat_traces(e.chat_id for e in plan.entries)
+    if plan.include_legacy:
+        # 跨账号授权（--all-accounts）覆盖旧布局目录：归属不明，可能属于任何账号。失败不抛，
+        # 核查（`export_dirs`）会把还在的列出来；不在授权内时一个字都不碰。
+        for d in plan.legacy_dirs:
+            _remove_export_dir(d)
+    for index_page in index_pages:
+        if not index_page.is_symlink():
+            # 失败不抛（同导出目录的「部分失败继续」）：核查会把还在的那一页列进 leftover。
+            # 符号链接**不删**：删名字不删内容（见 `index_page_listing`），留给核查去报。
+            with contextlib.suppress(FileNotFoundError, OSError):
+                index_page.unlink()
+    forget_chat_traces((e.chat_id for e in plan.entries), {e.account for e in plan.entries})
     return tuple(out)
 
 
-def forget_chat_traces(chat_ids: Iterable[str]) -> None:
+def forget_chat_traces(chat_ids: Iterable[str], accounts: Iterable[str] | None = None) -> None:
     """清掉索引与导出物之外、指名这些会话的两处痕迹。**不开索引**（索引库不在时 CLI 也走这里）。
 
     任务注册表里的 `chat_id` 也是该会话的副本（会话导出把它写进记录，最长留 30 天）。
@@ -1678,25 +1749,31 @@ def forget_chat_traces(chat_ids: Iterable[str]) -> None:
     失败不抛（同总目录页）：核查会把还在的记录列进 leftover。
     翻页提示缓存里也有该会话的 md5（与 `media/<md5>/` 的目录名同级敏感）：剔掉它的条目。
     `forget_hints` 自己不抛（读不出来时整个文件删掉）。
+
+    `accounts`（01-C）：只剔这些账号的任务记录——单账号清理不动别的账号的导出记录；
+    记录里没有账号字段的照旧剔。`None` = 不分账号。翻页提示缓存是纯缓存、不分账号，照剔。
     """
     md5s = frozenset(messages.chat_md5(c) for c in chat_ids)
+    scope = None if accounts is None else frozenset(accounts)
     with contextlib.suppress(OSError, errors.AgentWeChatError):
-        tasks.forget(lambda rec: _task_names_chat(rec, md5s))
+        tasks.forget(lambda rec: _task_names_chat(rec, md5s, scope))
     reader.forget_hints(md5s)
 
 
-def chat_trace_residue(chat_ids: Iterable[str]) -> list[str]:
+def chat_trace_residue(chat_ids: Iterable[str],
+                       accounts: Iterable[str] | None = None) -> list[str]:
     """`forget_chat_traces` 那两处痕迹的核查：任务注册表与翻页提示缓存里还指名这些会话的条目。
     **不开索引**（无索引那条 CLI 路也用它）；读不出来 ≠ 没有残留（它可能正留着会话 id），照残留报。
 
     **公开**：`verify_chat` 与 CLI 的无索引分支用同一个判据——CLI 另写一份就会各说各话。"""
     md5s = frozenset(messages.chat_md5(c) for c in chat_ids)
+    scope = None if accounts is None else frozenset(accounts)
     out: list[str] = []
     registry = tasks.snapshot()
     if registry is None:
         out.append(f"任务注册表 {tasks.TASKS_FILE}（读不出来，无法核查）")
     else:
-        n = sum(1 for rec in registry.values() if _task_names_chat(rec, md5s))
+        n = sum(1 for rec in registry.values() if _task_names_chat(rec, md5s, scope))
         if n:
             out.append(f"任务注册表 {tasks.TASKS_FILE}：{n} 条记录")
     hinted = reader.hinted_chats()
@@ -1707,11 +1784,16 @@ def chat_trace_residue(chat_ids: Iterable[str]) -> list[str]:
     return out
 
 
-def _task_names_chat(rec: dict, md5s: frozenset[str]) -> bool:
-    """这条任务记录是否指名本会话。按 `chat_md5` 比（真名与退化形态 `md5:<hex>` 同一个会话），
-    不分账号——与 `media/<md5>/` 同一口径：会话 id 留在哪个账号的记录里都是残留。"""
+def _task_names_chat(rec: dict, md5s: frozenset[str],
+                     accounts: frozenset[str] | None = None) -> bool:
+    """这条任务记录是否指名本会话。按 `chat_md5` 比（真名与退化形态 `md5:<hex>` 同一个会话）。
+    `accounts` 给了时，**带账号字段且不在其中**的记录属于别的账号、不算（单账号清理的范围）；
+    没有账号字段的记录无从判断归属，照旧算。"""
     chat = rec.get("chat_id")
-    return isinstance(chat, str) and bool(chat) and messages.chat_md5(chat) in md5s
+    if not (isinstance(chat, str) and bool(chat) and messages.chat_md5(chat) in md5s):
+        return False
+    acct = rec.get("account")
+    return not (accounts is not None and isinstance(acct, str) and acct and acct not in accounts)
 
 
 def verify_chat(plan: ChatPlan) -> ChatResidue:
@@ -1747,19 +1829,22 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
             # 要求它们忠实）。判据同源，两处就不可能对同一个会话给出不同的答案。
             written = sum(exclusions.count_chat(con, e.account, messages.chat_md5(e.chat_id))
                           for e in plan.entries)
-        # 导出物**逐条**查，并去重（跨账号的两条 entry 共享同一个 `media/<md5>/`）：
+        # 导出物**逐条**查，并去重（含 `include_legacy` 时的旧布局目录）：
         # 只查第一条会在多会话时漏报；只回一个 bool 则说不出「哪个还在」。
         # 存活判据是 `name_there`（**不跟随符号链接**）：悬空链接在这个字段里也算残留——
         # 这里问的是「这个名字还在吗」，不是「有没有内容」。
         # 它必须在 try 里：父目录不可搜索时 `lstat` 抛 EACCES（EACCES 不在 pathlib 忽略的
         # errno 里），那也要翻成 PurgeRefused，不许裸穿、更不许被吞成「不在」。
-        surviving = tuple(dict.fromkeys(
-            e.export_dir for e in plan.entries if name_there(e.export_dir)))
+        surviving = tuple(d for d in _export_roots(plan) if name_there(d))
+        # 不在授权范围内、故意没动的旧布局目录：只提示，不算残留
+        untouched = () if plan.include_legacy else tuple(
+            d for d in plan.legacy_dirs if name_there(d))
         # 重算当下总目录页（含 plan→execute 期间新建或未能删除的符号链接页）
-        live_index = index_page_listing(e.chat_id for e in plan.entries)
-        if live_index is not None and name_there(live_index):
-            leftover.append(f"总目录页 {live_index}")
-        leftover += chat_trace_residue(e.chat_id for e in plan.entries)
+        for live_index in _live_index_pages(plan):
+            if name_there(live_index):
+                leftover.append(f"总目录页 {live_index}")
+        leftover += chat_trace_residue((e.chat_id for e in plan.entries),
+                                       {e.account for e in plan.entries})
     except (sqlite3.Error, OSError, errors.IndexUnavailable, errors.SchemaMigrationError) as exc:   # EA-074：connect 段已翻过一次
         # 同 plan_chat：读不了库时不许裸 sqlite3.Error 逃到 CLI。而且**「核查不了」必须与
         # 「核查通过」区分开**——静默返回一个空 leftover 就是对着未知状态报 ✅。
@@ -1769,7 +1854,7 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
                  "（导出任务 / MCP server）；库损坏时先 purge --index 删掉再重跑 export"
         ) from _root_cause(exc)
     return ChatResidue(tuple(leftover), written, sum(e.tombstone for e in plan.entries),
-                       surviving)
+                       surviving, untouched)
 
 
 @dataclass(frozen=True)
