@@ -11,6 +11,27 @@
 - `account` 参数（可选）：目标账号目录名（如 `wxid_xxx_ab12`）。省略时操作**当前
   登录账号**；指定的账号目录不存在时报错（错误信息附带本机已知账号）。**唯一例外是
   `build_vector_index`**（省略表示索引全部账号，见 §7）。
+- **范围类参数「省略」与「空串」不同**（`contact` / `account` / `months` / `keys` / `kinds` / `format` 与 CLI 同名 flag）：
+  省略（`null`）= 没给，走各参数的默认；**空串、全空白、全是逗号的串、空列表一律返回 error**
+  （`contact 不能为空` 之类，`hint` 说「不需要时省略」），不会被当成「不限」——否则 `export_full_history(contact="")`
+  会变成导出全部会话、`build_vector_index(account="")` 变成重建全部账号。「显式全部」只有文档写明的写法
+  （省略参数；CLI 的 `purge --all`、`derived ingest --all`）。`list_contacts(query="")` 与 `get_task_status(task_id="")`
+  是两个只读的列表入口，空串等同省略（有条数上限，不改变任何数据）。`before_ts=0` 这类时间界是**值**（「0 之前」），
+  不是省略。
+- **空答案先看 `index_state`**：检索类工具（§3、§6、§8、§11、§13）答 0 条 / 空列表时，按**目标账号**（不是整张表）
+  判索引状态；**真没有匹配**（账号已导入、索引完好、没有导出在跑、最近一次同步完整）时信封**不带** `index_state`
+  / 附加 `hint`，这时空就是「没有」。其余各态信封带 `index_state` 与说明原因的 `hint`（已有的 `hint` 排在后面，不被覆盖）：
+
+  | `index_state` | 含义 | 0 命中能不能当作「没有」 |
+  |---|---|---|
+  | `no_index` | 索引库文件不存在 | 不能：先 `export_full_history`（多数工具直接返回 error，见下） |
+  | `unavailable` | 索引库存在但读不出来（损坏 / 迁移失败 / 被占用），`hint` 带成因 | 不能：先修复索引库 |
+  | `account_not_imported` | 索引可读，但**这个账号**一条记录都没有（别的账号可能有） | 不能：先 `export_full_history(account=…)` |
+  | `building` | 该账号（或不限账号）的导出 / 同步正在进行，`hint` 给任务 id | 不能：用 `get_task_status` 等它完成再查 |
+  | `incomplete` | 最近一次同步没完整完成（`partial` 跳过了分片，或中途失败） | 不一定：索引可能缺部分消息，重跑导出补齐 |
+
+  旧版只看整张 `messages` 表有没有数据：A、B 已导入、C 没导入时查 C 得到一个与「C 里确实没有匹配」逐字节相同的空结果。
+  状态只在答案为空时才查（非空结果不多付一次查询）。`get_recent_messages` / `list_contacts` 读的是微信库、不走索引，不带此字段。
 - `contact` 支持直接传会话 id（如 `wxid_*`、`*@chatroom`、`gh_*`、`filehelper`、`md5:<hex>`）。
   其它输入先与展示名、备注、昵称、微信号和 username 做忽略大小写的完整匹配，没有完整匹配才查子串。
   恰好一个匹配时直接选中，多个时返回 `need_confirm`。解析后仍检查读取范围。
@@ -469,7 +490,8 @@ MCP 返回的命中比 CLI / 核心少几样（只改 MCP 形态）：没有 `ts
 - 已立墓碑的消息（`purge --chat` 先落墓碑再删行，两步之间行还在）不会命中；见「通用约定」
 - `contact` 指向 `AGENT_WECHAT_DENY` 里的会话时返回 error；不限会话时这些会话在 SQL 里就被排除（见「通用约定」）
 - 短词索引就绪后，命中极多的 1–2 字查询也可能直接按时间倒序逐行匹配，凑够条数就停。此时模式仍为 `short`。
-- 索引库存在但为空时返回 `{"hits": [], "hint": "本地索引为空：请先运行 export_full_history", ...}`；索引库根本不存在时返回
+- **0 命中时按账号说明「为什么空」**（`search_history` / `search_messages` / `semantic_search` / `get_message_media` /
+  `get_message_parts` 共用，见「通用约定」的「空答案」一条）；索引库根本不存在时返回
   ``{"error": "本地索引还不存在", "hint": "请先运行一次导出（MCP：`export_full_history`）"}``（不建库，见「通用约定」）
 - `msg_key` 是消息的稳定标识（短形态，见「通用约定」），跨导出保持不变；
   `msg_key` 由消息的身份/位置字段派生（不含内容，编辑消息不会改它），
@@ -895,7 +917,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 
 **前提**：需先运行 `export_full_history`——判定读的是本地检索库（`messages` + `media_refs`），
 索引里一条消息都没有时，每个会话的答案都是一份零（`counts` 全 0、`messages: []`），
-信封另带 `hint` 说明「本地索引为空」，别把它当成「这个会话没有媒体」。
+信封另带 `index_state` 与 `hint`（见「通用约定」的「空答案」一条：该账号没导入 / 导出在跑 / 索引不可用等），
+别把它当成「这个会话没有媒体」。
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
@@ -1239,8 +1262,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   （`capability: "msg_parts"`，`effect` 说清少了什么：「msg_parts 还是空的（没回填过、导出也还没写进任何
   appmsg）：引用 / 链接 / 文件 / 转账一律取不到内容」），`hint` 只给**可操作的那一句**「请先运行 CLI：
   `agent-wechat appmsg rebuild`」——但回答里已有位置/名片的 `extras` 时 `hint` 为 `None`（已有答案，
-  不叫用户白跑回填；`degraded` 仍在）。空答案必须自证是哪一种空（与 §11 的「本地索引为空」
-  同一约定）。表里有行、但 `unanswered` 里有缺内容的 appmsg，同样两条：`degraded`
+  不叫用户白跑回填；`degraded` 仍在）。空答案必须自证是哪一种空（与 §11 的 `index_state` 空答案
+  同一约定：该账号还没导入时先说这个，`hint` 排在「请先 appmsg rebuild」之前）。表里有行、但 `unanswered` 里有缺内容的 appmsg，同样两条：`degraded`
   一条 `msg_parts`（「unanswered 里有 N 条 appmsg 没有内容（导出写 msg_parts 之前入库的历史，或载荷为空 /
   解不开）…」），`hint` 为「请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史；之后仍没有的是载荷
   为空或解不开的 appmsg」（表空时不叠加这条）。

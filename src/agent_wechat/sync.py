@@ -426,6 +426,7 @@ def run_sync(account: str | None = None, *, full: bool = False,
     stack = contextlib.ExitStack()
 
     try:
+        account_mod.invalidate()                # 写库前现探：不信缓存里的旧账号
         st = account_mod.status()
         if account is None and not st.running:
             raise _Abort(WECHAT_NOT_RUNNING,

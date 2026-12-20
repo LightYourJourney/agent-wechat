@@ -37,7 +37,7 @@ from ._core import (DEGRADE_EFFECT, LIMIT_RECENT, LIMIT_SEMANTIC, LIMIT_UNBOUNDE
                     MAX_CANDIDATES, MAX_MEDIA_KEYS, MAX_PART_KEYS, MEDIA_KINDS, MONTH_RE,
                     ROSTER_TTL, Candidate, ChatContext, Degradation, ExportPlan, NeedConfirm,
                     RecentMessages, check_keys_count, clamp_limit, collect_degradations,
-                    to_accounts)
+                    norm_text, split_csv, to_accounts, validate_months)
 from .chat import (ChatExportResult, ChatIndexResult, ExtraPart, MessagePart,
                    MessagePartsResult, account_status, chat_export, chat_index, chats,
                    contacts, deny_notes, export_history, export_plan, index_snapshot,
@@ -49,8 +49,8 @@ from .media import (LIMIT_MEDIA, MediaExportResult, MediaRefState, MessageMediaR
 from .memory import (appmsg_rebuild_parts, media_rebuild_refs, msgextra_rebuild,
                      purge_chat_targets)
 from .moments import MomentsExportResult, moments_export
-from .retrieve import (LIMIT_RETRIEVAL, SEMANTIC_WINDOW, Position, SemanticPage,
-                       build_vector_index, encode_cursor, index_ready, message_context,
+from .retrieve import (LIMIT_RETRIEVAL, SEMANTIC_WINDOW, IndexState, Position, SemanticPage,
+                       build_vector_index, encode_cursor, index_state, message_context,
                        search_history, search_messages, semantic_after_truncation,
                        semantic_search, start_vector_build, task_status, trim_chat_names)
 

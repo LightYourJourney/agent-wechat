@@ -55,6 +55,7 @@ _INDEX_HTML = """<!doctype html>
 <section>
   <h2>账号 / 会话</h2>
   <label>账号 <select id="account"></select></label>
+  <span id="scope" class="meta"></span>
   <label>会话 <input id="chat" list="chats" placeholder="从列表选择，或填 wxid / 群 id">
     <datalist id="chats"></datalist></label>
   <button id="loadChats">刷新会话</button>
@@ -152,7 +153,21 @@ async function api(path, signal) {
   if (!res.ok) throw new Error(body.error || res.status);
   return body;
 }
+// 页面上所有查询共用的账号就是下拉框当前的值，且每个请求在**发出时**取一次、渲染前核对：
+// 页面显示（#scope）、请求参数、渲染结果三者必然同一个账号。空值 = 还没选。
 function acct() { return $('account').value; }
+function showScope() {
+  const a = acct();
+  $('scope').textContent = a ? '查询账号：' + a : '查询账号：未选择';
+}
+// 没有账号就不发请求：多账号而确认不了当前登录账号时，由用户自己选，页面不替他猜。
+function needAccount() {
+  if (acct()) return false;
+  $('error').textContent = '请先选择账号（无法确认微信当前登录的是哪个账号）';
+  return true;
+}
+// 响应回来时账号已经换了（abort 没赶上、或下拉框被直接改写）：丢掉，不渲染。
+const stale = (account) => account !== acct();
 function params(obj) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(obj)) if (v !== '' && v != null) q.set(k, v);
@@ -161,12 +176,29 @@ function params(obj) {
 async function loadAccounts(signal) {
   const s = await api('/api/status', signal);
   const sel = $('account');
-  sel.replaceChildren(...s.accounts.map((a) => el('option', a)));
+  const opts = s.accounts.map((a) => {
+    const o = el('option', a + (a === s.current ? '（当前登录）' : ''));
+    o.value = a;
+    return o;
+  });
+  // 有账号却没有可确认的默认：放一个空的占位项并选中它——否则下拉框会静默落在第一个账号上
+  if (!s.default_account && s.accounts.length) {
+    const o = el('option', '请选择账号');
+    o.value = '';
+    opts.unshift(o);
+  }
+  sel.replaceChildren(...opts);
+  sel.value = s.default_account || '';
   $('status').textContent = JSON.stringify(s, null, 2);
+  showScope();
   if (acct() && s.index_exists) run('chats', loadChats);
+  else if (!acct() && s.accounts.length) $('error').textContent = '请先选择账号（无法确认微信当前登录的是哪个账号）';
 }
 async function loadChats(signal) {
-  const res = await api('/api/chats?' + params({account: acct(), q: $('chat').value}), signal);
+  const account = acct();
+  if (!account) return;
+  const res = await api('/api/chats?' + params({account, q: $('chat').value}), signal);
+  if (stale(account)) return;
   $('chats').replaceChildren(...res.chats.map((c) => {
     const o = el('option'); o.value = c.chat_id; o.label = c.display + ' (' + c.messages + ')';
     return o;
@@ -179,13 +211,16 @@ function dayStart(str, addDays) {
   return new Date(y, m - 1, d + addDays).getTime() / 1000;
 }
 async function doSearch(signal) {
+  const account = acct();
+  if (needAccount()) return;
   $('hits').replaceChildren();
   clearPanel('evidence');
   const after = $('after').value ? dayStart($('after').value, 0) : null;
   const before = $('before').value ? dayStart($('before').value, 1) : null;
   const res = await api('/api/search?' + params({
-    account: acct(), chat: $('chat').value, q: $('q').value,
+    account, chat: $('chat').value, q: $('q').value,
     mode: $('mode').value, limit: $('limit').value, after, before }), signal);
+  if (stale(account)) return;
   const items = res.hits.map((h) => {
     const li = el('li');
     li.append(el('div', h.snippet));
@@ -202,7 +237,10 @@ function showEvidence(msgKey) {
   return run('evidence', signal => loadEvidence(msgKey, signal));
 }
 async function loadEvidence(msgKey, signal) {
-  const res = await api('/api/evidence?' + params({account: acct(), key: msgKey}), signal);
+  const account = acct();
+  if (needAccount()) return;
+  const res = await api('/api/evidence?' + params({account, key: msgKey}), signal);
+  if (stale(account)) return;
   const box = $('evidence');
   box.replaceChildren(...res.messages.map((m) => {
     const d = el('div');
@@ -213,7 +251,8 @@ async function loadEvidence(msgKey, signal) {
   const chatId = res.chat_id || $('chat').value;
   if (chatId) {
     try {
-      const media = await api('/api/media?' + params({account: acct(), key: msgKey, chat: chatId}), signal);
+      const media = await api('/api/media?' + params({account, key: msgKey, chat: chatId}), signal);
+      if (stale(account)) return;
       box.append(el('pre', JSON.stringify(media, null, 2)));
     } catch (e) {
       if (!signal.aborted) box.append(el('div', '媒体状态查询失败：' + String(e), 'meta'));
@@ -221,7 +260,9 @@ async function loadEvidence(msgKey, signal) {
   }
 }
 async function loadTimeline(signal) {
-  const q = {account: acct(), chat: $('chat').value, limit: 30, ...cursor};
+  const account = acct();
+  if (needAccount()) return;
+  const q = {account, chat: $('chat').value, limit: 30, ...cursor};
   $('older').disabled = true;
   let res;
   try {
@@ -229,6 +270,7 @@ async function loadTimeline(signal) {
   } finally {
     if (!signal.aborted) $('older').disabled = !cursor;
   }
+  if (stale(account)) return;
   const rows = res.messages.map((m) => {
     const d = el('div');
     d.append(el('div', fmt(m.ts) + ' · ' + m.sender + deletedNote(m), 'meta'));
@@ -254,7 +296,9 @@ function resetAccount() {
 }
 $('account').addEventListener('change', () => {
   resetAccount();
-  run('chats', loadChats);
+  showScope();
+  if (acct()) run('chats', loadChats);
+  else needAccount();
 });
 $('chat').addEventListener('input', resetChat);
 $('chat').addEventListener('change', () => {
@@ -399,7 +443,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path.path.startswith("/api/"):
             if self._reject_unauthed():
                 return
-            qs = urllib.parse.parse_qs(path.query)
+            # keep_blank_values：`chat=` 这类空值要让 `_opt` / `_int` 看得见并报错，而不是被默默丢掉、
+            # 变成「没给」（那会把空的范围参数当成不限）
+            qs = urllib.parse.parse_qs(path.query, keep_blank_values=True)
             try:
                 _json(self, 200, _strip_paths(_route(path.path, qs)))
             except errors.AgentWeChatError as exc:
@@ -539,10 +585,23 @@ def _one(qs: dict, name: str, default: str = "") -> str:
     return value
 
 
-def _int(qs: dict, name: str) -> int | None:
-    raw = (qs.get(name) or [""])[0]
-    if not raw:
+def _opt(qs: dict, name: str) -> str | None:
+    """可选的范围参数：没带该键 = 没给；带了却是空串 / 全空白 = 错误（不当成「不限」）。
+    前端的 `params()` 本就不发空值，所以空串只会来自手写请求或脚本 bug。"""
+    if name not in qs:
         return None
+    value = _one(qs, name)
+    if not value.strip():
+        raise errors.SearchInputError(f"{name} 不能为空", hint=f"不需要时省略 {name}")
+    return value
+
+
+def _int(qs: dict, name: str) -> int | None:
+    if name not in qs:
+        return None
+    raw = qs[name][0]
+    if not raw.strip():
+        raise errors.SearchInputError(f"{name} 不能为空", hint=f"不需要时省略 {name}")
     try:
         n = int(raw)
     except ValueError as exc:
@@ -581,13 +640,13 @@ def _route_impl(path: str, qs: dict) -> dict:
         retrieval.ensure_allowed(chat, denied)
         return usecases.timeline(chat, account=acct, before_ts=_int(qs, "ts"),
                                  before_local_id=_int(qs, "local_id"),
-                                 before_msg_key=_one(qs, "msg_key") or None,
+                                 before_msg_key=_opt(qs, "msg_key"),
                                  limit=_limit(qs))
     if path == "/api/search":
         # 直接用 core retrieval + 显式 chat_id：工作台检索侧只读索引，不做展示名解析
         return retrieval.search_messages(
             _one(qs, "q"), account=acct,
-            chat_id=_one(qs, "chat") or None,
+            chat_id=_opt(qs, "chat"),
             after_ts=_int(qs, "after"), before_ts=_int(qs, "before"),
             limit=_limit(qs, 20), mode=_one(qs, "mode") or "hybrid")
     if path == "/api/evidence":
@@ -600,7 +659,7 @@ def _route_impl(path: str, qs: dict) -> dict:
             raise errors.SearchInputError("evidence 只按 msg_key 取，不做名字解析")
         return res
     if path == "/api/derived":
-        chat = _one(qs, "chat") or None
+        chat = _opt(qs, "chat")
         if chat:
             retrieval.ensure_allowed(chat, denied)
         # 拒读会话在 SQL 里排除：先截断再滤，被拒会话占满窗口时结果变少、total 少报
@@ -637,11 +696,26 @@ def _route_impl(path: str, qs: dict) -> dict:
 
 
 def _status() -> dict:
+    """页面启动 / 刷新时调：现探一次当前账号（不用 60 秒缓存），并给出页面该默认选哪个账号。
+
+    `default_account`：**可确认**的才给——微信此刻登录的账号（且确实在本机账号目录里）；确认不了、
+    本机恰好只有一个账号时就是那一个（没有别的可选）；多账号而确认不了给 `null`，同时
+    `choose_account` 为真，前端据此要求用户选，不替他猜。"""
+    account_mod.invalidate()
     st = account_mod.status()
+    accounts = [str(p) for p in private.account_dirs()]
+    if st.current in accounts:
+        default = st.current
+    elif st.current is None and len(accounts) == 1:
+        default = accounts[0]
+    else:
+        default = None
     return {
-        "accounts": [str(p) for p in private.account_dirs()],
+        "accounts": accounts,
         "wechat_running": st.running,
         "current": st.current,
+        "default_account": default,
+        "choose_account": default is None and len(accounts) > 1,
         "index_exists": store.DB_PATH.exists(),
         "notice": "本页面只读且只监听本机；检索结果会进入你的浏览器，不要截图外传。",
     }

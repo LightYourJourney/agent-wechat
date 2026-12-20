@@ -134,9 +134,12 @@ sudo chown -R "$USER" ~/.agent-wechat
 
 ## 3. 检索相关
 
-### 3.1 `search_history` 提示索引为空
+### 3.1 检索 0 命中，信封带 `index_state`
 
-先跑 `agent-wechat export`（见 USAGE.md 场景三）。
+MCP 的检索类工具答 0 条时按**账号**说明原因（TOOLS.md「空答案」）：`account_not_imported`（该账号还没导入，
+别的账号可能有）→ 先跑 `agent-wechat export --account …`（见 USAGE.md 场景三）；`building` → 等导出 / 同步完成；
+`incomplete` → 最近一次同步没完整完成，跑 `agent-wechat doctor` 看原因再重跑 `export`；`unavailable` → 索引库读不出来，
+先按 §2 排查。没有 `index_state` 的 0 命中是真的没有匹配。
 
 ### 3.2 1-2 个字的查询很慢
 

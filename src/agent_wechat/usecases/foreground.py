@@ -47,6 +47,7 @@ def build_vectors_now(account: str | None, rebuild: bool, *,
                       progress: Callable[[int], None]) -> dict:
     """同步构建向量索引。account 省略 = **全部账号**（与其它用例相反，同 `build_vector_index`）；
     显式账号先校验索引里有没有它。占一条 `cli_vector` 在飞记录，理由同 `export_now`。"""
+    account = _core.norm_text("account", account)      # 空串不是「全部账号」
     if account:
         ensure_indexed_account(account)
     elif not store.DB_PATH.exists():

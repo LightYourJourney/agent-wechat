@@ -248,6 +248,24 @@ def _needs_index(fn: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
+def _index_note(account: str | None) -> dict:
+    """0 命中 / 空答案的「为什么空」：按**该账号**判索引状态（`usecases.index_state`）。
+
+    真没有匹配（账号已导入、索引完好）回 `{}`，信封保持原样；其余各态（索引不存在 / 不可用 /
+    导出在跑 / 该账号还没导入 / 最近一次同步没完整完成）给 `index_state` + `hint`。
+    文案里的工具名是 MCP 专属渲染，故留在这里，不放用例层。"""
+    return usecases.index_state(account).note(export="export_full_history",
+                                              tasks="get_task_status")
+
+
+def _with_index_note(res: dict, account: str | None) -> None:
+    """`res` 是 0 命中的信封：补上 `index_state`，hint 排在已有提示之前（不盖掉它）。"""
+    if note := _index_note(account):
+        old = res.get("hint")
+        res["index_state"] = note["index_state"]
+        res["hint"] = f"{note['hint']}；{old}" if old else note["hint"]
+
+
 def _msg_dict(m: reader.Message) -> dict:
     return {"msg_key": m.msg_key,
             "time": m.ts,
@@ -456,9 +474,8 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
                                       lambda c: build(1, start + c[0]))
         keep, seg_end = 1, start + take
     out = build(keep, seg_end)
-    if out["total"] == 0 and not usecases.index_ready():
-        # MCP 专属提示（文案里是工具名 export_full_history）；CLI 侧不打印，故不放用例层
-        out["hint"] = "本地索引为空：请先运行 export_full_history"
+    if out["total"] == 0:
+        _with_index_note(out, account)      # MCP 专属提示（工具名）；CLI 侧不打印，故不放用例层
     return out
 
 
@@ -480,6 +497,8 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     keep = mcp_budget.fit_budget(hits, newest_first=True)        # 按相似度排序：留下最相近的
     res["hits"], res["truncated"], res["untrusted"] = hits[:keep], keep < len(hits), True
     res["total"] = keep
+    if keep == 0:
+        _with_index_note(res, account)
     if keep < len(hits):
         res["omitted"] = len(hits) - keep
         # 下一页能不能取、提示说什么由用例答（窗口上限是业务规则）；这里只管截断与渲染
@@ -529,6 +548,8 @@ def search_messages(query: str, contact: str | None = None,
             h.pop("ranks", None)
     res["hits"] = kept
     res["total"] = keep
+    if keep == 0:
+        _with_index_note(res, account)
     res["truncated"] = bool(res.get("truncated", False)) or keep < len(hits)
     if keep < len(hits):
         usecases.trim_chat_names(res)
@@ -624,8 +645,8 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
     默认离线。贴纸需显式加 sticker 和 with_cdn=true，腾讯 CDN 明文 HTTP 传 filekey，失败计 counts.sticker.failed 不重试。"""
     private.refuse_mcp_out(out_dir)
     res = usecases.media_export(
-        contact, kinds=[k.strip() for k in kinds.split(",") if k.strip()],
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        contact, kinds=usecases.split_csv("kinds", kinds) or [],
+        months=usecases.split_csv("months", months),
         # EA-028：out_dir 此前只在**描述**里承诺、签名里没有——SDK 静默丢弃未知实参，
         # 「照描述行事」的调用落到默认根（与 export_chat 的 out_dir 组合即全死链，§12）。
         out_dir=out_dir,
@@ -649,12 +670,12 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
     按 by_kind 看状态。exported 有 path，exportable 本体可导（视频可能仅缩略图），gone 本机缺失（图片视频常见，贴纸可用 export_chat_media 加 sticker 和 with_cdn=true），none 类型不支持。
     truncated 时 counts/by_kind 仅本页，传 cursor=next_cursor。查无记录且无截断时按当前索引回答，无需额外导出。"""
     private.refuse_mcp_out(out_dir)
-    key_list = [k.strip() for k in keys.split(",") if k.strip()] if keys else None
+    key_list = usecases.split_csv("keys", keys)
     usecases.check_keys_count(key_list or [], usecases.MAX_MEDIA_KEYS)
     res = usecases.message_media(
         contact,
         keys=key_list,
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        months=usecases.split_csv("months", months),
         limit=limit, cursor=cursor, out_dir=out_dir, account=account,
         deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
@@ -664,7 +685,7 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
                                "kind": s.kind, "status": s.status, "path": s.path}.items()
              if v not in (None, "")} for s in res.states]
     unanswered = list(res.unanswered) if keys else []
-    empty_hint = not res.states and not usecases.index_ready()
+    empty_note = _index_note(account) if not res.states else {}
 
     def _build(keep: int, u_keep: int) -> dict[str, Any]:
         # by_kind 由用例层从 states 派生（cli.py 读的是同一份）：两个入口逐字重复过这段推导，
@@ -677,12 +698,12 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
             "messages": msgs[:keep], "degraded": [d.envelope() for d in page.degraded]}
         if page.next_cursor is not None:
             out["next_cursor"] = page.next_cursor
-        if empty_hint:
-            # 与 search_history 同一个道理（文案是 MCP 专属渲染，故留在这里）：索引里一条消息
-            # 都没有时，上面那份信封（counts 全 0、messages 为空、degraded 为空）与「这个会话
-            # 没有媒体消息」逐字节相同，不给 hint 就无从区分。`not res.states` 是**便宜的前置
-            # 条件**——非空答案不必再去开一次索引库。
-            out["hint"] = "本地索引为空：请先运行 export_full_history"
+        if empty_note:
+            # 与 search_history 同一个道理（文案是 MCP 专属渲染，故留在这里）：该账号在索引里
+            # 没有记录（或索引不可用 / 正在导入）时，上面那份信封（counts 全 0、messages 为空、
+            # degraded 为空）与「这个会话没有媒体消息」逐字节相同，不给 hint 就无从区分。
+            # `not res.states` 是**便宜的前置条件**——非空答案不必再去开一次索引库。
+            out["index_state"], out["hint"] = empty_note["index_state"], empty_note["hint"]
         actions: list[str] = []
         if keep < len(msgs):
             actions.append("传 cursor=next_cursor 续取")
@@ -720,7 +741,7 @@ def export_moments(contact: str | None = None, months: str | None = None,
     private.refuse_mcp_out(out_dir, default_root=moments.export_root())
     res = usecases.moments_export(
         contact,
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        months=usecases.split_csv("months", months),
         out_dir=out_dir,                                # EA-028：描述承诺过、签名此前没有
         with_media=with_media, limit=limit, account=account,
         deny=retrieval.denied_chat_ids())
@@ -752,9 +773,9 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
     private.refuse_mcp_out(out_dir)
     res = usecases.chat_export(
         contact,
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        months=usecases.split_csv("months", months),
         limit=limit,
-        formats=tuple(f.strip() for f in format.split(",") if f.strip()),
+        formats=tuple(usecases.split_csv("format", format) or ()),
         out_dir=out_dir, account=account, deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
@@ -781,7 +802,7 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
     """取指定会话的引用、链接、文件、转账等 appmsg 及 extras 位置、名片。keys 逗号分隔≤50 个 msg_key，未答见 unanswered，parts/extras/unanswered 超预算分别按 omitted_keys/omitted_extra_keys/omitted_unanswered 分批再查；结果顶层带 untrusted。
     parts 含 kind/kind_name、title、fields（路径值对，已剔凭据）、quote/link/file/transfer、可空 ref_msg_key。合并转发 children≤200 条×500 字，超限见 children_omitted/children_clipped。
     unparsed/rejected/dropped_blobs 计解析失败、拒绝危险载荷和凭据块。金额与双方用户名照实返回。缺内容按 degraded 和 hint 跑 agent-wechat appmsg rebuild，extras 需另跑 agent-wechat extras rebuild，缺失无提示。"""
-    key_list = [k.strip() for k in keys.split(",") if k.strip()]
+    key_list = usecases.split_csv("keys", keys) or []
     usecases.check_keys_count(key_list, usecases.MAX_PART_KEYS)
     res = usecases.message_parts(contact, keys=key_list, account=account,
                                  deny=retrieval.denied_chat_ids())
@@ -816,6 +837,10 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
         # 「没回填」/「这几条 appmsg 缺内容」的降级与下一步由用例结果答（判据与文案同处）
         "degraded": list(res.degraded), "untrusted": True}
     base_hints = [res.hint] if res.hint else []
+    if not parts and not extras and (note := _index_note(account)):
+        # 空答案先自证是哪一种空：该账号还没导入，比「msg_parts 没回填」更根本
+        base["index_state"] = note["index_state"]
+        base_hints.insert(0, note["hint"])
 
     def _render(kp: int, ke: int, uk: int) -> dict[str, Any]:
         payload = {**base, "truncated": False,

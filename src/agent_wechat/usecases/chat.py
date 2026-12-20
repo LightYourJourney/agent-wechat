@@ -132,6 +132,8 @@ def account_status(account: str | None = None) -> dict:
     **显式给了 account 就校验目录**（与其它工具同一条通用约定）：此前不校验，名字打错时
     答 `key_ready: false`，把 agent 引向「重新 bootstrap」——修错了方向。
     """
+    account = _core.norm_text("account", account)      # 空串不是「当前账号」
+    acc_mod.invalidate()                   # 用户在核对账号：答此刻的，并刷新缓存
     st = acc_mod.status()
     acct = acc_mod.resolve_account(account) if account else st.current
     ready = bool(acct and keys.load_cached_hex(private.bare_wxid(acct)))
@@ -178,7 +180,7 @@ def timeline(chat_id: str, *, account: str | None = None,
              before_ts: int | None = None, before_local_id: int | None = None,
              before_msg_key: str | None = None, limit: int = 50) -> dict:
     """工作台时间线：从**索引**分页读，不经微信库、不返回全量。"""
-    acct = account or acc_mod.resolve_account(None)
+    acct = _core.norm_text("account", account) or acc_mod.resolve_account(None)
     if not chat_id:
         raise errors.ContactNotFound("会话不能为空")
     try:
@@ -194,7 +196,7 @@ def timeline(chat_id: str, *, account: str | None = None,
 def chats(account: str | None = None, query: str = "", limit: int = 50, *,
           deny: frozenset[str] = frozenset()) -> list[dict]:
     """会话选择器：索引里出现过的会话（有界、不读微信库）。"""
-    acct = account or acc_mod.resolve_account(None)
+    acct = _core.norm_text("account", account) or acc_mod.resolve_account(None)
     try:
         with store.open() as con:
             return store.chats_in_index(con, acct, query=query, deny=deny,
@@ -275,7 +277,7 @@ def export_plan(contact: str | None = None, full: bool = False,
                 deny: frozenset[str] = frozenset()) -> ExportPlan | NeedConfirm:
     """导出目标解析：歧义/未命中和其它工具同一策略（不再自成一派）。
     `deny` 只用于过滤歧义候选；`export_full_history` 本身按文档不受 DENY 约束。"""
-    ctx = _core.ChatContext(account)
+    ctx = _core.ChatContext(account, fresh=True)
     chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
@@ -372,14 +374,15 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
     `out_dir` 落在微信容器目录之内时**拒绝**（C-11）——在任何读取之前叫停。
     `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
     """
+    contact = _core.need_text("contact", contact)
+    validate_months(months)                  # 参数错在任何解析与读取之前叫停
     if out_dir:
         private.refuse_container_out(out_dir)
-    ctx = _core.ChatContext(account)
+    ctx = _core.ChatContext(account, fresh=True)
     chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny, shown=contact)
-    validate_months(months)
     after_ts = before_ts = None
     if months:
         bounds = media.month_bounds(months)
@@ -663,6 +666,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     索引库读不了抛 `errors.IndexUnavailable`（不是空结果）：一个空 `parts` 只会把「库坏了」
     谎报成「这些消息没有可读内容」——与 `message_media` 同款翻译。
     """
+    contact = _core.need_text("contact", contact)
     if not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     ctx = _core.ChatContext(account)
@@ -817,7 +821,7 @@ def _index_account(account: str | None, con: sqlite3.Connection) -> str | None:
     唯一一个就直接用，一个都没有返回 None（按 md5 标签回落），多个账号无法代替用户选择，
     报账号错误并列出候选。这样在没有微信运行态的环境里重建索引页也能成功。"""
     try:
-        return _core.ChatContext(account).account
+        return _core.ChatContext(account, fresh=True).account
     except errors.AccountNotFound:
         if account is not None:
             raise
