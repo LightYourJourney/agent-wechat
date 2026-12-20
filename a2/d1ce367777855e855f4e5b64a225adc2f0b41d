@@ -1,0 +1,41 @@
+src/agent_wechat/purge.py
+  s_b885f4d47f0229::t_46ca8379c01145 112
+  s_b885f4d47f0229::t_ead7cf41bce98f 263
+  s_b885f4d47f0229::t_6fcd7f3848f46f 28,108-111,196-198,628-630,632-633
+tests/test_cli.py
+  s_b885f4d47f0229::t_46ca8379c01145 456-459
+tests/test_retention.py
+  s_b885f4d47f0229::t_46ca8379c01145 238
+  s_b885f4d47f0229::t_199f3c19100820 1-5,7-237,239-336,343-349,351-527,529-532,534-595,599-622
+  s_b885f4d47f0229::t_5d5c727aad960f 337-342,350
+  s_b885f4d47f0229::t_e09be03ffbdab4 6,528,533
+  s_b885f4d47f0229::t_ec04480400bf52 596-598
+src/agent_wechat/cli.py
+  s_b885f4d47f0229::t_0de50ea07d86e7 482-510,515-530,996,1558-1568
+  s_b885f4d47f0229::t_bca9ad7af2e4b8 972-978,993-995,997-1002,1087-1096,1615-1617
+  s_b885f4d47f0229::t_ec04480400bf52 511-514
+  s_b885f4d47f0229::t_efafc3d0f8894c 1569
+src/agent_wechat/retention.py
+  s_b885f4d47f0229::t_ead7cf41bce98f 234-251
+  s_b885f4d47f0229::t_46ca8379c01145 224
+  s_b885f4d47f0229::t_1333a2d79cf8bb 27,453-454,517-519,522,524-527,529
+  s_b885f4d47f0229::t_8e29b2a669c5b9 445
+  s_b885f4d47f0229::t_29f704b450e359 1-26,28-29,31-223,225-233,252-438,440-444,446-452,455-516,520-521,523,528,530-553
+  s_b885f4d47f0229::t_88e857a5d3baae 30,439
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a2d1ce367777855e855f4e5b64a225adc2f0b41d",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "unknown"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
