@@ -1,0 +1,64 @@
+CONTEXT.md
+  s_b885f4d47f0229::t_d85552f416a0c3 74-80
+tests/test_mcp_same_second.py
+  s_b885f4d47f0229::t_c3673bbf76f8f9 160,290,292,312,328,351-357
+  s_b885f4d47f0229::t_7231ba30d2de7d 59,303,314,318-319,332,342
+  s_b885f4d47f0229::t_7e00c745aa9c5f 251,257-259
+  s_b885f4d47f0229::t_499b806e5613c3 1-58,60-118,121-159,161-250,252-254,256,260-288,291,293-302,304-311,315-317,320-327,329-331,333-336,338-341,343-345,347-350,365-379,381-384
+  s_b885f4d47f0229::t_172cbdc8833e71 313,337,346,358-364
+  s_b885f4d47f0229::t_3d9a19606a43a2 119-120,255,289,380
+tests/test_mcp_budget_fit_axes.py
+  s_b885f4d47f0229::t_3c525fba554ea8 20-21,90-91
+tests/test_mcp_paging_regressions.py
+  s_b885f4d47f0229::t_7f5909afd58d91 92-93,97-112
+tests/test_mcp_context_at.py
+  s_b885f4d47f0229::t_955bf24b2b05fc 221-222,224,227-233
+docs/MCP_EFFICIENCY.md
+  s_b885f4d47f0229::t_3f2a4204ff89a2 405-417
+tests/test_mcp_chat_hits.py
+  s_b885f4d47f0229::t_69be570c0cce8b 197,201,216
+src/agent_wechat/usecases/retrieve.py
+  s_b885f4d47f0229::t_0913919399e267 151
+  s_b885f4d47f0229::t_63dc0ba57e0853 4,6,21-66
+  s_b885f4d47f0229::t_d21e6e75d488ea 225-226
+  s_b885f4d47f0229::t_3ea053b8b41e86 138-150,152-183,187,199-200,203-204,207-208,210-214,223-224,227-229,235
+  s_b885f4d47f0229::t_7e00c745aa9c5f 202,215
+  s_b885f4d47f0229::t_cd8c15075aa41b 309-310,314-319,333,346-350,354,370-374
+  s_b885f4d47f0229::t_629fef22c220cb 67,201
+tests/test_store_retrieval_paging.py
+  s_b885f4d47f0229::t_69be570c0cce8b 254-255,259-269
+docs/TOOLS.md
+  s_b885f4d47f0229::t_7e00c745aa9c5f 391
+  s_b885f4d47f0229::t_3f2a4204ff89a2 251
+  s_b885f4d47f0229::t_aa7c25f9d66083 442-450,1320,1341,1343-1347,1353-1355
+src/agent_wechat/usecases/__init__.py
+  s_b885f4d47f0229::t_cd8c15075aa41b 52-55
+src/agent_wechat/mcp_budget.py
+  s_b885f4d47f0229::t_d21e6e75d488ea 207-214,336
+src/agent_wechat/retrieval.py
+  s_b885f4d47f0229::t_35491d05327ae6 522-523,528-533,538-541,548-549,551,553,560,563-564,577-578
+src/agent_wechat/mcp_server.py
+  s_b885f4d47f0229::t_7fd1390f947617 368
+  s_b885f4d47f0229::t_7e00c745aa9c5f 396
+  s_b885f4d47f0229::t_3c525fba554ea8 426,430,586
+  s_b885f4d47f0229::t_d85552f416a0c3 36
+  s_b885f4d47f0229::t_77e1af23d214ee 362-367,369-386,391-392,398-399,409-411,414-425,427-429,431-459,461-462,544,546-547,549,553-555,560-585,587-611
+docs/adr/0005-same-second-pagination.md
+  s_b885f4d47f0229::t_7e00c745aa9c5f 33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2d27eee735488fabecb25377ffb13ecccc2eeac1",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
