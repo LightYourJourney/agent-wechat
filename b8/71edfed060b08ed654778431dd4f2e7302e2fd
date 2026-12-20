@@ -1,0 +1,40 @@
+tests/test_reader_tasks_regressions.py
+  s_b885f4d47f0229::t_d567dce685561f 178-179
+tests/test_purge_registry_failclosed.py
+  s_b885f4d47f0229::t_c5b665e0a32a54 19,22,24,33,36-37,39-41,44-46,48-51,53,57-84,86-100,102-144
+  s_b885f4d47f0229::t_890e3f4f29bbdc 85
+  s_b885f4d47f0229::t_8ece0735aa011d 1-18,20,23,25-28,34-35,38,42-43,47,52,54-56
+  s_b885f4d47f0229::t_f86add0bcb21d7 21,101
+  s_b885f4d47f0229::t_b8bc6c436ad51b 29-32
+src/agent_wechat/purge.py
+  s_b885f4d47f0229::t_890e3f4f29bbdc 773-774
+  s_b885f4d47f0229::t_f86add0bcb21d7 779-780,853-854,1576
+docs/USAGE.md
+  s_b885f4d47f0229::t_8a9524cdaa64fb 758-761
+src/agent_wechat/tasks.py
+  s_b885f4d47f0229::t_f86add0bcb21d7 263-276,372-375,569,572-575,582-583
+docs/audit/quality-followups-01-02-07.md
+  s_b885f4d47f0229::t_e8ad172ace2a91 1-63
+  s_b885f4d47f0229::t_f56dedc5cef36c 64-70
+docs/TROUBLESHOOTING.md
+  s_b885f4d47f0229::t_8a9524cdaa64fb 135-143,145
+  s_b885f4d47f0229::t_43b4f9a2a14b76 144
+tests/test_purge.py
+  s_b885f4d47f0229::t_48dec5481135dd 2425
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b871edfed060b08ed654778431dd4f2e7302e2fd",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
