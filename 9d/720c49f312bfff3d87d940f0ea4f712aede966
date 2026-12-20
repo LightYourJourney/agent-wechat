@@ -1,0 +1,38 @@
+docs/DATA_MODEL.md
+  s_b885f4d47f0229::t_48e5cab9d2e7e3 371,590,593,748-781
+docs/audit/quality-01a-data-retention.md
+  s_b885f4d47f0229::t_ee57aa5c5adb2f 1-63
+  s_b885f4d47f0229::t_b0c08cd8efc3c6 64-72
+docs/SECURITY.md
+  s_b885f4d47f0229::t_85c9069c9fa452 287-291
+docs/USAGE.md
+  s_b885f4d47f0229::t_48e5cab9d2e7e3 675-691,866-867,887-910
+  s_b885f4d47f0229::t_844e9c65021bc4 934-936
+  s_b885f4d47f0229::t_6720db2b4fbc95 911
+docs/ARCHITECTURE.md
+  s_b885f4d47f0229::t_85c9069c9fa452 60-62
+CONTEXT.md
+  s_b885f4d47f0229::t_844e9c65021bc4 18-24
+docs/FAQ.md
+  s_b885f4d47f0229::t_85c9069c9fa452 112-113,116-117
+docs/TROUBLESHOOTING.md
+  s_b885f4d47f0229::t_85c9069c9fa452 209
+docs/TOOLS.md
+  s_b885f4d47f0229::t_85c9069c9fa452 1232
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9d720c49f312bfff3d87d940f0ea4f712aede966",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "unknown"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
