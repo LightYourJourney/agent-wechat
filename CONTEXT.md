@@ -15,6 +15,13 @@
 （`errors.PrivateArtifactRefused`）统一归 `private.py`。出处：`private.py`、
 [docs/SECURITY.md](docs/SECURITY.md)、[ADR-0001](docs/adr/0001-private-artifacts-module.md)。
 
+## 人工数据（manual data）
+`index.db` 里无法从微信重导的记录：事实主张与证据（`fact_claim` / `fact_evidence`，含确认 / 撤回 / 争议状态与备注）、
+人工编辑或删除过的 OCR/ASR 文本（`derived_text` 的 `edited` / `deleted` 行）与删除墓碑（`derived_tombstone`）。
+「只能部分重建」另指微信里已删除、只剩索引里一份的消息与机器识别的 OCR/ASR。`purge --index` / `--all` 会永久删掉它们
+（**数据销毁**，区别于**索引修复**与**索引重建**）；`manual export / verify / import` 提供本地导出与恢复。
+唯一来源：`retention.py` 的 `CATALOG` / `BEHAVIORS`、[docs/DATA_MODEL.md](docs/DATA_MODEL.md) §15。
+
 ## 会话（chat_id）
 一段对话的稳定标识：`wxid_*`（单聊）、`*@chatroom`（群）、`gh_*`（公众号）或
 `filehelper`。出处：`reader.is_chat_id`。

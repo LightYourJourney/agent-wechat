@@ -57,7 +57,9 @@ src/agent_wechat/
 │   ├── foreground.py 前台写盘编排：CLI export / vector-build 的登记 + 执行、无索引时的 purge --chat
 │   └── moments.py  朋友圈导出
 ├── purge.py        数据销毁：清单 → 计划 → 执行 → 核查（只做 CLI，不进 MCP）
-├── exclusions.py   被销毁会话的排除清单（`exclusions.db` 的墓碑；**唯一不可重建的产物**，
+├── retention.py    `index.db` 数据分类与重建能力（单一来源）、销毁前的人工记录盘点、
+│                   人工数据的导出 / 校验 / 恢复（`manual`，CLI）
+├── exclusions.py   被销毁会话的排除清单（`exclusions.db` 的墓碑；**不可重建的独立文件**，
 │                   由 `store.connect()` ATTACH 进来，写入端的拦截判据与写入同事务）
 ├── webui.py       本地只读工作台（Phase 07）：stdlib HTTP + loopback/Host/访问令牌头/CSP；
 │                   无文件服务、无访问日志、无遥测；只调用 core/usecases

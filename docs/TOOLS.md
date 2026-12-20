@@ -1229,7 +1229,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   解不开）…」），`hint` 为「请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史；之后仍没有的是载荷
   为空或解不开的 appmsg」（表空时不叠加这条）。
 - 索引库打不开 / 读不了（损坏、半拷贝的 WAL、权限）→ `{"error": "本地检索库不可用：…",
-  "hint": "索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm / -journal）后重跑一次导出即可重建"}`（只有「索引还不存在」才追加 MCP 命令名后缀），**不是**一个空
+  "hint": "索引库可能损坏；先别删索引：…`agent-wechat purge --index` 是数据销毁而不是修复…先用 CLI 的 `agent-wechat manual export <文件>` 备份人工数据…"}`（全文见 `errors.INDEX_REPAIR_HINT`）（只有「索引还不存在」才追加 MCP 命令名后缀），**不是**一个空
   `parts`——空答案会把「库坏了」谎报成「没有可读内容」。
 - 会话在 `AGENT_WECHAT_DENY` 里时返回 error（见「通用约定」）。
 - **不联网、不写微信目录、不写任何产物**：只读本地检索库；`contact` 的解析要读一次
