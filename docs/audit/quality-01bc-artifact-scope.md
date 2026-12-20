@@ -71,8 +71,7 @@
 
 ## 测试结果
 - 基线（改动前）`pytest tests/ -q`：3384 passed（3 个 vulture 失败系新文件未接线时的中间态）。
-- 改动后全量：`3399 passed, 2 failed`（`test_container_out_gate::…moments_export_writes_into_plain_tmp_dir` 与由它引起的 `test_b_mapping`）→ 修正后这两个及 `test_media / test_vulture_gate / test_regress_security_gates / test_core_layering` 单独重跑通过；新增测试文件 18 passed。
-  最终全量结果见主代理汇总（本报告提交后再跑一次）。
+- 改动后（最终提交、全量，其他代理并行在跑故耗时偏长）：`.venv/bin/python -m pytest tests/ -q` → **3405 passed, 9 deselected**（432 s）。中途一轮全量曾有 2 条失败（`test_container_out_gate` 的朋友圈产物路径与由它引起的 `test_b_mapping`），已按新契约修正。
 - `ruff check --select F src spike`：All checks passed；`pyright`（改过的 src 文件）：0 errors；`scripts/check_import_cycles.py`：无环。
 
 ## 剩余风险 / 延期
