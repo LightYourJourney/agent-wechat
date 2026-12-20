@@ -208,3 +208,41 @@ def test_unreadable_registry_is_an_error_not_an_empty_list_or_unknown_task(tmp_p
     finally:
         os.chmod(path, 0o600)
     assert tasks.status(other["id"])["status"] != "done"          # 权限恢复后照常答
+
+
+# ---------- 导出入口的读侧 sqlite 故障：只抛项目异常，不留半截状态，重跑收敛 ----------
+
+@pytest.mark.parametrize("loader", ["load_export_watermarks", "load_export_anchors",
+                                    "load_audit_cursors"])
+def test_export_start_up_reads_raise_project_errors_not_raw_sqlite(home, monkeypatch, loader):
+    """复现（修前红，语句级注入扫描发现）：`run_export` 起手读水位线 / 锚点 / 回看游标时遇到磁盘 I/O
+    错误（库页损坏、WAL 恢复失败），裸 `sqlite3.OperationalError` 穿出 core——CLI 打 traceback，
+    MCP 任务记「OperationalError: disk I/O error」。其余 185 个语句注入点都已收口成项目异常。"""
+    import sqlite3
+
+    from agent_wechat import export
+
+    class R:
+        audit_marks: dict = {}
+        skipped_shards: list = []
+
+        def iter_all(self, **kw):
+            yield [], [], []
+
+    def boom(*a, **kw):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(store, loader, boom)
+    partial = []
+    with pytest.raises(errors.IndexUnavailable):
+        export.run_export("wxid_a", _reader_factory=lambda a: R(), audit_rows=100,
+                          on_partial=lambda n, s: partial.append((n, s)))
+    assert partial == [(0, 0)], "失败时仍要把已提交的计数（此处为 0）报给调用方"
+    monkeypatch.undo()
+    # monkeypatch.undo 把 conftest 的隔离 patch 也撤了——重新指回临时目录后，同一份导出重跑成功
+    from agent_wechat import private
+    h = home
+    monkeypatch.setattr(private, "HOME_DIR", h)
+    monkeypatch.setattr(store, "DB_PATH", h / "index.db")
+    monkeypatch.setattr(tasks, "TASKS_FILE", h / "tasks.json")
+    assert export.run_export("wxid_a", _reader_factory=lambda a: R(), audit_rows=100) == 0
