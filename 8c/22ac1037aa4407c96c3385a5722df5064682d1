@@ -1,0 +1,39 @@
+tests/test_mcp_short_keys.py
+  s_b885f4d47f0229::t_06b10b076fbdd3 98
+docs/TOOLS.md
+  s_b885f4d47f0229::t_910a9aa0197995 621,623,629-631
+  s_b885f4d47f0229::t_2177fe7c760d09 258-259,1316,1321
+  s_b885f4d47f0229::t_1e50fb0a67043e 233,235
+src/agent_wechat/usecases/retrieve.py
+  s_b885f4d47f0229::t_1cb7e66ce73735 279-281,298-304
+src/agent_wechat/mcp_server.py
+  s_b885f4d47f0229::t_2041cd03874c77 382,487,652
+  s_b885f4d47f0229::t_c25e57bd21315f 532-538,582-583
+  s_b885f4d47f0229::t_aef9f337d46ee9 350-351,359-362,451,572-573,611,711,844
+skills/wechat-reply/SKILL.md
+  s_b885f4d47f0229::t_7ce1c0e735cc07 11-12,15-25
+tests/test_mcp_context_at.py
+  s_b885f4d47f0229::t_61d5fb736863e0 245-247
+tests/test_mcp_round3.py
+  s_b885f4d47f0229::t_61d5fb736863e0 244-245
+tests/test_mcp_shapes_p5.py
+  s_b885f4d47f0229::t_99328130bac197 1-94
+tests/test_mcp_recent_budget.py
+  s_b885f4d47f0229::t_06b10b076fbdd3 65,70
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8c22ac1037aa4407c96c3385a5722df5064682d1",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
