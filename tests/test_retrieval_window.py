@@ -234,7 +234,9 @@ def test_semantic_only_mode_also_reports_the_window_edge(monkeypatch):
     _seed(_rows(101))
     _build_vector(monkeypatch)
     res = retrieval.search_messages(WORD, account=ACCT, mode="semantic", limit=100)
-    assert res["total"] == 100 and res["truncated"] is True and res["window_exhausted"] is True
+    # 语义一路窗口取满：如实给 window_exhausted，但不计入 truncated（按相似度排名的近邻没有「全部」，
+    # 见 `test_retrieval_semantic_truncated`；Phase 05-B 把 Phase 03 的「语义也置 truncated」改了）
+    assert res["total"] == 100 and res["truncated"] is False and res["window_exhausted"] is True
     res = retrieval.search_messages(WORD, account=ACCT, mode="semantic", limit=100,
                                     chat_id=OTHER)
     assert res["total"] == 0 and res["truncated"] is False and "window_exhausted" not in res
