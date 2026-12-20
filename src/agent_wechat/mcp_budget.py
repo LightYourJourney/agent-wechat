@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import itertools
 import json
 import time
 from collections.abc import Callable, Collection, Sequence
@@ -208,7 +209,12 @@ def fit_budget(items: list[dict], *, newest_first: bool,
                token_budget: int | None = None,
                char_budget: int | None = None) -> int:
     """从最该留的一头（最新 / 排名最前）起累计条目体积，token 或字符超出预算就停，返回能留下
-    的条数；至少留一条（单条本身超预算也照给，宁可大也不给空结果）。按 Agent 实际收到的形态估。"""
+    的条数；至少留一条（单条本身超预算也照给，宁可大也不给空结果）。按 Agent 实际收到的形态估。
+
+    口径：**偏保守、不偏小**——每条按「自己的紧凑 JSON 的估 token 向上取整 + 1 个逗号」累加，
+    取整和逗号让它比整份序列化多算约 1–2 token / 条（不超预算是保证，恰好用满不是）；`envelope`
+    给全顶层字段（含截断时才有的 hint / next_* ）才算得准——没给的字段不在账里，调用方要留够余量
+    或改走 `fit_axes`（按整份响应判定）。"""
     tb, cb = _budgets(token_budget, char_budget)
     names = (envelope or {}).get("chats", {})
     charged = set((envelope or {}).get("chat_hits", {}))
@@ -249,11 +255,35 @@ def whole_second(ts_newest_first: Sequence[int | None], keep: int) -> int:
 
 @dataclass(frozen=True)
 class Axis:
-    """预算裁剪的一个前缀轴：最多 `size` 条、每条价值 `weight`、至少保留 `min_keep` 条。"""
+    """预算裁剪的一个前缀轴：最多 `size` 条、每条价值 `weight`（正整数）、至少保留 `min_keep` 条。"""
 
     size: int
     weight: int
     min_keep: int = 0
+
+    def __post_init__(self) -> None:
+        if self.weight < 1:
+            raise ValueError("Axis.weight 必须是正整数（最优解的剪枝与并列判定依赖它）")
+
+
+def _last_true(lo: int, hi: int, pred: Callable[[int], bool]) -> int:
+    """`pred` 在 `[lo, hi]` 上单调（真…真假…假）且 `pred(lo)` 为真时，返回最大的真点。
+    从 `lo` 起倍增探测再二分：答案离 `lo` 越近判定越少（扫描前沿时相邻两步的答案相差很小）。"""
+    step, good = 1, lo
+    while good < hi:
+        probe = min(good + step, hi)
+        if pred(probe):
+            good, step = probe, step * 2
+        else:
+            hi = probe - 1
+            break
+    while good < hi:
+        mid = (good + hi + 1) // 2
+        if pred(mid):
+            good = mid
+        else:
+            hi = mid - 1
+    return good
 
 
 def fit_axes(axes: Sequence[Axis], render: Callable[[tuple[int, ...]], Any], *,
@@ -265,7 +295,23 @@ def fit_axes(axes: Sequence[Axis], render: Callable[[tuple[int, ...]], Any], *,
     （`for_agent` + 紧凑 JSON）做唯一判据，绝不估算近似尺寸。目标函数：各轴 `weight × 条数`
     之和最大；并列时按轴顺序依次优先保留更多前缀（主内容轴 > 辅助轴 > 未答键）。
     `min_keep` 全部保留（主内容轴至少 1 条）；预算再紧也返回这组最小保留。
-    可行性随各轴条数单调（少留只会更短）——两个调用方都满足这一前提。
+
+    **可行性不随条数全局单调**：只要某轴没留全，响应里就多出 `truncated` / `hint` /
+    `omitted_*` / `next_cursor` 这些元数据；它们可能比少放的那几条还长（375 个未命中键全放得下，
+    少放 1 个反而超预算）。所以不能直接对条数做二分。算法分三步：
+
+    1. 先判**全量**（各轴留全）：放得下就是最优——权重全正，任何别的组合得分都更低。
+    2. 否则每个轴只有两种形态：留全（`c = size`）或没留全（`min_keep ≤ c < size`）。按形态
+       把搜索空间划成至多 `2^轴数` 个**区域**；区域内元数据的结构固定，只剩计数的位数与
+       omitted 列表的长度随条数变化。
+    3. 区域内可行性对各轴条数单调（少留一条只会更短）——前提是 `render` 满足：**多省略一条
+       新增的元数据不长于那一条自己的序列化**（省略键 / 计数位数都远短于被省的条目；真实渲染器
+       `get_message_media` / `get_message_parts` 在 `tests/test_mcp_budget.py` 里用随机数据与
+       穷举参考实现逐一核对）。区域内用扫描前沿找最优，区域间按上界排序并剪枝。
+
+    判定次数：全量 1 次 + 每个区域 O(各轴长度之和) 级（2 轴前沿扫描 O(size0 + size1)，
+    3 轴枚举首轴再扫后两轴 O(size0 × (size1 + size2))，上界剪枝再减）；每次判定一次完整序列化。
+    判定结果按条数向量缓存，内存只多存布尔值。
     """
     if not axes:
         return ()
@@ -273,94 +319,74 @@ def fit_axes(axes: Sequence[Axis], render: Callable[[tuple[int, ...]], Any], *,
     sizes = tuple(max(0, a.size) for a in axes)
     weights = tuple(a.weight for a in axes)
     mins = tuple(min(max(0, a.min_keep), s) for a, s in zip(axes, sizes))
+    n = len(axes)
     cache: dict[tuple[int, ...], bool] = {}
 
     def fits(counts: tuple[int, ...]) -> bool:
         ok = cache.get(counts)
         if ok is None:
             text = _serialized_agent_json(render(counts))
-            ok = est_tokens(text) <= tb and len(text) <= cb
+            ok = len(text) <= cb and est_tokens(text) <= tb
             cache[counts] = ok
         return ok
 
-    def score(counts: tuple[int, ...]) -> int:
-        return sum(w * c for w, c in zip(weights, counts))
-
     def key(counts: tuple[int, ...]) -> tuple[int, ...]:
-        return (score(counts), *counts)
+        return (sum(w * c for w, c in zip(weights, counts)), *counts)
 
-    if not fits(mins):
-        return mins
+    if fits(sizes):
+        return sizes
 
-    n = len(axes)
-    if n == 2:
-        # Pareto 前沿扫描：k0 从可行最大前缀递减，k1 随 k0 减小单调不减；每步只做一次
-        # 可行性判定，总判定次数 O(size0 + size1)。
-        m0, m1 = mins
-        s0, s1 = sizes
-        lo, hi = m0, s0
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if fits((mid, m1)):
-                lo = mid
-            else:
-                hi = mid - 1
-        k0, k1 = lo, m1
-        best: tuple[int, ...] | None = None
-        while k0 >= m0:
-            if fits((k0, k1)):
-                while k1 < s1 and fits((k0, k1 + 1)):
-                    k1 += 1
-                cand = (k0, k1)
-                if best is None or key(cand) > key(best):
-                    best = cand
-            k0 -= 1
-        return best if best is not None else mins
+    # 每个轴的形态：留全（c == size），或没留全（mins ≤ c ≤ size-1，仅当 mins < size）。
+    modes = [[(s, s)] + ([(m, s - 1)] if m < s else []) for m, s in zip(mins, sizes)]
+    regions = [(tuple(lo for lo, _ in combo), tuple(hi for _, hi in combo))
+               for combo in itertools.product(*modes)]
+    regions = [r for r in regions if r[1] != sizes]            # 全量已判过（不可行）
+    regions.sort(key=lambda r: key(r[1]), reverse=True)
 
-    # 其余（1 轴或 3+ 轴）：前 n-1 轴枚举 + 最后一轴二分，带权重上界剪枝与贪心初始解。两处调用方最多 3 轴。
-    suffix_max = [0] * (n + 1)
-    for i in range(n - 1, -1, -1):
-        suffix_max[i] = suffix_max[i + 1] + weights[i] * sizes[i]
-    greedy = list(mins)
-    for i in range(n):
-        lo, hi = greedy[i], sizes[i]
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            cand = tuple(greedy[:i]) + (mid,) + tuple(greedy[i + 1:])
-            if fits(cand):
-                lo = mid
-            else:
-                hi = mid - 1
-        greedy[i] = lo
-    best = tuple(greedy)
-    best_key = key(best)
-    suffix_mins = [mins[i + 1:] for i in range(n)]
+    best: tuple[int, ...] | None = None
+    best_key: tuple[int, ...] | None = None
 
-    def search(idx: int, prefix: tuple[int, ...], partial: int) -> None:
+    def consider(cand: tuple[int, ...]) -> None:
         nonlocal best, best_key
-        if idx == n - 1:
-            lo, hi = mins[idx], sizes[idx]
-            if not fits(prefix + (lo,)):
-                return
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if fits(prefix + (mid,)):
-                    lo = mid
-                else:
-                    hi = mid - 1
-            cand = prefix + (lo,)
-            k = key(cand)
-            if k > best_key:
-                best, best_key = cand, k
-            return
-        w = weights[idx]
-        for c in range(sizes[idx], mins[idx] - 1, -1):
-            partial_c = partial + w * c
-            if partial_c + suffix_max[idx + 1] < best_key[0]:
-                break
-            if not fits(prefix + (c,) + suffix_mins[idx]):
-                continue
-            search(idx + 1, prefix + (c,), partial_c)
+        k = key(cand)
+        if (best_key is None or k > best_key) and fits(cand):
+            best, best_key = cand, k
 
-    search(0, (), 0)
-    return best
+    def dominated(upper: tuple[int, ...]) -> bool:
+        """`upper` 逐轴不小于子空间里的每个候选；权重全正 ⇒ 它的 key 也不小于它们的 key。"""
+        return best_key is not None and key(upper) <= best_key
+
+    def search_box(lo: tuple[int, ...], hi: tuple[int, ...]) -> None:
+        """区域 `[lo, hi]`（逐轴闭区间）里找最优；调用前已确认 `fits(lo)`，区域内单调。"""
+        if n == 1:
+            consider((_last_true(lo[0], hi[0], lambda c: fits((c,))),))
+            return
+
+        def descend(i: int, prefix: tuple[int, ...]) -> None:
+            if i == n - 2:                       # 最后两轴：沿可行前沿扫描
+                lo_a, lo_b, hi_b = lo[i], lo[i + 1], hi[i + 1]
+                if not fits(prefix + (lo_a, lo_b)):
+                    return
+                a = _last_true(lo_a, hi[i], lambda c: fits(prefix + (c, lo_b)))
+                b = lo_b
+                while a >= lo_a:
+                    if dominated(prefix + (a, hi_b)):
+                        break
+                    # 前沿随 a 减小单调不降：从上一步的 b 起接着往上找
+                    b = _last_true(b, hi_b, lambda c, a=a: fits(prefix + (a, c)))
+                    consider(prefix + (a, b))
+                    a -= 1
+                return
+            for c in range(hi[i], lo[i] - 1, -1):
+                if dominated(prefix + (c,) + hi[i + 1:]):
+                    break
+                if fits(prefix + (c,) + lo[i + 1:]):
+                    descend(i + 1, prefix + (c,))
+
+        descend(0, ())
+
+    for lo, hi in regions:
+        if dominated(hi) or not fits(lo):
+            continue
+        search_box(lo, hi)
+    return best if best is not None else mins
