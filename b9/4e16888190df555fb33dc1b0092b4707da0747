@@ -1,0 +1,32 @@
+tests/test_retrieval_consistency.py
+  s_b885f4d47f0229::t_36d906169f4b64 323,393-394,398-399
+  s_b885f4d47f0229::t_85cb23f716ad09 308
+  s_b885f4d47f0229::t_00d77597ebe6f6 368,376,388,396,409
+  s_b885f4d47f0229::t_2ecd25843c1ce5 136-151
+  s_b885f4d47f0229::t_3ac5413d774b80 1-135,152-307,309-322,324-342,346-358,360-367,369-375,377-387,389-392,395,397,400-408,410-411
+  s_b885f4d47f0229::t_ab624fc357d77c 343-345,359
+docs/TOOLS.md
+  s_b885f4d47f0229::t_b933e06d1745cc 595-598
+src/agent_wechat/retrieval.py
+  s_b885f4d47f0229::t_763e1f2b9f09a7 402
+src/agent_wechat/vector.py
+  s_b885f4d47f0229::t_91fb5c8b81500c 1502-1527,2706-2708
+docs/TROUBLESHOOTING.md
+  s_b885f4d47f0229::t_ec81f401541271 227
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b94e16888190df555fb33dc1b0092b4707da0747",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "unknown"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
