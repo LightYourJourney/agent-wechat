@@ -1,0 +1,19 @@
+docs/audit/quality-03-retrieval.md
+  s_b885f4d47f0229::t_3ca8871698bcae 1-91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4ec1cc19858832c4ec1aeca9b4bc344d07277e64",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "unknown"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
