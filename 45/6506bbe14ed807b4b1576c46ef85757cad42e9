@@ -1,0 +1,22 @@
+docs/adr/0006-module-boundaries-phase06.md
+  s_b885f4d47f0229::t_7efc40d82e8846 1-34
+docs/audit/quality-06-architecture.md
+  s_b885f4d47f0229::t_6dff27f4baf162 1-119
+  s_b885f4d47f0229::t_861c2d78aa38c5 120-125
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "456506bbe14ed807b4b1576c46ef85757cad42e9",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
