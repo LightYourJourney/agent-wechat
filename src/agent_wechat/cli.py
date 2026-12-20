@@ -335,6 +335,18 @@ def _require_index_for_cli() -> None:
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
 
 
+def _render_index_note(account: str | None) -> None:
+    """0 命中时说明「为什么空」（索引没建 / 读不出 / 正在导出 / 该账号没导入 / 上次同步不完整）。
+
+    判定与 MCP 同源（`usecases.index_state`）；真没有匹配时什么都不印。走 stderr，stdout 不变。
+    命令名是 CLI 专属渲染：用例只给状态，文案里的命令由入口填。"""
+    from . import usecases
+    note = usecases.index_state(account).note(export="`agent-wechat export`",
+                                              tasks="`agent-wechat doctor`")
+    if note:
+        print(f"提示：{note['hint']}", file=sys.stderr)
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     from . import store, usecases
     with store.readonly_scope():
@@ -349,6 +361,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
               f"{_matched_suffix(h)}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
+    if not res["hits"]:
+        _render_index_note(args.account)
     return 0
 
 
@@ -403,6 +417,8 @@ def cmd_retrieve(args: argparse.Namespace) -> int:
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    if not res.get("hits"):
+        _render_index_note(args.account)    # stderr：stdout 保持可被脚本直接 json 解析
     return 0
 
 
@@ -626,6 +642,8 @@ def cmd_semantic(args: argparse.Namespace) -> int:
         print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
               f"  distance={h['distance']:.4f}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
+    if not res["hits"]:
+        _render_index_note(args.account)    # 先说「为什么空」，再接下面各条既有提示
     if res.get("hint") == vector.SEMANTIC_CHAT_EMPTY_HINT:
         # 限定会话却一个向量都没有：与「确实没有命中」分开说
         print(f"下一步：{res['hint']}（CLI：`agent-wechat export --contact …` 后"

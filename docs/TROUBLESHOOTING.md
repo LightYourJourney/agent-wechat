@@ -141,6 +141,9 @@ MCP 的检索类工具答 0 条时按**账号**说明原因（TOOLS.md「空答�
 `incomplete` → 最近一次同步没完整完成，跑 `agent-wechat doctor` 看原因再重跑 `export`；`unavailable` → 索引库读不出来，
 先按 §2 排查。没有 `index_state` 的 0 命中是真的没有匹配。
 
+CLI 的 `search` / `semantic` / `retrieve` 同样判定：0 命中且不是「真没有匹配」时，stderr 打一行 `提示：…`（同样的五种原因，命令名是 CLI 的）；
+有命中、或真没有匹配时不打印任何额外内容，stdout 不变。
+
 ### 3.2 1-2 个字的查询很慢
 
 1–2 字查询走短词索引 `msg_short_fts`（索引库 v14 起），平时是毫秒级。只有升级后短词索引还在补建时才退回
