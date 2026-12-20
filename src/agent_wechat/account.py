@@ -46,8 +46,8 @@ def _owner_uid() -> int:
 
     只在 euid 为 0 时认 `SUDO_UID`：`sudo -u <本人>` 由 root/他人发起时，`SUDO_UID` 是**发起者**，
     而当前进程已是本人——拿发起者的 uid 去 pgrep 会找不到本人的微信。"""
-    sudo_uid = os.environ.get("SUDO_UID", "")
-    return int(sudo_uid) if os.geteuid() == 0 and sudo_uid.isdigit() else os.getuid()
+    caller = private.sudo_caller_uid()
+    return os.getuid() if caller is None else caller
 
 
 def wechat_pid() -> int | None:

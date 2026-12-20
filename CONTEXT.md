@@ -10,7 +10,7 @@
 ## 私有产物（private artifact）
 本工具在数据目录 / 导出目标里创建或持有的本地文件与目录：`index.db`、`exclusions.db`、
 `tasks.json`、`passphrase.json`、各类日志与锁、`tmp/`，以及 `media/` / `moments/` 等导出树。
-它们只属于当前用户：不得落进微信容器，不得经符号链接、属主不符或权限过宽的状态读写。
+它们只属于当前用户（以 root 跑在 sudo 下时为 sudo 发起者）：不得落进微信容器，不得经符号链接、属主不符或权限过宽的状态读写。
 容器/位置写闸门、私有文件族与目录树的 0600/0700 加固、安全/策略拒绝的错误类
 （`errors.PrivateArtifactRefused`）统一归 `private.py`。出处：`private.py`、
 [docs/SECURITY.md](docs/SECURITY.md)、[ADR-0001](docs/adr/0001-private-artifacts-module.md)。

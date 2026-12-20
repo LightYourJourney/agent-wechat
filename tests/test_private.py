@@ -807,7 +807,7 @@ def test_tighten_home_mode_still_refuses_other_owner_under_sudo(monkeypatch):
         private._tighten_home_mode()
 
 
-def test_sudo_uid_ignored_when_not_root(monkeypatch):
+def test_tighten_home_mode_ignores_sudo_uid_when_not_root(monkeypatch):
     """不是 root 时 SUDO_UID 不算数（`sudo -u 别人` 的进程不能借发起者的身份放行）。"""
     private.HOME_DIR.mkdir(mode=0o700, parents=True)
     real_uid = os.geteuid()
@@ -823,3 +823,11 @@ def test_open_append_private_accepts_sudo_caller_owned_file(tmp_path, monkeypatc
     _as_sudo_root(monkeypatch, os.getuid())
     with private.open_append_private(p):
         pass
+
+
+def test_open_append_private_still_refuses_other_owner_under_sudo(tmp_path, monkeypatch):
+    p = tmp_path / "lock"
+    p.touch(mode=0o600)
+    _as_sudo_root(monkeypatch, os.getuid() + 1)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
+        private.open_append_private(p)

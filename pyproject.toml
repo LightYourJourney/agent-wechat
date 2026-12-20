@@ -1,6 +1,6 @@
 [project]
 name = "agent-wechat"
-version = "0.6.0"
+version = "0.6.1"
 description = "读取本机已登录微信账号的聊天记录，供 Claude Code / Codex 等 Agent 调用的本地 MCP 服务器"
 license = { text = "GPL-3.0-only" }
 readme = "README.md"

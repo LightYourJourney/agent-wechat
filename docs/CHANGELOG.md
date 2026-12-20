@@ -3,6 +3,13 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 0.6.1：sudo 引导修复（2026-12-20）
+
+- 版本号 `0.6.0` → `0.6.1`。
+
+- **修复**：`sudo … agent-wechat bootstrap` 在数据目录已存在时被属主闸门拒绝（「数据目录不归当前用户所有」）。属主闸门（`private._tighten_home_mode` / `_tighten_owned_fd`）此前只认 euid，sudo 下即 root；现在以 root 跑在 sudo 下时也认 sudo 发起者（`private.sudo_caller_uid`，`account._owner_uid` 改用同一判据），其余属主与非 root 进程照旧拒绝。
+- **文档 / 提示**：引导命令由 `sudo uv run agent-wechat bootstrap`（会在仓库里建出 root 属主的 `.venv`）改为 `sudo PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/agent-wechat bootstrap`（不让 root 留下 `__pycache__`）；INSTALL §2.1 全局安装改标为 bootstrap 必需，缺缓存提示补上 `uv tool install` 前置步骤；自定义数据目录的重跑提示同步。
+
 ### 0.6.0：架构深化·收起 usecases 包级查名 seam（2026-12-18）
 
 - 版本号 `0.5.0` → `0.6.0`，发布说明见 [RELEASE_NOTES_0.6.0.md](RELEASE_NOTES_0.6.0.md)。

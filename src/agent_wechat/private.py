@@ -427,16 +427,21 @@ def refuse_mcp_out(out_dir: str | None, default_root: pathlib.Path | None = None
              "或改用 CLI 的 --out")
 
 
-def _owned_by_us(uid: int) -> bool:
-    """属主闸门的「我们」：当前 euid；以 root 跑在 sudo 下时，sudo 发起者（`SUDO_UID`）也算。
+def sudo_caller_uid() -> int | None:
+    """以 root 跑在 sudo 下时，sudo 发起者的 uid（`SUDO_UID`，形状不对就不认）；否则 None。
+
+    只在 euid 为 0 时认：`sudo -u <本人>` 由 root/他人发起时，`SUDO_UID` 是**发起者**，而当前
+    进程已是本人——非 root 进程不能借发起者的身份。属主闸门与 `account._owner_uid` 共用这一条。"""
+    sudo_uid = os.environ.get("SUDO_UID", "")
+    return int(sudo_uid) if os.geteuid() == 0 and sudo_uid.isdigit() else None
+
+
+def _owned_by_self_or_sudo_caller(uid: int) -> bool:
+    """属主闸门放行的属主：当前 euid；以 root 跑在 sudo 下时，sudo 发起者也算。
 
     `sudo agent-wechat bootstrap` 时 euid 是 0，而数据目录与其中文件早由本人建好、属主是发起者
-    ——只认 euid 会把整个引导拒在落缓存之前。只在 euid 为 0 时认 `SUDO_UID`（与
-    `account._owner_uid` 同口径）：非 root 进程不能借发起者的身份放行。"""
-    if uid == os.geteuid():
-        return True
-    sudo_uid = os.environ.get("SUDO_UID", "")
-    return os.geteuid() == 0 and sudo_uid.isdigit() and uid == int(sudo_uid)
+    ——只认 euid 会把整个引导拒在落缓存之前。"""
+    return uid == os.geteuid() or uid == sudo_caller_uid()
 
 
 def _tighten_home_mode() -> None:
@@ -456,10 +461,10 @@ def _tighten_home_mode() -> None:
         raise HomeUnavailable(
             f"数据目录不可用：{HOME_DIR}",
             hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可用") from exc
-    if not _owned_by_us(st.st_uid):
+    if not _owned_by_self_or_sudo_caller(st.st_uid):
         raise PrivateArtifactRefused(
-            f"数据目录不归当前用户所有：{HOME_DIR}",
-            hint="AGENT_WECHAT_HOME 必须指向当前用户拥有的独立目录（如 ~/.agent-wechat）")
+            f"数据目录不归当前用户（sudo 下为发起者）所有：{HOME_DIR}",
+            hint="AGENT_WECHAT_HOME 必须指向当前用户（sudo 下为发起者）拥有的独立目录（如 ~/.agent-wechat）")
     if HOME_DIR.is_symlink():
         return
     if st.st_mode & 0o077 == 0:
@@ -781,10 +786,10 @@ def _tighten_owned_fd(fd: int, st: os.stat_result, *, what: str, target: str,
     属主不符 / `fchmod` 失败是安全拒绝 → `PrivateArtifactRefused`。`fstat` 的 I/O 异常由
     调用方各自处理（`harden_file_family` 翻成拒绝、`_tighten_dir_fd` 翻成 `MediaOutputError`、
     `open_append_private` 保持 `OSError` 交给调用方）。`what` / `target` 用于报错文案。"""
-    if not _owned_by_us(st.st_uid):
+    if not _owned_by_self_or_sudo_caller(st.st_uid):
         raise PrivateArtifactRefused(
-            f"{what}不归当前用户所有：{target}",
-            hint=f"{what}必须属于当前用户；修复属主后重试")
+            f"{what}不归当前用户（sudo 下为发起者）所有：{target}",
+            hint=f"{what}必须属于当前用户（sudo 下为发起者）；修复属主后重试")
     try:
         os.fchmod(fd, mode)
     except OSError as exc:

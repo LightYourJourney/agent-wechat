@@ -106,7 +106,8 @@ def _render_bootstrap(ev: bootstrap.BootstrapProgress) -> None:
             # sudo 默认重置环境：调用者 shell 里自定义的 AGENT_WECHAT_HOME 不会传进来
             print(f"⚠️  缓存不在 {caller_home} 之下：sudo 不会传递你 shell 里的 "
                   "AGENT_WECHAT_HOME。若数据目录是自定义的，请用 "
-                  "`sudo AGENT_WECHAT_HOME=<数据目录> agent-wechat bootstrap` 重跑。")
+                  "`sudo AGENT_WECHAT_HOME=<数据目录> PYTHONDONTWRITEBYTECODE=1 "
+                  "~/.local/bin/agent-wechat bootstrap` 重跑。")
     elif ev.kind == "warn":
         print(f"⚠️  {ev.warning}")
 

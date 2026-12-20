@@ -67,7 +67,7 @@ def test_save_cached_hex_raises_project_error_on_unwritable_home(tmp_path, monke
 def test_save_cached_hex_refuses_a_relative_home(tmp_path, monkeypatch):
     """F1（T9 复审，P2）：EA-003 的闸门长在 `private.ensure_home_dirs` 上，而密钥缓存的唯一
     写入者 `save_cached_hex` 自建目录、**从不经过它**——`AGENT_WECHAT_HOME=relhome` 时
-    passphrase.json 仍然落进进程的 CWD（文档化的引导命令正是 `sudo uv run agent-wechat
+    passphrase.json 仍然落进进程的 CWD（当时文档化的引导命令是 `sudo uv run agent-wechat
     bootstrap`，落进去的还有 0700 目录与 sudo 下的 chown）。写入必须先过同一道闸。
 
     把 `private.ensure_home_dirs()` 那行换回自己的 `HOME_DIR.mkdir(...)` 本测试必红。
