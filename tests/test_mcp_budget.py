@@ -4,7 +4,7 @@ from __future__ import annotations
 import itertools
 import json
 
-from agent_wechat import mcp_budget
+from agent_wechat import mcp_budget, messages
 
 
 def _fits_serialized(payload: dict, token_budget: int, char_budget: int) -> bool:
@@ -27,14 +27,6 @@ def test_fit_budget_keeps_newest_prefix_and_at_least_one():
     # 单条超预算也至少留 1 条
     assert mcp_budget.fit_budget([items[0]], newest_first=False,
                                  token_budget=0, char_budget=0) == 1
-
-
-def test_whole_second_extends_boundary_second():
-    ts = [100, 100, 99, 99, 99, 98]
-    assert mcp_budget.whole_second(ts, 1) == 2
-    assert mcp_budget.whole_second(ts, 3) == 5
-    assert mcp_budget.whole_second(ts, 6) == 6
-    assert mcp_budget.whole_second(ts, 0) == 0
 
 
 def test_fit_axes_two_axes_matches_bruteforce_optimum():
@@ -193,3 +185,37 @@ def test_fit_axes_single_axis_binary_search():
     assert 1 <= got[0] < 5
     assert _fits_serialized(render(got), 18, 100)
     assert not _fits_serialized(render((got[0] + 1,)), 18, 100)
+
+
+def _for_agent_reference(obj):
+    """`for_agent` 的朴素参考实现（逐个值递归、直接调 `messages.short_key`，没有缓存和标量快路径）。"""
+    if isinstance(obj, list):
+        return [_for_agent_reference(x) for x in obj]
+    if not isinstance(obj, dict):
+        return obj
+    is_msg = isinstance(obj.get("msg_key"), str)
+    out = {}
+    for k, v in obj.items():
+        if k in ("msg_key", "ref_msg_key") and isinstance(v, str):
+            out[k] = messages.short_key(v)
+            continue
+        out[k] = _for_agent_reference(v)
+        if (is_msg and k in ("time", "ts") and isinstance(v, int) and not isinstance(v, bool)
+                and v > 0 and "when" not in obj and (w := mcp_budget.when(v))):
+            out["when"] = w
+    return out
+
+
+def test_for_agent_fast_path_and_short_key_cache_match_the_naive_reference():
+    """05-C：标量不下钻 + 短键缓存只是提速，输出与朴素实现逐字相同（含畸形键、4 段旧键、短键、元组、布尔、None）。"""
+    full = messages.row_key("wxid_a", "ab" * 16, "message_0.db", 7, 1_700_000_000)
+    payloads = [
+        {"msg_key": full, "ts": 1_700_000_000, "x": [1, None, True, "s", (1, 2), {"msg_key": full, "ref_msg_key": full}]},
+        [{"msg_key": "wxid_a|" + "cd" * 16 + "|message_0.db|3"}, {"msg_key": "not a key"}, {"msg_key": 5}],
+        {"hits": [{"msg_key": full, "time": 0}, {"msg_key": full, "time": True}, {"ts": 5, "when": "x"}]},
+        "scalar", 3, None, [],
+    ]
+    for _ in range(2):                                    # 第二轮走缓存命中
+        for p in payloads:
+            assert mcp_budget.for_agent(p) == _for_agent_reference(p)
+    assert mcp_budget.short_key(full) == messages.short_key(full)

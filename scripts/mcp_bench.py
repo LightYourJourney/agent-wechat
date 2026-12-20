@@ -14,8 +14,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import pathlib
+import resource
 import statistics
 import sys
 import tempfile
@@ -34,6 +36,18 @@ def est_tokens(text: str) -> int:
 
 def _median_ms(samples: list[float]) -> float:
     return round(statistics.median(samples) * 1000, 1)
+
+
+def _p95_ms(samples: list[float]) -> float:
+    """最近秩法的 p95（样本少于 20 个时就是最大值，所以验收用 `--runs 30` 以上）。"""
+    ordered = sorted(samples)
+    return round(ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)] * 1000, 1)
+
+
+def _peak_rss_mb(who: int = resource.RUSAGE_SELF) -> float:
+    """本进程（或已结束的子进程）的峰值常驻内存，MB。macOS 的 `ru_maxrss` 单位是字节，Linux 是 KiB。"""
+    peak = resource.getrusage(who).ru_maxrss
+    return round(peak / (1 << 20 if sys.platform == "darwin" else 1 << 10), 1)
 
 
 # ---------- 1. 工具定义 ----------
@@ -84,7 +98,10 @@ async def startup(home: pathlib.Path, runs: int = 5) -> dict:
         a, b = await _one_startup(home)
         init.append(a)
         lst.append(b)
-    return {"initialize_ms": _median_ms(init), "list_tools_ms": _median_ms(lst), "runs": runs}
+    # 子进程峰值：启动的每个 server 都已结束并被回收，`RUSAGE_CHILDREN` 取的是其中最大的一个
+    return {"initialize_ms": _median_ms(init), "initialize_p95_ms": _p95_ms(init),
+            "list_tools_ms": _median_ms(lst), "runs": runs,
+            "server_peak_rss_mb": _peak_rss_mb(resource.RUSAGE_CHILDREN)}
 
 
 # ---------- 3. 合成数据上的工具调用 ----------
@@ -176,6 +193,7 @@ def _result_sizes(r) -> dict:
 
 async def calls(tmp: pathlib.Path, chats: int, per_chat: int, runs: int = 5,
                 **scale: int) -> dict:
+    """每个用例调 `runs` 次，给 first / 中位数（p50）/ p95。"""
     from agent_wechat import export, mcp_server
     acct, friends = build_env(tmp, chats, per_chat, **scale)
     t0 = time.perf_counter()
@@ -217,9 +235,55 @@ async def calls(tmp: pathlib.Path, chats: int, per_chat: int, runs: int = 5,
             r = await srv.call_tool(name, args)
             lat.append(time.perf_counter() - t)
         out["tools"][label] = {"first_ms": round(lat[0] * 1000, 1), "median_ms": _median_ms(lat),
-                              **_result_sizes(r)}
+                              "p95_ms": _p95_ms(lat), **_result_sizes(r)}
+    out["flows"] = await _flows(srv, first["hits"][0])
     out["long_task"] = await _long_task(srv)
     out["first_call"] = await _first_call(srv)
+    out["process_peak_rss_mb"] = _peak_rss_mb()     # 含造库与导出的开销，只用来前后对比
+    return out
+
+
+# 典型任务的**脚本化**调用序列（离线，不调模型）：只量「照这个流程走要几次调用、返回合计多少字符 / 估算 token」。
+# 真实 Agent 走哪条路由模型决定，这里不预测；用 `scripts/mcp_agent_eval.py`（会调收费模型）才能量。
+# `$next` = 上一次结果的 next_before_ts；`$key` / `$when` = 样本命中的 msg_key / when。
+FLOWS = {
+    # wechat-reply 0.6.1：一上来读 50 条
+    "reply_simple@skill-0.6.1": [("get_recent_messages", {"contact": "张三", "limit": 50})],
+    # 新流程：先读 15 条，够用就停
+    "reply_simple@skill-05": [("get_recent_messages", {"contact": "张三", "limit": 15})],
+    # 需要背景：旧流程 50 条 + 检索 + 取上下文
+    "reply_background@skill-0.6.1": [
+        ("get_recent_messages", {"contact": "张三", "limit": 50}),
+        ("search_messages", {"query": "会议", "contact": "张三", "limit": 5}),
+        ("get_message_context", {"contact": "张三", "msg_key": "$key"})],
+    # 新流程：15 条 → 再往前 30 条 → 检索 → 小范围上下文
+    "reply_background@skill-05": [
+        ("get_recent_messages", {"contact": "张三", "limit": 15}),
+        ("get_recent_messages", {"contact": "张三", "limit": 30, "before_ts": "$next"}),
+        ("search_messages", {"query": "会议", "contact": "张三", "limit": 5}),
+        ("get_message_context", {"contact": "张三", "msg_key": "$key", "before": 3, "after": 3})],
+    # 限定会话的关键词检索（形态瘦身的收益在这里最直接）
+    "keyword_lookup": [("search_messages", {"query": "会议", "contact": "张三", "limit": 20, "mode": "keyword"})],
+}
+
+
+async def _flows(srv, sample_hit: dict) -> dict:
+    out = {}
+    for name, steps in FLOWS.items():
+        calls_n = chars = tokens = 0
+        nxt = None
+        for tool, args in steps:
+            args = {k: (sample_hit["msg_key"] if v == "$key" else nxt if v == "$next" else v)
+                    for k, v in args.items()}
+            r = await srv.call_tool(tool, args)
+            text = "".join(getattr(c, "text", "") for c in r.content)
+            try:
+                nxt = json.loads(text).get("next_before_ts", nxt)
+            except (ValueError, AttributeError):
+                pass
+            from agent_wechat.mcp_budget import est_tokens as _est_tokens
+            calls_n, chars, tokens = calls_n + 1, chars + len(text), tokens + _est_tokens(text)
+        out[name] = {"calls": calls_n, "chars": chars, "tokens": tokens}
     return out
 
 
@@ -389,6 +453,7 @@ async def main() -> None:
     ap.add_argument("--groups", type=int, default=0, help="额外造的群数（名册规模）")
     ap.add_argument("--contacts", type=int, default=0, help="额外造的联系人数")
     ap.add_argument("--shards", type=int, default=1, help="消息分片数（真机 6 个）")
+    ap.add_argument("--runs", type=int, default=5, help="每个用例与冷启动的重复次数（要 p95 请 ≥30）")
     ap.add_argument("--calls-only", action="store_true", help="只测工具调用（跳过定义与冷启动）")
     ap.add_argument("--semantic-cache", type=pathlib.Path,
                     help="独立测语义检索，用已下载的本地模型，推荐 --chats 50 --per-chat 8")
@@ -411,12 +476,13 @@ async def main() -> None:
         res: dict = {}
         if not args.calls_only:
             (tmp / "starthome").mkdir(mode=0o700)
-            res = {"definitions": await definitions(), "startup": await startup(tmp / "starthome")}
+            res = {"definitions": await definitions(),
+                   "startup": await startup(tmp / "starthome", args.runs)}
         if args.semantic_cache:
             res["semantic"] = await semantic_calls(tmp, args.semantic_cache, args.chats,
                                                    args.per_chat, **scale)
         else:
-            res["calls"] = await calls(tmp, args.chats, args.per_chat, **scale)
+            res["calls"] = await calls(tmp, args.chats, args.per_chat, args.runs, **scale)
     text = json.dumps(res, ensure_ascii=False, indent=1)
     if args.json:
         args.json.write_text(text, encoding="utf-8")

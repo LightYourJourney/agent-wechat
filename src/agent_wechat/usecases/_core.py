@@ -179,6 +179,8 @@ class RecentMessages:
     degraded: tuple[Degradation, ...] = ()
     # 只在 whole_second 补全了一整秒时有值：更早是否还有消息（None = 没补全，按条数自己判）
     earlier: bool | None = None
+    # 复合游标续读时，页内最新一条的正文已给出的字符数（否则 0）
+    offset: int = 0
 
 
 @dataclass(frozen=True)

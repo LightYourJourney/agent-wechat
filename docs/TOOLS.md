@@ -216,6 +216,7 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
 | `limit` | int | 否 | 50 | 返回条数（1-500）；结果过大时见下面的 `truncated` |
 | `before_ts` | int | 否 | null | 只取这个时刻（unix 秒，**不含**）之前的消息，用来往前翻页：传上一页的 `next_before_ts`。超出 64 位整数范围返回输入错误 |
 | `account` | string | 否 | null | 同通用约定 |
+| `cursor` | string | 否 | null | 复合游标：同一秒或单条正文超预算时传上一页的 `next_cursor` 续取（**优先于** `before_ts`，同时给也不报错）；见下面「翻页」 |
 
 **成功返回**：
 
@@ -229,9 +230,9 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
         { "when": "21:03",
           "sender": "我", "content": "今晚一起吃饭吗" },
         { "when": "21:05",
-          "sender": "wxid_abc123def456", "content": "好啊，七点老地方？" },
+          "content": "好啊，七点老地方？" },
         { "msg_key": "01234567:22417:1789045600", "when": "21:06",
-          "sender": "wxid_abc123def456", "type": "image", "content": "[image]" }
+          "type": "image", "content": "[image]" }
       ] },
     { "date": "2026-09-11",
       "messages": [
@@ -250,26 +251,36 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
 每条消息的字段：`when`、`sender`、`content`；**非文本**消息另有 `msg_key` 与 `type`（`image` / `voice` /
 `video` / `sticker` / `location` / `system` / `revoke` 等），**文本消息两者都省略**——文字消息没有 `msg_key`，
 要它的上下文，把**组的 `date` + 空格 + 条目的 `when`** 拼成 `YYYY-MM-DD HH:MM` 填进 `get_message_context` 的 `at`。
-**按天分组**：分组在体积预算截断与 `next_before_ts` 计算**之后**做（体积预算、整秒边界都按平铺的消息算，
-分组只改渲染形态；截断丢掉的是最早的消息，所以最早那一组可能只剩一部分），翻页时每页独立分组。
+**按天分组**：预算按分组后的最终序列化判定（外壳也计入）；截断丢掉的是最早的消息，所以最早那一组可能只剩一部分，翻页时每页独立分组。
 少见的时间戳越界、算不出日期的消息并进它前一组（排在最前面时单独成一个没有 `date` 的组）。
 没有名字的类型给 `type<数字>`：
 appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标题]`。**自己发的 `sender` 是「我」**，所以不再单给 `is_self`；
-对方的展示名恰好也叫「我」时，那几条会带 `"is_self": false` 以免认错。本工具直接读微信（不读本地索引），
+对方的展示名恰好也叫「我」时，那几条会带 `"is_self": false` 以免认错。**私聊里对方的消息省略 `sender`**（Phase 05-B）：它就是顶层 `display`，
+每条重复一遍只是多花上下文（50 条约 15%）；`sender` 与 `display` 不同（名册降级、昵称与备注不同）时照给，**群聊每条都保留 `sender`**。本工具直接读微信（不读本地索引），
 返回的消息都还在微信里，所以**没有** `source_deleted`（那是读索引的工具才有的标注，见「通用约定」）。
 
 > 非文本消息的 `msg_key` 是消息的稳定标识（短形态，见「通用约定」），跨导出保持不变；后续
 > `get_message_media` / `get_message_parts` / `get_message_context` 靠它指认消息。文字消息用 `at`（§15）。
 
 **体积上限**：返回设了体积预算：约 18k token（按字符类别估算，对 Claude 实际计数标定过，合成工具结果上
-误差 ±4%）且不超过 4 万字符，留在 Claude Code 单个工具结果的两道默认上限（25k token、5 万字符）之内。超出时**丢掉最早的那部分**，留下最新的消息，并返回 `"truncated": true` 与一句提示（「结果过大，已截断：传 before_ts=next_before_ts 继续向前翻页」）。
+误差 ±4%）且不超过 4 万字符，留在 Claude Code 单个工具结果的两道默认上限（25k token、5 万字符）之内。
+**判定按最终序列化的整份响应**（`mcp_budget.fit_axes`）：按天分组的外壳（每天一组的 `{"date":…,"messages":[…]}`）、
+`next_*` / `hint` / `content_range` 都在账里（此前按条累计，漏算分组外壳：每天 1 条短消息、`limit=500` 时实测
+41,583 字符 / 20,660 估 token，超过自己的预算）。超出时**丢掉最早的那部分**，留下最新的消息，并返回 `"truncated": true` 与一句提示（「结果过大，已截断：传 before_ts=next_before_ts 继续向前翻页」）。
 `truncated` 恒为布尔：没超出时为 `false`，`limit` 内的消息都在。
 
 **翻页**：确实还有更早的消息时返回 `next_before_ts`——被预算丢了消息，或条数到了 `limit` 且更早确有消息
 （实现多取一条来精确判断，所以刚好取尽时不给，不会出现「下一页为空」）。拿它当 `before_ts` 再调一次即可续读。**每页都以整秒为界**：页尾那一秒哪怕
-只差一条也整块给出（可能超过 `limit`，也可能超过体积预算），所以 `next_before_ts` 一定是本页最早一条的秒，
+只差一条也整块给出（可能超过 `limit`），所以 `next_before_ts` 一定是本页最早一条的秒，
 页与页**既不重复也不漏**（不用再按 `msg_key` 去重）。没有 `next_before_ts` 说明已经到头。
-（同一秒极密、整秒放不下预算时，复合游标目前只用于 `search_history` 与 `get_message_context`，见 ADR-0005；本工具仍整秒给出。）
+**同一秒 / 单条消息超预算：复合游标**（ADR-0005，与 `search_history` / `get_message_context` 同一契约）。预算要切页时先退到
+上一个秒边界（还能留下至少一条就退，`next_before_ts` 照旧可用）；**只有最新那一整秒自己就放不下**才在秒中间切，此时给
+`next_cursor`（**不给** `next_before_ts`）、`over_budget: true` 与 `hint`（传 `cursor=next_cursor`，不要改用 `before_ts`，
+会漏掉本秒剩下的）。位置按 `(ts, local_id, msg_key)` 全序，游标语义是「下一个要给的位置（含）」，从该位置起继续**往更早**读，
+带「这条正文已给出的字符数」。最新一条正文自己就超预算时只给一段：该条带 `content_range: [起, 止, 总]`（Unicode 码点偏移，
+`止 == 总` 即末段），`next_cursor` 指向续读起点；各段首尾相接即原文。每页最终序列化都在预算内。
+`cursor` 必须与首次调用同一账号；不是本工具编的、账号不符、类型或值域不对一律报 `cursor 无效`。旧调用（只用 `before_ts` /
+`next_before_ts`）在同秒不超预算时逐字节不变。
 **首页也按消息时间取**（此前首页按消息编号取、后续页按时间取：编号与时间顺序不一致的会话——补同步、
 历史迁移——会有一段翻不到）。代价是每次要扫该会话在最新分片里的整张表，大会话首读变慢（合成加密库
 实测：2 万条约多 40 ms，10 万条约多 250 ms）。CLI `recent` 同。
@@ -612,14 +623,17 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   "degraded": [],
   "untrusted": true,
   "hits": [ { "msg_key": "01234567:22415:1757462400",
-              "chat_id": "wxid_xxx", "display": "张三", "ts": 1757462400,
+              "chat_id": "wxid_xxx", "display": "张三",
               "when": "2025-09-10 08:00",
-              "sender": "张三", "is_self": false,
+              "sender": "张三",
               "content": "周末爬山的安排定了吗",
               "distance": 0.1842 } ] }
 ```
 
 - `distance` 为 cosine 距离，越小越相近。命中里值为 null 的字段省略（文本消息没有 `media_hint`）。
+- 命中的形态与 `search_history` / `search_messages` 一致（Phase 05-B）：**没有 `ts`**（秒级时间在 `msg_key` 末段，`when` 到分钟）、
+  **没有 `is_self`**（自己发的 `sender` 是「我」，对方恰好也叫「我」时带 `"is_self": false`）。**限定 `contact` 时**
+  命中同属一个会话：`chat_id` / `display` 只在顶层给一次，每条命中不再带；不限会话时每条各带自己的。
 - 长合并转发有多个向量（§7）：命中按消息去重，每条消息只出现一次，`distance` 取它最近的那一段；`limit` /
   `offset`、时间窗与距离上限都按消息算，翻页一致的保证不变。
 - 微信里已经删掉（索引里还留着）的命中带 `source_deleted: true`，其余不带（见「通用约定」）；CLI `semantic`
@@ -1304,11 +1318,12 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 `window_exhausted`、`snippet_clipped`，口径见下面「条数与截断」；CLI `retrieve` 另有
 `budget{…}`，MCP 不给：它的 `approx_tokens` 严重偏低、会误导）；`chats` = `{chat_id: 显示名}`，含命中里出现过的会话
 与 `chat_hits` 列出的会话（取不到名字时值是 `chat_id`；被 `AGENT_WECHAT_DENY` 拒的会话不会命中，也不会出现；CLI 无此键）。
+**限定 `contact` 时**（Phase 05-B）命中都在同一个会话：顶层给一次 `chat_id`，每条命中不再带 `chat_id`，也没有 `chats`（同 `search_history`）；不限会话时形态不变。
 **`chat_hits` / `chats_complete`**（`mode` 为 `keyword` / `hybrid` 且不传 `contact` 时；口径、上限与 `hint` 同 §6）：
 各会话的**关键词**命中条数（不止本页，按 `after_ts` / `before_ts` 时间窗；`hybrid` 下的语义与 OCR/ASR 派生命中不计入，
 所以 `chat_hits` 里的会话可能少于 `hits` 里的）。`chats_complete=false` 时恒带 `chat_hits_omitted`：`null` = 扫描触顶、总数未知，
 数字 = 没列出的会话数。`semantic` 没有「全部命中」的概念，不给；CLI `retrieve` 也不给。
-每条 hit 有 `msg_key / chat_id / when / sender / snippet`（没有 `ts`：秒级时间在 `msg_key` 末段；**自己发的
+每条 hit 有 `msg_key / chat_id / when / sender / snippet`（限定会话时没有 `chat_id`，见上；没有 `ts`：秒级时间在 `msg_key` 末段；**自己发的
 `sender` 是「我」**，所以不再单给 `is_self`，对方恰好也叫「我」时那条带 `"is_self": false`，口径同 §3；系统消息与撤回消息
 另带 `msg_type`，口径同 §6），`hybrid` 下另有
 `sources / ranks`（命中自哪几路、各路名次；**只在本次结果里出现 ≥2 路时才返回**——单路模式、或 hybrid 但全部命中同出一路（如没有向量索引，只有 keyword）时它们不携带信息，MCP 整体省略；全是 OCR/ASR 命中时来源由 `matched_in` 与片段前缀表达），语义命中另有
@@ -1329,10 +1344,13 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   - `total`：本次实际返回的条数。
   - `candidates`：窗口内**去重后已知**的命中数。窗口取满时它只是**下界**，**不是全库命中数**
     （要全库计数看 `chat_hits`，只数关键词；穷举用 `search_history` 翻页）。
-  - `truncated`（恒为布尔）：命中**没给全**——命中多于 `limit`、总字符预算用尽放不下、或某一路窗口取满而窗口外
-    还有命中。恰好 `limit` 条命中、窗口也没满时为 `false`。片段被截短**不**置 `truncated`（旧版会，已拆开）。
-  - `window_exhausted: true`（只在为真时出现）：有一路取满了窗口且窗口外确有命中（多取的那 1 条证实）。
-    关键词或派生文本一路取满时 `hint` 另说明怎么穷举；语义一路没有「全部命中」，只置标记。
+  - `truncated`（恒为布尔）：命中**没给全**——精确匹配的两路（关键词、OCR/ASR 派生文本）有命中没给出（多于 `limit`、
+    或窗口取满而窗口外还有），或总字符预算用尽放不下。恰好 `limit` 条命中、窗口也没满时为 `false`。片段被截短**不**置
+    `truncated`（旧版会，已拆开）。**语义一路不计入**（Phase 05-B）：它是按相似度排名的近邻，`limit` / 窗口之外永远
+    还有更远的，计入就让有向量索引时 `truncated` 几乎恒真，诱导 Agent 缩范围、翻页（本工具不分页）；要更多相近的
+    用 `semantic_search(offset=…)`。语义一路取满窗口仍如实写在 `window_exhausted`，补取到顶写在 `candidates_capped`。
+  - `window_exhausted: true`（只在为真时出现）：有一路（含语义）取满了窗口且窗口外确有命中（多取的那 1 条证实）。
+    关键词或派生文本一路取满时 `hint` 另说明怎么穷举；语义一路没有「全部命中」，只置标记、不置 `truncated`。
   - `snippet_clipped: true`（只在为真时出现）：有片段被截短（单条超 200 字，或只剩不足的总预算）；命中都在，要全文用 §15。
   - 「无法确认的剩余结果」：语义一路补取到顶（`candidates_capped`，见下）时，剩下有没有、有多少都无从知道。
 - `contact` 指向 `AGENT_WECHAT_DENY` 里的会话时返回 error；不限会话时这些会话不进结果、不计入 `candidates`

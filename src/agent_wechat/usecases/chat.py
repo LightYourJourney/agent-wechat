@@ -13,6 +13,7 @@ from .. import account as acc_mod
 from .. import chat_index as index_html
 from . import _core
 from . import media as uc_media
+from . import retrieve as uc_retrieve
 from ._core import (LIMIT_RECENT, Degradation, ExportPlan,
                     NeedConfirm, RecentMessages, _display_or_id, validate_months)
 from .media import LIMIT_MEDIA, MediaRefState, _decode_extra, _decode_part, _resolve_out
@@ -219,39 +220,75 @@ def recent_messages(contact: str, limit: int = 50,
                     account: str | None = None,
                     before_ts: int | None = None, *,
                     deny: frozenset[str] = frozenset(),
-                    whole_second: bool = False) -> RecentMessages | NeedConfirm:
+                    whole_second: bool = False,
+                    cursor: str | None = None) -> RecentMessages | NeedConfirm:
     """before_ts（unix 秒，不含）：只取它之前的消息，用来往前翻页。
 
     `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
     `whole_second`（MCP 翻页用）：每一页都以**整秒**为界——最旧那一秒哪怕只差一条也整块取全
     （可能超过 limit），并在 `earlier` 里答「更早还有没有」。before_ts 只到秒，这样下一页传
     「本页最早一条的秒」既不重复也不漏（边界落在半秒时只能给「该秒 + 1」，下一页会重复一两条）。
+    同一秒多到入口的体积预算放不下时，入口用复合游标在秒中间切页（ADR-0005）。
+
+    `cursor`（只与 `whole_second` 一起用，优先于 `before_ts`）：复合游标（`retrieve.encode_cursor`），
+    从该位置（含）起往更早读，位置按 `(ts, local_id, msg_key)` 全序；结果的 `offset` 是游标指向的那条
+    消息正文已给出的字符数（它是本页最新一条时才有）。
     """
     search.check_ts("before_ts", before_ts)      # 超出 int64 的值绑定进 SQL 时抛裸 OverflowError
     ctx = _core.ChatContext(account)
+    pos = None
+    if cursor is not None:
+        if not whole_second:
+            raise errors.SearchInputError("cursor 只用于分页入口（MCP get_recent_messages）")
+        pos = uc_retrieve.decode_cursor(cursor, ctx.account)
+        before_ts = None       # 游标已含位置：以它为准，调用方沿用首页的 before_ts 也无妨
     chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny, shown=contact)
     lim = _core.clamp_limit(limit, LIMIT_RECENT)
-    # 多取一条：只为看出页尾那一秒是不是被 limit 切开了（见 `_whole_second_page`）
-    msgs = ctx.reader.recent(chat_id, limit=lim + 1 if whole_second else lim,
-                             before_ts=before_ts)
-    earlier = None
+    earlier, offset = None, 0
     if whole_second:
-        earlier, msgs = _whole_second_page(ctx, chat_id, before_ts, msgs, lim)
+        # 多取一条：只为看出页尾那一秒是不是被 limit 切开了（见 `_whole_second_page`）
+        msgs = _fetch_recent(ctx, chat_id, before_ts, lim + 1, pos)
+        earlier, msgs = _whole_second_page(ctx, chat_id, before_ts, msgs, lim, pos=pos)
+        if pos is not None and pos.offset and msgs and msgs[-1].msg_key == pos.msg_key:
+            offset = pos.offset                # 游标指向的那条正文已给出的字符数
+    else:
+        msgs = ctx.reader.recent(chat_id, limit=lim, before_ts=before_ts)
     return RecentMessages(chat_id=chat_id, display=_display_or_id(ctx, chat_id),
                           messages=msgs,
                           degraded=_core.collect_degradations(ctx.reader),
-                          earlier=earlier)
+                          earlier=earlier, offset=offset)
+
+
+def _position_of(m: reader.Message) -> tuple[int, int, str]:
+    """消息的时间线全序键（与 `retrieve.Position.key` 同一排序：同秒内按 local_id、再按完整键）。"""
+    return (m.ts, m.local_id, m.msg_key)
+
+
+def _fetch_recent(ctx, chat_id: str, before_ts: int | None, n: int,
+                  pos: uc_retrieve.Position | None) -> list[reader.Message]:
+    """最新的 n 条（时间正序）；有游标时只取位置 ≤ 游标的。游标那一秒里排在它之后的消息要先滤掉，
+    它们占着读取配额，所以不够 n 条又没读尽时加倍再读。"""
+    if pos is None:
+        return ctx.reader.recent(chat_id, limit=n, before_ts=before_ts)
+    take = n
+    while True:
+        got = ctx.reader.recent(chat_id, limit=take, before_ts=pos.ts + 1)
+        kept = sorted((m for m in got if _position_of(m) <= pos.key), key=_position_of)
+        if len(kept) >= n or len(got) < take:
+            return kept[-n:]
+        take *= 2
 
 
 def _whole_second_page(ctx, chat_id: str, before_ts: int | None,
                        msgs: list[reader.Message],
-                       lim: int) -> tuple[bool, list[reader.Message]]:
+                       lim: int, *, pos: uc_retrieve.Position | None = None
+                       ) -> tuple[bool, list[reader.Message]]:
     """把取到的消息收到整秒边界上，并答「还有没有更早的」。
 
-    `msgs` 是 `reader.recent(limit=lim+1)` 的结果（时间正序）。多出的那一条只用来判边界：
+    `msgs` 是 `_fetch_recent(limit=lim+1)` 的结果（时间正序）。多出的那一条只用来判边界：
     它比本页最早的还早 → 边界正好落在秒上；与本页最早的同秒 → 这一秒被 limit 切开了，
     加倍再取直到这一秒取全（可能超过 limit）。两种情况下这一秒都是完整的，调用方从
     「本页最早一条的秒」之前接着读即可，页与页不重复也不漏。"""
@@ -264,7 +301,7 @@ def _whole_second_page(ctx, chat_id: str, before_ts: int | None,
     n = len(msgs)
     while True:                       # 边界切在同一秒：加倍再取，直到这一秒取全
         n *= 2
-        msgs = ctx.reader.recent(chat_id, limit=n, before_ts=before_ts)
+        msgs = _fetch_recent(ctx, chat_id, before_ts, n, pos)
         if len(msgs) < n:             # 取尽了：只留这一秒，更早的秒留给下一页
             page = [m for m in msgs if m.ts >= sec]
             return len(page) < len(msgs), page

@@ -241,7 +241,8 @@ def test_message_items_drop_derivable_fields(wx):
                 [FRIEND, SELF])
     export.run_export(ACCT)
     msgs = flat_days(_call("get_recent_messages", {"contact": "张三"})["messages"])
-    assert [m["sender"] for m in msgs] == ["张三", "我", "张三"]
+    # 私聊：对方的 sender 就是顶层 display，省略；自己发的写「我」（Phase 05-B）
+    assert [m.get("sender") for m in msgs] == [None, "我", None]
     assert all("time" not in m and "is_self" not in m for m in msgs)
     assert "type" not in msgs[0] and msgs[2]["type"] != "text"
 

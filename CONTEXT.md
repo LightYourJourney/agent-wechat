@@ -79,7 +79,7 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 [docs/MCP_EFFICIENCY.md](docs/MCP_EFFICIENCY.md) §9、[ADR-0002](docs/adr/0002-response-budget-module.md)。
 
 ## 复合游标（composite cursor）
-`search_history` / `get_message_context` 在同一秒、一整分钟的目标或单条消息正文超出篇幅预算时给的 `next_cursor`
+`search_history` / `get_message_context` / `get_recent_messages` 在同一秒、一整分钟的目标或单条消息正文超出篇幅预算时给的 `next_cursor`
 （`h1.` 前缀）：编码时间线全序键 `(ts, local_id, msg_key)` 与这条消息正文已给出的字符数，语义是「下一个要给的位置
 （含）」。页尾在秒边界时仍用 `next_before_ts`；游标只在页首整秒自己放不下时出现，页带 `over_budget: true`。
 出处：`usecases/retrieve.py`（`Position` / `encode_cursor` / `decode_cursor`）、

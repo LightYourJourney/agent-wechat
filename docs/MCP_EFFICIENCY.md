@@ -1,6 +1,6 @@
 # MCP 使用效率：测量方法、优化与对比
 
-> 最近两轮优化见 [§15 第七轮优化](#15-第七轮优化联系人瘦身名字解析连接与等待开销2026-12-14) 和 [§16 第八轮](#16-第八轮候选截断不再静默hybrid-单路命中省掉-sourcesranks2026-12-14)；此前独立复核与跨客户端复测见 §13、§14。覆盖 Claude Code、Codex CLI 和 Python MCP SDK。
+> 最近三轮优化见 [§15 第七轮优化](#15-第七轮优化联系人瘦身名字解析连接与等待开销2026-12-14)、[§16 第八轮](#16-第八轮候选截断不再静默hybrid-单路命中省掉-sourcesranks2026-12-14)和 [§17 第九轮（Phase 05）](#17-第九轮phase-05工具定义返回形态与预算渲染开销2026-12-21)；此前独立复核与跨客户端复测见 §13、§14。覆盖 Claude Code、Codex CLI 和 Python MCP SDK。
 > 评测使用合成聊天记录，MCP 数据目录独立。真实客户端请求会消耗模型额度。
 
 ## 1. 怎么测
@@ -980,3 +980,112 @@ PYTHONPATH=/tmp/aw-r8/base_src/src .venv/bin/python scripts/mcp_bench.py --conta
 - 真实模型评测列式 / 行文本输出的收益与退化，再决定是否改返回结构。
 - 有向量索引的真机上测 hybrid 多路命中的体积（本轮的节省只在单路默认态）。
 - 候选很多时（>10）观察模型是否更愿意用 username 重试，而不是翻 `list_contacts`。
+
+## 17. 第九轮（Phase 05）：工具定义、返回形态与预算渲染开销（2026-12-21）
+
+基线为提交 `a555414`（Phase 00–04 已合并，`get_recent_messages` 遗留缺陷已修，**尚未做 Phase 05 的任何优化**）。全部合成数据（`scripts/mcp_bench.py --contacts 12800 --groups 230 --shards 6 --runs 30`：20 会话 × 1,500 条，6 个分片，1.28 万联系人），没有碰真实微信库，没有调用收费模型。旧源码用 `git archive a555414 src` 解到临时目录，以 `PYTHONPATH` 指向它运行同一份新脚本，运行时核对 `agent_wechat.__file__`。
+
+> **token 数一律是脚本估算**，不是客户端实际计费：`est_tokens`（`mcp_budget`，按字符类别用 Claude 计数标定，合成工具结果上 ±4%，§9.4）与历轮沿用的旧口径（CJK 1 字 1 token、其余 3 字符 1 token，仅用于和 §15/§16 的数字衔接）。要真实计费请用 `claude -p "/context"` 与 `scripts/mcp_agent_eval.py`（会调收费模型，本轮未获授权，没有跑）。
+> **延迟是在多代理并行、`uptime` 负载 4–8 的机器上测的**：旧版跑了三轮，其中第 1、3 轮明显被负载拉高（同一工具慢 2–4 倍），只取负载较轻的第 2 轮作对比；新版两轮之间也有 ±30% 的跳动。下表的延迟只用来说明「没有退化」，不据此宣称提速，除非差距远大于噪声（下面单列）。
+
+### 17.1 前后对比
+
+| 指标 | 旧 | 新 | 说明 |
+|---|---:|---:|---|
+| `tools/list` 字节（15 份，紧凑 JSON，含 annotations） | 12,473 | **11,922**（−4.4%） | |
+| 工具定义估算 token（name + description + inputSchema，`est_tokens`） | 4,330 | **4,118**（−212，−4.9%） | annotations 不进模型上下文，未计 |
+| 同上，旧口径 | 3,589 | 3,406（−5.1%） | 与 §15/§16 的 3,242 不可直接比：此后 Phase 03/04 加了字段说明 |
+| server instructions | 797 字符 / 560 token | 不变 | 没有可再删的重复句（逐句核对，见 17.2） |
+| MCP 冷启动（`initialize`，30 次中位数 / p95，ms） | 374 / 527（另一轮 393 / 475） | 355 / 462；356 / 413 | 未碰启动路径，差异在噪声内。`-X importtime`：SDK 约 296 ms，本项目各模块合计约 40 ms |
+| `list_tools`（ms） | 2.1 | 1.9–2.0 | |
+| server 峰值 RSS（MB，`RUSAGE_CHILDREN`） | 72.8–73.0 | 72.8 | 无变化 |
+| 基准进程峰值 RSS（含造库与导出，MB） | 105–112 | 110 | 只用来前后对比 |
+| 首个读微信库调用（冷 / 预热后，ms） | 148 / 17 | 148 / 15–17 | |
+| `bench_media_budget.py`（500 keys，单次调用中位数） | 271–302 ms | **176–203 ms**（约 −33%） | 同机交替 4 轮 A/B，`--repeat 7`；完整序列化次数 425–428 不变，门槛 600 未动 |
+
+典型返回（字符 / 估算 token）与 p50 / p95 延迟（ms；旧 = 第 2 轮，新 = 两轮用「；」隔开）：
+
+| 场景 | 旧 字符 / token | 新 字符 / token | 旧 p50 / p95 | 新 p50 / p95 |
+|---|---:|---:|---:|---:|
+| `get_recent_messages` 默认 50 条 | 3,184 / 1,994 | 2,834 / 1,819（−8.8% token） | 4.1 / 4.5 | 3.1 / 5.2；3.1 / 4.0 |
+| `get_recent_messages` 15 条 | 1,075 / 654 | 963 / 598（−8.6%） | 3.4 / 4.3 | 3.0 / 3.7；2.7 / 4.1 |
+| `get_recent_messages` 500 条（受预算截断） | 28,297 / 17,980 | 26,912 / 17,573（−2.3%） | 21.0 / 23.1 | 14.2 / 16.9；14.7 / 16.2 |
+| `search_messages` 关键词 20 条，不限会话 | 3,932 / 2,235 | 3,917 / 2,218（−0.8%，窗口提示变短） | 9.8 / 13.2 | 10.1 / 10.7；10.3 / 13.1 |
+| `search_messages` 关键词 20 条，**限定 contact**（`keyword_lookup`） | 3,045 / 1,797 | 2,485 / 1,547（**−13.9%**） | — | — |
+| `search_history` 默认 20 条 | 3,932 / 2,208 | 不变 | 8.8 / 10.1 | 10.1 / 17.1；9.1 / 10.1 |
+| `get_message_context`（按键 / 按 at） | 526 / 313；489 / 292 | 不变 | 2.9 / 3.3；3.1 / 3.7 | 5.0 / 6.5；3.7 / 4.4 与 3.5 / 3.9；3.4 / 4.0 |
+| `get_message_media` / `get_message_parts` | 245 / 107；305 / 159 | 不变 | 4.2 / 4.5；3.9 / 4.1 | 6.4 / 7.9；5.5 / 6.3 与 4.9 / 5.5；4.5 / 5.1 |
+| `get_account_status` / `list_contacts` / `get_task_status` | 314 / 139；1,618 / 745；2 / 1 | 不变 | 3.4；0.3；0.1 | 3.5–4.5；0.3；0.1 |
+
+上表里 `get_message_context` / media / parts 的新版 p50 比旧版第 2 轮高 0.6–2 ms，但这三个工具的代码路径本轮只多了「短键缓存命中」（不会更慢），新版第 2 轮已回落到旧版水平，判为噪声。真有差距的只有两处：**`get_recent_messages` 500 条**（约 −30%，来自 for_agent / 短键渲染更便宜与少发的 `sender`）和 `bench_media_budget`（−33%）。
+
+脚本化任务流（`mcp_bench.py` 的 `FLOWS`，离线、不调模型；**只量「照这个流程走」的调用数与返回合计，真实 Agent 走哪条路由模型决定**）：
+
+| 任务 | 旧流程（skill 0.6.1，旧代码） | 新流程（skill 05，新代码） |
+|---|---|---|
+| 回复·简单（最后一两句寒暄 / 确认） | 1 次调用，1,994 token（`limit=50`） | 1 次调用，**598 token（−70%）**（`limit=15`） |
+| 回复·需要背景（近况 + 检索 + 上下文） | 3 次，2,885 token | **4 次**，2,626 token（−9%）：多一次「往前翻 30 条」 |
+
+也就是说：渐进读取让最常见的简单回复少读 70% 的返回；需要背景时多一次调用、总量略少。**调用数没有因此下降**，这一点不夸大。
+
+### 17.2 05-A 工具定义
+
+- **审查结论**：15 个工具名与职责边界清晰，`search_history` / `search_messages` / `semantic_search` 三者的分工句保留（路由信息）；inputSchema 已无 `title`、无 `null` 联合、无参数描述（语义都在工具描述里），没有可再瘦的结构；annotations（约 1.1 KB）不进模型上下文。**没有合并工具**。
+- **删掉的重复**：Phase 04 给 `get_recent_messages` / `search_history` / `get_message_context` 的描述各加了一段 `next_cursor` / `over_budget` / `content_range` 的机制说明（每段约 70–90 字），而这些在**真正截断时**的 `hint` 里本来就会逐句说明（只在需要时付 token）。静态描述里删掉，hint 补上 `content_range=[起,止,总]` 的含义和「与原 `msg_key`/`at` 同传」（`get_message_context`）。`get_message_parts` / `get_message_media` 的 `omitted_*` 同理（hint 已写「缩小 keys 分批再查」）。`get_recent_messages` 里「文字消息取前后文用 `at`」与 instructions 重复，删。
+- **保留**：路由、参数含义、副作用（`build_vector_index` 的 `rebuild` 清空重建、导出类的幂等 / 贴纸的 CDN 明文 HTTP）、数据范围、证据来源（`matched_in` / OCR·ASR 非原话）、隐私约束（`untrusted`、金额与用户名照实返回、`out_dir` 限制）、必要分页指引（instructions 的 `next_*` 总则）。
+- instructions 逐句核对：每一句都是跨工具约定或安全约束，没有与某个工具描述逐句重复的，不动。
+
+### 17.3 05-B 返回形态
+
+| # | 改动（均只改 MCP 形态，CLI 不变） | 理由 / 证据 |
+|---|---|---|
+| 1 | `search_messages` 限定 `contact`：顶层给一次 `chat_id`，命中不再逐条带 `chat_id`，也不再给 `chats`（与 `search_history` 同口径） | 限定会话时每条命中的 `chat_id` 必同一个；`keyword_lookup` 流程 −14% token |
+| 2 | `semantic_search` 命中经 `slim_hit`：`ts` → `when`、`is_self` 并进 `sender`；限定 `contact` 时 `chat_id` / `display` 只在顶层 | 与 `search_*` 同形，原来同时带 `ts` 与 `when`、`is_self` 与 `sender`；未测真实向量库的体积（合成环境无向量），按每条省约 32 字符估 |
+| 3 | `get_recent_messages` **私聊**里对方的 `sender` 省略（它就是顶层 `display`）；自己仍是「我」；**群聊每条保留**，群成员恰好与群同名也不会被当成对方（有用例）；`sender` 与 `display` 不同（名册降级等）时照给 | 50 条 −8.8% token（1,994 → 1,819）。**未经真实模型评测**：可理解性只靠推理（省略 = 对方，与「我」对称）与形态测试，建议授权后用 `mcp_agent_eval.py` 复核；这一项单独成提交，需要回退时只改 `get_recent_messages` 里那几行（`endswith("@chatroom")` 块） |
+| 4 | `search_messages` 的窗口提示 `_WINDOW_HINT` 缩短（77 → 62 字符） | 只要某一路取满窗口就会带，常见 |
+
+评估后**没做**（理由）：
+
+- `search_history` 的 `chats` 与 `chat_hits` 合并成一个字典：两者按同一批 chat_id 为键，合并能省约 100 token / 次，但会破坏文档化契约（TOOLS.md §6 / §14 的两个独立键），需要真实模型评测验证解析不退化。
+- 去掉 `search_history` 的 `mode`（fts / short / like）与 `total`：可由结果推导，但各约 10 token、且 TOOLS.md 已承诺；不值得改契约。
+- `get_message_media` 的 `path` 改相对 `out_dir`：列 200 条时可省数千 token，但 Agent 要自己拼绝对路径才能打开文件，可理解性风险大于收益。
+- 字段字典 / 列式输出：同 §16.5，未做真实模型评测不改结构。
+- `degraded: []` 恒在：TOOLS.md 明确是契约。
+
+**Phase 03 遗留：有向量索引时 `truncated` / `window_exhausted` 几乎恒真** —— 判定：**成立，且会诱导多余动作**。语义检索按相似度取近邻，窗口 `min(limit×4,100)` 外永远还有更远的；原判据 `truncated = 命中少于去重数 或 window_exhausted` 于是在有向量索引时几乎恒为真，而 `search_messages` 不分页，Agent 看到 `truncated: true` 只能缩范围或换词重搜（instructions 写着「不要当作已取全」）。复现（假嵌入器，所有文档同一向量）：关键词只命中 5 条（全部在结果里）、语义一路取满窗口，修前 `truncated: true`。修正：`truncated` 只看**精确匹配**的两路（关键词、OCR/ASR 派生文本有命中没给出）与总字符预算；语义一路取满窗口**仍如实写在 `window_exhausted`**（与 `candidates_capped`），文档写明「要更多相近的用 `semantic_search(offset)`」。诚实性不变：没有任何「少报」——关键词 / 派生漏了命中照样置位；语义本来就没有「全部」可言。限制：我没有真实向量库，「几乎恒真」的频率是机制推导加假嵌入器复现，没有统计真机比例。
+
+### 17.4 05-C profiling 与调用链
+
+`cProfile`（合成库，每个工具预热后调 10 次）的结论：
+
+| 热点 | 占比（该工具单次调用，cProfile 口径，含 profile 自身开销，只看相对大小） | 处置 |
+|---|---|---|
+| `for_agent` 递归 + `messages.short_key`（每个键每次渲染都重新拆键校验） | `bench_media_budget` 里七成以上 | **已优化**：`mcp_budget.short_key` 做 `lru_cache(8192)`（纯函数、有界），`for_agent` 对标量不再递归；`tests/test_mcp_budget.py` 与朴素参考实现逐字对照 |
+| 写闸门（`private._write_gate_refuses` → `container_verdict` → `Path.resolve` + `samefile`，每次开库 / `ensure_home_dirs` 都跑，一次调用 5–8 次） | `search_messages` 约 27%、`get_message_context` 约 40%、`get_message_parts` 约 47%（约 2–3 ms） | **只记录，不改**：热点在 `store.py` / `private.py`（`store._refuse_unsafe_db_paths`），归 Phase 07；而且这是安全闸，缓存判定会让「符号链接被换走」的检测失效。可选的安全做法：同一次 `store.connect` 内对同一父目录只判一次，**不要跨调用缓存** |
+| `_refresh_roster` / `chat_hit_counts`（`search_messages` 各约 3.9 ms） | 各约 20% | 记录；在 `usecases/_core.py` / `search.py`，非本块 |
+| 读微信库：每片 `_keyed_snapshot` 约 1 ms、解密打开 | `get_recent_messages` 约 55%（打开分片） | 记录；已有预热与分片提示（§9.5） |
+| 账号识别、联系人解析、名册读取 | 联系人解析 0.4 ms / 次（§15 的名字索引缓存） | 无需再优化 |
+| SQLite 连接 / schema 检查 | `store.connect` 约 4 ms，其中闸门约 2.4 ms | 同上（闸门是大头，连接本身 §15 已共用） |
+| 冷启动 | SDK import 约 296 ms，本项目约 40 ms | 不在可优化范围 |
+| 后台任务轮询 | §15 已改 Condition 唤醒 | 无 |
+
+`bench_media_budget` 评估过但**没做**的方案：① 按条目序列化大小做「下界」剪枝（总长 ≥ Σ条目长，可跳过离边界远的探测；估约省一成渲染，且要给 `fit_axes` 加渲染器专属参数）；② 增量计费 / 缓存响应（元数据随「是否留全」非单调，正是 Phase 04 A1 / A2 要避免的，旧代码就是因此判错）。渲染次数 425–428 与算法、最终序列化校验、门槛 600 都没动。
+
+### 17.5 遗留缺陷：`get_recent_messages`（Phase 04 A5 / B4）
+
+- ① 同一秒整块放行、没有 `next_cursor`；② `fit_budget` 漏算按天分组外壳：每天 1 条短消息、`limit=500` 时修前 41,604 字符 / 19,969 估算 token（Phase 04 记的是 41,583 / 20,660），超过自己 4 万字符 / 18,000 token 的预算。
+- 现在：整份响应经 `fit_axes` 判定；500 天 × 1 条的首页 33,293 字符 / 18,000 估算 token（≤ 预算），2 页翻完，逐条与基准一致；同一秒 50 条 × 约 1,200 汉字、`limit=5`：首页 16,263 字符 / 17,398 token，5 页（旧：整秒约 6.6 万字符）。单条 7 万字符正文按 `content_range` 分段，拼回逐字相同。契约见 TOOLS.md §3，与 ADR-0005 一致。
+
+### 17.6 复现
+
+```bash
+# 新版（工作区）
+.venv/bin/python scripts/mcp_bench.py --contacts 12800 --groups 230 --shards 6 --runs 30 --json /tmp/aw-p5/new.json
+# 旧版：解出 a555414 的 src，用新脚本跑
+git archive a555414 src | tar -x -C /tmp/aw-p5/base
+PYTHONPATH=/tmp/aw-p5/base/src .venv/bin/python scripts/mcp_bench.py --contacts 12800 --groups 230 --shards 6 --runs 30 --json /tmp/aw-p5/base.json
+# 媒体预算基准（旧版要把脚本复制到解出的目录下，它按自己所在位置找 src）
+.venv/bin/python scripts/bench_media_budget.py --repeat 7
+```
+
+`--runs 30` 才有意义的 p95（`_p95_ms` 用最近秩法，样本少于 20 个时就是最大值）；`server_peak_rss_mb` 是已结束的 server 子进程的 `ru_maxrss`（macOS 字节 / Linux KiB 已换算）。

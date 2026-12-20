@@ -23,7 +23,7 @@
 帮我回复 XXX
 ```
 
-Agent 会直接调用 `get_recent_messages("XXX")` 读近期 50 条
+Agent 会直接调用 `get_recent_messages("XXX", limit=15)` 先读近期 15 条（够用就停；需要背景再用 `before_ts=next_before_ts` 往前翻，或按关键词检索）
 （名字直接可用，重名时返回候选；未登录或密钥未就绪时工具直接报错给 hint，不必预先调 `get_account_status`）→ 生成 2-3 条不同风格的候选回复。
 若「XXX」匹配多个联系人，Agent 会列出让**你**确认，不会猜。
 

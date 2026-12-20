@@ -75,8 +75,8 @@
   不再返回超大响应，而是给 `next_cursor`（新字段）。只认 `next_before_ts` 的旧客户端在这种情形下会看到
   `truncated: true` 而没有 `next_before_ts`——`hint` 与 instructions 已写明改传 `cursor`。
   这是有意的：旧行为的「整秒必给全」就是 6.6 万字符的成因。
-- `mcp_budget.whole_second` 仍用于 `get_recent_messages`（该工具同样有同秒超预算的问题，未在本次范围内，
-  见 `docs/audit/quality-04-mcp-budget.md` 剩余风险）；`search_history` 不再用它。
+- `mcp_budget.whole_second` 已删除：`get_recent_messages` 同样改用 `fit_axes` + 复合游标（Phase 05 遗留缺陷修复，
+  `usecases.recent_messages(cursor=)`，位置全序同上；`docs/audit/quality-05-mcp-performance.md`）。
 - 新增用例参数 `usecases.search_history(cursor=)` / `usecases.message_context(cursor=)` 与
   `retrieval.get_context_at(resume=)`；CLI 不变。
 - 复合游标只对内（用例）编码解码，格式视为不透明、可演进；`h1.` 前缀留作版本。

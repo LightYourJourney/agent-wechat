@@ -42,8 +42,8 @@ _HIT_RE = re.compile(r"【(.+?)】")            # FTS `snippet()` 的命中标�
 # 派生文本（OCR / ASR）命中的片段前缀：识别文本不是聊天原文，别让模型当原话引用（同引用 / 转发的 `appmsg.AUX_LABEL`）
 _DERIVED_LABEL = {"ocr": "OCR", "asr": "语音转写"}
 _DERIVED_EDITED = "已人工校正"
-_WINDOW_HINT = ("候选窗口已取满，窗口外还有命中（candidates 只是下界）：缩小时间窗或限定 contact，"
-                "或用 search_history 翻页穷举关键词命中")
+_WINDOW_HINT = ("窗口外还有命中（candidates 只是下界）：缩小时间窗、限定 contact，"
+                "或用 search_history 穷举")
 
 # 明确支持的三种模式；其它值按入参错误拒绝（不静默回退）。
 from .retrieval_modes import MODES as MODES
@@ -297,8 +297,10 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
     - `total`：这次实际返回的条数；
     - `candidates`：候选窗口里**去重后已知**的命中数——窗口取满时（`window_exhausted`）它只是下界，
       **不是**全库命中数（全库计数只有 `chat_hits`，且只数关键词）；
-    - `truncated`：命中**没给全**（命中多于 `limit` / 总字符预算用尽 / 某一路窗口取满、窗口外还有）；
-    - `window_exhausted`：有一路取满了窗口且窗口外确有命中（多取的那 1 条证实）；只在为真时有这个键；
+    - `truncated`：命中**没给全**——精确匹配的两路（关键词、OCR/ASR 派生文本）有命中没给出（多于 `limit`、窗口取满、
+      窗口外还有），或总字符预算用尽。**语义一路不计入**：它按相似度排名，窗口 / `limit` 之外永远还有更远的近邻，
+      计入就让有向量索引时 `truncated` 恒真；要更多相近的用 `semantic_search(offset=…)`；
+    - `window_exhausted`：有一路（含语义）取满了窗口且窗口外确有命中（多取的那 1 条证实）；只在为真时有这个键；
     - `snippet_clipped`：有片段被截短（单条超 200 字，或只剩不足的总预算）；只在为真时有这个键，
       **不**置 `truncated`（命中都在，只是片段短了；要全文用 `get_context`）。
     语义一路取不满的「无法确认」另见 `candidates_capped`（`vector.semantic_search`）。本函数不分页：
@@ -440,11 +442,18 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         # 语义一路被距离上限丢光、而别的路有命中：「没有足够相近的」对结果已无意义
         semantic_extra.pop("hint")
     window_exhausted = any(over.values())
+    # 命中没给全，只看**精确匹配**的两路（关键词、OCR/ASR 派生文本）：它们有「全部命中」，漏了就是没取全。
+    # 语义一路是按相似度排名的近邻，窗口外 / limit 之外永远还有更远的——有向量索引时它几乎恒取满窗口，
+    # 计入就让 `truncated` 恒真，诱导 Agent 缩范围、翻页（`search_messages` 本来不分页）。它的状态照旧如实给：
+    # `window_exhausted`、`candidates_capped`，要更多相近的用 `semantic_search(offset=…)`。
+    shown = {h["msg_key"] for h in hits}
+    exact_left_out = (over["keyword"] or over["derived"]
+                      or any(h["msg_key"] not in shown for h in (*keyword_hits, *derived_hits)))
     res = {
         "mode": mode, "total": len(hits), "candidates": deduped_total,
-        # 命中没给全：被 limit / 总字符预算挡掉了，或窗口外还有（`candidates` 只是下界）。
+        # 被总字符预算挡掉（`ordered` 里的没给全）、或精确匹配的命中没给全（`candidates` 只是下界）。
         # 片段被截短不算（命中都在，见 `snippet_clipped`）。
-        "truncated": len(hits) < deduped_total or window_exhausted,
+        "truncated": len(hits) < len(ordered) or exact_left_out,
         "budget": {"limit": limit, "snippet_chars": SNIPPET_CHARS,
                    "total_chars": TOTAL_CHARS, "used_chars": used,
                    "approx_tokens": math.ceil(used / CHARS_PER_TOKEN),
