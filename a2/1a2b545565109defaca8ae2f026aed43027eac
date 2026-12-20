@@ -1,0 +1,26 @@
+tests/test_eighth_round_perf_media.py
+  s_b885f4d47f0229::t_19551c6801cb14 41-43
+  s_b885f4d47f0229::t_1db1130b3fd67d 10
+scripts/bench_media_budget.py
+  s_b885f4d47f0229::t_1db1130b3fd67d 30
+  s_b885f4d47f0229::t_19551c6801cb14 63-65
+tests/test_mcp_budget_fit_axes.py
+  s_b885f4d47f0229::t_131da8186bcb1d 106-109,114-118,121,123-129,131-132,134-136,138,141,143-144
+  s_b885f4d47f0229::t_84344e80a0e43f 110,119-120,122
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a21a2b545565109defaca8ae2f026aed43027eac",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
