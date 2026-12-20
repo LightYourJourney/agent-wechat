@@ -14,6 +14,7 @@ import pytest
 
 from agent_wechat import mcp_server, media, moments, moments_html, private, sns_media, usecases
 from moments_fixtures import ACCT, env  # noqa: F401  (EA-117 共享夹具)
+from helpers import acct_root
 
 GIF = b"GIF89a" + bytes(32)
 GIF_MD5 = hashlib.md5(GIF).hexdigest()
@@ -137,7 +138,7 @@ def test_offline_export_counts_not_downloaded_and_renders_placeholders(env, monk
     r = res.report
     assert (r.comment_media_downloaded, r.comment_media_not_downloaded,
             r.comment_media_failed) == (0, 2, 0)
-    doc = (env / "moments" / "index.html").read_text()
+    doc = (acct_root(env / "moments") / "index.html").read_text()
     assert "[表情评论]" in doc and "看图[图片评论]" in doc
     assert "<img class=" not in doc
 
@@ -149,7 +150,7 @@ def test_with_media_downloads_renders_and_never_leaks(env, monkeypatch):
     assert (r.comment_media_downloaded, r.comment_media_not_downloaded,
             r.comment_media_failed) == (2, 0, 0)
     assert calls == [(EMOJI_URL, GIF_MD5)]          # 只请求明文 url，带 md5 校验
-    root = env / "moments"
+    root = acct_root(env / "moments")
     emo = list((root / "media" / "comment_emoji").rglob("*.gif"))
     img = list((root / "media" / "comment_image").rglob("*.jpg"))
     assert len(emo) == 1 and emo[0].read_bytes() == GIF
@@ -189,9 +190,9 @@ def test_download_failure_falls_back_to_placeholder_and_counts(env, monkeypatch)
     r = res.report
     assert (r.comment_media_downloaded, r.comment_media_not_downloaded,
             r.comment_media_failed) == (0, 0, 2)
-    doc = (env / "moments" / "index.html").read_text()
+    doc = (acct_root(env / "moments") / "index.html").read_text()
     assert "[表情评论]" in doc and "[图片评论]" in doc
-    assert not (env / "moments" / "media" / "comment_emoji").exists()
+    assert not (acct_root(env / "moments") / "media" / "comment_emoji").exists()
 
 
 def test_garbage_or_truncated_bodies_not_saved(env, monkeypatch):
@@ -200,8 +201,8 @@ def test_garbage_or_truncated_bodies_not_saved(env, monkeypatch):
     res = _run(account=ACCT, with_media=True,
                                   fetch=lambda m: b"\xff\xd8\xff" + bytes(64))
     assert res.report.comment_media_failed == 2 and res.report.comment_media_downloaded == 0
-    assert not list((env / "moments").rglob("*.gif"))
-    assert not list((env / "moments" / "media").rglob("comment_image/*/*"))
+    assert not list((acct_root(env / "moments")).rglob("*.gif"))
+    assert not list((acct_root(env / "moments") / "media").rglob("comment_image/*/*"))
 
 
 def test_refused_host_is_not_downloaded_not_failed(env, monkeypatch):
@@ -229,14 +230,14 @@ def test_second_export_reuses_files_without_network(env, monkeypatch):
     _stub_emoji(monkeypatch)
     first = _run(account=ACCT, with_media=True, fetch=lambda m: JPEG)
     assert first.report.comment_media_downloaded == 2
-    names = sorted(p.relative_to(env) for p in (env / "moments" / "media").rglob("*")
+    names = sorted(p.relative_to(env) for p in (acct_root(env / "moments") / "media").rglob("*")
                    if p.is_file())
     _no_net(monkeypatch)
     second = _run(account=ACCT, with_media=True,
                                      fetch=sns_media.fetch)   # 被 _no_net 换成会炸的桩
     assert second.report.comment_media_downloaded == 2
     assert second.report.comment_media_failed == 0
-    assert sorted(p.relative_to(env) for p in (env / "moments" / "media").rglob("*")
+    assert sorted(p.relative_to(env) for p in (acct_root(env / "moments") / "media").rglob("*")
                   if p.is_file()) == names
 
 
@@ -250,7 +251,7 @@ def test_filename_includes_post_key(env, monkeypatch):
     _stub_emoji(monkeypatch)
     res = _run(account=ACCT, with_media=True, fetch=lambda m: JPEG)
     assert res.report.comment_media_downloaded == 4
-    emo = sorted(p.stem for p in (env / "moments" / "media" / "comment_emoji").rglob("*.gif"))
+    emo = sorted(p.stem for p in (acct_root(env / "moments") / "media" / "comment_emoji").rglob("*.gif"))
     assert len(emo) == 2 and emo[0] != emo[1]
     assert hashlib.md5(f"1\0emoji\0{GIF_MD5}".encode()).hexdigest() in emo
 
@@ -315,7 +316,7 @@ def test_non_image_comment_media_counted_and_degraded(env, monkeypatch, capsys):
     assert r.comment_media_failed == 2 and r.comment_media_garbage == 2
     note = "2 件评论表情/图片下载后不是已知图片格式（未落盘）"
     assert r.degraded == [note]
-    assert note in (env / "moments" / "index.html").read_text()
+    assert note in (acct_root(env / "moments") / "index.html").read_text()
     monkeypatch.setattr(sns_media, "fetch", lambda m, **k: JPEG[:20])   # 半截 JPEG
     d = mcp_server.export_moments(account=ACCT, with_media=True)
     assert d["counts"]["comment_media_failed"] == 2

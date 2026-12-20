@@ -12,6 +12,7 @@ import pathlib
 import pytest
 
 from agent_wechat import derived, errors, exclusions, media, messages, private, retrieval, store
+from helpers import acct_root
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -65,11 +66,11 @@ def _env(tmp_path, monkeypatch, *, export_image=True, export_voice=True):
     md5 = hashlib.md5(CHAT.encode()).hexdigest()
     month = dt.datetime.fromtimestamp(T0 + 1, dt.timezone.utc).strftime("%Y-%m")
     if export_image:
-        p = out / md5 / "image" / month / f"{'f' * 32}.png"
+        p = acct_root(out, ACCT) / md5 / "image" / month / f"{'f' * 32}.png"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
     if export_voice:
-        p = out / md5 / "voice" / month / f"{T0 + 2}_2.wav"
+        p = acct_root(out, ACCT) / md5 / "voice" / month / f"{T0 + 2}_2.wav"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"RIFF" + b"0" * 64)
     return out
@@ -298,7 +299,7 @@ def test_repeated_ingest_advances_to_older_media(tmp_path, monkeypatch):
         con.commit()
     md5 = hashlib.md5(CHAT.encode()).hexdigest()
     month = dt.datetime.fromtimestamp(T0 + 3, dt.timezone.utc).strftime("%Y-%m")
-    p = out / md5 / "image" / month / f"{'e' * 32}.png"
+    p = acct_root(out, ACCT) / md5 / "image" / month / f"{'e' * 32}.png"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
 
@@ -323,7 +324,7 @@ def test_unexported_newer_media_do_not_starve_older_exported_ones(tmp_path, monk
         con.commit()
     md5 = hashlib.md5(CHAT.encode()).hexdigest()
     month = dt.datetime.fromtimestamp(T0, dt.timezone.utc).strftime("%Y-%m")
-    p = out / md5 / "image" / month / f"{'b' * 32}.png"
+    p = acct_root(out, ACCT) / md5 / "image" / month / f"{'b' * 32}.png"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
 
@@ -404,7 +405,7 @@ def test_end_to_end_ocr_ingest_search_and_jump(tmp_path, monkeypatch):
     draw_mod.Draw(img).text((12, 50), "HELLO EVIDENCE", fill="black")
     md5 = hashlib.md5(CHAT.encode()).hexdigest()
     month = dt.datetime.fromtimestamp(T0 + 1, dt.timezone.utc).strftime("%Y-%m")
-    p = out / md5 / "image" / month / f"{'f' * 32}.png"
+    p = acct_root(out, ACCT) / md5 / "image" / month / f"{'f' * 32}.png"
     p.parent.mkdir(parents=True, exist_ok=True)
     img.save(p)
 

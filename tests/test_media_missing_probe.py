@@ -10,6 +10,7 @@ import os
 import pytest
 
 from agent_wechat import media, messages, private, store
+from helpers import acct_root
 
 ACCT = "wxid_testacct01"
 CHAT = "chatA@chatroom"
@@ -37,7 +38,7 @@ def tree(tmp_path, monkeypatch):
         return d
 
     def art(mon: str):
-        d = out / CM / "image" / mon
+        d = acct_root(out, ACCT) / CM / "image" / mon
         d.mkdir(parents=True, exist_ok=True)
         return d
 
@@ -58,7 +59,7 @@ def tree(tmp_path, monkeypatch):
     (a3 / "art_adj_hd.gif").write_bytes(b"x")
     os.symlink(a4 / "nowhere", a4 / "art_broken.jpg")
     (a4 / "art_wxgf_h.wxgf").write_bytes(b"x")
-    return out
+    return acct_root(out, ACCT)        # `_ImageProbe` / `_ExportState` 收的是账号根（ADR-0004）
 
 
 def test_probe_matches_per_ref_functions(tree):
@@ -70,8 +71,8 @@ def test_probe_matches_per_ref_functions(tree):
             assert probe.has_source(CM, ts, fk) == (
                 media.resolve_image(ACCT, CM, ts, fk) is not None), (fk, y, m)
             assert probe.has_artifact(CM, ts, fk) == (
-                media.exported_path(tree, chat_md5=CM, kind="image", ts=ts,
-                                    file_key=fk) is not None), (fk, y, m)
+                media._exported_in(tree, chat_md5=CM, kind="image", ts=ts,
+                                   file_key=fk) is not None), (fk, y, m)
             checked += 1
     assert checked == len(MONTHS) * len(KEYS)
     # 用例本身要有区分度：两类结论都得出现
@@ -95,8 +96,8 @@ def _old_count(st, chat_ids, refs):
             seen.add((cm, mon, fk))
             if media.resolve_image(st.account, cm, ts, fk) is not None:
                 continue
-            if not st.force and media.exported_path(st.out_root, chat_md5=cm, kind="image",
-                                                    ts=ts, file_key=fk) is not None:
+            if not st.force and media._exported_in(st.out_root, chat_md5=cm, kind="image",
+                                              ts=ts, file_key=fk) is not None:
                 st.report.image.skipped += 1
             else:
                 st.report.image.missing += 1

@@ -18,8 +18,8 @@
 ├── sync.lock               # sync 的全局互斥锁（空文件）
 ├── derived.lock            # 本地 OCR/ASR 识别（derived ingest）的互斥锁（空文件）
 ├── vector_build.lock       # 向量构建的跨进程互斥锁（MCP build_vector_index / CLI vector-build / sync 向量阶段；空文件）
-├── media/                  # 媒体导出产物（图片/语音 WAV/视频，0700，明文）
-├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）
+├── media/                  # 媒体导出产物（图片/语音 WAV/视频 + 会话 HTML/MD，0700，明文）。**按账号分目录**：`media/<账号目录>/<会话md5>/…`，`<账号目录>` = `acct-` + sha256(账号)[:16]（ADR-0004，唯一来源 `artifacts.py`）；旧版 `media/<会话md5>/` 归属不明，只提示不读不删
+├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）：`moments/<账号目录>/index.html` + `media/…`
 ├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）
 ├── vector_ann/             # 全局语义检索的近似近邻索引（usearch，int8；0700）。每账号一份**主文件** `<md5(账号)>.usearch` / `.json`（元数据：格式 2、模型、维度、写成时的向量状态 token、向量数、文件字节数、sha256、gen / seq（增量的底子）、写入方式 full / consolidated 与时间——这个时间也是「上次合并」）与可选的**增量** `<md5>.delta.usearch` / `.delta.json`（增量格式 1：`base_gen` = 建在哪一份主文件上、墓碑 `tombstones` = 主文件写成之后变过的全部 rowid、其余字段同主文件）。主文件只在合并 / 整份重建时重写，平时只读 mmap；增量每次刷新从头建、只含墓碑里现存行的当前向量。向量数 ≥ 5 万的账号才有，由向量构建在末尾建 / 刷新；最近写的那一份的 token 对不上 `vector_state` 即过期不用，sha256 或条数对不上、增量的 `base_gen` 对不上主文件即作废；写到一半被杀留下的 `<…>.usearch.<pid>.tmp` 由下一次构建清掉（只清死 pid 的）；`purge --chat` 删该账号的（含增量）、`purge --parts` 删受辅助文本影响账号的、`purge --index` / `--all` 整个删
 ├── shard_hints.json.lock   # 翻页缓存读-改-写的跨进程锁（空文件；数据目录存在时才建）
@@ -462,7 +462,7 @@ CREATE TABLE watermark (
 | 贴纸 `msg_type=47` 的 `<emoji>` XML | 解析**只保留两样**：`md5` 与名称——**原始 XML 不入库**（它满是凭据）。`content` = `[贴纸:名称]` / `[贴纸#md5前8位]`；名称先取 XML 的 `desc/emojiattr`，取不到再按 md5 查本机 `emoticon.db`（见 §7）；源 XML 无合法 md5 时不改 `content`，`media_hint` 与 `content` 都保持 `[sticker]`。解析器还会返回 `pack_id`（包归属），但**解析后即丢弃、不落库**——没有任何列存它 |
 | `real_sender_id`（整数） | 经同库 `Name2Id` 表解析为 username |
 | 表 md5 无法反查会话名 | `chat_id = "md5:<hash>"`（数据不丢，展示降级） |
-| 图片 dat（V2：15B 头 + AES-128-ECB 段 + XOR 尾段） | `media export` 解密为明文图片，扩展名按解密后魔数判定（jpg/png/gif/webp/wxgf），落 `media/<会话md5>/image/<月份>/`（按 `msg/attach/<md5(会话)>/<月份>/Img/` 目录枚举定位） |
+| 图片 dat（V2：15B 头 + AES-128-ECB 段 + XOR 尾段） | `media export` 解密为明文图片，扩展名按解密后魔数判定（jpg/png/gif/webp/wxgf），落 `media/<账号目录>/<会话md5>/image/<月份>/`（按 `msg/attach/<md5(会话)>/<月份>/Img/` 目录枚举定位） |
 | 语音 `VoiceInfo.voice_data`（明文 SILK，`\x02#!SILK_V3` 开头） | pilk 解码 + 自封 44B RIFF 头 → 24kHz 单声道 WAV；pilk 缺失时回退存原始 `.slk`（`\x02` 前缀保留） |
 | 视频（`msg/video/{YYYY-MM}/{file_key}.mp4`，本身是明文，微信按需下载） | 按 `media_refs` 的 `file_key` 定位后复制为 `.mp4`；本体不在时回退缩略图 `{file_key}_thumb.jpg`（视频树是账号级的，只能靠引用归属到会话；索引打不开时本次不导视频，并在 `degraded` 里说明） |
 
@@ -471,7 +471,7 @@ CREATE TABLE watermark (
 朋友圈**不进本地检索库**：`moments export` 直接从微信的 `db_storage/sns/sns.db`
 （sqlcipher，复用同一套 passphrase）读取，产出单文件 HTML 时间线（默认档；开 `--with-media`
 后另写同级 `media/` 目录），不写 `index.db`。
-产物落 `~/.agent-wechat/moments/`（目录 0700、文件 0600）。
+产物落 `~/.agent-wechat/moments/<账号目录>/`（目录 0700、文件 0600）。
 
 源头是一张表：
 

@@ -15,6 +15,7 @@ import pytest
 from agent_wechat import errors, keys, media, messages, private, store, usecases
 from agent_wechat.usecases.media import _state_of
 from test_reader_export_pipeline import PW, drift_tree, enc_db
+from helpers import acct_root
 
 TS = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
 MON = datetime.datetime.fromtimestamp(TS).strftime("%Y-%m")
@@ -91,7 +92,7 @@ def test_four_states_are_all_reachable(tmp_path, monkeypatch, idx):
     con, rows = idx
     out_root = tmp_path / "media"
     # 4 号消息：产物存在
-    d = out_root / CM / "image" / MON
+    d = acct_root(out_root, ACCT) / CM / "image" / MON
     d.mkdir(parents=True)
     (d / ("c" * 32 + ".jpg")).write_bytes(b"x")
     # 3 号消息：本体在微信树里
@@ -127,7 +128,7 @@ def test_by_kind_breakdown_excludes_none_state(tmp_path, monkeypatch, idx):
     """
     con, rows = idx
     out_root = tmp_path / "media"
-    d = out_root / CM / "image" / MON
+    d = acct_root(out_root, ACCT) / CM / "image" / MON
     d.mkdir(parents=True)
     (d / ("c" * 32 + ".jpg")).write_bytes(b"x")           # 4 号：已导出
     wx = tmp_path / "wx"
@@ -318,7 +319,7 @@ def test_relative_out_dir_is_answered_absolute(tmp_path, monkeypatch, idx):
     con, rows = idx
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "wx")
-    d = tmp_path / "media" / CM / "image" / MON
+    d = acct_root(tmp_path / "media", ACCT) / CM / "image" / MON
     d.mkdir(parents=True)
     (d / ("c" * 32 + ".jpg")).write_bytes(b"x")
     res = usecases.message_media(

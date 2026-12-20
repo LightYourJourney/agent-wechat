@@ -302,7 +302,7 @@ def _kind_of(msg_type: int) -> str | None:
 def _media_path(row: sqlite3.Row, out_root: pathlib.Path) -> pathlib.Path | None:
     kind = _MEDIA_KIND.get(_kind_of(row["msg_type"]) or "", "")
     return media.exported_path(
-        out_root, chat_md5=row["chat_md5"], kind=kind, ts=row["ts"],
+        out_root, account=row["account"], chat_md5=row["chat_md5"], kind=kind, ts=row["ts"],
         file_key=row["file_key"], local_id=row["local_id"])
 
 

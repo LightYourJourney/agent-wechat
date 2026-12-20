@@ -4,7 +4,7 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING
 
-from .. import errors, private
+from .. import artifacts, errors, private
 from . import _core
 from ._core import NeedConfirm, in_flight, validate_months
 from .media import _resolve_out
@@ -52,9 +52,13 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     cap = _core.clamp_limit(limit)          # 不再硬卡 2000
     do_fetch = fetch if fetch is not None else sns_media.fetch
 
-    out_root = private.ensure_tree(
+    base_root = private.ensure_tree(
         _resolve_out(out_dir) if out_dir else moments.export_root())
+    # 账号根：页面与媒体都在 `{朋友圈根}/{ns}` 之下（ADR-0004），另一个账号的朋友圈页不会被覆盖
+    out_root = private.ensure_tree(base_root, artifacts.account_namespace(ctx.account))
     report = moments.MomentsReport()
+    if note := artifacts.legacy_moments_notice(base_root, ctx.account):
+        report.degraded.append(note)
     emoji_seen: dict[str, sns_media.EmojiOutcome] = {}   # 本次导出里各表情地址的取件结果（见 `sns_media`）
     kept: list[moments.SnsPost] = []
     lo: int | None = None

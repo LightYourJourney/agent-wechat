@@ -7,7 +7,7 @@ import sqlite3
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
-from .. import (appmsg, chatview, errors, exclusions, export, keys, media, messages,
+from .. import (appmsg, artifacts, chatview, errors, exclusions, export, keys, media, messages,
                 migrations, msgextra, private, reader, retrieval, search, store, tasks)
 from .. import account as acc_mod
 from .. import chat_index as index_html
@@ -328,7 +328,7 @@ def export_history(contact: str | None = None, full: bool = False,
 class ChatExportResult:
     """chat_export 的成功返回（CLI 与 MCP 共用）。
 
-    `out_dir` 是**本会话的媒体树根**（`{--out}/{chat_md5}`，也就是 `view.out_dir`）——
+    `out_dir` 是**本会话的媒体树根**（`{--out}/{账号目录}/{chat_md5}`，也就是 `view.out_dir`）——
     产物在它的 `chat/` 子目录里。刻意不回传输出**根**：那需要在这里（或入口层）重算一遍
     `chat_md5`，正是「两套路径推导」的开端，而两套推导的分歧就是产物里所有媒体引用的
     静默 404（见 `chatview.write` 的模块注释）。
@@ -353,7 +353,8 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
                 formats: Sequence[str] = ("html", "md"), out_dir: str | None = None,
                 account: str | None = None,
                 deny: frozenset[str] = frozenset()) -> ChatExportResult | NeedConfirm:
-    """导出会话为可读时间线（HTML / Markdown）。产物落 `{--out}/{chat_md5}/chat/index.*`。
+    """导出会话为可读时间线（HTML / Markdown）。产物落 `{--out}/{账号目录}/{chat_md5}/chat/index.*`
+    （账号目录见 `artifacts.account_namespace`：同一联系人在不同账号下互不覆盖，ADR-0004）。
 
     `months` 复用 `media.month_bounds` 与同一套校验：格式不符、**非升序**、**不连续**
     三者一律抛 `SearchInputError`（既不静默 0 命中，也不静默放大或清空窗口）。
@@ -494,6 +495,8 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
                 extras[key] = x
 
         degraded: list[Degradation] = []
+        # 旧布局（`{out}/{chat_md5}/`，归属不明）里的媒体不会被引用：提示一次（不读、不动、不删）
+        degraded.extend(_core.legacy_degraded(out_root, ctx.account, [chat_md5]))
         # 范围里「是 appmsg、msg_parts 却没有」的条数。第十轮起导出就写 msg_parts，账号级的「回填过
         # 没有」（`count_msg_parts > 0`）不再说明问题：新到的 appmsg 一导出表就非空，而升级前入库的
         # 历史照样缺——所以按**这一批行**数。缺的成因只剩「导出写它之前就入库的历史」（跑一次回填
@@ -510,7 +513,8 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
 
         view = chatview.build(
             chat_id, title=_display_or_id(ctx, chat_id), rows=rows, parts=parts, media=states,
-            out_dir=str(out_root / chat_md5), truncated=truncated, unparsed=unparsed,
+            out_dir=str(artifacts.chat_dir(out_root, ctx.account, chat_md5)),
+            truncated=truncated, unparsed=unparsed,
             rejected=rejected,
             # 富化（取展示名）**先**做，降级**后**收：`_display_or_id` 回落 chat_id 的那次
             # SchemaDrift 记在 `ctx.reader._drift` 上，这个顺序才让它随 degraded 出去
@@ -762,15 +766,19 @@ class ChatIndexResult:
 
 
 def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIndexResult:
-    """把 `{--out}` 下**所有已导出的会话**列成一页 `{--out}/index.html`。
+    """把 `{--out}/{账号目录}` 下**该账号所有已导出的会话**列成一页 `{--out}/{账号目录}/index.html`。
 
-    枚举 `{out}/*/chat/index.html`（T9 的落盘布局，`chat_md5` 就是那个目录名），
+    总目录页**按账号**生成（ADR-0004）：`--account`（缺省当前账号）只列自己目录下的会话，
+    另一个账号的同名会话不会混进来，也不会被覆盖。旧布局（`{--out}/index.html` 与
+    `{--out}/{chat_md5}/`）归属不明，不读取、不改写、不删除，只在 `degraded` 里提示。
+
+    枚举 `{out}/{ns}/*/chat/index.html`（T9 的落盘布局，`chat_md5` 就是那个目录名），
     会话名与条数**一次查库**取回（`GROUP BY chat_md5`；逐会话一条 SQL 在真机 772 个
     会话上是 772 次往返）。索引里查不到的会话（导出之后重建过索引 / `purge --index`）
     回落成 `messages.degraded_chat_id` 的 `md5:{chat_md5}` 形态——**不自造第三种写法**，
     那个函数存在的理由就是生产端与解析端共用一种形态。
 
-    **枚举先于查库、也先于账号解析**：没有产物就没有要查的名字，`chat index` 在
+    **没有任何账号目录时先返回、不解析账号**：没有产物就没有要查的名字，`chat index` 在
     「还没导出过任何会话」时必须是零依赖可用的（不碰微信目录、不碰索引库）。
 
     会话名**只用索引库里的 `chat_id`**，不取展示名：`reader._contacts_all_cached()` 是
@@ -809,20 +817,26 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
         return _write_index(out_root, account)
 
 
-def _index_account(account: str | None, con: sqlite3.Connection) -> str | None:
-    """`chat index` 查名字 / 条数时用哪个账号。
+def _index_account(account: str | None) -> str | None:
+    """`chat index` 为哪个账号生成总目录页。
 
     显式 `--account` 照常经 `_core.ChatContext`（`resolve_account`）校验目录存在；省略时先按
     当前登录账号解析；微信未运行（`AccountNotFound`）时回落到**索引里已有的账号**——只有
-    唯一一个就直接用，一个都没有返回 None（按 md5 标签回落），多个账号无法代替用户选择，
-    报账号错误并列出候选。这样在没有微信运行态的环境里重建索引页也能成功。"""
+    唯一一个就直接用，一个都没有返回 None，多个账号无法代替用户选择，报账号错误并列出候选。
+    这样在没有微信运行态的环境里重建索引页也能成功。索引库不在时**不打开它**（不建库）。"""
     try:
         return _core.ChatContext(account).account
     except errors.AccountNotFound:
         if account is not None:
             raise
-    accts = [r[0] for r in con.execute(
-        "SELECT DISTINCT account FROM messages ORDER BY account")]
+    if not store.DB_PATH.exists():
+        return None
+    try:
+        with store.readonly_scope(), store.open() as con:
+            accts = [r[0] for r in con.execute(
+                "SELECT DISTINCT account FROM messages ORDER BY account")]
+    except (sqlite3.Error, OSError) as exc:
+        raise _index_unavailable(exc) from exc
     if len(accts) <= 1:
         return accts[0] if accts else None
     raise errors.AccountNotFound(
@@ -830,8 +844,33 @@ def _index_account(account: str | None, con: sqlite3.Connection) -> str | None:
         hint="用 --account 显式指定：" + "、".join(accts))
 
 
+def _index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
+    return errors.IndexUnavailable(
+        f"本地检索库不可用：{errors.redact(str(exc))}",
+        hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm / -journal）后重跑一次导出即可重建")
+
+
 def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult:
     """`chat_index` 的读—渲染—写三段（互斥已由调用方处理）。"""
+    # 没有任何账号目录 = 没有要列的东西：不解析账号、不碰索引库（零依赖）。旧布局只提示。
+    try:
+        has_ns = any(artifacts.is_namespace_dir(p.name) and p.is_dir() for p in out_root.iterdir())
+    except FileNotFoundError:
+        has_ns = False
+    except OSError as exc:
+        raise errors.MediaOutputError(
+            f"读不了导出目录：{out_root}",
+            hint=f"{exc}；检查该目录及其子目录的权限后重试") from exc
+    if not has_ns:
+        return ChatIndexResult(out_dir=str(out_root), file=None, chats=0,
+                               degraded=_core.legacy_degraded(out_root, account, index=True))
+    acct = _index_account(account)
+    if acct is None:
+        raise errors.AccountNotFound(
+            "导出目录里有账号目录，但微信未运行、索引里也没有账号，无法确定要为哪个账号生成总目录页",
+            hint="用 --account 显式指定账号")
+    legacy_degraded = _core.legacy_degraded(out_root, acct, index=True)
+    acct_root = artifacts.account_root(out_root, acct)
     # EA-035：枚举 `index.*` 后按 `{chat_md5}` **归并**——此前只枚举 `index.html`，
     # 于是用 `--format md` 导出的会话**永远不出现在索引页上**（`has_md` 只覆盖反方向）。
     # 排序让页面顺序不依赖文件系统。
@@ -839,10 +878,10 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
     try:
         # `glob` 是惰性的，OSError（子目录没权限、符号链接环）在**迭代时**才抛：物化要在 try 里，
         # 否则它从 for 循环裸穿出 core（CLI 印 traceback）。
-        candidates = sorted(out_root.glob("*/chat/index.*"))
+        candidates = sorted(acct_root.glob("*/chat/index.*"))
     except OSError as exc:
         raise errors.MediaOutputError(
-            f"读不了导出目录：{out_root}",
+            f"读不了导出目录：{acct_root}",
             hint=f"{exc}；检查该目录及其子目录的权限后重试") from exc
     for p in candidates:
         # 白名单：只认**真的两种产物名**（复审 #3）——`index.txt` / `index.md.bak` 这类
@@ -850,45 +889,37 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
         if p.name in ("index.html", "index.md") and index_html.is_chat_dir(p.parent.parent.name):
             found.setdefault(p.parent.parent.name, set()).add(p.name)
     if not found:
-        return ChatIndexResult(out_dir=str(out_root), file=None, chats=0)
+        return ChatIndexResult(out_dir=str(acct_root), file=None, chats=0, degraded=legacy_degraded)
     rows: list[tuple] = []
-    # 索引库不存在时**不打开、也不解析账号**（`store.open()` 会把空 index.db /
-    # exclusions.db 建出来）：按「索引里查不到」回落成 md5 形态——`purge --index` 之后
-    # 重建索引页不该因此失败。索引库存在时在只读作用域里打开它（不建库、不迁移）；省略
-    # `--account` 且微信未运行时按索引里已有的账号回落（见 `_index_account`）。
+    # 索引库不存在时**不打开**（`store.open()` 会把空 index.db / exclusions.db 建出来）：
+    # 按「索引里查不到」回落成 md5 形态——`purge --index` 之后重建索引页不该因此失败。
+    # 索引库存在时在只读作用域里打开它（不建库、不迁移）。
     if store.DB_PATH.exists():
         try:
             with store.readonly_scope(), store.open() as con:
-                acct = _index_account(account, con)
-                if acct is None:
-                    rows = []
-                else:
-                    # 两阶段销毁中已立碑但尚未删行的消息不计入条数（与其它读路径同口径）。
-                    tfilter = search.tombstone_filter(con, acct, alias="messages")
-                    extra = (" AND " + " AND ".join(tfilter)) if tfilter else ""
-                    # 只为磁盘上实际存在的会话查名字与条数：把 chat_md5 分批发进 IN，避免对
-                    # 全账号 messages 做无谓的 GROUP BY（只导出少量会话时尤其明显）。
-                    md5s = sorted(found)
-                    for i in range(0, len(md5s), store.KEYS_BATCH):
-                        chunk = md5s[i:i + store.KEYS_BATCH]
-                        rows += con.execute(
-                            "SELECT chat_md5,"
-                            f" COALESCE(MAX(CASE WHEN chat_id NOT LIKE '{messages.MD5_PREFIX}%'"
-                            " THEN chat_id END), MAX(chat_id)) AS chat_id,"
-                            " count(*) AS n FROM messages WHERE account=?"
-                            f" AND chat_md5 IN ({','.join('?' * len(chunk))})"
-                            f"{extra} GROUP BY chat_md5",
-                            (acct, *chunk)).fetchall()
+                # 两阶段销毁中已立碑但尚未删行的消息不计入条数（与其它读路径同口径）。
+                tfilter = search.tombstone_filter(con, acct, alias="messages")
+                extra = (" AND " + " AND ".join(tfilter)) if tfilter else ""
+                # 只为磁盘上实际存在的会话查名字与条数：把 chat_md5 分批发进 IN，避免对
+                # 全账号 messages 做无谓的 GROUP BY（只导出少量会话时尤其明显）。
+                md5s = sorted(found)
+                for i in range(0, len(md5s), store.KEYS_BATCH):
+                    chunk = md5s[i:i + store.KEYS_BATCH]
+                    rows += con.execute(
+                        "SELECT chat_md5,"
+                        f" COALESCE(MAX(CASE WHEN chat_id NOT LIKE '{messages.MD5_PREFIX}%'"
+                        " THEN chat_id END), MAX(chat_id)) AS chat_id,"
+                        " count(*) AS n FROM messages WHERE account=?"
+                        f" AND chat_md5 IN ({','.join('?' * len(chunk))})"
+                        f"{extra} GROUP BY chat_md5",
+                        (acct, *chunk)).fetchall()
         except (sqlite3.Error, OSError) as exc:
             # 与 chat_export 同一口径：索引读不了就什么都答不了，且裸异常不得逃出 core 层。
             # 退回「没有已导出的会话」是**谎报**——产物明明在，用户会以为导出白做了。
-            raise errors.IndexUnavailable(
-                f"本地检索库不可用：{errors.redact(str(exc))}",
-                hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm / -journal）后重跑一次导出即可重建"
-            ) from exc
+            raise _index_unavailable(exc) from exc
     indexed = {r[0]: r for r in rows}
     entries = []
-    for chat_md5, names in sorted(found.items()):   # {out}/{chat_md5}/chat/index.*
+    for chat_md5, names in sorted(found.items()):   # {out}/{ns}/{chat_md5}/chat/index.*
         row = indexed.get(chat_md5)
         entries.append(index_html.ChatIndexEntry(
             chat_md5=chat_md5,
@@ -897,7 +928,7 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
             messages=row[2] if row else None,  # 查不到时**未知**：`None`，不是 0 条
             has_md="index.md" in names,
             has_html="index.html" in names))
-    target = private.ensure_tree(out_root) / "index.html"
+    target = private.ensure_tree(acct_root) / "index.html"
     try:
         private.atomic_write(target, index_html.render(entries).encode("utf-8"))  # 不留半截页
     except OSError as exc:
@@ -908,4 +939,5 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
         target.chmod(0o600)                   # 尽力而为：权限没收紧不该让产物作废
     except OSError:
         pass
-    return ChatIndexResult(out_dir=str(out_root), file=str(target), chats=len(entries))
+    return ChatIndexResult(out_dir=str(acct_root), file=str(target), chats=len(entries),
+                           degraded=legacy_degraded)

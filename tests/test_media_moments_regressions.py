@@ -17,6 +17,7 @@ import test_appmsg_media_regressions as r3
 import test_media_outdir_gate as r7
 from agent_wechat import errors, media, messages, private, usecases
 from moments_fixtures import ACCT, env  # noqa: F401  (共享夹具)
+from helpers import acct_root
 
 XML = tmu.XML          # `env` 夹具按调用方模块的 XML 取数据
 
@@ -210,7 +211,7 @@ def test_truncated_video_body_falls_back_to_thumb_and_upgrades_later(tmp_path, m
     root, account, ts, fk, vdir = _video_src(tmp_path, monkeypatch, _MP4[:-30])
     con = tm._video_index(tmp_path, account, [("wxid_a", 1, ts, fk)]) if with_index else None
     out = root / "home" / "media"
-    d = out / messages.md5_of("wxid_a") / "video" / media.month_of(ts)
+    d = acct_root(out, account) / messages.md5_of("wxid_a") / "video" / media.month_of(ts)
 
     first = media.export_media(account, ["wxid_a"], kinds=["video"], out_dir=out, con=con)
     assert (first.video.ok, first.video.thumb) == (0, 1), first.video
@@ -240,7 +241,7 @@ _JPG = b"\xff\xd8\xff" + bytes(64) + b"\xff\xd9"     # 收了尾的最小 JPEG
 
 
 def _legacy(kind: str, stem: str, mtime: float) -> pathlib.Path:
-    p = media.out_path(private.HOME_DIR / "moments", "media", kind, _MON, stem, "jpg")
+    p = media.out_path(acct_root(private.HOME_DIR / "moments"), "media", kind, _MON, stem, "jpg")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(b"\xff\xd8\xff" + b"someone-else" + b"\xff\xd9")
     os.utime(p, (mtime, mtime))

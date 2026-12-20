@@ -770,7 +770,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 **用途**：读取本账号可见的朋友圈动态（正文、作者、时间、评论、点赞，以及外链 / 视频号
 卡片），渲染成 HTML 时间线（**默认单文件自包含**、CSS 内联；开 `with_media` 后另写同级
 `media/` 目录，HTML 以相对路径引用它——**只搬 `index.html` 会断图**），返回计数、时间
-窗口与输出目录。
+窗口与输出目录。产物落在 `<输出根>/<账号目录>/` 下（`acct-<16 位 hex>`，由账号名算出，两个账号互不覆盖；返回的 `out_dir` 就是该账号目录）。
 **默认不联网**——不加 `with_media` 时全程零网络，产物里图片 / 视频标「远程，未下载」（`out_dir` 里
 已有上次带 `with_media` 下好的产物时照样引用，见下方「说明」），其余（`kind=other`，如外链媒体）标「外部链接媒体」。
 
@@ -991,9 +991,9 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 ```json
 {
   "chat_id": "wxid_abc123def456",
-  "out_dir": "/Users/you/.agent-wechat/media/9f2c1a0b7d3e",
-  "files": ["/Users/you/.agent-wechat/media/9f2c1a0b7d3e/chat/index.html",
-            "/Users/you/.agent-wechat/media/9f2c1a0b7d3e/chat/index.md"],
+  "out_dir": "/Users/you/.agent-wechat/media/acct-3f9a0c1d2e4b5a67/9f2c1a0b7d3e",
+  "files": ["/Users/you/.agent-wechat/media/acct-3f9a0c1d2e4b5a67/9f2c1a0b7d3e/chat/index.html",
+            "/Users/you/.agent-wechat/media/acct-3f9a0c1d2e4b5a67/9f2c1a0b7d3e/chat/index.md"],
   "counts": { "text": 41, "image": 3, "appmsg": 12, "system": 2 },
   "truncated": false,
   "unparsed": 0,

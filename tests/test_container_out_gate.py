@@ -17,6 +17,7 @@ import pytest
 
 from agent_wechat import cli, errors, media, private, purge, tasks, usecases
 from moments_fixtures import ACCT, env  # noqa: F401  (EA-117 共享夹具)
+from helpers import acct_root
 
 XML = """<SnsDataItem><TimelineObject><id>P1</id><username>u</username>
 <createTime>1735689600</createTime><contentDesc>正文</contentDesc>
@@ -191,8 +192,10 @@ def test_reverse_moments_export_writes_into_plain_tmp_dir(env, tmp_path, capsys)
     out = tmp_path / "export"
     assert _run_cli("moments", "export", "--account", ACCT, "--out", str(out)) == 0
     capsys.readouterr()
-    assert (out / "index.html").exists()
+    acct_dir = acct_root(out, ACCT)               # 产物按账号分目录（ADR-0004）
+    assert (acct_dir / "index.html").exists()
     assert (out.stat().st_mode & 0o777) == 0o700
+    assert (acct_dir.stat().st_mode & 0o777) == 0o700
 
 
 # ---------------------------------------------------------------- AGENT_WECHAT_HOME

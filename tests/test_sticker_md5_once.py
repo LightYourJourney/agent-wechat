@@ -10,6 +10,7 @@ import datetime
 
 from agent_wechat import media, messages, store
 from test_media import make_tree
+from helpers import acct_root
 
 MD5 = "d0f46ed3" + "0" * 24
 GIF = b"GIF89a" + bytes(32)
@@ -59,7 +60,7 @@ def test_same_md5_across_three_months_is_fetched_once(tmp_path, monkeypatch):
     assert len(fetched) == 1, f"同一个 md5 取了 {len(fetched)} 次件"
     cm = messages.md5_of("wxid_x")
     for y, m in MONTHS:
-        p = tmp_path / "media" / cm / "sticker" / f"{y:04d}-{m:02d}" / f"{MD5}.gif"
+        p = acct_root(tmp_path / "media", account) / cm / "sticker" / f"{y:04d}-{m:02d}" / f"{MD5}.gif"
         assert p.read_bytes() == GIF, p
     assert rep.sticker.ok == 3 and rep.sticker.failed == 0
 
@@ -99,7 +100,7 @@ def test_kept_old_wxgf_is_not_copied_over_later_months(tmp_path, monkeypatch):
     monkeypatch.setattr(media, "_find_ffmpeg", lambda: "ffmpeg")
     monkeypatch.setattr(media, "_wxgf_to_jpeg", lambda data, dest: False)
     cm = messages.md5_of("wxid_x")
-    mon_dir = [tmp_path / "media" / cm / "sticker" / f"{y:04d}-{m:02d}" for y, m in MONTHS]
+    mon_dir = [acct_root(tmp_path / "media", account) / cm / "sticker" / f"{y:04d}-{m:02d}" for y, m in MONTHS]
     olds = {}
     for d in mon_dir[:2]:                       # 前两个月已有旧容器，第三个月没有
         d.mkdir(parents=True)

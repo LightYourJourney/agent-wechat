@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import functools
+import pathlib
 import re
 import sqlite3
 from collections.abc import Callable, Sequence
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from typing import ParamSpec, TypeVar
 
 from .. import account as acc_mod
-from .. import errors, messages, reader, store, tasks
+from .. import artifacts, errors, messages, reader, store, tasks
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -245,6 +246,16 @@ class Degradation:
     def envelope(self) -> dict[str, str]:
         """对外信封里的形状（MCP / 任务记录 / sync 结果）：只给能力与「少了什么」，不给表名。"""
         return {"capability": self.capability, "effect": self.effect}
+
+
+def legacy_degraded(out_root: pathlib.Path, account: str | None, chat_md5s=None, *,
+                    index: bool = False) -> tuple[Degradation, ...]:
+    """旧布局产物的提示，装成降级信封的形状（没有旧产物时为空）。"""
+    note = artifacts.legacy_notice(out_root, account, chat_md5s, index=index)
+    if note is None:
+        return ()
+    return (Degradation(capability="legacy_artifacts", db="", table="", missing_columns=(),
+                        drift=False, effect=note),)
 
 
 def collect_degradations(rdr: reader.MessageReader) -> tuple[Degradation, ...]:

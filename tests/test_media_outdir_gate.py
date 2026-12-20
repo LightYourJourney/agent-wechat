@@ -17,6 +17,7 @@ import test_usecases_media_link as tml
 from agent_wechat import errors, media, messages, private, usecases
 from agent_wechat.usecases.media import _resolve_out, _state_of
 from moments_fixtures import ACCT, env  # noqa: F401  (共享夹具)
+from helpers import acct_root
 
 XML = tmu.XML          # `env` 夹具按调用方模块的 XML 取数据
 
@@ -34,8 +35,8 @@ def test_mcp_gate_and_write_side_agree_on_tilde(env, tmp_path, monkeypatch):
     out = "~/home/mo"
     private.refuse_mcp_out(out)                        # 闸门放行（在数据目录之下）
     res = usecases.moments_export(account=ACCT, out_dir=out)
-    assert pathlib.Path(res.out_dir) == (home / "mo").resolve()
-    assert (home / "mo" / "index.html").is_file()
+    assert pathlib.Path(res.out_dir) == acct_root((home / "mo").resolve())
+    assert (acct_root(home / "mo") / "index.html").is_file()
     assert not (cwd / "~").exists(), "不得在 CWD 下建出字面量 `~` 目录"
 
 
@@ -142,7 +143,7 @@ def test_two_posts_with_same_md5_attr_do_not_share_a_file(env):
 def test_legacy_md5_named_artifact_is_still_reused(env):
     """兼容：升级前按 `url@md5` 命名落下的产物照样复用，不重下（CDN 已清理时不丢引用）。"""
     tmu._add_post(tmu._md5_xml(_MD5), tid=2)
-    out_root = private.HOME_DIR / "moments"
+    out_root = acct_root(private.HOME_DIR / "moments")
     legacy = media.out_path(out_root, "media", "image", _MON, _MD5, "jpg")
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_bytes(tmu._jpeg())

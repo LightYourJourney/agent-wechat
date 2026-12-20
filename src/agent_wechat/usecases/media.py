@@ -11,7 +11,7 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .. import appmsg, errors, media, messages, msgextra, private, retrieval, search, store, tasks
+from .. import appmsg, artifacts, errors, media, messages, msgextra, private, retrieval, search, store, tasks
 from . import _core
 from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, validate_months)
 
@@ -245,7 +245,7 @@ def _state_of(row: dict, ref: tuple[str, str | None] | None, *,
         return MediaRefState(row["msg_key"], row["ts"], None, "none", None)
     file_key = ref[1] if ref else None
     local_id = row["local_id"]
-    p = media.exported_path(out_root, chat_md5=row["chat_md5"], kind=kind,
+    p = media.exported_path(out_root, account=account, chat_md5=row["chat_md5"], kind=kind,
                             ts=row["ts"], file_key=file_key, local_id=local_id)
     if p is not None and not media.is_thumbnail(p):
         # EA-036：命中的可能是**视频缩略图**（`{stem}_thumb.jpg`）——它不是本体，报
@@ -496,8 +496,11 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     states = [_state_of(r, refs.get(r["msg_key"]), out_root=out_root,
                         account=ctx.account, voice_keys=voice_keys) for r in rows]
     counts, by_kind = _tally(states)
+    # 旧布局（`{out}/{chat_md5}/`，归属不明）里的文件**不算**已导出：提示一次，不读、不动、不删
+    degraded.extend(_core.legacy_degraded(out_root, ctx.account, [cm]))
     # `Degradation` 元组，同 recent_messages 的口径（转换归入口层）。
-    return MessageMediaResult(chat_id=chat_id, out_dir=str(out_root),
+    return MessageMediaResult(chat_id=chat_id,
+                              out_dir=str(artifacts.account_root(out_root, ctx.account)),
                               states=states, counts=counts, by_kind=by_kind,
                               truncated=truncated, unanswered=unanswered,
                               degraded=tuple(degraded) + ctx.drift(),

@@ -15,6 +15,7 @@ import pytest
 import test_media as tm
 import test_moments_usecases as tmu
 from agent_wechat import appmsg, errors, media, moments, private, sns_media, usecases
+from helpers import acct_root
 from moments_fixtures import ACCT, build_env, env  # noqa: F401  (共享夹具)
 
 XML = tmu.XML          # `env` 夹具按调用方模块的 XML 取数据
@@ -408,7 +409,7 @@ def _export_one(tmp_path, monkeypatch, dat_bytes: bytes):
     out = root / "home" / "media"
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["image"],
                              months=["2026-09"], out_dir=out)
-    return rep, out / cm / "image" / "2026-09"
+    return rep, acct_root(out, account) / cm / "image" / "2026-09"
 
 
 def test_truncated_v0_jpeg_is_failed_not_exported(tmp_path, monkeypatch):
