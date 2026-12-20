@@ -1202,10 +1202,14 @@ def test_export_media_partial_write_is_unlinked(tmp_path, monkeypatch):
     img.mkdir(parents=True)
     (img / "beef.dat").write_bytes(
         build_v2_dat(jpeg_like(1024), b"\x11" * 50 + b"\xff\xd9", aes, FAKE_XOR))
-    patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("beef.jpg."),
+    armed = {"fail": True}
+    patch_atomic_failure(monkeypatch, lambda p: armed["fail"] and p.name.startswith("beef.jpg."),
                          exc=lambda: OSError(28, "No space left on device"), partial=True)
     out = root / "home" / "media"
     dest = out / cm / "image" / "2026-09" / "beef.jpg"
+    # `export_media` 写进**账号级**目录（ADR-0004）；上面的 `dest` 只对直调 `save_artifact(out, …)` 有意义。
+    # 导出路径的「不留」必须查账号目录，否则它查的是一个导出从不写的旧布局位置、恒真。
+    exported = acct_root(out, account) / cm / "image" / "2026-09"
 
     assert media.save_artifact(out, cm, "image", "2026-09", "beef", "jpg", b"x" * 8) is None
     assert not dest.exists()                     # 半成品必须已被清掉
@@ -1213,7 +1217,15 @@ def test_export_media_partial_write_is_unlinked(tmp_path, monkeypatch):
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["image"],
                              months=["2026-09"], out_dir=out)
     assert rep.image.ok == 0 and rep.image.failed == 1
-    assert not dest.exists()                     # 导出路径同样不留
+    assert not dest.exists()
+    assert not list(exported.glob("beef.jpg*")), "导出路径同样不留（含 .tmp 半成品）"
+
+    # 正对照：同一份夹具、撤掉故障注入，产物恰好落在上面查「不存在」的那个位置——
+    # 否则上面的「不存在」不能证明「写失败被清干净了」
+    armed["fail"] = False
+    rep = media.export_media(account, ["chatA@chatroom"], kinds=["image"],
+                             months=["2026-09"], out_dir=out)
+    assert rep.image.ok == 1 and (exported / "beef.jpg").is_file()
 
 
 def test_export_media_video_write_error_counts_missing(tmp_path, monkeypatch):
@@ -2877,11 +2889,15 @@ def test_exported_path_video_without_file_key_and_unknown_kind_are_none(tmp_path
 
 def test_voice_body_keys_is_none_when_the_passphrase_is_unavailable(monkeypatch):
     """拿不到口令 → None（读不到），不是空集合（确定没有）——两者对调用方的含义相反。"""
+    asked: list[str] = []
+
     def boom(_account):
+        asked.append(_account)
         raise errors.AgentWeChatError("no passphrase（桩）")
 
     monkeypatch.setattr(media.keys_mod, "get_passphrase", boom)
     assert media.voice_body_keys("acct") is None
+    assert asked == ["acct"], "没走到取口令这一步：None 可能来自别的原因"
 
 
 def test_cdn_redirect_is_refused_for_a_missing_or_foreign_host():
