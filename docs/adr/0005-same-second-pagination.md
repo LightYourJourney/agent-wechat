@@ -30,7 +30,7 @@
   与 `get_message_media` 的 `m1.` 游标同一风格）；语义是「**下一个要给的位置**（含）」，`offset` 是该条消息
   正文**已给出的字符数**（Unicode 码点，0 = 整条都还没给）。游标不是本工具编出来的形状、账号不符、
   类型不对一律报 `cursor 无效` 的参数错误，不抛裸异常。
-- 新增参数 `cursor`：`search_history` 的 `cursor` 与 `before_ts` **二选一**；`get_message_context` 的
+- 新增参数 `cursor`：`search_history` 的 `cursor` **优先于** `before_ts`（游标已含位置，调用方沿用首页的 `before_ts` 也无妨，不为此报错）；`get_message_context` 的
   `cursor` 必须与首次调用**同一组** `msg_key` / `at`（游标位置须落在那条消息 / 那一分钟里，否则报参数错误）。
 
 ### 2. 常规情况保持 `before_ts`

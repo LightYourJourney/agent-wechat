@@ -71,6 +71,13 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 「结果过大，已截断：」开头。唯一归属：`mcp_budget.py`。出处：`mcp_budget.py`、
 [docs/MCP_EFFICIENCY.md](docs/MCP_EFFICIENCY.md) §9、[ADR-0002](docs/adr/0002-response-budget-module.md)。
 
+## 复合游标（composite cursor）
+`search_history` / `get_message_context` 在同一秒、一整分钟的目标或单条消息正文超出篇幅预算时给的 `next_cursor`
+（`h1.` 前缀）：编码时间线全序键 `(ts, local_id, msg_key)` 与这条消息正文已给出的字符数，语义是「下一个要给的位置
+（含）」。页尾在秒边界时仍用 `next_before_ts`；游标只在页首整秒自己放不下时出现，页带 `over_budget: true`。
+出处：`usecases/retrieve.py`（`Position` / `encode_cursor` / `decode_cursor`）、
+[ADR-0005](docs/adr/0005-same-second-pagination.md)。
+
 ## 上文前缀
 向量入库文本的确定性前缀，形如 `[2025-09-10 张三] 上文: … | 正文`——用前一条消息给
 短消息补语义（增量续跑时会自动回查水位线前同会话最近一条可嵌入消息，不设条数上限；真名与 `md5:`

@@ -204,6 +204,14 @@ def _serialized_agent_json(obj: Any) -> str:
     return json.dumps(for_agent(obj), ensure_ascii=False, separators=(",", ":"))
 
 
+def within_budget(obj: Any, *, token_budget: int | None = None,
+                  char_budget: int | None = None) -> bool:
+    """整份响应（`for_agent` + 紧凑 JSON，即最终发给 Agent 的形态）是否在预算内——`fit_axes` 的判据。"""
+    tb, cb = _budgets(token_budget, char_budget)
+    text = _serialized_agent_json(obj)
+    return len(text) <= cb and est_tokens(text) <= tb
+
+
 def fit_budget(items: list[dict], *, newest_first: bool,
                envelope: dict | None = None,
                token_budget: int | None = None,
@@ -325,9 +333,7 @@ def fit_axes(axes: Sequence[Axis], render: Callable[[tuple[int, ...]], Any], *,
     def fits(counts: tuple[int, ...]) -> bool:
         ok = cache.get(counts)
         if ok is None:
-            text = _serialized_agent_json(render(counts))
-            ok = len(text) <= cb and est_tokens(text) <= tb
-            cache[counts] = ok
+            ok = cache[counts] = within_budget(render(counts), token_budget=tb, char_budget=cb)
         return ok
 
     def key(counts: tuple[int, ...]) -> tuple[int, ...]:

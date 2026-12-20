@@ -49,10 +49,10 @@ from .media import (LIMIT_MEDIA, MediaExportResult, MediaRefState, MessageMediaR
 from .memory import (appmsg_rebuild_parts, media_rebuild_refs, msgextra_rebuild,
                      purge_chat_targets)
 from .moments import MomentsExportResult, moments_export
-from .retrieve import (LIMIT_RETRIEVAL, SEMANTIC_WINDOW, SemanticPage, build_vector_index,
-                       index_ready, message_context, search_history, search_messages,
-                       semantic_after_truncation, semantic_search, start_vector_build,
-                       task_status, trim_chat_names)
+from .retrieve import (LIMIT_RETRIEVAL, SEMANTIC_WINDOW, Position, SemanticPage,
+                       build_vector_index, encode_cursor, index_ready, message_context,
+                       search_history, search_messages, semantic_after_truncation,
+                       semantic_search, start_vector_build, task_status, trim_chat_names)
 
 # 这几个 core 模块对象继续挂在 `usecases` 名下：测试用 `monkeypatch.setattr(usecases.tasks,
 # "start", …)` 钉住真身（不是替身），拆包后必须仍然可达，否则那些用例会静默 patch 到

@@ -251,13 +251,22 @@ def test_context_keeps_same_second_neighbours_in_other_shards(monkeypatch):
     result = retrieval.get_context(rows[1]["msg_key"], account=ACCT)
     assert [m["content"] for m in result["messages"]] == ["0", "1", "2"]
 
-    # 分钟目标触顶时，after 也要从完整排序键续取。
+    # 分钟目标触顶（ADR-0005）：只给前 1 个目标、不给 after 邻居，`next_anchor` 是下一个目标的完整排序键；
+    # 同秒同 local_id 的跨分片目标按完整 msg_key 排序，沿 resume 逐个续取，不重不漏。
     import time
     monkeypatch.setattr(retrieval, "AT_MAX_ANCHORS", 1)
     at = time.strftime("%Y-%m-%d %H:%M", time.localtime(T0))
-    result = retrieval.get_context_at(CHAT, at, account=ACCT, after=1)
-    assert [m["content"] for m in result["messages"]] == ["0", "1"]
-    assert result["truncated"] is True
+    seen, resume = [], None
+    for _ in range(4):
+        result = retrieval.get_context_at(CHAT, at, account=ACCT, after=1, resume=resume)
+        seen += [m["content"] for m in result["messages"] if m.get("target")]
+        assert all(m.get("target") for m in result["messages"][:1])
+        if "next_anchor" not in result:
+            break
+        assert [m["content"] for m in result["messages"]] == seen[-1:]       # 触顶页没有 after 邻居
+        resume = tuple(result["next_anchor"])
+    assert seen == ["0", "1", "2"]
+    assert [m["content"] for m in result["messages"]] == ["2"]
 
 
 @pytest.mark.parametrize("query", ["山", "爬山", "爬山聚会"])

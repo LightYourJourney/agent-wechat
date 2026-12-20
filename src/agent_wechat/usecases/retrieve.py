@@ -1,7 +1,9 @@
 """检索与长任务用例：关键词/统一检索、上下文、向量构建与任务查询。"""
 from __future__ import annotations
 
+import base64
 import functools
+import json
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -15,6 +17,53 @@ from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm,
 # 返回完整正文的工具要有上界：只夹下界时 `limit=10**8` 会在体积预算之前把全部命中的正文读进内存。
 # 整秒补全那次内部查询（`1 << 31`）是有意不设限的，见 search_history。
 LIMIT_HISTORY = (1, 1000)
+
+# ---- 复合游标（ADR-0005）：同一秒 / 一整分钟超出体积预算时，在秒中间切页并续读 ----
+_CURSOR_TAG = "h1."
+_INT64 = (-(1 << 63), (1 << 63) - 1)
+_MAX_OFFSET = 1 << 31
+
+
+@dataclass(frozen=True)
+class Position:
+    """时间线全序键 `(ts, local_id, msg_key)`（与 `retrieval._neighbours` 同一排序）+ 这条消息
+    正文**已给出的字符数**（Unicode 码点；0 = 整条都还没给）。游标语义是「下一个要给的位置（含）」。"""
+    ts: int
+    local_id: int
+    msg_key: str
+    offset: int = 0
+
+    @property
+    def key(self) -> tuple[int, int, str]:
+        return (self.ts, self.local_id, self.msg_key)
+
+
+def encode_cursor(pos: Position) -> str:
+    raw = json.dumps([pos.ts, pos.local_id, pos.msg_key, pos.offset],
+                     ensure_ascii=False, separators=(",", ":"))
+    return _CURSOR_TAG + base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def decode_cursor(cursor: str, account: str) -> Position:
+    """游标 → 位置。不是 `encode_cursor` 编出来的形状、账号不符、类型或值域不对，一律报参数错误
+    （不抛裸异常，也不回显游标内容）。"""
+    try:
+        if not cursor.startswith(_CURSOR_TAG):
+            raise ValueError
+        body = cursor[len(_CURSOR_TAG):]
+        ts, local_id, msg_key, offset = json.loads(
+            base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode())
+        if (type(ts) is not int or not _INT64[0] <= ts < _INT64[1]
+                or type(local_id) is not int or not 0 <= local_id <= _INT64[1]
+                or type(offset) is not int or not 0 <= offset < _MAX_OFFSET
+                or not isinstance(msg_key, str) or msg_key.split("|", 1)[0] != account):
+            raise ValueError
+        msg_key.encode()                         # 孤立代理字符绑不进 SQLite
+    except (ValueError, TypeError, UnicodeError):    # 含 binascii.Error / JSONDecodeError
+        raise errors.SearchInputError(
+            "cursor 无效：请原样传上一页返回的 next_cursor（账号与其余参数都要和上一页一致）",
+            hint="从第一页重新翻：不传 cursor 即可") from None
+    return Position(ts, local_id, msg_key, offset)
 
 
 def _one_connection(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -86,9 +135,56 @@ def _note_roster_fallback(res: dict) -> None:
         res["degraded"].append({"capability": "roster", "effect": DEGRADE_EFFECT["roster"]})
 
 
+def _position_of(h: dict) -> tuple[int, int, str]:
+    """命中的时间线全序键：同秒内的顺序由 `(local_id, msg_key)` 定，不依赖 SQL 的并列顺序。"""
+    return (h.get("ts") or 0, h.get("local_id") or 0, h.get("msg_key") or "")
+
+
+def _history_page(query: str, chat_id: str | None, account: str, deny: frozenset[str],
+                  lim: int, before_ts: int | None, pos: Position | None
+                  ) -> tuple[dict, list[dict], bool]:
+    """整秒为界的一页命中（新→旧，位置全序）。返回 `(search 的结果壳, hits, more)`。
+
+    页尾那一秒被 `lim` 切开时整秒取全（可超过 `lim`；MCP 再按体积预算切，见 ADR-0005）；
+    `more` 答「还有没有更早的命中」。`pos`（复合游标）：先取该秒位置 ≤ pos 的剩余命中，
+    再接更早的秒；`before_ts` 与 `pos` 不同时给。"""
+    def run(limit: int, **window: int | None) -> dict:
+        return search.search(query, chat_id=chat_id, limit=limit, account=account,
+                             exclude_chats=deny, **window)
+
+    everything = _core.clamp_limit(1 << 31)        # 整秒补全那次内部查询有意不设限
+    seed: list[dict] = []
+    shell: dict | None = None
+    upper = before_ts
+    if pos is not None:
+        shell = run(everything, after_ts=pos.ts, before_ts=pos.ts + 1)
+        seed = [h for h in shell["hits"] if _position_of(h) <= pos.key]
+        upper = pos.ts
+    older: list[dict] = []
+    if len(seed) <= lim:
+        fetched = run(lim + 1 - len(seed), before_ts=upper)
+        shell = shell or fetched
+        older = fetched["hits"]
+    page = sorted(seed + older, key=_position_of, reverse=True)
+    more = len(page) > lim
+    if more and page[lim].get("ts") == page[lim - 1].get("ts") is not None:
+        t = page[lim]["ts"]                    # 页尾那一秒被 limit 切开：整秒取全
+        second = ([h for h in page if h.get("ts") == t] if pos is not None and t == pos.ts
+                  else run(everything, after_ts=t, before_ts=t + 1)["hits"])
+        page = ([h for h in page if (h.get("ts") or 0) > t]
+                + sorted(second, key=_position_of, reverse=True))
+        # 补全 t 秒后重新判断是否真有 < t 的更早命中，避免末尾多吐一次虚假 next_before_ts
+        more = bool(run(1, before_ts=t)["hits"])
+    else:
+        page = page[:lim]                      # 边界落在整秒上（或本来就取尽了）
+    assert shell is not None
+    return shell, page, more
+
+
 @_one_connection
 def search_history(query: str, contact: str | None = None, limit: int = 20,
                    account: str | None = None, before_ts: int | None = None, *,
+                   cursor: str | None = None,
                    deny: frozenset[str] = frozenset(),
                    whole_second: bool = False,
                    with_chats: bool = False) -> dict | NeedConfirm:
@@ -100,43 +196,43 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
 
     `whole_second`（MCP 翻页用，同 `recent_messages`）：每一页都以整秒为界。多取一条只为看出
     页尾那一秒是否被 limit 切开——切开了就把这一秒的命中全部取回（可能超过 limit），并在
-    `more` 里答「还有没有更早的」；于是下一页传「本页最早一条的秒」既不重复也不漏。
+    `more` 里答「还有没有更早的」；于是下一页传「本页最早一条的秒」既不重复也不漏。命中在同一秒内
+    按 `(local_id, msg_key)` 降序，顺序确定。
+
+    `cursor`（只与 `whole_second` 一起用，优先于 `before_ts`）：复合游标（`encode_cursor`），
+    从该位置（含）起往更早读；同一秒的命中多到 MCP 的体积预算放不下时用它在秒中间续读
+    （ADR-0005）。命中里的 `ts` / `local_id` / `msg_key` 是 MCP 编下一个游标的依据。
 
     `with_chats`（MCP 用，CLI 不传）：不限会话时顶层补 `chats`（见 `_add_chat_names`）；第一页
-    （`before_ts` 为空）另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`）；限定会话时
-    补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
+    （`before_ts` 与 `cursor` 都为空）另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`），
+    限定会话时补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
     ctx = _core.ChatContext(account)
+    pos = None
+    if cursor is not None:
+        if not whole_second:
+            raise errors.SearchInputError("cursor 只用于分页入口（MCP search_history）")
+        pos = decode_cursor(cursor, ctx.account)
+        before_ts = None       # 游标已含位置：以它为准，调用方沿用首页的 before_ts 也无妨
     chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny, shown=contact)
     _refresh_roster(ctx)
     lim = _core.clamp_limit(limit, LIMIT_HISTORY)
-    res = search.search(query, chat_id=chat_id, limit=lim + 1 if whole_second else lim,
-                        account=ctx.account, before_ts=before_ts, exclude_chats=deny)
-    hits = res.get("hits", [])
     if whole_second:
-        more = len(hits) > lim
-        if more and hits[lim].get("ts") == hits[lim - 1].get("ts") is not None:
-            t = hits[lim]["ts"]           # 页尾那一秒被 limit 切开：整秒取全
-            res["hits"] = ([h for h in hits if (h.get("ts") or 0) > t]
-                           + search.search(query, chat_id=chat_id,
-                                           limit=_core.clamp_limit(1 << 31),
-                                           account=ctx.account, after_ts=t, before_ts=t + 1,
-                                           exclude_chats=deny)["hits"])
-            # 补全 t 秒后重新判断是否真有 < t 的更早命中，避免末尾多吐一次虚假 next_before_ts
-            more = bool(search.search(query, chat_id=chat_id, limit=1,
-                                      account=ctx.account, before_ts=t,
-                                      exclude_chats=deny).get("hits"))
-        else:
-            res["hits"] = hits[:lim]      # 边界落在整秒上（或本来就取尽了）
-        res["total"], res["more"] = len(res["hits"]), more
+        res, hits, more = _history_page(query, chat_id, ctx.account, deny, lim, before_ts, pos)
+        res["hits"], res["total"], res["more"] = hits, len(hits), more
+        if pos is not None and pos.offset and hits and hits[0].get("msg_key") == pos.msg_key:
+            res["offset"] = pos.offset         # 游标指向的那条正文已给出的字符数
+    else:
+        res = search.search(query, chat_id=chat_id, limit=lim, account=ctx.account,
+                            before_ts=before_ts, exclude_chats=deny)
     fell_back = False
     if with_chats:
         if chat_id:
             res["chat_id"] = chat_id
         else:
-            if before_ts is None:
+            if before_ts is None and pos is None:
                 _add_chat_hits(res, query, account=ctx.account, deny=deny)
             fell_back = _add_chat_names(ctx, res)   # 先取名、后收降级：取名漂移的说明也要带出去
     res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]   # EA-013：合并 FTS 降级说明
@@ -210,11 +306,17 @@ def search_messages(query: str, *, contact: str | None = None,
 
 def message_context(msg_key: str | None = None, *, contact: str | None = None,
                     before: int = 2, after: int = 2,
-                    account: str | None = None, at: str | None = None) -> dict | NeedConfirm:
+                    account: str | None = None, at: str | None = None,
+                    cursor: str | None = None) -> dict | NeedConfirm:
     """Phase 05 第二阶段：按 `msg_key` 取完整原文与同会话上下文。
 
     也可改按 `at`（`YYYY-MM-DD HH:MM`，本机时间）定位那一分钟里该会话的每一条消息
-    （`retrieval.get_context_at`，要求给 contact）；`msg_key` 与 `at` 二选一。"""
+    （`retrieval.get_context_at`，要求给 contact）；`msg_key` 与 `at` 二选一。
+
+    `cursor`（MCP 续取用，ADR-0005）：复合游标，**必须与首次调用同一个 `msg_key` / `at`**。续读页不再给
+    `before` 邻居；按 `at` 时从游标位置起取这一分钟剩下的目标（上限 `AT_MAX_ANCHORS`，还有则给顶层
+    `next_anchor`）；按 `msg_key` 时游标指向这条消息正文已给出的字符数。结果顶层的 `offset` 是游标里的
+    字符偏移（无游标不出现），入口据此从该条正文的那个位置继续给。"""
     msg_key, at = msg_key or None, at or None       # 空串当作没给（模型常把没用的参数填成 ""）
     if (msg_key is None) == (at is None):
         raise errors.SearchInputError(
@@ -228,6 +330,7 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
     if not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     ctx = _core.ChatContext(account)
+    pos = decode_cursor(cursor, ctx.account) if cursor is not None else None
     # retrieval.get_context / get_context_at 自己按 AGENT_WECHAT_DENY 拒读；候选同步过滤。
     chat_id = (ctx.resolve(contact, deny=retrieval.denied_chat_ids())
                if contact is not None else None)
@@ -240,12 +343,15 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
         if not chat_id:
             raise errors.SearchInputError("按 at 定位必须给 contact",
                                           hint="at 只在一个会话里找：传 contact")
-        return retrieval.get_context_at(chat_id, at, account=ctx.account,
-                                        before=before, after=after)
+        res = retrieval.get_context_at(chat_id, at, account=ctx.account, before=before,
+                                       after=after, resume=pos.key if pos else None)
+        if pos is not None:
+            res["offset"] = pos.offset
+        return res
     assert msg_key is not None
     try:
         res = retrieval.get_context(msg_key, account=ctx.account,
-                                    before=before, after=after)
+                                    before=0 if pos else before, after=after)
     except errors.ScopeDenied:
         if chat_id is not None:
             # contact 已在上面的 ensure_allowed 过关，这里被拒的只可能是 msg_key 所属的
@@ -261,6 +367,11 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
         raise errors.DataNotFound(
             "msg_key 不属于该联系人",
             hint="核对 contact 是否就是该 msg_key 所属的会话")
+    if pos is not None:
+        if pos.msg_key != res["msg_key"]:
+            raise errors.SearchInputError(
+                "cursor 不属于这条 msg_key", hint="续取要带首次调用的同一个 msg_key，cursor 原样用上一页的 next_cursor")
+        res["offset"] = pos.offset
     return res
 
 

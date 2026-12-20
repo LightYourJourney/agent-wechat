@@ -33,7 +33,7 @@ _INSTRUCTIONS = "\n".join((
     "遇 need_confirm 让用户选候选，按 username 重试，勿猜。account 默认当前账号（build_vector_index 例外，默认全部）。",
     "error 按 hint 处理。degraded 列出受限能力及影响。空字段省略，source_deleted 表示微信已删、索引仍有。"
     "AGENT_WECHAT_DENY 会话不返回内容，点名拒读。",
-    "返回 truncated=true 表示没取全（体积预算或条数上限）：按 next_before_ts / next_offset / next_cursor 续取，或照 hint 缩小范围，不要当作已取全。",
+    "返回 truncated=true 表示没取全（体积预算或条数上限）：按 next_before_ts / next_offset / next_cursor（连同原参数）续取，或照 hint 缩小范围，不要当作已取全。",
     "检索、上下文和媒体依赖索引，空库需 export_full_history。仅查询时不要自行导出或重建。",
     "检索命中或非文字消息的 msg_key（<会话前缀>:<local_id>:<create_time> 或 | 分隔长键）原样交给上下文、媒体、解析工具。"
     "最近消息按天分组，里面的文字消息没有键，用 get_message_context(contact,at=组的 date + 空格 + 条目的 when)。"
@@ -359,17 +359,44 @@ def get_task_status(task_id: str | None = None, wait: int = 0) -> dict | list | 
     return res if res else "[]"
 
 
+def _clip_content(item: dict, start: int, end: int | None = None) -> dict:
+    """条目的 `content` 取 `[start:end]`（Unicode 码点），并在后面补 `content_range: [起, 止, 总]`；
+    整条原样给出（`start == 0` 且取到末尾）或没有字符串正文时返回原对象。各段首尾相接即原文。"""
+    text = item.get("content")
+    if not isinstance(text, str):
+        return item
+    start = min(start, len(text))
+    stop = len(text) if end is None else min(end, len(text))
+    if start == 0 and stop == len(text):
+        return item
+    out: dict[str, Any] = {}
+    for k, v in item.items():
+        out[k] = text[start:stop] if k == "content" else v
+        if k == "content":
+            out["content_range"] = [start, stop, len(text)]
+    return out
+
+
+def _cursor_at(msg_key: str, ts: int, offset: int = 0) -> str:
+    """位置 `(ts, local_id, msg_key)` + 正文偏移 → 复合游标（ADR-0005）。"""
+    parts = messages.split_key(msg_key)
+    return usecases.encode_cursor(usecases.Position(ts, parts.local_id if parts else 0,
+                                                    msg_key, offset))
+
+
 @server.tool(annotations=_READ_ONLY)
 @_guard
 @_needs_index
 def search_history(query: str, contact: str | None = None, limit: int = 20,
-                   before_ts: int | None = None, account: str | None = None) -> dict:
+                   before_ts: int | None = None, account: str | None = None,
+                   cursor: str | None = None) -> dict:
     """按精确子串搜完整原文（支持单字），从新到旧。只需片段、会话统计或语义用 search_messages。
     hits 含 msg_key、when、sender_name（我=自己）、content、snip 等。群消息可带 sender_id，系统与撤回带 msg_type。降级时名字可能是 wxid。
     不限 contact 的首页另有 chats、chat_hits、chats_complete（含义同 search_messages）。仅引用或转发子消息命中带 matched_in。
-    传 before_ts=next_before_ts 整秒续搜，不重不漏。"""
+    传 before_ts=next_before_ts 整秒续搜，不重不漏。同一秒超预算时改给 next_cursor（over_budget），传 cursor 续取（优先于 before_ts）；content_range=[起,止,总] 表示该条正文只给了一段。"""
     res = usecases.search_history(query, contact=contact, limit=limit, account=account,
-                                  before_ts=before_ts, deny=retrieval.denied_chat_ids(),
+                                  before_ts=before_ts, cursor=cursor,
+                                  deny=retrieval.denied_chat_ids(),
                                   whole_second=True, with_chats=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
@@ -379,29 +406,60 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     drop = {"shard", "local_id", "id", "matched_text", "msg_type", "sender_id"}
     if "chat_id" in res:
         drop.add("chat_id")
-    ts = [h.get("ts") for h in res["hits"]]                 # 翻页要用的秒，瘦身后命中里不再有它
+    raw = [(h.get("ts"), h.get("msg_key")) for h in res["hits"]]     # 翻页要用的位置，瘦身后命中里不再有它
+    ts = [t for t, _ in raw]
+    start = res.pop("offset", 0)                    # 游标续读：第一条正文已给出的字符数
     hits = [mcp_budget.slim_hit(h, "sender_name", drop) for h in res["hits"]]
     more = res.pop("more", False)                   # 用例：还有更早的命中（边界那一秒已给全）
-    hint = mcp_budget.truncation_hint("传 before_ts=next_before_ts 续搜更早的命中",
-                                      existing=res.get("hint"))    # 预算估算按最终的完整提示算
-    # 先为续页位置和截断提示留位，再按秒补齐边界。单条或同一秒本身超限时仍完整返回。
-    envelope = {**res, "untrusted": True, "truncated": True, "hint": hint,
-                "next_before_ts": ts[-1] if ts else None}
-    keep = mcp_budget.whole_second(ts, mcp_budget.fit_budget(hits, newest_first=True, envelope=envelope))
-    res["hits"], res["total"], res["truncated"] = hits[:keep], keep, keep < len(hits)
-    if keep < len(hits):
-        usecases.trim_chat_names(res)
-    # 页尾停在整秒边界上：从本页最早那一秒之前接着搜，与 get_recent_messages 同一口径
-    if more or keep < len(hits):
-        res["next_before_ts"] = ts[keep - 1]
-    if keep < len(hits):
-        # 说明放在截断时的结果里而不是工具描述里：只在真截断时才付这几十个 token
-        res["hint"] = hint   # 不盖掉 chat_hits 的提示
-    res["untrusted"] = True
-    if res["total"] == 0 and not usecases.index_ready():
+    n = len(hits)
+    first_len = len(hits[0]["content"]) if n and isinstance(hits[0].get("content"), str) else 0
+
+    def build(keep: int, seg_end: int | None = None) -> dict:
+        """前 keep 条命中（keep=1 时第一条可只给 `[start, seg_end)` 一段）的完整响应。页尾在秒边界上
+        给 next_before_ts（与 get_recent_messages 同一口径）；切在同一秒中间或切在一条正文中间时
+        给复合游标 next_cursor 并标 over_budget（ADR-0005）。"""
+        shown = hits[:keep]
+        if keep and (start or seg_end is not None):
+            shown = [_clip_content(shown[0], start, seg_end), *shown[1:]]
+        out = dict(res)
+        out["hits"], out["total"] = shown, keep
+        out["truncated"] = keep < n or (seg_end is not None and seg_end < first_len)
+        if keep < n:
+            usecases.trim_chat_names(out)
+        action = None
+        if seg_end is not None and seg_end < first_len:
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[0][1], raw[0][0], seg_end)
+            action = "第一条正文自身超出预算（content_range 是本段）：传 cursor=next_cursor 续读后文"
+        elif keep < n and ts[keep - 1] == ts[keep]:
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[keep][1], raw[keep][0])
+            action = "同一秒的命中超出预算：传 cursor=next_cursor 续取，不要改用 before_ts（会漏掉本秒剩下的）"
+        elif keep < n or more:
+            out["next_before_ts"] = ts[keep - 1]
+            if keep < n:
+                action = "传 before_ts=next_before_ts 续搜更早的命中"
+        if action:
+            # 说明放在截断时的结果里而不是工具描述里：只在真截断时才付这几十个 token
+            out["hint"] = mcp_budget.truncation_hint(action, existing=res.get("hint"))   # 不盖掉 chat_hits 的提示
+        out["untrusted"] = True
+        return out
+
+    # 整份响应（含 next_* / hint / content_range）按最终序列化判定：先取放得下的最长前缀；切在秒中间时
+    # 退回上一个秒边界（还能留下至少一条就退，旧的 before_ts 翻页照常工作）；页首第一条自己就放不下才切正文。
+    (keep,) = mcp_budget.fit_axes((mcp_budget.Axis(n, 1, 1 if n else 0),), lambda c: build(*c))
+    if keep < n and ts[keep - 1] == ts[keep]:
+        edge = ts.index(ts[keep - 1])
+        if edge >= 1 and mcp_budget.within_budget(build(edge)):
+            keep = edge
+    seg_end = None
+    if n and not mcp_budget.within_budget(build(keep)) and first_len - start > 1:
+        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(first_len - start, 1, 1),),
+                                      lambda c: build(1, start + c[0]))
+        keep, seg_end = 1, start + take
+    out = build(keep, seg_end)
+    if out["total"] == 0 and not usecases.index_ready():
         # MCP 专属提示（文案里是工具名 export_full_history）；CLI 侧不打印，故不放用例层
-        res["hint"] = "本地索引为空：请先运行 export_full_history"
-    return res
+        out["hint"] = "本地索引为空：请先运行 export_full_history"
+    return out
 
 
 @server.tool(annotations=_READ_ONLY)
@@ -483,32 +541,74 @@ def search_messages(query: str, contact: str | None = None,
 @_needs_index
 def get_message_context(contact: str, msg_key: str | None = None, before: int = 2,
                         after: int = 2, account: str | None = None,
-                        at: str | None = None) -> dict:
+                        at: str | None = None, cursor: str | None = None) -> dict:
     """按 msg_key 或 at（二选一）取原文及前后文（before/after 各≤10）。校验 contact，已销毁消息拒读。
-    at 填完整 when（YYYY-MM-DD HH:MM），从整分钟首尾向外取。messages 为平铺列表，每条 when 带完整日期；目标带 target=true 和 msg_key。超预算舍远邻、保目标。"""
+    at 填完整 when（YYYY-MM-DD HH:MM），从整分钟首尾向外取。messages 为平铺列表，每条 when 带完整日期；目标带 target=true 和 msg_key。超预算舍远邻、保目标。
+    目标太多或单条正文超预算时给 next_cursor（over_budget），与原 msg_key/at 同传 cursor 续取；content_range=[起,止,总] 为正文本段。"""
     res = usecases.message_context(msg_key, contact=contact, before=before,
-                                   after=after, account=account, at=at)
+                                   after=after, account=account, at=at, cursor=cursor)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     res.pop("notice", None)       # 提醒不可信的那段话与顶层 untrusted 重复（instructions 里也有）
-    res["truncated"] = bool(res.get("truncated", False))
+    start = res.pop("offset", 0)  # 游标续读：目标正文已给出的字符数
+    next_anchor = res.pop("next_anchor", None)
+    res["truncated"] = False
     # 目标：msg_key 路径是那一条，at 路径由核心标了 target（整分钟的每一条）
     for m in res["messages"]:
         if m["msg_key"] == res.get("msg_key"):
             m["target"] = True
-    msgs = [mcp_budget.slim_message(m, drop_text_key=not m.get("target")) for m in res["messages"]]
-    # 篇幅预算（与检索类工具同一口径）：目标必留，从离最近一条目标最远的两头往里丢
-    anchors = [i for i, m in enumerate(res["messages"]) if m.get("target")] or [0]
-    near = sorted(range(len(msgs)), key=lambda i: min(abs(i - a) for a in anchors))
-    keep = max(mcp_budget.fit_budget([msgs[i] for i in near], newest_first=True), len(anchors))
-    kept = set(near[:keep])
-    res["messages"] = [m for i, m in enumerate(msgs) if i in kept]
-    if len(kept) < len(msgs):
-        res["truncated"] = True
-        res["hint"] = mcp_budget.truncation_hint(
-            f"丢掉了离目标最远的 {len(msgs) - len(kept)} 条：缩小 before/after 重试",
-            existing=res.get("hint"))
-    return res
+    raw = res["messages"]
+    targets = [i for i, m in enumerate(raw) if m.get("target")] or [0]
+    first, last = targets[0], targets[-1]
+    msgs = [mcp_budget.slim_message(m, drop_text_key=not m.get("target")) for m in raw]
+    pre, anc, post = msgs[:first], msgs[first:last + 1], msgs[last + 1:]
+    anc_at = [(m["msg_key"], m["time"]) for m in raw[first:last + 1]]     # 续取要用的位置（瘦身前）
+    # 邻居按离目标的远近取（同距先前文）：预算只丢最远的，两侧大致对称
+    near = sorted([(len(pre) - i, 0, i) for i in range(len(pre))]
+                  + [(j + 1, 1, j) for j in range(len(post))])
+    first_len = len(anc[0]["content"]) if isinstance(anc[0].get("content"), str) else 0
+
+    def build(a: int, n: int, seg_end: int | None = None) -> dict:
+        """留 a 个目标（a=1 时第一个可只给 `[start, seg_end)` 一段）、最近的 n 个邻居的完整响应。
+        目标没取尽或正文切了段时，后面的邻居不与最后一个目标相邻，不给（取尽那一页才给）。"""
+        cut = seg_end is not None and seg_end < first_len
+        more_targets = a < len(anc) or cut or next_anchor is not None
+        picked = near[:n]
+        pre_k = sorted(i for _, side, i in picked if side == 0)
+        post_k = sorted(j for _, side, j in picked if side == 1) if not more_targets else []
+        shown = anc[:a]
+        if start or seg_end is not None:
+            shown = [_clip_content(shown[0], start, seg_end), *shown[1:]]
+        out = dict(res)
+        out["messages"] = [pre[i] for i in pre_k] + shown + [post[j] for j in post_k]
+        dropped = len(pre) + (0 if more_targets else len(post)) - len(pre_k) - len(post_k)
+        actions: list[str] = []
+        if cut and seg_end is not None:
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(anc_at[0][0], anc_at[0][1], seg_end)
+            actions.append("目标正文自身超出预算（content_range 是本段）：传 cursor=next_cursor 续读后文")
+        elif a < len(anc):
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(*anc_at[a])
+            actions.append("目标多到超出预算：传 cursor=next_cursor（与原 at 同传）续取剩下的目标")
+        elif next_anchor is not None:
+            out["next_cursor"] = _cursor_at(next_anchor[2], next_anchor[0])
+            actions.append(f"目标多于 {retrieval.AT_MAX_ANCHORS} 条：传 cursor=next_cursor（与原 at 同传）续取")
+        if dropped:
+            actions.append(f"丢掉了离目标最远的 {dropped} 条：缩小 before/after 重试")
+        out["truncated"] = bool(actions)
+        if actions:
+            out["hint"] = mcp_budget.truncation_hint("；".join(actions), existing=res.get("hint"))
+        return out
+
+    # 目标先于邻居（目标轴权重大于全部邻居之和）：整份响应按最终序列化判定，先尽量多留目标，再留近邻；
+    # 一个目标连同零个邻居都放不下时，目标正文按码点切段。
+    a, n = mcp_budget.fit_axes((mcp_budget.Axis(len(anc), 100, 1), mcp_budget.Axis(len(near), 1)),
+                               lambda c: build(*c))
+    seg_end = None
+    if not mcp_budget.within_budget(build(a, n)) and first_len - start > 1:
+        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(first_len - start, 1, 1),),
+                                      lambda c: build(1, 0, start + c[0]))
+        a, n, seg_end = 1, 0, start + take
+    return build(a, n, seg_end)
 
 
 @server.tool(annotations=_IDEMPOTENT_NET)

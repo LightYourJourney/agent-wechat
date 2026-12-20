@@ -17,6 +17,8 @@ import itertools
 import json
 import random
 import zlib
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 
@@ -85,7 +87,8 @@ class _Spy:
     """取出工具交给 `fit_axes` 的轴与渲染回调（真实渲染器），其余行为不变。"""
 
     def __init__(self, monkeypatch):
-        self.axes = self.render = None
+        self.axes: tuple[Axis, ...] = ()
+        self.render: Callable[[tuple[int, ...]], Any] = lambda counts: {}
         real = mcp_budget.fit_axes
 
         def spy(axes, render, **kw):
