@@ -15,6 +15,7 @@ import json
 import pytest
 
 from agent_wechat import cli, export, mcp_budget, mcp_server, store
+from agent_wechat import messages as messages_mod
 from test_e2e_synthetic_flow import (A, B, FRIEND, WANG1, WANG2, _count, _key_of, world)  # noqa: F401
 
 
@@ -184,3 +185,64 @@ def test_every_read_tool_actually_returns_data_for_its_own_account(indexed):
     assert "蓝鲸" in json.dumps(b["get_message_context"], ensure_ascii=False)
     assert "小王" in json.dumps(a["list_contacts"], ensure_ascii=False)
     assert "小王" not in json.dumps(b["list_contacts"], ensure_ascii=False)
+
+
+# ---------- MCP 最终响应契约（经 `server.call_tool`，即 agent 真正收到的那一份） ----------
+
+def _final(name: str, **args):
+    import asyncio
+    res = asyncio.run(mcp_server.server.call_tool(name, args))
+    assert getattr(res, "structuredContent", None) is None, f"{name}：只发文本块，不带 structuredContent"
+    assert len(res.content) == 1 and res.content[0].type == "text", f"{name}：恰好一个文本块"
+    text = res.content[0].text
+    return text, json.loads(text)
+
+
+_READ_CALLS = [
+    ("get_account_status", {}),
+    ("list_contacts", {"query": "张"}),
+    ("get_recent_messages", {"contact": FRIEND}),
+    ("search_history", {"query": "预算", "contact": FRIEND}),
+    ("search_messages", {"query": "预算", "contact": FRIEND, "mode": "keyword"}),
+    ("semantic_search", {"query": "预算", "contact": FRIEND}),
+    ("get_task_status", {}),
+]
+
+
+@pytest.mark.parametrize("name,args", _READ_CALLS, ids=[c[0] for c in _READ_CALLS])
+def test_final_response_is_compact_json_within_budget(indexed, name, args):
+    text, payload = _final(name, account=A, **args) if name != "get_task_status" else _final(name)
+    assert json.dumps(payload, ensure_ascii=False, separators=(",", ":")) == text, \
+        f"{name}：最终文本必须是紧凑 JSON（不带缩进与多余空白）"
+    assert len(text) <= mcp_budget.OUTPUT_CHAR_BUDGET
+    if name != "get_account_status":                  # 唯独它按文档给出数据目录（排障用）
+        assert str(indexed.root) not in text and str(indexed.home) not in text, \
+            f"{name}：响应里不得出现本机绝对路径"
+
+
+def test_every_error_is_the_same_two_key_envelope(indexed):
+    cases = [("search_messages", {"query": "预算", "limit": "x"}),                       # 参数校验
+             ("search_messages", {"query": "预算", "contact": "查无此人", "account": A}),   # 未命中
+             ("get_message_context", {"contact": FRIEND, "msg_key": "no-such-key", "account": A}),
+             ("search_history", {"query": "预算", "account": "wxid_does_not_exist_0000"})]       # 账号不存在
+    for name, args in cases:
+        _, payload = _final(name, **args)
+        assert set(payload) <= {"error", "hint"} and isinstance(payload.get("error"), str) \
+            and payload["error"], (name, payload)
+
+
+def test_a_key_handed_out_by_search_is_accepted_back_by_context_and_media(indexed):
+    """最终响应里给出的是**短键**；agent 原样回传必须能取到同一条消息（契约的两端）。"""
+    _, found = _final("search_messages", query="预算先按去年", contact=FRIEND, account=A,
+                      mode="keyword")
+    short = found["hits"][0]["msg_key"]
+    assert messages_mod.split_short_key(short) is not None, short
+    _, ctx = _final("get_message_context", contact=FRIEND, msg_key=short, account=A, before=1,
+                    after=1)
+    target = next(m for m in ctx["messages"] if m.get("target"))
+    assert target["content"] == "预算先按去年的来"
+    assert [m["content"] for m in ctx["messages"]][0] == "你好，下周的项目预算怎么安排"
+    _, rec = _final("get_recent_messages", contact=FRIEND, account=A)
+    image = next(m for day in rec["messages"] for m in day["messages"] if m.get("type") == "image")
+    _, media_res = _final("get_message_media", contact=FRIEND, keys=image["msg_key"], account=A)
+    assert [s["status"] for s in media_res["messages"]] == ["exportable"]
