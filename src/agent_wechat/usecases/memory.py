@@ -69,9 +69,7 @@ def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] |
     索引库不在 ≡ 没有活消息（那一支本来就没有行可给），所以跳过它、只查排除清单即可；
     那一支走 `exclusions.standalone()`（`:memory:` + ATTACH），同样不落文件。
     """
-    contact = _core.norm_text("contact", contact)
-    if contact is None:
-        raise errors.SearchInputError("contact 必填", hint="传会话的备注、昵称或 username")
+    contact = _core.need_text("contact", contact)
     chat_id = _core.ChatContext(account, fresh=True).resolve(contact, prefer_exact=False)
     if isinstance(chat_id, NeedConfirm):
         return chat_id

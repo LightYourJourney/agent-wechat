@@ -55,7 +55,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     先过闸，`--kinds image`（默认根）就会把图片写进容器的 `media/`（整支复审实测）。
     `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
     """
-    contact = _core.norm_text("contact", contact)
+    contact = _core.need_text("contact", contact)
     if out_dir:
         private.refuse_container_out(out_dir)
     if not kinds:
@@ -378,7 +378,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     条一批调本函数：每批都去快照、打开全部 `media_*.db` 是白付的）。只在第一次真的需要时取。
     """
     if _chat_id is None:                          # 批量调用方（chat_export）已解析过会话，不再校验 contact
-        contact = _core.norm_text("contact", contact)
+        contact = _core.need_text("contact", contact)
     if cursor is not None:
         _decode_cursor(cursor, "")               # 形状先验（在解析会话之前叫停）
     validate_months(months)         # 与 media_export / moments_export 同一口径

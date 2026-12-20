@@ -70,6 +70,14 @@ def norm_text(name: str, value: str | None) -> str | None:
     return v
 
 
+def need_text(name: str, value: str | None) -> str:
+    """必填的单值字符串入参（会话 contact）：`None`、空串、全空白都是错误。"""
+    v = norm_text(name, value)
+    if v is None:
+        raise errors.SearchInputError(f"{name} 必填", hint="传会话的备注、昵称或 username")
+    return v
+
+
 def split_csv(name: str, raw: str | None) -> list[str] | None:
     """逗号分隔的入参（MCP 的 months / keys / kinds / format 与 CLI 同名 flag 共用）。
 
@@ -210,9 +218,7 @@ class ChatContext:
         `deny`（`AGENT_WECHAT_DENY`）命中的候选从列表里排除，且不计入 `total`；全部被拒时
         按找不到处理，不泄露被拒联系人的元数据（显示名 / username / 数量）。
         """
-        contact = norm_text("contact", contact)
-        if contact is None:
-            raise errors.SearchInputError("contact 必填", hint="传会话的备注、昵称或 username")
+        contact = need_text("contact", contact)
         chat_id, cands = self.reader.resolve_one(contact, prefer_exact=prefer_exact)
         if chat_id:
             if deny and messages.chat_md5(chat_id) in {

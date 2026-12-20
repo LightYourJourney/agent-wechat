@@ -590,7 +590,7 @@ def cmd_semantic(args: argparse.Namespace) -> int:
 
 def cmd_media_export(args: argparse.Namespace) -> int:
     from . import usecases
-    kinds = usecases.split_csv("--kinds", args.kinds)
+    kinds = usecases.split_csv("--kinds", args.kinds) or []
     months = usecases.split_csv("--months", args.months)
     res = usecases.media_export(args.chat, kinds=kinds, months=months,
                                 out_dir=args.out, limit=args.limit, force=args.force,

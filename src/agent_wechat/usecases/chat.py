@@ -374,7 +374,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
     `out_dir` 落在微信容器目录之内时**拒绝**（C-11）——在任何读取之前叫停。
     `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
     """
-    contact = _core.norm_text("contact", contact)
+    contact = _core.need_text("contact", contact)
     validate_months(months)                  # 参数错在任何解析与读取之前叫停
     if out_dir:
         private.refuse_container_out(out_dir)
@@ -666,7 +666,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     索引库读不了抛 `errors.IndexUnavailable`（不是空结果）：一个空 `parts` 只会把「库坏了」
     谎报成「这些消息没有可读内容」——与 `message_media` 同款翻译。
     """
-    contact = _core.norm_text("contact", contact)
+    contact = _core.need_text("contact", contact)
     if not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     ctx = _core.ChatContext(account)
