@@ -378,7 +378,8 @@ def test_search_distinguishes_a_stale_fts_index_from_a_genuine_miss(con):
     con.execute("DROP TABLE messages_fts")     # 真实管线里下一次 open 会把它重建为空
     con.commit()
     res = search.search("爬山去", account="acct")
-    assert res["mode"] == "fts" and res["total"] == 0
+    # 03-C：失同步不再返回空集（与「真的没搜到」不同、也与 LIKE / 短词路答案不同）：说出来，并退回逐行扫描
+    assert res["mode"] == "like" and res["total"] == 1, res
     assert res["degraded"], "索引为空而消息表非空就是失同步，不许静默"
     assert "失同步" in res["degraded"][0]["effect"], res
 

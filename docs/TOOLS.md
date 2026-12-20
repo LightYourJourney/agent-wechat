@@ -425,7 +425,7 @@ MCP 返回的命中比 CLI / 核心少几样（只改 MCP 形态）：没有 `ts
 且不传 `before_ts`）：`chat_hits` = `{chat_id: n}`，n 是该会话里**全部**关键词命中的消息数（不止本页），按 n 从多到少；
 `chats_complete` 说明这份清单是否完整。口径与本工具的命中一致：正文 + 引用原文 / 合并转发子消息，按消息去重
 （正文与辅助文本同时命中只算一条），同一组账号 / `AGENT_WECHAT_DENY` / 墓碑过滤，同一会话的真名与退化
-`md5:<hex>` 两种 `chat_id` 归并成一个（键用真名）。最多统计 5000 条不同的命中消息，最多列 50 个会话。超过任一上限或无法完整统计（如全文索引失同步）时，
+`md5:<hex>` 两种 `chat_id` 归并成一个（键用真名）。最多统计 5000 条不同的命中消息，最多列 50 个会话。超过任一上限或无法完整统计（如检索表结构不完整）时，
 `chats_complete=false`，并在 `hint` 里追加一句「各会话命中数不完整…用 `contact` 限定会话、缩小时间窗或换更具体的
 检索词」（接在已有的 `hint` 之后，不覆盖）；`chats_complete=false` 时恒带 `chat_hits_omitted`：会话超过 50 个且扫描完整时是没列出的会话数；
 扫描触顶、总数未知时为 `null`（键仍在，`null` = 扫描触顶、总数未知）。`chats_complete=true` 时没有这个键。CLI `search` 不带这些键。
@@ -472,7 +472,8 @@ MCP 返回的命中比 CLI / 核心少几样（只改 MCP 形态）：没有 `ts
 - `degraded` 键（§3）非空有三类来源：显示名降级（那时 `sender_name` 会回落成 wxid，
   **不要**当成真实姓名呈现）、索引库问题（结构不完整 / FTS 失同步 / 引用原文的检索表不完整
   `search_aux`——按 `effect`
-  里的说明处理，失同步时本次结果**不完整**，别把它当「真的没搜到」），以及**首次导出
+  里的说明处理；FTS 失同步时这次已退回逐行扫描、结果完整但较慢，结构不完整的引用原文检索表则本次结果
+  **不完整**，别把它当「真的没搜到」），以及**首次导出
   进行中**（FTS 批量重建期间关键词检索退化成 LIKE，`effect` 会说明「结果只含已入库的
   部分，较慢」——此时结果可能不全）
 - 命中里的 `content` 是消息在该索引里的正文投影。**贴纸（`msg_type=47`）的 `content` 与
@@ -592,6 +593,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   `capability: "semantic_ann"`：全局查询本该走近似索引（见下面「近似索引」）却没用上，`effect` 写明原因
   （没装 usearch / 还没建 / 已过期 / 文件校验不符或条数对不上 / 读不了；上次构建它失败过时带上脱敏后的失败原因）。
   这一条**不影响结果**：本次走精确检索，只是更慢。
+- **下一页**：这一页取满、且**确认**后面还有（多取 1 条探到）时带 `next_offset`（= `offset + limit`），照它续读不重不漏；
+  恰好取尽、或 `offset + limit` 已到 4096（探不了也翻不了）时不给。`truncated` 与它无关（只说体积预算）。
 - `truncated` 恒为布尔、`total` 恒为本次返回条数：完整正文超出体积预算（与 §3 同一个预算）时只留最相近的那些，`truncated` 为 `true`，
   `omitted` 是本页丢掉的条数，`next_offset` 是续读用的 `offset`（同一份索引上翻页结果确定），`hint` 以「结果过大，已截断：」开头说明怎么续读。
   照 `next_offset` 续读会让 `offset + limit` 超过 4096（续读会被拒）时**不给 `next_offset`**，`hint` 改为
@@ -1256,7 +1259,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `mode` | string | 否 | `"hybrid"` | `keyword` / `semantic` / `hybrid` |
 | `account` | string | 否 | null | 同通用约定 |
 
-**返回**：`mode / total / candidates / truncated / chats / degraded / hits / untrusted`（CLI `retrieve` 另有
+**返回**：`mode / total / candidates / truncated / chats / degraded / hits / untrusted`（另有只在为真时才出现的
+`window_exhausted`、`snippet_clipped`，口径见下面「条数与截断」；CLI `retrieve` 另有
 `budget{…}`，MCP 不给：它的 `approx_tokens` 严重偏低、会误导）；`chats` = `{chat_id: 显示名}`，含命中里出现过的会话
 与 `chat_hits` 列出的会话（取不到名字时值是 `chat_id`；被 `AGENT_WECHAT_DENY` 拒的会话不会命中，也不会出现；CLI 无此键）。
 **`chat_hits` / `chats_complete`**（`mode` 为 `keyword` / `hybrid` 且不传 `contact` 时；口径、上限与 `hint` 同 §6）：
@@ -1266,22 +1270,37 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 每条 hit 有 `msg_key / chat_id / when / sender / snippet`（没有 `ts`：秒级时间在 `msg_key` 末段；**自己发的
 `sender` 是「我」**，所以不再单给 `is_self`，对方恰好也叫「我」时那条带 `"is_self": false`，口径同 §3；系统消息与撤回消息
 另带 `msg_type`，口径同 §6），`hybrid` 下另有
-`sources / ranks`（命中自哪几路、各路名次；**只在本次结果里出现 ≥2 路时才返回**——单路模式、或 hybrid 但全部命中同出一路（如没有向量索引，只有 keyword）时它们不携带信息，MCP 整体省略），语义命中另有
+`sources / ranks`（命中自哪几路、各路名次；**只在本次结果里出现 ≥2 路时才返回**——单路模式、或 hybrid 但全部命中同出一路（如没有向量索引，只有 keyword）时它们不携带信息，MCP 整体省略；全是 OCR/ASR 命中时来源由 `matched_in` 与片段前缀表达），语义命中另有
 `distance`；微信里已删除的命中另有 `source_deleted: true`（只在为真时出现）；关键词一路只在引用原文 /
 合并转发子消息里命中的另有 `matched_in`（`"quote"` / `"forwarded"`，口径见 §6），它的 `snippet` 取自命中的
-那段、以「[引用原文] 」/「[转发记录] 」开头（同样先遮盖整段再截取）；语义一路的文档文本含引用原文（见 §7）。**没有 `content`**——完整正文用 §15。顶层 `untrusted: true` 标明整份结果是不可信数据
+那段、以「[引用原文] 」/「[转发记录] 」开头（同样先遮盖整段再截取）；语义一路的文档文本含引用原文（见 §7）。
+**OCR / ASR 命中**（派生文本一路）恒带 `matched_in: "ocr"` / `"asr"`，`snippet` 以「[OCR] 」/「[语音转写] 」开头：
+这是识别引擎读出的文字，**不是聊天原文**，别当对方说过的话引用；用户在本地校正过的（`derived edit`）另带
+`corrected: true`，前缀变成「[OCR·已人工校正] 」。同一条消息正文已命中关键词时片段取正文（`sources` 里有 `derived`，
+不带 `matched_in`）；语义命中而正文只有 `[图片]` 这类占位、同时 OCR/ASR 命中时，片段取识别文本。普通文本命中不多任何字段。**没有 `content`**——完整正文用 §15。顶层 `untrusted: true` 标明整份结果是不可信数据
 （CLI `retrieve` 每条 hit 上也各有一个，MCP 省掉了这份重复）。
 
 - 片段取自命中处（命中前约 40 字起），**先遮盖整条正文再截取**，截断边界不会切出漏网的半截号码；
   命中词落在被遮盖的那段里时片段从正文开头截。没有命中位置（语义路）时取正文开头。
-- 片段 ≤200 字符、总量 ≤8000 字符。`truncated` 恒为布尔，`true` 有两种情形：片段被截断（单条超 200 字，或总量用尽、
-  后面的命中没放进来），或命中多于 `limit`（`candidates` 是去重后的命中数，`total` 恒为本次返回的条数）。
+- 片段 ≤200 字符、总量 ≤8000 字符。
+- **条数与截断**（各数各管一件事，别互相推算）：每路候选窗口 = `min(limit×4, 100)`，每路另多取 1 条探窗口外还有没有，
+  `search_messages` 不分页。
+  - `total`：本次实际返回的条数。
+  - `candidates`：窗口内**去重后已知**的命中数。窗口取满时它只是**下界**，**不是全库命中数**
+    （要全库计数看 `chat_hits`，只数关键词；穷举用 `search_history` 翻页）。
+  - `truncated`（恒为布尔）：命中**没给全**——命中多于 `limit`、总字符预算用尽放不下、或某一路窗口取满而窗口外
+    还有命中。恰好 `limit` 条命中、窗口也没满时为 `false`。片段被截短**不**置 `truncated`（旧版会，已拆开）。
+  - `window_exhausted: true`（只在为真时出现）：有一路取满了窗口且窗口外确有命中（多取的那 1 条证实）。
+    关键词或派生文本一路取满时 `hint` 另说明怎么穷举；语义一路没有「全部命中」，只置标记。
+  - `snippet_clipped: true`（只在为真时出现）：有片段被截短（单条超 200 字，或只剩不足的总预算）；命中都在，要全文用 §15。
+  - 「无法确认的剩余结果」：语义一路补取到顶（`candidates_capped`，见下）时，剩下有没有、有多少都无从知道。
 - `contact` 指向 `AGENT_WECHAT_DENY` 里的会话时返回 error；不限会话时这些会话不进结果、不计入 `candidates`
   （见「通用约定」）：关键词两路在 SQL 里就排除；语义一路在拒读会话不超过 8 个时下推进 KNN，更多或走近似索引时
   是取回候选后再过滤，被拒会话的向量会占候选位（极端时可能报 `candidates_capped`，或因 0.5 秒补取预算返回更短一页）。
 - 命中不带 `sender_id`（原始发送者 id 多半是 wxid，会绕过下面的遮盖）；同名群成员要分辨时用 §15 取上下文。
 - 片段里的 `wxid_*` / `*@chatroom` / 11 位以上数字被替换成 `<已遮盖>`；不以 `wxid_` 开头的自定义微信号认不出形状，只遮**本账号名册里有的**那些（按整词比对，名册里没有的照常显示）。
-- `hybrid` 还会融合 Phase 06 的本地 OCR/ASR 派生文本（`sources` 里出现 `derived`）。
+- `hybrid` 还会融合 Phase 06 的本地 OCR/ASR 派生文本（`sources` 里出现 `derived`，命中恒带 `matched_in`）。
+  已被用户删除的派生文本不参与检索；同一秒的命中按 `id` 定序，`limit` 变小时结果是大 `limit` 结果的前缀。
 - **没有向量索引时**：`hybrid` 仍查关键词和已有的 OCR/ASR 派生文本，并在 `degraded` 说明；`semantic` 返回空结果 +
   `degraded`，不报错。
 - 语义一路与 §8 同一套取数：时间窗滤掉的候选会补取（到 4096 或耗时预算为止）；不限会话且向量数 ≥ 5 万时走

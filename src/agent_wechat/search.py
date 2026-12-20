@@ -208,8 +208,8 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
 
     `columns` / `join` / `order` 由调用方给（完整命中的 `_HIT_COLUMNS` + 名册 + snippet，
     或只计数的 `_COUNT_COLUMNS`）；`count_only` 透传给 `_short_rows`。
-    返回 `(rows, mode, reliable)`；`reliable=False` 表示 FTS 失同步或 LIKE 兜底结构性失败
-    （计数侧据此区分「正常的零命中」与「数不可靠」）。`notes` 记降级说明（计数侧传空表丢弃）。
+    返回 `(rows, mode, reliable)`；`reliable=False` 表示 LIKE 兜底也结构性失败
+    （计数侧据此区分「正常的零命中」与「数不可靠」）。FTS 失同步时退回逐行扫描，结果可靠。`notes` 记降级说明（计数侧传空表丢弃）。
     """
     mode = "fts"
     bulk = False
@@ -290,6 +290,29 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
                   "首次导出进行中：全文索引在导出结束时一次建好，"
                   "此前逐行扫描检索（结果只含已入库的部分，较慢）")
         notes.append({"capability": "search_fts", "effect": effect})
+    desynced = False
+    if not rows and mode == "fts" and not bulk and len(q) >= 3:
+        # F1（T6 复审）：`connect()` 的 `CREATE VIRTUAL TABLE IF NOT EXISTS` 会把**被删掉的**
+        # messages_fts 静默重建为**空索引**（不回填）——此后 MATCH 恒 0 行，与「真的没搜到」
+        # 逐字节相同。两个 O(1) 探针把这两种「空」分开：影子表 `messages_fts_docsize` 有行
+        # ⟺ 索引里有行（直接扫 messages_fts 不行——外部内容表会去读内容表，空索引照样"有"行）。
+        # 03-C：认出失同步后**不再返回空集**，与短词索引失同步同一立场——退回逐行折叠扫描（命中与
+        # trigram 逐条一致，只是慢），否则 FTS 路与 LIKE / 短词路对同一个词答案不同。
+        try:
+            desynced = _fts_desynced(con)
+        except sqlite3.DatabaseError as exc:
+            if not _is_structural(str(exc)):
+                raise _runtime_failure(str(exc)) from exc
+            _structural_degrade(notes, str(exc))
+            desynced = False
+        if desynced:
+            mode = "like"
+            notes.append({"capability": "search_fts",
+                          # 措辞**中立**：这条 effect 随 MCP 信封出门，写死 CLI 的命令名就是
+                          # 让 agent 读到一个它敲不了的东西（EA-096 的裁定：core 中立 +
+                          # 入口补后缀——同一批已把 4 处同类文案改成「重跑一次导出即可重建」）。
+                          "effect": "FTS 索引失同步：索引里一行都没有而消息表非空——这次检索已退回逐行"
+                                    "扫描（结果完整，较慢）；重跑一次全量导出即可重建"})
     short = None
     if not rows and mode == "fts" and not bulk and len(q) <= 2:
         # v14：1–2 字走短词索引（命中集合与下面的 LIKE 逐条相同）；没补完 / 失同步 / 结构不完整
@@ -319,27 +342,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
                 _structural_degrade(notes, msg)
             else:
                 raise _runtime_failure(msg) from exc
-    desynced = False
-    if not rows and mode == "fts":
-        # F1（T6 复审）：`connect()` 的 `CREATE VIRTUAL TABLE IF NOT EXISTS` 会把**被删掉的**
-        # messages_fts 静默重建为**空索引**（不回填）——此后 MATCH 恒 0 行，与「真的没搜到」
-        # 逐字节相同。两个 O(1) 探针把这两种「空」分开：影子表 `messages_fts_docsize` 有行
-        # ⟺ 索引里有行（直接扫 messages_fts 不行——外部内容表会去读内容表，空索引照样"有"行）。
-        try:
-            desynced = _fts_desynced(con)
-        except sqlite3.DatabaseError as exc:
-            if not _is_structural(str(exc)):
-                raise _runtime_failure(str(exc)) from exc
-            _structural_degrade(notes, str(exc))
-            desynced = False
-        if desynced:
-            notes.append({"capability": "search_fts",
-                          # 措辞**中立**：这条 effect 随 MCP 信封出门，写死 CLI 的命令名就是
-                          # 让 agent 读到一个它敲不了的东西（EA-096 的裁定：core 中立 +
-                          # 入口补后缀——同一批已把 4 处同类文案改成「重跑一次导出即可重建」）。
-                          "effect": "FTS 索引失同步：索引里一行都没有而消息表非空"
-                                    "（搜索会漏掉全部结果）——重跑一次全量导出即可重建"})
-    return rows, mode, not (desynced or failed)
+    return rows, mode, not failed
 
 
 def search(query: str, chat_id: str | None = None, limit: int = 20,
@@ -387,7 +390,7 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
             con, query.strip(), w, args, limit,
             columns=f"{_HIT_COLUMNS}, snippet(messages_fts, 0, '【', '】', '…', 12) AS snip",
             like_columns=f"{_HIT_COLUMNS}, NULL AS snip",
-            join=store.SENDER_JOIN, order=" ORDER BY m.ts DESC", notes=notes,
+            join=store.SENDER_JOIN, order=" ORDER BY m.ts DESC, m.id DESC", notes=notes,
             count_only=False)
         aux_rows = _aux_rows(con, query.strip(), w, args, limit, notes)
 
@@ -403,8 +406,9 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
                 # `matched_text` 之后，这条命中只剩一份不含查询词的 `content`，看不出命中在哪
                 h["snip"] = _like_snippet(h["matched_text"], query.strip())
             hits.append(h)
-        # 稳定排序：同一秒里正文命中排在前面（与各自 SQL 的 `ORDER BY m.ts DESC` 同向）
-        hits = sorted(hits, key=lambda h: -int(h.get("ts") or 0))[:limit]
+        # 与两路 SQL 同一个全序（`ts DESC, id DESC`）：同一秒的消息不论走哪一路命中，名次都由 id 定，
+        # 不随 limit 变——否则同秒边界上 top-5 不是 top-10 的前缀（先给正文一路再补辅助文本会排错）。
+        hits = sorted(hits, key=lambda h: (-int(h.get("ts") or 0), -int(h.get("id") or 0)))[:limit]
     return {"hits": hits, "mode": mode, "total": len(hits), "degraded": notes}
 
 
@@ -563,7 +567,7 @@ def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit
             f"SELECT {_HIT_COLUMNS}, {{snip}} AS snip, a.kind AS matched_in, "
             f"a.text AS matched_text FROM {{src}} "
             f"CROSS JOIN messages m ON m.msg_key = a.msg_key {store.SENDER_JOIN} "
-            f"WHERE {{match}} AND {w} ORDER BY m.ts DESC LIMIT ?")
+            f"WHERE {{match}} AND {w} ORDER BY m.ts DESC, m.id DESC LIMIT ?")
     if len(q) >= 3:
         sql = base.format(
             snip="snippet(msg_aux_fts, 0, '【', '】', '…', 12)",

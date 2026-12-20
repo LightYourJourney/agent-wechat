@@ -411,7 +411,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
                     offset: int = 0, account: str | None = None,
                     max_distance: float | None = None) -> dict:
     """按意思找完整原文。精确词用 search_history，片段用 search_messages(mode=semantic)。
-    需 uv sync --extra semantic 和 build_vector_index。hits 含 display、ts、sender、content、distance（余弦距离，越小越近）。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096。"""
+    需 uv sync --extra semantic 和 build_vector_index。hits 含 display、ts、sender、content、distance（余弦距离，越小越近）。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
     res = usecases.semantic_search(query, contact=contact, limit=limit, account=account,
                                    offset=offset, deny=retrieval.denied_chat_ids(),
                                    max_distance=max_distance)
@@ -426,6 +426,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
         res["omitted"] = len(hits) - keep
         # 下一页能不能取、提示说什么由用例答（窗口上限是业务规则）；这里只管截断与渲染
         page = usecases.semantic_after_truncation(offset=offset, shown=keep, limit=limit)
+        res.pop("next_offset", None)         # 用例按整页给的；预算只留了前 keep 条，续读位置以 keep 为准
         if page.next_offset is not None:
             res["next_offset"] = page.next_offset
         res["hint"] = page.hint
@@ -449,7 +450,7 @@ def search_messages(query: str, contact: str | None = None,
                     account: str | None = None) -> dict:
     """首选检索，返回片段和 msg_key。仅举例或列会话用 keyword、limit=1。任选一条看前后文时先取 5 条，优先用较早候选的键调 get_message_context，最新的可能无下文。
     mode 可选 keyword、semantic 或默认 hybrid（关键词、语义、OCR/ASR 按键去重，多路才含 sources/ranks）。无向量时 hybrid 查关键词和派生文本，semantic 返回空，见 degraded。
-    仅引用或转发子消息命中带 matched_in，系统与撤回命中带 msg_type。片段每条≤200 字、共≤8000 字，截短或命中多于 limit 标 truncated。candidates 为去重候选数。
+    仅引用、转发或 OCR/ASR 命中带 matched_in（ocr/asr 是识别文本非原话，人工校正的另带 corrected），系统与撤回命中带 msg_type。片段每条≤200 字、共≤8000 字，截短标 snippet_clipped。命中多于 limit、预算用尽或候选窗口取满（window_exhausted）标 truncated；candidates 是窗口内去重数，非全库命中数。
     chats 给显示名。不限 contact 的 keyword/hybrid 另给时间窗内全部关键词命中数 chat_hits 和完整标记 chats_complete，与 limit 无关。after_ts 含，before_ts 不含。"""
     res = usecases.search_messages(query, contact=contact, account=account,
                                    after_ts=after_ts, before_ts=before_ts,

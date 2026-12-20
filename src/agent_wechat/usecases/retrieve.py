@@ -277,11 +277,18 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
         return chat_id
     retrieval.ensure_allowed(chat_id, deny, shown=contact)
     _refresh_roster(ctx)
-    res = vector.semantic_search(query, chat_id=chat_id,
-                                 limit=_core.clamp_limit(limit, LIMIT_SEMANTIC),
+    lim = _core.clamp_limit(limit, LIMIT_SEMANTIC)
+    # 多取 1 条探「后面还有没有」（页取满了才需要；`offset + limit` 已到向量层上限时探不了，也翻不了页）。
+    # 探到了就给 `next_offset`：与 search_history 的 `next_before_ts` 同一立场——有下一页才给。
+    probe = 1 if offset + lim < SEMANTIC_WINDOW else 0
+    res = vector.semantic_search(query, chat_id=chat_id, limit=lim + probe,
                                  account=ctx.account, offset=offset, exclude_chats=deny,
                                  max_distance=max_distance)
     hits = res.get("hits", [])
+    if len(hits) > lim:
+        hits = res["hits"] = hits[:lim]
+        res["total"] = lim
+        res["next_offset"] = offset + lim
     # 同一页可能命中几十个不同会话，复用关键词检索的批量取名和离线回退。
     names, fell_back = _lookup_names(ctx, list(dict.fromkeys(h["chat_id"] for h in hits)))
     for h in hits:
