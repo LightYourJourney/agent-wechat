@@ -49,7 +49,7 @@ def test_all_project_errors_share_one_base():
     expected = {
         "AccountNotFound", "CaptureError", "ContactNotFound", "DerivedBusy", "DerivedInputError",
         "DataNotFound", "DecryptError", "DependencyMissing", "HomeUnavailable",
-        "IndexMissing", "IndexUnavailable", "KeyNotFound", "MediaKeyError", "MediaOutputError", "PrivateArtifactRefused",
+        "IndexMissing", "IndexUnavailable", "KeyNotFound", "ManualBackupError", "MediaKeyError", "MediaOutputError", "PrivateArtifactRefused",
         "PurgeRefused", "SchemaDrift", "SchemaMigrationError", "SearchInputError",
         "ScopeDenied", "SourceUnreadable", "SnsMediaError", "SyncBusy", "SyncInputError", "TaskBusy", "TaskNotFound", "VectorBusy", "VectorError", "VectorIndexEmpty",
     }

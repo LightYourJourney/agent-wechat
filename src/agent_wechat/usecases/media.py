@@ -472,7 +472,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
             # 的翻译路径给出单行中文（CLI）/ 错误信封（MCP），而不是一整个 traceback。
             raise errors.IndexUnavailable(
                 f"本地检索库不可用：{errors.redact(str(exc))}",
-                hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm / -journal）后重跑一次导出即可重建"
+                hint="索引库可能损坏；" + errors.INDEX_REPAIR_HINT
             ) from exc
 
     # 语音本体集合**按需**取：这个会话一条语音都没有时，不值得去开 media_*.db
