@@ -269,7 +269,9 @@ def get_passphrase(account: str) -> bytes:
             f"账号 {bare} 尚无 passphrase 缓存。请运行一次性引导：\n"
             f"  1. killall WeChat && sudo codesign --force --deep --sign - /Applications/WeChat.app\n"
             f"  2. 重启微信并登录 {bare}\n"
-            f"  3. sudo ~/.local/bin/agent-wechat bootstrap   （期间在微信内退出登录再重新登录一次）")
+            f"  3. 未做过全局安装的先跑：uv tool install --editable <仓库路径>\n"
+            f"  4. sudo PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/agent-wechat bootstrap"
+            f"   （期间在微信内退出登录再重新登录一次）")
     return decode_cached_hex(bare, hexstr)
 
 

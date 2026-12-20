@@ -49,18 +49,19 @@ Python 3.12–3.14 还会安装 `sqlcipher3-wheels`，Python 3.15 及以上需�
 > 切换源可能改写 `uv.lock` 中的来源和解析结果，提交前请核对差异。需要按仓库原锁文件安装时使用
 > `uv sync --frozen`，并确保能访问锁定的镜像或已有完整缓存。
 
-### 2.1 全局命令（可选，推荐）
+### 2.1 全局命令（bootstrap 必需）
 
 默认情况下 `agent-wechat` 只存在于项目 `.venv/bin/`，需经 `uv run` 前缀调用（见
-[USAGE.md](USAGE.md) §0）。若想在**任何目录**裸敲 `agent-wechat`，做一次性全局安装：
+[USAGE.md](USAGE.md) §0）。一次性引导（§5）用的就是这里装出的全局命令；它也让你在**任何目录**裸敲 `agent-wechat`：
 
 ```bash
 uv tool install --editable ~/agent-wechat            # 要语义检索：--editable "$HOME/agent-wechat[semantic]"
 # 生成 ~/.local/bin/agent-wechat 与 agent-wechat-mcp；--editable 改代码即时生效
 ```
 
-> ⚠️ sudo 场景（bootstrap）写全路径：`sudo ~/.local/bin/agent-wechat bootstrap`
-> （`~/.local/bin` 不在 sudo 的 PATH 中）。不要用 `sudo uv run`：uv 会以 root 在仓库里
+> ⚠️ sudo 场景（bootstrap）写全路径：`sudo PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/agent-wechat bootstrap`
+> （`~/.local/bin` 不在 sudo 的 PATH 中；`PYTHONDONTWRITEBYTECODE=1` 防止 root 在仓库 `src/` 与工具环境里
+> 留下 root 属主的 `__pycache__`）。不要用 `sudo uv run`：uv 会以 root 在仓库里
 > 建 `.venv`，之后普通用户的 `uv run` / `uv sync` 写不进去（清理：`sudo rm -rf <仓库>/.venv`）。卸载：`uv tool uninstall agent-wechat`。
 
 ## 3. macOS 权限配置
@@ -101,7 +102,7 @@ open /Applications/WeChat.app   # 重启微信并登录
 
    ```bash
    # 跑一次 bootstrap；若 HMAC 校验通过 N/N 个库，说明密钥派生与库结构兼容
-   sudo ~/.local/bin/agent-wechat bootstrap
+   sudo PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/agent-wechat bootstrap
    ```
 
 3. 若 HMAC 全部失败或 `inspect` 解密报错，说明库结构/加密参数有变化——
@@ -116,7 +117,7 @@ open /Applications/WeChat.app   # 重启微信并登录
 killall WeChat
 sudo codesign --force --deep --sign - /Applications/WeChat.app
 open /Applications/WeChat.app        # 然后在微信中登录
-sudo ~/.local/bin/agent-wechat bootstrap      # 需先完成 §2.1 的全局安装
+sudo PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/agent-wechat bootstrap   # 需先完成 §2.1 的全局安装
 # 命令启动后有 5 分钟窗口：在微信内 退出登录 → 重新登录
 # 成功标志：✅ HMAC 校验通过 N/N 个库
 ```

@@ -83,7 +83,7 @@ uv tool install --editable ~/agent-wechat   # 全局命令 ~/.local/bin/agent-we
 killall WeChat
 sudo codesign --force --deep --sign - /Applications/WeChat.app
 open /Applications/WeChat.app        # 然后在微信中登录
-sudo ~/.local/bin/agent-wechat bootstrap   # 别用 sudo uv run：会在仓库里建出 root 属主的 .venv
+sudo PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/agent-wechat bootstrap   # 别用 sudo uv run（会建出 root 属主的 .venv）；变量防 root 写 .pyc
 #    启动后 5 分钟内：微信内 退出登录 → 重新登录，触发密钥捕获
 
 # 3. 验证
