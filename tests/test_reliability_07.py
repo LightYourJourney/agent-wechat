@@ -246,3 +246,23 @@ def test_export_start_up_reads_raise_project_errors_not_raw_sqlite(home, monkeyp
     monkeypatch.setattr(store, "DB_PATH", h / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", h / "tasks.json")
     assert export.run_export("wxid_a", _reader_factory=lambda a: R(), audit_rows=100) == 0
+
+
+def test_custom_id_mask_fails_closed_when_roster_unreadable(monkeypatch):
+    """名册读不出来时不能静默只遮本账号自己的号——别人的自定义微信号会原样进片段（隐私偏放行）。
+    遮盖依据读不到就响亮失败，让检索整体报「索引不可用」。"""
+    import contextlib
+    import sqlite3
+
+    import pytest
+
+    from agent_wechat import errors, retrieval, store
+
+    @contextlib.contextmanager
+    def broken():
+        raise sqlite3.OperationalError("disk I/O error")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(store, "open_readonly", broken)
+    with pytest.raises(errors.IndexUnavailable):
+        retrieval.custom_id_pattern("wxid_testacct01_ab12")

@@ -109,15 +109,18 @@ def custom_id_pattern(account: str) -> re.Pattern[str] | None:
     `wxid_*` 已按形状遮；`gh_*`（公众号）、`*@chatroom`（另有正则）与系统 username 不在此列。
     不分大小写；左右两侧只要不是字母数字就算词边界——`zhangsan_备注`、`zhangsan-1` 里的
     `zhangsan` 也遮（多遮半个词好过漏遮）。长的排前面，免得 `abc_def` 只遮掉 `abc`。
-    读不了索引就只剩本账号自己的——遮盖是尽力而为，不该把检索打挂。
+    读不了名册就**响亮失败**（`IndexUnavailable`），不退化成只遮本账号自己的：那样别人的自定义微信号
+    会原样进片段——隐私偏放行。命中本身也来自同一个索引库，这里读不了通常说明库此刻就不可用。
     """
     ids = {private.bare_wxid(account)}
     try:
         with store.open_readonly() as con:
             ids.update(r[0] for r in con.execute(
                 "SELECT DISTINCT member_key FROM display_names WHERE account=?", (account,)))
-    except (sqlite3.Error, errors.IndexUnavailable):
-        pass
+    except sqlite3.Error as exc:
+        raise errors.IndexUnavailable(
+            f"读不出名册，无法遮盖自定义微信号：{errors.redact(str(exc))}",
+            hint="确认 index.db 可读、没有别的进程长时间占用；" + errors.INDEX_REPAIR_HINT) from exc
     keep = sorted((i for i in ids
                    if _ID_TOKEN_RE.fullmatch(i) and not i.startswith(("wxid_", "gh_"))
                    and i.lower() not in _SYSTEM_USERNAMES), key=len, reverse=True)
