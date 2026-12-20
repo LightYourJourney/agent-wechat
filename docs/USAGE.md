@@ -672,6 +672,23 @@ agent-wechat purge --media --yes      # 只删导出物（见下：它通常是�
 agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、tasks.json、散落文件）
 ```
 
+> **`purge --index` / `--all` 是「数据销毁」，不是「索引重建」。** `index.db` 里除了能重导的消息与向量，
+> 还有**无法从微信重导的人工记录**：事实记忆（`fact_claim` / `fact_evidence`，含确认 / 撤回 / 争议状态与备注）、
+> 人工编辑或删除过的 OCR/ASR 文本与删除墓碑，以及「微信里已删除、只剩索引里这一份」的消息（分类全表见
+> DATA_MODEL.md §15）。预览（不加 `--yes`）和直接 `--yes` **都会**先列出这些记录的种类与数量
+> （读不出来的项印「未知」，**不是 0**；`index.db` 整库读不出来时全部按未知），并区分三种行为：
+>
+> | 行为 | 命令 | 对人工记录 |
+> |---|---|---|
+> | 索引修复 | `export` / `sync`（自动补齐结构、自愈触发器） | 不丢 |
+> | 索引重建 | `export --full`、`vector-build --rebuild`、`appmsg rebuild`、`extras rebuild`、`media rebuild-refs` | 原样保留 |
+> | 数据销毁 | `purge --index` / `purge --all` | **永久丢失** |
+>
+> 要保留人工记录：销毁**之前**先 `agent-wechat manual export <文件>`（见下一节），之后用
+> `manual import` 恢复。`--yes` 是明确授权，命令只提示、不拦、**不替你备份，也不偷偷留副本**。
+> 索引报「损坏 / 读不出来」时也先别 purge：错误提示会指向 `manual export`（读不出来它会如实说，
+> 不会写出空备份冒充成功）。`exclusions.db` 另算：`purge --index` 不动它，`purge --all` 会删它。
+
 七个具名范围：`--keys`（密钥缓存）、`--index`（检索库）、**`--parts`（appmsg 原始 XML）**、
 **`--extras`（位置 / 名片载荷）**、**`--media`（媒体与聊天导出）**、**`--moments`（朋友圈导出）**、`--tmp`（解密临时目录）。
 
@@ -846,7 +863,8 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
   游标走到表尾再从头）在若干轮里逐步回来，想一次回来可重跑 `export --full`（那时它们不再被排除）。
   它在索引已被 `purge --index` 删掉时**照样能用**——走排除清单那一支，不会把刚删掉的索引重建回来。
 - **OCR/ASR 的删除记录不跨 purge 保留**：`purge --chat` 会连同该会话的派生文本删除墓碑
-  （`derived_tombstone`）一起销毁，`purge --index` 也一样。之后 `--undo` + `export --full`
+  （`derived_tombstone`）一起销毁，`purge --index` 也一样（后者可事先 `manual export` 备份，恢复时被
+  `purge --chat` 排除的会话不会带回）。之后 `--undo` + `export --full`
   再跑识别，你删过的 OCR/ASR 文本会**重新生成**——撤销销毁并重新导出，等于恢复这个会话的全部派生数据。
 
 **dry-run 不改索引内容，但别读成「磁盘零变化」**：写命令（`export` / `sync` / `derived ingest` 等）
@@ -865,6 +883,31 @@ WAL 库以只读方式 ATTACH 时 SQLite 可能留下空的 `-wal` / `-shm` 辅�
 直接报「本地索引还不存在」（`chat index` 按文档回落 md5 标签除外），不会 CREATE `index.db` / `exclusions.db`、
 不跑 schema 自愈/迁移、不补建排除清单；旧 schema 库需先跑一次 `export` / `sync` 升级。它们仍可能写两处小缓存：
 名册缓存（索引库内）与翻页提示缓存 `shard_hints.json`，以及 `tmp/` 下的短暂快照。
+
+### manual（人工数据的导出与恢复）
+
+```bash
+agent-wechat manual export ~/Documents/aw-manual.json   # 导出（不覆盖已有文件；建议放数据目录之外）
+agent-wechat manual verify ~/Documents/aw-manual.json   # 只校验文件：格式 / 计数 / sha256，不碰索引
+agent-wechat manual import ~/Documents/aw-manual.json   # 恢复进索引（索引不存在就建一个新的）
+```
+
+- **备份什么**：事实主张（全部状态与备注）、事实证据、人工编辑 / 删除过的 OCR/ASR 记录、OCR/ASR 删除墓碑。
+  机器识别的 `auto` 文本不备份（重算即可）；消息、向量等可重导的东西不备份；`exclusions.db` 不在内
+  （要保留就连同 `-wal` / `-shm` 一起复制，见 DATA_MODEL.md §9）。
+- **文件**：JSON，`0600`（原子写；目标已存在则拒绝覆盖）；含各表计数与 sha256（对规范化内容计算，
+  同一份数据反复导出得到同一个 sha256）。写完立刻按导入同一套校验重读一遍，读不回来就删掉文件并报错。
+  内容是你编辑过的文本与事实记忆，**与 `index.db` 同级敏感**；它在数据目录内时 `purge --all` 会把它一起删，
+  CLI 会提示。
+- **读不出来**：`index.db` 损坏时 `manual export` 报错、不写文件，并建议先复制 `index.db`（连同 `-wal` / `-shm`）
+  留底再尝试抢救。
+- **恢复是幂等的**：导入前先完整校验备份（不符一行都不写）；整个恢复在一个写事务里，失败整体回滚；
+  再导一次全是「已存在（相同）」。**不覆盖**索引里已有的人工记录（保留现状，报「保留现有」）；唯一的升级是把
+  新索引里机器识别的 `auto` 文本换成备份里的人工版本。
+- **尊重排除清单**：被 `purge --chat` 销毁的会话，其主张 / 证据 / 派生文本 / 墓碑**不会**被备份带回来
+  （报「未恢复」）；证据全被销毁的主张按 purge 的口径落成 `retracted`。备份不是销毁的后门。
+- 恢复的证据 / 派生文本挂在 `msg_key` 上；索引里还没有对应消息时它们暂时「悬空」，重新 `export` 之后自然对上。
+- 登记在飞任务 `manual_import`，与 `purge` 双向互斥。只在 CLI，不进 MCP。
 
 ## 8. 账号切换
 
@@ -888,6 +931,9 @@ WAL 库以只读方式 ATTACH 时 SQLite 可能留下空的 `-wal` / `-shm` 辅�
   XML 内容不会进入索引。**贴纸例外**：它的正文是可读标识 `[贴纸:名称]` /
   `[贴纸#md5前8位]`（源 XML 里没有合法 md5 时回落 `[sticker]`），而 `media_hint`
   仍是 `[sticker]`
+- 「索引库读不出来 / 疑似损坏」的错误提示不再让人直接 `purge --index`：它是**数据销毁**（会删人工记录），
+  提示先 `manual export` 备份、确认后再销毁、之后 `manual import` 恢复（全文 `errors.INDEX_REPAIR_HINT`）；
+  只是索引结构不全时，重跑一次 `export` 会自动补齐，不必 purge
 - 时间一律为 unix 秒；`is_self` 为布尔值（CLI 文本中本人消息显示为「我」）
 
 

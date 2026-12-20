@@ -991,9 +991,9 @@ def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
     """
     msg = str(exc)
     hint = ("索引库可能损坏、数据目录不可写或正被另一个进程写锁住；"
-            "确认磁盘空间与目录权限、且没有其它导出在跑，"
-            # 不让人手删 index.db：会留下装着明文页的 -wal / -shm（`purge --index` 连它们一起删）
-            "仍失败则可 `agent-wechat purge --index` 后重跑一次导出")
+            "确认磁盘空间与目录权限、且没有其它导出在跑。仍失败时：" + errors.INDEX_REPAIR_HINT)
+    # 不让人手删 index.db：会留下装着明文页的 -wal / -shm（销毁要走 `purge --index`，它连这些一起删）；
+    # 也不能把 purge 说成「修复」——它会永久删掉人工记录（`errors.INDEX_REPAIR_HINT` 的来历）
     if is_lock_error(exc):
         hint = "数据库被锁住——稍后重试，或确认没有其它导出 / 向量构建在跑"
     elif "no such table: messages" in msg:

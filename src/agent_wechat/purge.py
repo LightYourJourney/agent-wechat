@@ -25,7 +25,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 from . import (bootstrap, decrypt, errors, exclusions, keys, media, messages, migrations, moments,
-               private, reader, store, tasks, vector)
+               private, reader, retention, store, tasks, vector)
 
 _run = subprocess.run          # 模块级替换点（同 account._run）：测试注入桩
 
@@ -105,7 +105,11 @@ def known_artifacts() -> tuple[Artifact, ...]:
            Artifact("keys", keys.lock_file(), "file", False, "无")]
     # 写缓存 / 留底副本时被 SIGKILL 留下的 tmp 半成品，同样装着全部账号的密钥（只在盘上有时才列）
     out += [Artifact("keys", p, "file", True, "无") for p in keys.leftover_tmp_files()]
-    out += [Artifact("index", p, "file", True, "重建 ≈2.5–3 小时（68 万向量）")
+    # 重建代价只说**可重建**的那部分；人工记录（事实记忆、编辑过的 OCR/ASR 文本等）不在其中，
+    # 它们的数量由 `plan().manual` 盘点、`retention.loss_lines` 列出——这里写成「重建」会把一次
+    # 数据销毁说成一次索引重建（外部审查指出的缺陷）。
+    out += [Artifact("index", p, "file", True,
+                     "重导约 1.5–2 分钟 + 向量重嵌约 2.5–3 小时；**人工记录不可重建**（见下）")
             for p in store.db_paths()]
     # 全局语义检索的近似近邻索引（每账号一个文件）：装的是 int8 量化后的向量，与 index.db 里的
     # 向量同级敏感、随 `--index` 一起删；index.db 没了它也就没了意义（token 对不上）。
@@ -189,6 +193,9 @@ class PurgePlan:
     loose: tuple[LooseEntry, ...]      # 仅 --all：HOME_DIR 顶层不属于任何具名产物的条目
     # 仅 --all：上次 `--all` 中途被打断留下的同级改名目录（`<数据目录名>.purging-*`），一并删
     leftovers: tuple[pathlib.Path, ...] = ()
+    # 仅 `--index` / `--all`：index.db 里不可重建 / 只能部分重建的人工记录盘点（只读；读不出来的项
+    # 为 None = 未知）。预览与直接执行用的是**同一份**计划，所以两条路径看到的风险提示一致。
+    manual: retention.Inventory | None = None
 
 
 def _table_rows(a: Artifact) -> int | None:
@@ -253,7 +260,7 @@ def _item(a: Artifact) -> PlanItem:
         except (sqlite3.Error, OSError) as exc:
             raise errors.PurgeRefused(
                 f"读取索引失败，未生成销毁计划：{a.path}（{exc}）",
-                hint="确认 index.db 可读、未损坏；库损坏时用 purge --index 整个删掉再重跑 export"
+                hint="确认 index.db 可读、未损坏；" + errors.INDEX_REPAIR_HINT
             ) from exc
         return PlanItem(a, n is not None, 0, False, rows=n or 0)
     try:
@@ -618,8 +625,12 @@ def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
             # 不是 T3 那两个（它们走 all_=False，根本不进这个分支）。
             top = []
         loose = tuple(_loose_entry(p) for p in top if p not in known)
+    # 会删掉 index.db 的两条路（`--index`、`--all`）才盘点人工记录；按行删的 `--parts` / `--extras`
+    # 只动可重建的载荷表，不涉及。盘点是只读的（`mode=ro`），失败只让对应项变「未知」，不拦销毁。
+    destroys_index = all_ or "index" in scopes
     return PurgePlan(all_=all_, items=items, loose=loose,
-                     leftovers=_purging_leftovers(home) if all_ else ())
+                     leftovers=_purging_leftovers(home) if all_ else (),
+                     manual=retention.inventory() if destroys_index else None)
 
 
 @dataclass(frozen=True)

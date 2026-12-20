@@ -109,11 +109,12 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 动态与互动仍可能留在其中）。那批内容的 `msg_key` 会写进 `~/.agent-wechat/exclusions.db`，
 所以重跑 `export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建都不会把它们带回来，而删除
 之后新来的消息照常进索引。**删除是永久的，但保证的是「索引里没有存活行 + `msg_key` 已入排除
-清单」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`。
+清单」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`（它是数据销毁，会同时删掉
+人工编辑的 OCR/ASR 文本、事实记忆等不可重建的记录：先 `agent-wechat manual export <文件>`，预览会列出数量）。
 `--undo` 只解除排除、**不直接恢复数据**：`purge --chat` 同时删掉了该会话的水位线，若之后未再同步，
 下一次普通 `export` 会从 0 重扫该会话并带回旧消息；若水位线已被新同步重建，旧消息要靠历史回看或
-`export --full` 才回来（见 USAGE.md §7）。另外：`exclusions.db` 是唯一删了就不可重建的
-产物，`purge --index` 不动它，但 `purge --all` 会连它一起清掉——清了之后那些内容下次导出就会回来。
+`export --full` 才回来（见 USAGE.md §7）。另外：`exclusions.db` 是不可重建的独立文件（`index.db` 里另有
+人工记录，见 DATA_MODEL.md §15），`purge --index` 不动它，但 `purge --all` 会连它一起清掉——清了之后那些内容下次导出就会回来。
 细节见 USAGE.md §7「按会话销毁」。
 
 **Q13：为什么有的会话显示为 `md5:xxxx…` 而不是名字？**

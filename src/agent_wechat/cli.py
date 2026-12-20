@@ -479,6 +479,55 @@ def cmd_memory(args: argparse.Namespace) -> int:
     return 0
 
 
+_MANUAL_LABELS = {"fact_claim": "事实主张", "fact_evidence": "事实证据",
+                  "derived_text": "人工编辑 / 删除过的 OCR/ASR 记录", "derived_tombstone": "OCR/ASR 删除墓碑"}
+
+
+def cmd_manual(args: argparse.Namespace) -> int:
+    """人工数据（事实记忆、人工编辑 / 删除过的 OCR/ASR 文本、删除墓碑）的本地导出 / 校验 / 恢复。
+
+    这些记录只存在于 index.db，微信源库里没有对应物，`purge --index` / `--all` 会永久删掉它们。
+    备份文件 0600、带计数与 sha256，与 index.db 同级敏感；只在用户显式运行本命令时产生。
+    """
+    from . import retention
+    if args.manual_cmd == "export":
+        rep = retention.export_manual(args.file)
+        print(f"已导出：{rep.path}（{rep.size:,} 字节，0600）")
+        for name, n in rep.counts.items():
+            print(f"  {_MANUAL_LABELS[name]:<24} {n:>7,} 条")
+        print(f"sha256：{rep.sha256}")
+        print("该文件含你编辑过的文本与事实记忆，与 index.db 同级敏感；用完请自行妥善保管或删除。")
+        try:
+            inside = rep.path.resolve().is_relative_to(private.HOME_DIR.resolve())
+        except OSError:
+            inside = False
+        if inside:
+            print("⚠️ 备份落在数据目录内：`purge --all` 会把它连同数据目录一起删掉——"
+                  "要长期保留请换到数据目录之外。", file=sys.stderr)
+        return 0
+    if args.manual_cmd == "verify":
+        back = retention.load_backup(args.file)
+        print(f"备份有效：{args.file}")
+        import datetime as _dt
+        made = (_dt.datetime.fromtimestamp(back.created_at).strftime("%Y-%m-%d %H:%M:%S")
+                if back.created_at else "未知")
+        print(f"  导出时间 {made}，导出时索引 schema v{back.schema_version or '未知'}")
+        for name, n in back.counts.items():
+            print(f"  {_MANUAL_LABELS[name]:<24} {n:>7,} 条")
+        print(f"sha256：{back.sha256}（已核对）")
+        return 0
+    rep = retention.import_manual(args.file)
+    print(f"已恢复：{args.file}（sha256 {rep.sha256[:12]}… 已核对；重复导入是安全的）")
+    labels = {"inserted": "新写入", "upgraded": "升级（机器识别→人工版本）", "identical": "已存在（相同）",
+              "kept_existing": "保留现有（索引里已有不同的人工记录，未覆盖）",
+              "skipped_excluded": "未恢复（该会话已被 purge --chat 销毁）",
+              "retracted_for_purge": "证据已被销毁，按 retracted 恢复"}
+    for name, stats in rep.tables.items():
+        parts = "，".join(f"{labels[k]} {stats[k]:,}" for k in labels if stats.get(k))
+        print(f"  {_MANUAL_LABELS[name]:<24} {parts or '无记录'}")
+    return 0
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     from . import webui
     try:
@@ -920,6 +969,13 @@ def cmd_purge(args: argparse.Namespace) -> int:
         _render_plan(plan, ex_count, ex_error)
         return 0
 
+    if plan.manual is not None:
+        # 直接 `--yes`（没先看预览）也必须当场看见：这是数据销毁，会丢哪些人工记录、各多少条
+        # （读不出来的印「未知」）。只提示、不拦：`--yes` 就是用户的明确授权；本命令既不替用户备份、
+        # 也不留副本（备份只有用户显式运行 `manual export` 才产生）。
+        from . import retention
+        for line in retention.loss_lines(plan.manual):
+            print(line, file=sys.stderr)
     if ex_error is not None:
         # 必须印在**删除之前**：`--all` 正要把这份清单连文件一起清掉，那之后再说
         # 「读不出来」就分不清是哪种了（为什么单独一句见 `_note_exclusion_unreadable`）。
@@ -934,6 +990,16 @@ def cmd_purge(args: argparse.Namespace) -> int:
         print(f"数据目录本身已一并删除：{private.HOME_DIR.resolve()}")
     for p, err in report.failed:
         print(f"  ⚠️ 未能删除 {p}：{err}", file=sys.stderr)
+    if plan.manual is not None:
+        # 删后一句：index.db 真没了才说「已永久删除」（删失败时它还在，说「已删」就是假话）；
+        # 数量是删前那份盘点，不是删后重读。
+        from . import retention, store
+        try:
+            gone = not purge.name_there(store.DB_PATH)
+        except OSError:
+            gone = False
+        if gone and (note := retention.destroyed_summary(plan.manual)):
+            print(note)
     if args.index or args.all:
         # 这两条是刻意响亮的：排除清单要么活过索引重建（--index），要么随全清一起没
         # ——后者意味着被删内容下次导出会回来，用户必须当场知道（spec §4.1③）。
@@ -1018,6 +1084,16 @@ def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
             print(f"  不可重建：{ex_count:,} 条排除随之失效，被删内容下次导出会回来")
         # 条数为 0 或清单不在：不印。`store.connect()` 每次都会把清单文件建出来，空清单是
         # 常态（`cmd_purge` 的 --all 分支在删除后记着同一笔账）——「0 条失效」是噪音。
+    if plan.manual is not None:
+        # `--index` / `--all` 会删 index.db：这不是「重建索引」，而是销毁其中不可重建的人工记录。
+        # 数量来自 `plan.manual`（与 `--yes` 执行用的是同一份计划）；读不出来的项印「未知」。
+        from . import retention
+        print()
+        for line in retention.loss_lines(plan.manual):
+            print(line)
+        print("  三种行为的区别：")
+        for line in retention.behavior_lines():
+            print(line)
     print("\n未删除任何文件。加 --yes 执行。")
 
 
@@ -1479,6 +1555,18 @@ def main(argv: list[str] | None = None) -> None:
     m.add_argument("claim_id")
     m.set_defaults(fn=cmd_memory)
 
+    sp = sub.add_parser("manual", help="人工数据（事实记忆 / 编辑过的 OCR·ASR 文本 / 删除墓碑）的本地导出、校验与恢复")
+    msp = sp.add_subparsers(dest="manual_cmd", required=True)
+    one = msp.add_parser("export", help="导出到本地文件（0600，带计数与 sha256；不覆盖已有文件）")
+    one.add_argument("file", help="目标文件路径（建议放在数据目录之外）")
+    one.set_defaults(fn=cmd_manual)
+    one = msp.add_parser("verify", help="只校验备份文件（格式 / 计数 / sha256），不碰索引")
+    one.add_argument("file")
+    one.set_defaults(fn=cmd_manual)
+    one = msp.add_parser("import", help="把备份恢复进索引（幂等；不覆盖已有人工记录；尊重排除清单）")
+    one.add_argument("file")
+    one.set_defaults(fn=cmd_manual)
+
     sp = sub.add_parser("ui", help="本地只读工作台（仅 loopback，默认关闭）")
     sp.add_argument("--port", type=int, default=8765)
     sp.add_argument("--host", default="127.0.0.1", help="监听地址：127.0.0.1 或 ::1（只收 loopback）")
@@ -1524,7 +1612,9 @@ def main(argv: list[str] | None = None) -> None:
 
     sp = sub.add_parser("purge", help="销毁本地产物（默认 dry-run，加 --yes 才真删）")
     sp.add_argument("--keys", action="store_true", help="密钥缓存 passphrase.json")
-    sp.add_argument("--index", action="store_true", help="本地检索库 index.db（含向量索引）")
+    sp.add_argument("--index", action="store_true",
+                    help="本地检索库 index.db（含向量索引）。**数据销毁**：会连同人工编辑的 OCR/ASR 文本、"
+                         "事实记忆等不可重建的记录一起删，先 `manual export` 备份；预览会列出数量")
     sp.add_argument("--parts", action="store_true",
                     help="index.db 里的 appmsg 原始 XML（msg_parts 表，按行删；`appmsg rebuild` 可重建）")
     sp.add_argument("--extras", action="store_true",

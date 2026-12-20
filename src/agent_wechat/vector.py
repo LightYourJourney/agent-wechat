@@ -141,7 +141,7 @@ def _attach_vec(con: sqlite3.Connection) -> sqlite3.Connection:
         con.close()
         raise VectorError(
             f"向量索引库不可用：{redact(str(exc))}",
-            hint="确认数据目录可写、且有足够空间；仍失败可 agent-wechat purge --index 后重跑导出并重建向量索引"
+            hint="确认数据目录可写、且有足够空间；仍失败时：" + errors.INDEX_REPAIR_HINT
         ) from exc
     return con
 

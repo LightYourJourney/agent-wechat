@@ -453,7 +453,10 @@ def test_purge_dry_run_spells_out_the_unrebuildable_exclusion_count(tmp_path, mo
         cli.main(["purge", "--index"])            # 不加 --yes
     assert ei.value.code == 0
     out = capsys.readouterr().out
-    assert "不可重建" not in out, f"清单活过索引重建，--index 不许说它失效：{out!r}"
+    # 判据是「条排除随之失效」这句**失效声明**，不是「不可重建」四个字：01-A 之后 `--index` 的预览
+    # 会列出 index.db 里不可重建的人工记录，并说明排除清单不可重建但 `--index` 不动它。
+    assert "条排除随之失效" not in out, f"清单活过索引重建，--index 不许说它失效：{out!r}"
+    assert "`purge --index` 不动它" in out
 
     with pytest.raises(SystemExit) as ei:
         cli.main(["purge", "--all"])              # 不加 --yes
