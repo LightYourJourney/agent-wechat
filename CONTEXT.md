@@ -120,7 +120,7 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 每次操作跨进程重读合并写回，重启后 `get_task_status` 仍答得上来）。`rows` 有**两个写入方**：运行中
 `tasks.update(rows=)` 写进度（本轮已处理行数，单调递增；**尽力而为**——注册表写不进去只丢这一次上报，不中止 runner、不把已提交的任务记成失败），跑完由 runner 返回值覆盖为终值。`_harvest()`
 按 PID 存活（`pid_alive`）、进程启动时刻（防 PID 复用）与 24 小时心跳过期把死掉的 `running` 收割为
-`failed`（无 `interrupted` 枚举值），不会误杀另一进程正在跑的任务。收尾写盘失败时终态（runner 成功就是 `done` 并保留 `rows`）先记在本进程内存里，
+`failed`（无 `interrupted` 枚举值），不会误杀另一进程正在跑的任务。注册表文件读不出来（损坏 / 权限）时 `status()` 抛 `HomeUnavailable`，不答「空 / 未知任务」（文件缺失才是空表）。收尾写盘失败时终态（runner 成功就是 `done` 并保留 `rows`）先记在本进程内存里，
 本进程下一次 `status()` / `running()`（`get_task_status` 走这里）、任何注册表写入或（常驻 MCP 进程）任何一次工具调用时补写落盘。**任务登记归 usecases / 运维编排**，
 core 管道只负责执行。同步执行的写盘工作（`media_export` / `chat_export` / `moments_export` / `chat_index` /
 `cli_export` / `cli_vector` / `rebuild` / `sync` / `derived_ingest` / `derived_edit` / `derived_delete` /

@@ -127,8 +127,12 @@ def test_task_survives_process_restart(tmp_path, monkeypatch):
 
 
 def test_missing_or_corrupt_file_degrades_to_empty(tmp_path, monkeypatch):
-    """坏文件不能让注册表不可用：缺失/非法 JSON/根不是对象，一律静默降级为空；
-    **读**路径不写盘，坏文件原样留着（要修好它是下一次写的事，见 F4 用例）。"""
+    """坏文件不能让注册表不可用：缺失 = 空表；非法 JSON / 根不是对象 = 读不出来，**登记照常**
+    （`start` 把坏文件写好），**读**路径不写盘、坏文件原样留着（要修好它是下一次写的事，见 F4 用例）。
+
+    Phase 07：此前读到坏文件也答「空列表 / 未知任务」——真实故障被报成「没有任务」，轮询方据此
+    重起一个已经在别的进程里跑着的任务。现在 `status` 在「读不出来、内存里又没有」时抛
+    `HomeUnavailable`（缺失文件仍是稳定的空表）。"""
     monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "absent.json")
     assert tasks.status() == []                   # 文件不存在
     tid = tasks.start("vector", lambda _tid: 1)   # 登记照常
@@ -139,7 +143,10 @@ def test_missing_or_corrupt_file_degrades_to_empty(tmp_path, monkeypatch):
         path.write_text(bad)
         monkeypatch.setattr(tasks, "TASKS_FILE", path)
         tasks._tasks.clear()                      # 内存视图也丢掉（= 重启后读到坏文件）
-        assert tasks.status() == []
+        with pytest.raises(errors.HomeUnavailable, match="任务注册表读不出来"):
+            tasks.status()
+        with pytest.raises(errors.HomeUnavailable):
+            tasks.status("abc123def456")          # 不是「未知任务」
         assert path.read_text() == bad            # 读路径不写盘，坏文件原样留着
 
 

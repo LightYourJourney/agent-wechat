@@ -177,3 +177,34 @@ def test_export_write_failure_leaves_no_file_and_no_tmp(home, tmp_path, monkeypa
     monkeypatch.setattr(store, "DB_PATH", h / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", h / "tasks.json")
     assert retention.export_manual(dest).counts["fact_claim"] == 4
+
+
+# ---------- 注册表读不出来 ≠ 没有任务 ----------
+
+def test_unreadable_registry_is_an_error_not_an_empty_list_or_unknown_task(tmp_path, monkeypatch):
+    """复现（修前红）：另一个进程登记的任务，本进程读 tasks.json 失败（损坏 / 权限）时，
+    `status()` 答 `[]`、`status(id)` 答「未知任务」——真实故障被报成「没有这个任务」。
+    内存里已有的记录（本进程自己登记的）照常回答；缺失文件仍是稳定的空表。"""
+    import json
+    import os
+
+    path = tmp_path / "tasks.json"
+    monkeypatch.setattr(tasks, "TASKS_FILE", path)
+    assert tasks.status() == []                                   # 文件不存在 = 空表
+    with pytest.raises(errors.TaskNotFound):
+        tasks.status("nope00000000")                              # 读得出来、确实没有 = 未知任务
+    mine = tasks.start("vector", lambda _t: 1, account="a")
+    _wait_done(mine)
+    other = {"id": "o" * 12, "kind": "export", "status": "running", "pid": os.getpid(),
+             "started_at": 1, "updated_at": 1, "rows": 0, "error": None}
+    path.write_text(json.dumps({other["id"]: other}))
+    tasks._tasks.clear()                                          # 本进程内存里没有它
+    os.chmod(path, 0)                                             # 别的进程写的、本进程读不了
+    try:
+        with pytest.raises(errors.HomeUnavailable, match="任务注册表读不出来"):
+            tasks.status(other["id"])
+        with pytest.raises(errors.HomeUnavailable):
+            tasks.status()
+    finally:
+        os.chmod(path, 0o600)
+    assert tasks.status(other["id"])["status"] != "done"          # 权限恢复后照常答

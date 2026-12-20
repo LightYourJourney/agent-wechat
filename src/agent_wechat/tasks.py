@@ -178,8 +178,9 @@ def _sweep_stale_tmp() -> None:
     private.sweep_stale_tmp(TASKS_FILE)
 
 
-def _load_locked() -> None:
-    """把磁盘现状读进 `_tasks`（调用方必须已持 `_lock`）。
+def _load_locked() -> bool:
+    """把磁盘现状读进 `_tasks`（调用方必须已持 `_lock`）。返回磁盘这次**读成功了没有**
+    （文件缺失算成功 = 空表；读不动 / 解不开 = False，视图沿用内存里的）。
 
     **每次操作都重读**（F2，T7 复审）：旧实现载入一次就早退，长驻进程永远看不见别的
     进程后来写的记录（对它答「未知任务」）。读不动时**保留**现有视图（EA-014 的立场：
@@ -192,6 +193,7 @@ def _load_locked() -> None:
     if disk is not None:
         _tasks = disk
     _apply_unsaved(_tasks)
+    return disk is not None
 
 
 def _apply_unsaved(recs: dict[str, dict]) -> None:
@@ -561,7 +563,8 @@ def running() -> list[dict]:
 
 
 def status(task_id: str | None = None) -> dict | list:
-    """查询任务；task_id 省略则列出最近 ≤10 条。未知 id 抛 TaskNotFound。
+    """查询任务；task_id 省略则列出最近 ≤10 条。未知 id 抛 TaskNotFound；注册表读不出来（且内存里
+    没有要查的）抛 HomeUnavailable——不把故障答成「空 / 未知」。
 
     每次调用都**重读磁盘**（F2）：两个 MCP server 共享一个 HOME 时，「A 起的任务 B 要
     答得上来」是跨进程可靠性的最低要求。core 只抛项目异常，对外形状（MCP 的
@@ -569,7 +572,15 @@ def status(task_id: str | None = None) -> dict | list:
     """
     flush_unsaved()
     with _lock:
-        _load_locked()
+        readable = _load_locked()
+        # Phase 07：注册表**读不出来**（损坏 / 权限 / I/O 错误）而内存里又没有要查的东西时，不能答
+        # 「空列表 / 未知任务」——那是把真实故障报成「没有任务」，轮询方会据此重起一个别的进程里
+        # 正在跑的任务。缺失文件仍是稳定的空表（`snapshot()` 的 {}）；内存里已有的（本进程登记的）照答。
+        if not readable and (_tasks.get(task_id) is None if task_id else not _tasks):
+            raise errors.HomeUnavailable(
+                f"任务注册表读不出来：{TASKS_FILE}",
+                hint="文件损坏或权限不足（`agent-wechat doctor` 也会报）；下一次登记任务会把它重写修好，"
+                     "在此之前别据此判断任务不存在")
         if task_id:
             task = _tasks.get(task_id)
             if task is None:
