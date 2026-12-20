@@ -42,7 +42,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     # 建出整棵树（EA-003 的后果换了个入口）。同 `store.connect` / `keys.save_cached_hex` 的立场。
     private.ensure_home_dirs()
     from .. import messages, moments, moments_html, retrieval, sns_media
-    ctx = _core.ChatContext(account)
+    ctx = _core.ChatContext(account, fresh=True)
     author = ctx.resolve_optional(contact, deny=deny)
     if isinstance(author, NeedConfirm):
         return author

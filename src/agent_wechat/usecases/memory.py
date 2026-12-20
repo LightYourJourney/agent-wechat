@@ -69,7 +69,7 @@ def purge_chat_targets(contact: str, account: str | None = None) -> list[dict] |
     索引库不在 ≡ 没有活消息（那一支本来就没有行可给），所以跳过它、只查排除清单即可；
     那一支走 `exclusions.standalone()`（`:memory:` + ATTACH），同样不落文件。
     """
-    chat_id = _core.ChatContext(account).resolve(contact, prefer_exact=False) if contact else None
+    chat_id = _core.ChatContext(account, fresh=True).resolve(contact, prefer_exact=False) if contact else None
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     if chat_id is None:
@@ -148,7 +148,7 @@ def media_rebuild_refs(account: str | None = None,
     `on_skipped`：有行被排除时回调一次，参数是本次跳过的**行数**（「成功但有保留」的出口）。
     `on_degraded`：扫描记下了降级（如跳过了读不了的分片）时回调一次（三条回填命令同款）。
     """
-    ctx = _core.ChatContext(account)
+    ctx = _core.ChatContext(account, fresh=True)
     n = 0
     skipped = 0
     with store.open() as con:
@@ -199,7 +199,7 @@ def msgextra_rebuild(account: str | None = None,
       · `skipped` = 被排除清单挡下的行数（`on_skipped` 有值时回调一次，「成功但有保留」的出口）。
     `on_degraded` 同 `media_rebuild_refs`。
     """
-    ctx = _core.ChatContext(account)
+    ctx = _core.ChatContext(account, fresh=True)
     stored = empty = skipped = 0
     with store.open() as con:
         buf: list[tuple[str, int, bytes]] = []
@@ -279,7 +279,7 @@ def appmsg_rebuild_parts(account: str | None = None,
     回调一次（与 `media_rebuild_refs` / `run_export` 同款，「成功但有保留」的出口）。
     `on_degraded` 同 `media_rebuild_refs`。
     """
-    ctx = _core.ChatContext(account)
+    ctx = _core.ChatContext(account, fresh=True)
     prefix = f"{ctx.account}|"
     parts = rejected = malformed = 0
     skipped = 0

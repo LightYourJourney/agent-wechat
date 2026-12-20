@@ -37,6 +37,7 @@ def _need_confirm(contact: str, nc: usecases.NeedConfirm) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    account.invalidate()                    # 用户在核对账号：现探，不用缓存
     st = account.status()
     print(f"微信运行: {st.running}  pid: {st.pid}")
     if st.current:

@@ -151,7 +151,11 @@ class ChatContext:
     （contact.db 只解密一次），两个入口也不再各自构造 MessageReader。
     """
 
-    def __init__(self, account: str | None = None) -> None:
+    def __init__(self, account: str | None = None, *, fresh: bool = False) -> None:
+        # `fresh`：会写盘 / 导出 / 重建 / 销毁的用例传 True——启动前现探一次当前账号，不信
+        # 进程内缓存（同 pid 切号时缓存会滞后至 `ACCOUNT_TTL`）；只读检索沿用缓存。
+        if fresh:
+            acc_mod.invalidate()
         self.account = acc_mod.resolve_account(account)
         self._reader: reader.MessageReader | None = None
 

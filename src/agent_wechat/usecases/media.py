@@ -69,7 +69,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     # 不能等 `store.open()` 把刚被 purge --index 删掉的空索引库已建出来才发现。
     with tasks.claim("media_export", account=account) as in_flight_id:
         private.ensure_home_dirs()
-        ctx = _core.ChatContext(account)
+        ctx = _core.ChatContext(account, fresh=True)
         chat_id = ctx.resolve(contact, deny=deny)
         if isinstance(chat_id, NeedConfirm):
             return chat_id

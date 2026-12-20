@@ -293,6 +293,7 @@ def bootstrap(timeout: int = DEFAULT_TIMEOUT,
     才落缓存，并在通过时停止捕获。进度经 progress 回调外发；本层不打印（用户可见输出归入口层）。
     """
     emit = progress or (lambda _ev: None)
+    account.invalidate()                # 取密钥前现探：账号判错会拿别的账号的库当校验对象
     st = account.status()
     if not st.logged_in:
         raise CaptureError("无法确定当前登录账号，请先登录微信")

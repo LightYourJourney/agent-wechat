@@ -132,6 +132,7 @@ def account_status(account: str | None = None) -> dict:
     **显式给了 account 就校验目录**（与其它工具同一条通用约定）：此前不校验，名字打错时
     答 `key_ready: false`，把 agent 引向「重新 bootstrap」——修错了方向。
     """
+    acc_mod.invalidate()                   # 用户在核对账号：答此刻的，并刷新缓存
     st = acc_mod.status()
     acct = acc_mod.resolve_account(account) if account else st.current
     ready = bool(acct and keys.load_cached_hex(private.bare_wxid(acct)))
@@ -275,7 +276,7 @@ def export_plan(contact: str | None = None, full: bool = False,
                 deny: frozenset[str] = frozenset()) -> ExportPlan | NeedConfirm:
     """导出目标解析：歧义/未命中和其它工具同一策略（不再自成一派）。
     `deny` 只用于过滤歧义候选；`export_full_history` 本身按文档不受 DENY 约束。"""
-    ctx = _core.ChatContext(account)
+    ctx = _core.ChatContext(account, fresh=True)
     chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
@@ -374,7 +375,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
     """
     if out_dir:
         private.refuse_container_out(out_dir)
-    ctx = _core.ChatContext(account)
+    ctx = _core.ChatContext(account, fresh=True)
     chat_id = ctx.resolve(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
@@ -817,7 +818,7 @@ def _index_account(account: str | None, con: sqlite3.Connection) -> str | None:
     唯一一个就直接用，一个都没有返回 None（按 md5 标签回落），多个账号无法代替用户选择，
     报账号错误并列出候选。这样在没有微信运行态的环境里重建索引页也能成功。"""
     try:
-        return _core.ChatContext(account).account
+        return _core.ChatContext(account, fresh=True).account
     except errors.AccountNotFound:
         if account is not None:
             raise

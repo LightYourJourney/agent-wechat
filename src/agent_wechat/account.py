@@ -97,12 +97,26 @@ def current_account(pid: int, known: Collection[str] | None = None) -> str | Non
 
 # 常驻的 MCP server 每次工具调用都要判一次当前账号（pgrep + lsof 约 0.1–0.2 s，检索类调用
 # 的大头）。进程内短时缓存：PID_TTL 秒内连 pgrep 都不跑；pid 没变且不超过 ACCOUNT_TTL 秒就
-# 不重跑 lsof（微信重启后 pid 会变；同一进程里切账号的情况由 ACCOUNT_TTL 兜住）。
-# 只缓存确定的结果——判不出（None）下次照常重判。
+# 不重跑 lsof。只缓存确定的结果——判不出（None）下次照常重判。
+#
+# **缓存只管省探测，不担保「此刻」**：同一 pid、账号目录列表也没变时（两个账号都早已在本机），
+# 微信里 A→B 切号发现不了，要等 ACCOUNT_TTL 过期。所以正确性不押在 TTL 上，分两档：
+# · 默认（只读检索）：容忍至多 ACCOUNT_TTL 秒的滞后，换来每次调用省掉一轮子进程；
+# · 先 `invalidate()` 再判（写入 / 导出 / 重建 / 销毁 / 长任务启动 / 用户核对账号）：现探一轮，
+#   结果写回缓存（别的调用随之更新）。长任务只在启动时探一次，之后带着这个账号走，
+#   不再回头问「当前账号」。
+# 用 `invalidate()` 而不是给 `status` / `resolve_account` 加参数：两者的签名不变，
+# 测试桩与既有调用点不受影响。
 PID_TTL = 5.0
 ACCOUNT_TTL = 60.0
 _pid_cache: tuple[float, int | None] | None = None
 _account_cache: tuple[float, int, tuple[str, ...], str] | None = None
+
+
+def invalidate() -> None:
+    """丢掉进程内的 pid / 账号缓存，下一次判定重新探测。"""
+    global _pid_cache, _account_cache
+    _pid_cache = _account_cache = None
 
 
 def _cached_pid() -> int | None:
@@ -128,9 +142,12 @@ def _cached_current(pid: int, accounts: list[str]) -> str | None:
 
 
 def status() -> AccountStatus:
+    """登录态与当前账号（默认走进程内短时缓存；要现探先 `invalidate()`，见上方说明）。"""
     pid = _cached_pid()
     accounts = private.account_dirs()
     cur = _cached_current(pid, accounts) if pid else None
+    if not pid:
+        invalidate()                   # 微信不在跑：旧账号结论不得留到它重启之后
     unrecognized = private.unrecognized_dirs()
     return AccountStatus(running=pid is not None, current=cur, accounts=accounts, pid=pid,
                          data_dir_exists=unrecognized is not None,
@@ -138,7 +155,10 @@ def status() -> AccountStatus:
 
 
 def resolve_account(account: str | None) -> str:
-    """把 None 解析成当前登录账号；显式指定但目录不存在时报错。"""
+    """把 None 解析成当前登录账号；显式指定但目录不存在时报错。
+
+    判不出当前账号（微信没跑 / 登录中 / 同时见到多个账号）就报错，不猜。
+    会写盘、导出、重建、销毁的调用方先 `invalidate()`：启动前现探一次，不信缓存。"""
     if account:
         if account not in private.account_dirs():
             raise AccountNotFound(f"账号目录不存在: {account}（已知: {private.account_dirs()}）")
