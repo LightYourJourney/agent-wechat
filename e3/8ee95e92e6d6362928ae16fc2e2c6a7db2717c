@@ -1,0 +1,24 @@
+scripts/mcp_bench.py
+  s_b885f4d47f0229::t_bc556f29f67df8 239,246-286
+  s_b885f4d47f0229::t_3ea1924f7a4137 287-289
+CONTEXT.md
+  s_b885f4d47f0229::t_dac28cfeb8b60b 82
+docs/USAGE.md
+  s_b885f4d47f0229::t_dac28cfeb8b60b 26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e38ee95e92e6d6362928ae16fc2e2c6a7db2717c",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
