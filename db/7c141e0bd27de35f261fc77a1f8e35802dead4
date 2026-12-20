@@ -1,0 +1,22 @@
+tests/test_cli_mcp_consistency.py
+  s_b885f4d47f0229::t_2c4a957fca232c 18,188-217,221-248
+  s_b885f4d47f0229::t_693aab54735160 218-220
+tests/test_reader_export_pipeline.py
+  s_b885f4d47f0229::t_518cffbd4f717a 1088-1090,1092,1097-1099
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "db7c141e0bd27de35f261fc77a1f8e35802dead4",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
