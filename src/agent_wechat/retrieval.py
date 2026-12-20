@@ -399,7 +399,7 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         elif recognized:
             # 证据是 OCR / ASR 识别出的文本，不是聊天原文：片段前缀标明来源（被人工校正过的另注明），
             # 识别文本同样先遮盖整段再切。
-            label = _DERIVED_LABEL.get(recognized["kind"], recognized["kind"])
+            label = _DERIVED_LABEL.get(recognized["kind"], recognized["kind"]) or "派生文本"
             if recognized["edited"]:
                 label += f"·{_DERIVED_EDITED}"
             flat = f"[{label}] " + _hit_snippet(

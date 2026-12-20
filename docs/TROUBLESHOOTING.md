@@ -224,6 +224,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | 构建报「嵌入模型加载失败（模型缓存可能已损坏）」 | 模型文件损坏（下载中断、磁盘问题） | 删除 `~/.agent-wechat/models/` 后重跑 `vector-build` 重新下载 |
 | 构建报「向量索引正被另一条构建写入，本次未执行」 | MCP、CLI `vector-build` 与 `sync` 的向量阶段同一时刻只允许一个 | 等正在跑的那个结束再重试 |
 | `degraded` 里有 `semantic_ann`：「全局语义检索没用上近似索引（…）」 | 向量数 ≥ 5 万的账号做不限会话的检索，近似索引没装（usearch）/ 还没建 / 已过期（建好之后向量有增删）/ 校验不符或条数对不上（文件损坏）/ 读不了 | 结果不受影响，只是慢；没装就 `uv sync --extra semantic`，其余跑一次 `vector-build`（增量即可）刷新——变动不多时几秒就地增删，文件坏了自动整份重建 |
+| `degraded` 里有 `semantic_stale`：「向量索引落后于消息库：N 条较新的消息还没有向量…」 | 导出之后没再构建向量（水位线之后还有没扫过的消息），或有内容变更还在重嵌队列里；这些消息关键词搜得到、语义搜不到 | 跑一次 `vector-build`（增量即可）；同步（sync）的向量阶段也会补 |
 | `semantic_ann` 说明里有「近似索引上次构建失败：…」，或 `vector-status` 的 `ann.accounts.<账号>.error` | 上次构建末尾刷新近似索引失败（磁盘满、权限等），原因已脱敏记下 | 按原因修好（多半是数据目录的空间 / 权限）后再跑一次 `vector-build`；成功即清掉这条记录 |
 | `vector-status` 的 `ann.accounts.<账号>.state` | `present` 可用；`stale` 向量变过、等下一次构建；`missing` 还没建；`below_threshold` 向量不到 5 万（不建，也不提示）；`invalid` 元数据坏 / 别的模型或格式 / 大小或 sha256 不对 | `stale` / `missing` / `invalid` 跑一次 `vector-build` 即可；`below_threshold` 不用管 |
 | `semantic` 结果少于 N 条，带 `candidates_capped` / stderr「提示：…」 | 最相近的 4096 条候选（sqlite-vec 上限）大多被过滤掉了，或补取候选用满了约 0.5 秒的耗时预算（提示里说的是哪一种）；后者机器忙时更容易出现，深页可能比空闲时短 | 限定会话（`--contact`）或收窄时间窗；找原话用关键词检索 |

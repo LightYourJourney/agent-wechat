@@ -1499,6 +1499,32 @@ _SELECT_MSGS = ("SELECT " + (
     + f" FROM messages m {store.SENDER_JOIN} WHERE m.id IN ({{ph}})")
 
 
+STALE_CAPABILITY = "semantic_stale"
+_STALE_PROBE = 1000        # 数「水位线之后还没扫过的消息」最多数到这么多（只为说一句「落后了」，不求精确）
+
+
+def _stale_note(con: sqlite3.Connection, account: str) -> dict | None:
+    """向量索引没跟上消息库时的降级说明：水位线之后还有没扫过的消息（导出之后没再构建向量），或有内容变更
+    还在重嵌队列里。语义一路只认已嵌入的向量，这些消息关键词能搜到、语义搜不到——不说的话这与「语义上不相关」
+    长得一样。`unscanned` 里含将被跳过的非文本消息（水位线按扫描位置推进，扫过才算）；数到
+    `_STALE_PROBE` 为止。"""
+    unscanned = con.execute(
+        "SELECT count(*) FROM (SELECT 1 FROM messages WHERE account=? AND id>? LIMIT ?)",
+        (account, _vector_watermark(con, account), _STALE_PROBE)).fetchone()[0]
+    queued = store.reembed_queue_stats(con, account)["pending"]
+    if not unscanned and not queued:
+        return None
+    what = []
+    if unscanned:
+        what.append(f"{unscanned}{'+' if unscanned >= _STALE_PROBE else ''} 条较新的消息还没有向量")
+    if queued:
+        what.append(f"{queued} 条消息的内容变了、向量待重新嵌入")
+    return {"capability": STALE_CAPABILITY,
+            "effect": "向量索引落后于消息库：" + "；".join(what)
+                      + "——语义结果可能缺最近的消息（关键词一路不受影响）；"
+                        "运行一次向量构建（build_vector_index）即可补齐"}
+
+
 def _check_max_distance(value: object) -> None:
     """`max_distance` 必须是 cosine 距离取值范围内的有限数；None = 用默认上限。"""
     if value is None:
@@ -2677,8 +2703,9 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             k = min(k * 2, K_MAX)
         page = hits[offset:offset + limit]
         out: dict = {"mode": "semantic", "model": MODEL_ID, "total": len(page), "hits": page}
-        if note:
-            out["degraded"] = [note]
+        notes = [n for n in (note, _stale_note(con, account)) if n]
+        if notes:
+            out["degraded"] = notes
         if not got_any and chat_id:
             # 限定了会话而 KNN 一行都没取回 ⇒ 该会话的分区里**一个向量都没有**（分区非空时
             # KNN 恒返回最近的那些）。不说的话这与「确实没有命中」长得一样，用户会以为
