@@ -266,10 +266,10 @@ def test_a_failed_write_keeps_the_old_file_and_leaves_no_tmp(tmp_path, monkeypat
         raise OSError("ENOSPC")
 
     monkeypatch.setattr(tasks.os, "replace", boom)
-    # Task 6：core 只抛项目异常（原断言把裸 OSError 当成了契约）。判据不变——目标文件
-    # 未被改动、不留 tmp 残骸、恢复后照常写。
-    with pytest.raises(errors.AgentWeChatError):
-        tasks.update(tid, rows=123)
+    # Phase 07：进度上报是尽力而为——写失败丢掉这一次、不抛（原断言要求抛 `AgentWeChatError`，
+    # 实测它会让已提交的向量构建 / 导出被记成 failed，见 test_reliability_07）。判据不变：目标文件
+    # 未被改动、不留 tmp 残骸、恢复后照常写。注册表的**登记**写失败仍抛（`start` / `claim`）。
+    tasks.update(tid, rows=123)
     assert target.read_text() == before, "失败的那次写不许动到目标文件"
     assert list(tmp_path.glob("*.tmp")) == [], "失败不留 tmp 残骸"
 

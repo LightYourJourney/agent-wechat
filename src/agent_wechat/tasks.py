@@ -500,19 +500,28 @@ def update(task_id: str, **fields: object) -> None:
     """就地更新任务字段（供 runner 上报**进度**：rows = 本轮已处理行数，单调递增）。
 
     未知 id 静默忽略：runner 可能在任务被清理后仍在跑（或记录属于别的注册表文件）。
+
+    **进度上报是尽力而为**（Phase 07）：注册表写不动（`HomeUnavailable`：ENOSPC / 锁文件打不开 /
+    `os.replace` 失败）时丢掉这一次上报，不让它穿过 runner。此前一次瞬时失败就会中止正在跑的
+    向量构建 / 导出——数据早已逐批提交，任务却被记成 failed，轮询方据此重建（向量重建 2.5–3 小时）；
+    导出末尾的 `skipped` / `processed` 上报失败还会把已全部入库的导出记成失败。进度是绝对值，
+    下一次上报会补上；终态不走这里（`_finish`，写不动由 `_unsaved` 兜底补写）。
     """
-    with _lock, _file_lock():
-        _load_locked()
-        rec = _tasks.get(task_id)
-        if rec is None:
-            return
-        if (rec.get("status") == "failed" and rec.get("error") == ORPHAN_ERROR
-                and rec.get("pid") == os.getpid()):
-            # F-B（T7 复验）：兜底误伤（真·长任务/心跳过期后又续跑）时——**本进程还在报
-            # 进度**就是「它没死」的直接证据，把它改回 running。
-            rec.update(status="running", error=None)
-        rec.update(fields, updated_at=int(time.time()))
-        _persist_locked({task_id: rec})
+    try:
+        with _lock, _file_lock():
+            _load_locked()
+            rec = _tasks.get(task_id)
+            if rec is None:
+                return
+            if (rec.get("status") == "failed" and rec.get("error") == ORPHAN_ERROR
+                    and rec.get("pid") == os.getpid()):
+                # F-B（T7 复验）：兜底误伤（真·长任务/心跳过期后又续跑）时——**本进程还在报
+                # 进度**就是「它没死」的直接证据，把它改回 running。
+                rec.update(status="running", error=None)
+            rec.update(fields, updated_at=int(time.time()))
+            _persist_locked({task_id: rec})
+    except errors.HomeUnavailable:
+        return
 
 
 def forget(match: Callable[[dict], bool]) -> int:
