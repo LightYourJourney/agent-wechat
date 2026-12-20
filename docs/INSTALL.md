@@ -60,7 +60,8 @@ uv tool install --editable ~/agent-wechat            # 要语义检索：--edita
 ```
 
 > ⚠️ sudo 场景（bootstrap）写全路径：`sudo ~/.local/bin/agent-wechat bootstrap`
-> （`~/.local/bin` 不在 sudo 的 PATH 中）。卸载：`uv tool uninstall agent-wechat`。
+> （`~/.local/bin` 不在 sudo 的 PATH 中）。不要用 `sudo uv run`：uv 会以 root 在仓库里
+> 建 `.venv`，之后普通用户的 `uv run` / `uv sync` 写不进去（清理：`sudo rm -rf <仓库>/.venv`）。卸载：`uv tool uninstall agent-wechat`。
 
 ## 3. macOS 权限配置
 
@@ -100,7 +101,7 @@ open /Applications/WeChat.app   # 重启微信并登录
 
    ```bash
    # 跑一次 bootstrap；若 HMAC 校验通过 N/N 个库，说明密钥派生与库结构兼容
-   sudo uv run agent-wechat bootstrap
+   sudo ~/.local/bin/agent-wechat bootstrap
    ```
 
 3. 若 HMAC 全部失败或 `inspect` 解密报错，说明库结构/加密参数有变化——
@@ -115,7 +116,7 @@ open /Applications/WeChat.app   # 重启微信并登录
 killall WeChat
 sudo codesign --force --deep --sign - /Applications/WeChat.app
 open /Applications/WeChat.app        # 然后在微信中登录
-sudo uv run --directory <仓库路径> agent-wechat bootstrap
+sudo ~/.local/bin/agent-wechat bootstrap      # 需先完成 §2.1 的全局安装
 # 命令启动后有 5 分钟窗口：在微信内 退出登录 → 重新登录
 # 成功标志：✅ HMAC 校验通过 N/N 个库
 ```

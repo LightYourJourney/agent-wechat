@@ -77,12 +77,13 @@
 # 1. 安装（macOS + 微信 4.1.x，见 INSTALL.md 的完整前置条件）
 git clone https://github.com/LightYourJourney/agent-wechat.git ~/agent-wechat
 cd ~/agent-wechat && uv sync
+uv tool install --editable ~/agent-wechat   # 全局命令 ~/.local/bin/agent-wechat（bootstrap 要用）
 
 # 2. 一次性引导（仅首次 / 微信升级后；需 sudo，期间要在微信里重新登录一次）
 killall WeChat
 sudo codesign --force --deep --sign - /Applications/WeChat.app
 open /Applications/WeChat.app        # 然后在微信中登录
-sudo uv run --directory ~/agent-wechat agent-wechat bootstrap
+sudo ~/.local/bin/agent-wechat bootstrap   # 别用 sudo uv run：会在仓库里建出 root 属主的 .venv
 #    启动后 5 分钟内：微信内 退出登录 → 重新登录，触发密钥捕获
 
 # 3. 验证
