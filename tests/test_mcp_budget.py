@@ -29,14 +29,6 @@ def test_fit_budget_keeps_newest_prefix_and_at_least_one():
                                  token_budget=0, char_budget=0) == 1
 
 
-def test_whole_second_extends_boundary_second():
-    ts = [100, 100, 99, 99, 99, 98]
-    assert mcp_budget.whole_second(ts, 1) == 2
-    assert mcp_budget.whole_second(ts, 3) == 5
-    assert mcp_budget.whole_second(ts, 6) == 6
-    assert mcp_budget.whole_second(ts, 0) == 0
-
-
 def test_fit_axes_two_axes_matches_bruteforce_optimum():
     """两轴（权重 3 / 1）按最终序列化精确判定：与穷举最优逐一一致。"""
     sizes = (7, 6)

@@ -6,9 +6,8 @@
   （`for_agent`）、按天分组（`group_days`）、列表条目的字段瘦身（`slim_message` / `slim_hit` /
   `slim_contact` / `fold_self`）、最终紧凑 JSON（`compact_text`）。
 - **响应篇幅预算**：估算最终结果发给 Agent 时的 token / 字符体积（`est_tokens`，按字符类别
-  标定的 0.01 token 整数权重）、按预算裁剪连续前缀（`fit_budget`）、把时间页尾扩到整秒
-  （`whole_second`）、按价值权重在多轴前缀之间做精确最优裁剪（`fit_axes`），以及统一的截断
-  提示模板（`truncation_hint`）。
+  标定的 0.01 token 整数权重）、按预算裁剪连续前缀（`fit_budget`）、按价值权重在多轴前缀之间
+  做精确最优裁剪（`fit_axes`），以及统一的截断提示模板（`truncation_hint`）。
 
 预算**判定**一律以最终要发给 Agent 的形态为准：`for_agent(payload)` 后的紧凑 JSON 序列化
 长度与 `est_tokens`。工具自己的 payload 渲染、字段取舍与续取动作仍留在 `mcp_server.py`。
@@ -245,20 +244,6 @@ def fit_budget(items: list[dict], *, newest_first: bool,
         if (tokens > tb or chars > cb) and n > 0:
             return n
     return len(items)
-
-
-def whole_second(ts_newest_first: Sequence[int | None], keep: int) -> int:
-    """把 keep 扩到整秒边界：留下的最后一条所在的那一秒整块留下（超预算也给）。
-
-    每一页都以整秒为界，下一页传 `before_ts=本页最早一条的秒`（不含上界）就既不重复也不漏。
-    keep 之前已由用例保证「本页最旧那一秒是完整的」，这里只处理体积预算把边界切在半秒上的
-    情况——不扩的话，同一秒剩下的消息只能靠「该秒 + 1」续读，下一页会重复一两条。"""
-    ts = ts_newest_first
-    if 0 < keep < len(ts) and ts[keep - 1] == ts[keep]:
-        sec = ts[keep - 1]
-        while keep < len(ts) and ts[keep] == sec:
-            keep += 1
-    return keep
 
 
 @dataclass(frozen=True)

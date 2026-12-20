@@ -317,35 +317,93 @@ def list_contacts(query: str = "", limit: int = 20, offset: int = 0,
     return out
 
 
+def _clip_content(item: dict, start: int, end: int | None = None) -> dict:
+    """条目的 `content` 取 `[start:end]`（Unicode 码点），并在后面补 `content_range: [起, 止, 总]`；
+    整条原样给出（`start == 0` 且取到末尾）或没有字符串正文时返回原对象。各段首尾相接即原文。"""
+    text = item.get("content")
+    if not isinstance(text, str):
+        return item
+    start = min(start, len(text))
+    stop = len(text) if end is None else min(end, len(text))
+    if start == 0 and stop == len(text):
+        return item
+    out: dict[str, Any] = {}
+    for k, v in item.items():
+        out[k] = text[start:stop] if k == "content" else v
+        if k == "content":
+            out["content_range"] = [start, stop, len(text)]
+    return out
+
+
+def _cursor_at(msg_key: str, ts: int, offset: int = 0) -> str:
+    """位置 `(ts, local_id, msg_key)` + 正文偏移 → 复合游标（ADR-0005）。"""
+    parts = messages.split_key(msg_key)
+    return usecases.encode_cursor(usecases.Position(ts, parts.local_id if parts else 0,
+                                                    msg_key, offset))
+
+
 @server.tool(annotations=_READ_ONLY)
 @_guard
 def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = None,
-                        account: str | None = None) -> dict:
+                        account: str | None = None, cursor: str | None = None) -> dict:
     """读个人或群聊近况、拟回复，按时间正序。只问最后一句先取 5 条，简短概括先取 15 条，不足再往前翻。
     messages 按天分组 [{date, messages}]，组内 when 为 HH:MM，另有 sender（我=自己）、content。非文字另有 type、msg_key 和 [image] 等提示。
-    文字消息取前后文用 get_message_context 的 at。before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新。"""
+    文字消息取前后文用 get_message_context 的 at。before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新；同一秒超预算时改给 next_cursor（over_budget），传 cursor 续取（优先于 before_ts）；content_range=[起,止,总] 表示该条正文只给了一段。"""
     res = usecases.recent_messages(contact, limit=limit, account=account, before_ts=before_ts,
-                                   deny=retrieval.denied_chat_ids(), whole_second=True)
+                                   cursor=cursor, deny=retrieval.denied_chat_ids(),
+                                   whole_second=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
+    raw = list(reversed(res.messages))                     # 新 → 旧：翻页用的位置（瘦身前）
     msgs = [mcp_budget.slim_message(_msg_dict(m), drop_text_key=True) for m in res.messages]
-    ts = [m.ts for m in reversed(res.messages)]            # 新 → 旧
-    # 留下的是最新的那些（与「最近 N 条」的语义一致）；用例已保证页尾是完整的整秒
-    keep = mcp_budget.whole_second(ts, mcp_budget.fit_budget(msgs, newest_first=False))
-    n_drop = len(msgs) - keep
-    out: dict[str, Any] = {"chat_id": res.chat_id, "display": res.display,
-                           "messages": mcp_budget.group_days(msgs[n_drop:]),   # 截断之后再按天分组
-                           "truncated": n_drop > 0}
-    # 页尾停在整秒边界上：从本页最早那一秒之前接着读，下一页与这一页不重复、也不漏
-    if n_drop > 0 or res.earlier:
-        out["next_before_ts"] = ts[keep - 1]
-    if n_drop > 0:
-        out["hint"] = mcp_budget.truncation_hint(
-            "传 before_ts=next_before_ts 继续向前翻页")
-    out["degraded"] = [d if isinstance(d, dict) else d.envelope()
-                       for d in res.degraded]   # EA-013：两种形态都收
-    out["untrusted"] = True                     # 正文是不可信数据（与 search_messages 同一标记）
-    return out
+    n = len(msgs)
+    ts = [m.ts for m in raw]
+    start = res.offset                                     # 游标续读：最新一条正文已给出的字符数
+    newest_len = len(msgs[-1]["content"]) if n and isinstance(msgs[-1].get("content"), str) else 0
+
+    def build(keep: int, seg_end: int | None = None) -> dict:
+        """留最新的 keep 条（keep=1 时它可只给 `[start, seg_end)` 一段）的完整响应：按天分组的外壳、
+        next_* / hint / content_range 都在内。页尾在秒边界上给 next_before_ts；切在同一秒中间或切在
+        一条正文中间时给复合游标 next_cursor 并标 over_budget（ADR-0005）。"""
+        shown = msgs[n - keep:]
+        if keep and (start or seg_end is not None):
+            shown = [*shown[:-1], _clip_content(shown[-1], start, seg_end)]
+        cut = seg_end is not None and seg_end < newest_len
+        out: dict[str, Any] = {"chat_id": res.chat_id, "display": res.display,
+                               "messages": mcp_budget.group_days(shown),   # 截断之后再按天分组
+                               "truncated": keep < n or cut}
+        action = None
+        if cut and seg_end is not None:
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[0].msg_key, ts[0], seg_end)
+            action = "这条消息正文自身超出预算（content_range 是本段）：传 cursor=next_cursor 续读后文"
+        elif keep < n and ts[keep - 1] == ts[keep]:
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[keep].msg_key, ts[keep])
+            action = "同一秒的消息超出预算：传 cursor=next_cursor 续取，不要改用 before_ts（会漏掉本秒剩下的）"
+        elif keep < n or res.earlier:
+            # 页尾停在整秒边界上：从本页最早那一秒之前接着读，下一页与这一页不重复、也不漏
+            out["next_before_ts"] = ts[keep - 1]
+            if keep < n:
+                action = "传 before_ts=next_before_ts 继续向前翻页"
+        if action:
+            out["hint"] = mcp_budget.truncation_hint(action)
+        out["degraded"] = [d if isinstance(d, dict) else d.envelope()
+                           for d in res.degraded]   # EA-013：两种形态都收
+        out["untrusted"] = True                     # 正文是不可信数据（与 search_messages 同一标记）
+        return out
+
+    # 整份响应按最终序列化判定（含按天分组的外壳）：留最新的最长前缀；切在秒中间时退回上一个秒边界
+    # （还能留下至少一条就退，旧的 before_ts 翻页照常工作）；最新一条自己就放不下才切正文。
+    (keep,) = mcp_budget.fit_axes((mcp_budget.Axis(n, 1, 1 if n else 0),), lambda c: build(*c))
+    if keep < n and ts[keep - 1] == ts[keep]:
+        edge = ts.index(ts[keep - 1])
+        if edge >= 1 and mcp_budget.within_budget(build(edge)):
+            keep = edge
+    seg_end = None
+    if n and not mcp_budget.within_budget(build(keep)) and newest_len - start > 1:
+        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(newest_len - start, 1, 1),),
+                                      lambda c: build(1, start + c[0]))
+        keep, seg_end = 1, start + take
+    return build(keep, seg_end)
 
 
 @server.tool(annotations=_IDEMPOTENT)
@@ -375,31 +433,6 @@ def get_task_status(task_id: str | None = None, wait: int = 0) -> dict | list | 
     res = _await_task(task_id, wait)
     # 没有任务时列表为空：SDK 对空列表一个文本块也不发，客户端分不清「没有任务」与「没有响应」
     return res if res else "[]"
-
-
-def _clip_content(item: dict, start: int, end: int | None = None) -> dict:
-    """条目的 `content` 取 `[start:end]`（Unicode 码点），并在后面补 `content_range: [起, 止, 总]`；
-    整条原样给出（`start == 0` 且取到末尾）或没有字符串正文时返回原对象。各段首尾相接即原文。"""
-    text = item.get("content")
-    if not isinstance(text, str):
-        return item
-    start = min(start, len(text))
-    stop = len(text) if end is None else min(end, len(text))
-    if start == 0 and stop == len(text):
-        return item
-    out: dict[str, Any] = {}
-    for k, v in item.items():
-        out[k] = text[start:stop] if k == "content" else v
-        if k == "content":
-            out["content_range"] = [start, stop, len(text)]
-    return out
-
-
-def _cursor_at(msg_key: str, ts: int, offset: int = 0) -> str:
-    """位置 `(ts, local_id, msg_key)` + 正文偏移 → 复合游标（ADR-0005）。"""
-    parts = messages.split_key(msg_key)
-    return usecases.encode_cursor(usecases.Position(ts, parts.local_id if parts else 0,
-                                                    msg_key, offset))
 
 
 @server.tool(annotations=_READ_ONLY)

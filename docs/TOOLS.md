@@ -216,6 +216,7 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
 | `limit` | int | 否 | 50 | 返回条数（1-500）；结果过大时见下面的 `truncated` |
 | `before_ts` | int | 否 | null | 只取这个时刻（unix 秒，**不含**）之前的消息，用来往前翻页：传上一页的 `next_before_ts`。超出 64 位整数范围返回输入错误 |
 | `account` | string | 否 | null | 同通用约定 |
+| `cursor` | string | 否 | null | 复合游标：同一秒或单条正文超预算时传上一页的 `next_cursor` 续取（**优先于** `before_ts`，同时给也不报错）；见下面「翻页」 |
 
 **成功返回**：
 
@@ -250,8 +251,7 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
 每条消息的字段：`when`、`sender`、`content`；**非文本**消息另有 `msg_key` 与 `type`（`image` / `voice` /
 `video` / `sticker` / `location` / `system` / `revoke` 等），**文本消息两者都省略**——文字消息没有 `msg_key`，
 要它的上下文，把**组的 `date` + 空格 + 条目的 `when`** 拼成 `YYYY-MM-DD HH:MM` 填进 `get_message_context` 的 `at`。
-**按天分组**：分组在体积预算截断与 `next_before_ts` 计算**之后**做（体积预算、整秒边界都按平铺的消息算，
-分组只改渲染形态；截断丢掉的是最早的消息，所以最早那一组可能只剩一部分），翻页时每页独立分组。
+**按天分组**：预算按分组后的最终序列化判定（外壳也计入）；截断丢掉的是最早的消息，所以最早那一组可能只剩一部分，翻页时每页独立分组。
 少见的时间戳越界、算不出日期的消息并进它前一组（排在最前面时单独成一个没有 `date` 的组）。
 没有名字的类型给 `type<数字>`：
 appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标题]`。**自己发的 `sender` 是「我」**，所以不再单给 `is_self`；
@@ -262,14 +262,24 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 > `get_message_media` / `get_message_parts` / `get_message_context` 靠它指认消息。文字消息用 `at`（§15）。
 
 **体积上限**：返回设了体积预算：约 18k token（按字符类别估算，对 Claude 实际计数标定过，合成工具结果上
-误差 ±4%）且不超过 4 万字符，留在 Claude Code 单个工具结果的两道默认上限（25k token、5 万字符）之内。超出时**丢掉最早的那部分**，留下最新的消息，并返回 `"truncated": true` 与一句提示（「结果过大，已截断：传 before_ts=next_before_ts 继续向前翻页」）。
+误差 ±4%）且不超过 4 万字符，留在 Claude Code 单个工具结果的两道默认上限（25k token、5 万字符）之内。
+**判定按最终序列化的整份响应**（`mcp_budget.fit_axes`）：按天分组的外壳（每天一组的 `{"date":…,"messages":[…]}`）、
+`next_*` / `hint` / `content_range` 都在账里（此前按条累计，漏算分组外壳：每天 1 条短消息、`limit=500` 时实测
+41,583 字符 / 20,660 估 token，超过自己的预算）。超出时**丢掉最早的那部分**，留下最新的消息，并返回 `"truncated": true` 与一句提示（「结果过大，已截断：传 before_ts=next_before_ts 继续向前翻页」）。
 `truncated` 恒为布尔：没超出时为 `false`，`limit` 内的消息都在。
 
 **翻页**：确实还有更早的消息时返回 `next_before_ts`——被预算丢了消息，或条数到了 `limit` 且更早确有消息
 （实现多取一条来精确判断，所以刚好取尽时不给，不会出现「下一页为空」）。拿它当 `before_ts` 再调一次即可续读。**每页都以整秒为界**：页尾那一秒哪怕
-只差一条也整块给出（可能超过 `limit`，也可能超过体积预算），所以 `next_before_ts` 一定是本页最早一条的秒，
+只差一条也整块给出（可能超过 `limit`），所以 `next_before_ts` 一定是本页最早一条的秒，
 页与页**既不重复也不漏**（不用再按 `msg_key` 去重）。没有 `next_before_ts` 说明已经到头。
-（同一秒极密、整秒放不下预算时，复合游标目前只用于 `search_history` 与 `get_message_context`，见 ADR-0005；本工具仍整秒给出。）
+**同一秒 / 单条消息超预算：复合游标**（ADR-0005，与 `search_history` / `get_message_context` 同一契约）。预算要切页时先退到
+上一个秒边界（还能留下至少一条就退，`next_before_ts` 照旧可用）；**只有最新那一整秒自己就放不下**才在秒中间切，此时给
+`next_cursor`（**不给** `next_before_ts`）、`over_budget: true` 与 `hint`（传 `cursor=next_cursor`，不要改用 `before_ts`，
+会漏掉本秒剩下的）。位置按 `(ts, local_id, msg_key)` 全序，游标语义是「下一个要给的位置（含）」，从该位置起继续**往更早**读，
+带「这条正文已给出的字符数」。最新一条正文自己就超预算时只给一段：该条带 `content_range: [起, 止, 总]`（Unicode 码点偏移，
+`止 == 总` 即末段），`next_cursor` 指向续读起点；各段首尾相接即原文。每页最终序列化都在预算内。
+`cursor` 必须与首次调用同一账号；不是本工具编的、账号不符、类型或值域不对一律报 `cursor 无效`。旧调用（只用 `before_ts` /
+`next_before_ts`）在同秒不超预算时逐字节不变。
 **首页也按消息时间取**（此前首页按消息编号取、后续页按时间取：编号与时间顺序不一致的会话——补同步、
 历史迁移——会有一段翻不到）。代价是每次要扫该会话在最新分片里的整张表，大会话首读变慢（合成加密库
 实测：2 万条约多 40 ms，10 万条约多 250 ms）。CLI `recent` 同。

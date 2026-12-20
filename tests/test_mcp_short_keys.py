@@ -140,18 +140,23 @@ def test_recent_messages_over_budget_keeps_the_newest_and_says_where_to_continue
 
 
 def test_next_before_ts_stops_on_a_whole_second_boundary(wx, monkeypatch):
-    """预算把页尾切在同一秒上：那一秒整块留下（超预算也给），续读位置从它之前开始——
-    下一页既不重复也不漏（以前只能给「该秒 + 1」，这一页的同秒消息会在下一页重复）。"""
+    """预算把页尾切在同一秒中间：退回上一个秒边界（还能留下至少一条就退），续读位置从它之前开始——
+    下一页既不重复也不漏，旧的只认 next_before_ts 的翻页照常工作（ADR-0005；以前是把那一秒整块留下，
+    超预算也给）。"""
     wx([(1, T0, _body(T0)), (2, T0 + 60, _body(T0 + 60)), (3, T0 + 60, _body(T0 + 60)),
         (4, T0 + 120, _body(T0 + 120))])
     monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1100)
     res = _call("get_recent_messages", {"contact": "张三", "limit": 4})
-    assert [_ts(m) for m in flat_days(res["messages"])] == [T0 + 60, T0 + 60, T0 + 120]
-    assert res["next_before_ts"] == T0 + 60
+    assert [_ts(m) for m in flat_days(res["messages"])] == [T0 + 120]
+    assert res["next_before_ts"] == T0 + 120 and "next_cursor" not in res
     more = _call("get_recent_messages", {"contact": "张三", "limit": 4,
                                          "before_ts": res["next_before_ts"]})
-    assert [_ts(m) for m in flat_days(more["messages"])] == [T0]
-    assert "next_before_ts" not in more
+    assert [_ts(m) for m in flat_days(more["messages"])] == [T0 + 60, T0 + 60]
+    assert more["next_before_ts"] == T0 + 60                    # 同秒两条整块在同一页，边界仍是整秒
+    last = _call("get_recent_messages", {"contact": "张三", "limit": 4,
+                                         "before_ts": more["next_before_ts"]})
+    assert [_ts(m) for m in flat_days(last["messages"])] == [T0]
+    assert "next_before_ts" not in last
 
 
 def test_pages_never_repeat_when_the_boundary_is_a_whole_second(wx):
@@ -165,11 +170,22 @@ def test_pages_never_repeat_when_the_boundary_is_a_whole_second(wx):
     assert a and b and not (a & b)
 
 
-def test_a_single_message_larger_than_the_budget_is_still_returned(wx, monkeypatch):
+def test_a_single_message_larger_than_the_budget_is_split_into_segments(wx, monkeypatch):
+    """ADR-0005：单条正文自己超预算时按码点分段（content_range），next_cursor 续读，拼回逐字相同
+    （旧契约：宁可超预算也整条给出）。"""
     wx([(1, T0, "长" * 400)])
-    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 10)
-    res = _call("get_recent_messages", {"contact": "张三"})
-    assert len(flat_days(res["messages"])) == 1 and res["truncated"] is False
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 400)
+    text, args = "", {}
+    for _ in range(20):
+        res = _call("get_recent_messages", {"contact": "张三", **args})
+        (m,) = flat_days(res["messages"])
+        assert m["content_range"][0] == len(text)
+        text += m["content"]
+        if "next_cursor" not in res:
+            break
+        assert res["over_budget"] is True and res["truncated"] is True
+        args = {"cursor": res["next_cursor"]}
+    assert text == "长" * 400 and res["truncated"] is False
 
 
 # ---------- 冷启动 ----------
