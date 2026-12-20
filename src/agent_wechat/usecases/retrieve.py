@@ -341,6 +341,7 @@ def build_vector_index(account: str | None = None, rebuild: bool = False) -> dic
 
     调用同模块的 `start_vector_build`：任务登记是本体，入口只负责参数翻译与校验。
     """
+    account = _core.norm_text("account", account)      # 空串不是「全部账号」
     if account:
         # 显式账号先校验（与其它工具一致：不存在就报错）——否则 `account="typo"` 会登记一条
         # 什么都不嵌的任务正常结束，调用方以为建好了。

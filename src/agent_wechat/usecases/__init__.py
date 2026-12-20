@@ -37,7 +37,7 @@ from ._core import (DEGRADE_EFFECT, LIMIT_RECENT, LIMIT_SEMANTIC, LIMIT_UNBOUNDE
                     MAX_CANDIDATES, MAX_MEDIA_KEYS, MAX_PART_KEYS, MEDIA_KINDS, MONTH_RE,
                     ROSTER_TTL, Candidate, ChatContext, Degradation, ExportPlan, NeedConfirm,
                     RecentMessages, check_keys_count, clamp_limit, collect_degradations,
-                    to_accounts)
+                    norm_text, split_csv, to_accounts, validate_months)
 from .chat import (ChatExportResult, ChatIndexResult, ExtraPart, MessagePart,
                    MessagePartsResult, account_status, chat_export, chat_index, chats,
                    contacts, deny_notes, export_history, export_plan, index_snapshot,

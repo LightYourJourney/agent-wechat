@@ -36,6 +36,11 @@ def _need_confirm(contact: str, nc: usecases.NeedConfirm) -> int:
     return 1
 
 
+# 限定操作范围的 flag / 位置参数名（`main()` 里统一拒绝空串）。逗号分隔的几个另在各命令里经
+# `usecases.split_csv` 拆（全是逗号同样报错）。
+_SCOPE_ARGS = ("account", "contact", "chat", "months", "keys", "kinds", "kind", "format")
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     account.invalidate()                    # 用户在核对账号：现探，不用缓存
     st = account.status()
@@ -420,13 +425,12 @@ def cmd_context(args: argparse.Namespace) -> int:
 def cmd_derived(args: argparse.Namespace) -> int:
     import json
 
-    from . import derived, store
+    from . import derived, store, usecases
     if args.derived_cmd == "status":
         res = derived.engine_status()
     elif args.derived_cmd == "ingest":
         res = derived.ingest(args.account, args.chat,
-                             kinds=(tuple(k.strip() for k in args.kinds.split(",") if k.strip())
-                                    if args.kinds else ("ocr", "asr")),
+                             kinds=tuple(usecases.split_csv("--kinds", args.kinds) or ("ocr", "asr")),
                              limit=args.limit, force=args.force,
                              allow_all=args.all)
     elif args.derived_cmd == "list":
@@ -586,9 +590,8 @@ def cmd_semantic(args: argparse.Namespace) -> int:
 
 def cmd_media_export(args: argparse.Namespace) -> int:
     from . import usecases
-    kinds = [k.strip() for k in args.kinds.split(",") if k.strip()]
-    months = ([m.strip() for m in args.months.split(",") if m.strip()]
-              if args.months else None)
+    kinds = usecases.split_csv("--kinds", args.kinds)
+    months = usecases.split_csv("--months", args.months)
     res = usecases.media_export(args.chat, kinds=kinds, months=months,
                                 out_dir=args.out, limit=args.limit, force=args.force,
                                 account=args.account, with_cdn=args.with_cdn)
@@ -673,9 +676,8 @@ def cmd_media_locate(args: argparse.Namespace) -> int:
     短暂存在（用后即焚，见 SECURITY.md）。
     """
     from . import store, usecases
-    keys = [s.strip() for s in args.keys.split(",") if s.strip()] if args.keys else None
-    months = ([m.strip() for m in args.months.split(",") if m.strip()]
-              if args.months else None)
+    keys = usecases.split_csv("--keys", args.keys)
+    months = usecases.split_csv("--months", args.months)
     with store.readonly_scope():
         res = usecases.message_media(args.chat, keys=keys, months=months, limit=args.limit,
                                      cursor=args.cursor, out_dir=args.out, account=args.account)
@@ -726,8 +728,7 @@ def cmd_media_locate(args: argparse.Namespace) -> int:
 def cmd_moments_export(args: argparse.Namespace) -> int:
     """朋友圈导出：默认零网络；--with-media 才下载远程媒体本体。"""
     from . import media, usecases
-    months = ([m.strip() for m in args.months.split(",") if m.strip()]
-              if args.months else None)
+    months = usecases.split_csv("--months", args.months)
     res = usecases.moments_export(
         args.chat, months=months, with_media=args.with_media,
         limit=args.limit, out_dir=args.out, account=args.account)
@@ -756,9 +757,8 @@ def cmd_chat_export(args: argparse.Namespace) -> int:
     """会话时间线导出（HTML / Markdown）。产物路径逐条印出来 —— **印的是真正落盘的那些**，
     写失败的不会出现在列表里（`chatview.write` 的口径），故「缺少一行」本身就是信号。"""
     from . import usecases
-    months = ([m.strip() for m in args.months.split(",") if m.strip()]
-              if args.months else None)
-    formats = tuple(f.strip() for f in args.format.split(",") if f.strip())
+    months = usecases.split_csv("--months", args.months)
+    formats = tuple(usecases.split_csv("--format", args.format) or ())
     res = usecases.chat_export(args.chat, months=months, limit=args.limit,
                                formats=formats, out_dir=args.out, account=args.account)
     if isinstance(res, usecases.NeedConfirm):
@@ -1624,6 +1624,13 @@ def main(argv: list[str] | None = None) -> None:
     xsp.set_defaults(fn=cmd_extras_rebuild)
 
     args = p.parse_args(argv)
+    # 范围类参数给了**空串 / 全空白**一律退 2：它们在下游多处被 `if x:` 当成「没给」，于是
+    # `export --contact ""` 扩大成全部会话、`purge --chat "" --media` 扩大成清空整棵 media/、
+    # `vector-build --account ""` 扩大成全部账号。「不限」只能靠省略参数（或文档化的 `--all`）。
+    for name in _SCOPE_ARGS:
+        value = getattr(args, name, None)
+        if isinstance(value, str) and not value.strip():
+            p.error(f"--{name} 不能为空（不需要时省略该参数）")
     if args.cmd == "purge":
         # 名单**从产物表演绎**，不再手写第二遍：这里原是一份三元素的手写清单，加上
         # --media / --moments 之后它会判「没指定范围」——参数明明给了却报用法错。

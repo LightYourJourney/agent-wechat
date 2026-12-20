@@ -523,8 +523,8 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
     默认离线。贴纸需显式加 sticker 和 with_cdn=true，腾讯 CDN 明文 HTTP 传 filekey，失败计 counts.sticker.failed 不重试。"""
     private.refuse_mcp_out(out_dir)
     res = usecases.media_export(
-        contact, kinds=[k.strip() for k in kinds.split(",") if k.strip()],
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        contact, kinds=usecases.split_csv("kinds", kinds) or [],
+        months=usecases.split_csv("months", months),
         # EA-028：out_dir 此前只在**描述**里承诺、签名里没有——SDK 静默丢弃未知实参，
         # 「照描述行事」的调用落到默认根（与 export_chat 的 out_dir 组合即全死链，§12）。
         out_dir=out_dir,
@@ -548,12 +548,12 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
     按 by_kind 看状态。exported 有 path，exportable 本体可导（视频可能仅缩略图），gone 本机缺失（图片视频常见，贴纸可用 export_chat_media 加 sticker 和 with_cdn=true），none 类型不支持。
     truncated 时 counts/by_kind 仅本页，传 cursor=next_cursor。查无记录且无截断时按当前索引回答，无需额外导出。"""
     private.refuse_mcp_out(out_dir)
-    key_list = [k.strip() for k in keys.split(",") if k.strip()] if keys else None
+    key_list = usecases.split_csv("keys", keys)
     usecases.check_keys_count(key_list or [], usecases.MAX_MEDIA_KEYS)
     res = usecases.message_media(
         contact,
         keys=key_list,
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        months=usecases.split_csv("months", months),
         limit=limit, cursor=cursor, out_dir=out_dir, account=account,
         deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
@@ -619,7 +619,7 @@ def export_moments(contact: str | None = None, months: str | None = None,
     private.refuse_mcp_out(out_dir, default_root=moments.export_root())
     res = usecases.moments_export(
         contact,
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        months=usecases.split_csv("months", months),
         out_dir=out_dir,                                # EA-028：描述承诺过、签名此前没有
         with_media=with_media, limit=limit, account=account,
         deny=retrieval.denied_chat_ids())
@@ -651,9 +651,9 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
     private.refuse_mcp_out(out_dir)
     res = usecases.chat_export(
         contact,
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        months=usecases.split_csv("months", months),
         limit=limit,
-        formats=tuple(f.strip() for f in format.split(",") if f.strip()),
+        formats=tuple(usecases.split_csv("format", format) or ()),
         out_dir=out_dir, account=account, deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
@@ -680,7 +680,7 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
     """取指定会话的引用、链接、文件、转账等 appmsg 及 extras 位置、名片。keys 逗号分隔≤50 个 msg_key，未答见 unanswered，parts/extras/unanswered 超预算分别按 omitted_keys/omitted_extra_keys/omitted_unanswered 分批再查；结果顶层带 untrusted。
     parts 含 kind/kind_name、title、fields（路径值对，已剔凭据）、quote/link/file/transfer、可空 ref_msg_key。合并转发 children≤200 条×500 字，超限见 children_omitted/children_clipped。
     unparsed/rejected/dropped_blobs 计解析失败、拒绝危险载荷和凭据块。金额与双方用户名照实返回。缺内容按 degraded 和 hint 跑 agent-wechat appmsg rebuild，extras 需另跑 agent-wechat extras rebuild，缺失无提示。"""
-    key_list = [k.strip() for k in keys.split(",") if k.strip()]
+    key_list = usecases.split_csv("keys", keys) or []
     usecases.check_keys_count(key_list, usecases.MAX_PART_KEYS)
     res = usecases.message_parts(contact, keys=key_list, account=account,
                                  deny=retrieval.denied_chat_ids())

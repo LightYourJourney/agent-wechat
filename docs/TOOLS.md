@@ -11,6 +11,13 @@
 - `account` 参数（可选）：目标账号目录名（如 `wxid_xxx_ab12`）。省略时操作**当前
   登录账号**；指定的账号目录不存在时报错（错误信息附带本机已知账号）。**唯一例外是
   `build_vector_index`**（省略表示索引全部账号，见 §7）。
+- **范围类参数「省略」与「空串」不同**（`contact` / `account` / `months` / `keys` / `kinds` / `format` 与 CLI 同名 flag）：
+  省略（`null`）= 没给，走各参数的默认；**空串、全空白、全是逗号的串、空列表一律返回 error**
+  （`contact 不能为空` 之类，`hint` 说「不需要时省略」），不会被当成「不限」——否则 `export_full_history(contact="")`
+  会变成导出全部会话、`build_vector_index(account="")` 变成重建全部账号。「显式全部」只有文档写明的写法
+  （省略参数；CLI 的 `purge --all`、`derived ingest --all`）。`list_contacts(query="")` 与 `get_task_status(task_id="")`
+  是两个只读的列表入口，空串等同省略（有条数上限，不改变任何数据）。`before_ts=0` 这类时间界是**值**（「0 之前」），
+  不是省略。
 - `contact` 支持直接传会话 id（如 `wxid_*`、`*@chatroom`、`gh_*`、`filehelper`、`md5:<hex>`）。
   其它输入先与展示名、备注、昵称、微信号和 username 做忽略大小写的完整匹配，没有完整匹配才查子串。
   恰好一个匹配时直接选中，多个时返回 `need_confirm`。解析后仍检查读取范围。

@@ -159,7 +159,9 @@ def resolve_account(account: str | None) -> str:
 
     判不出当前账号（微信没跑 / 登录中 / 同时见到多个账号）就报错，不猜。
     会写盘、导出、重建、销毁的调用方先 `invalidate()`：启动前现探一次，不信缓存。"""
-    if account:
+    if account is not None:
+        if not account.strip():
+            raise AccountNotFound("账号不能为空", hint="省略账号表示当前登录账号；要指定就给账号目录名")
         if account not in private.account_dirs():
             raise AccountNotFound(f"账号目录不存在: {account}（已知: {private.account_dirs()}）")
         return account

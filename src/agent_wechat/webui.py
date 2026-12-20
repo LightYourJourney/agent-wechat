@@ -399,7 +399,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path.path.startswith("/api/"):
             if self._reject_unauthed():
                 return
-            qs = urllib.parse.parse_qs(path.query)
+            # keep_blank_values：`chat=` 这类空值要让 `_opt` / `_int` 看得见并报错，而不是被默默丢掉、
+            # 变成「没给」（那会把空的范围参数当成不限）
+            qs = urllib.parse.parse_qs(path.query, keep_blank_values=True)
             try:
                 _json(self, 200, _strip_paths(_route(path.path, qs)))
             except errors.AgentWeChatError as exc:
@@ -539,10 +541,23 @@ def _one(qs: dict, name: str, default: str = "") -> str:
     return value
 
 
-def _int(qs: dict, name: str) -> int | None:
-    raw = (qs.get(name) or [""])[0]
-    if not raw:
+def _opt(qs: dict, name: str) -> str | None:
+    """可选的范围参数：没带该键 = 没给；带了却是空串 / 全空白 = 错误（不当成「不限」）。
+    前端的 `params()` 本就不发空值，所以空串只会来自手写请求或脚本 bug。"""
+    if name not in qs:
         return None
+    value = _one(qs, name)
+    if not value.strip():
+        raise errors.SearchInputError(f"{name} 不能为空", hint=f"不需要时省略 {name}")
+    return value
+
+
+def _int(qs: dict, name: str) -> int | None:
+    if name not in qs:
+        return None
+    raw = qs[name][0]
+    if not raw.strip():
+        raise errors.SearchInputError(f"{name} 不能为空", hint=f"不需要时省略 {name}")
     try:
         n = int(raw)
     except ValueError as exc:
@@ -581,13 +596,13 @@ def _route_impl(path: str, qs: dict) -> dict:
         retrieval.ensure_allowed(chat, denied)
         return usecases.timeline(chat, account=acct, before_ts=_int(qs, "ts"),
                                  before_local_id=_int(qs, "local_id"),
-                                 before_msg_key=_one(qs, "msg_key") or None,
+                                 before_msg_key=_opt(qs, "msg_key"),
                                  limit=_limit(qs))
     if path == "/api/search":
         # 直接用 core retrieval + 显式 chat_id：工作台检索侧只读索引，不做展示名解析
         return retrieval.search_messages(
             _one(qs, "q"), account=acct,
-            chat_id=_one(qs, "chat") or None,
+            chat_id=_opt(qs, "chat"),
             after_ts=_int(qs, "after"), before_ts=_int(qs, "before"),
             limit=_limit(qs, 20), mode=_one(qs, "mode") or "hybrid")
     if path == "/api/evidence":
@@ -600,7 +615,7 @@ def _route_impl(path: str, qs: dict) -> dict:
             raise errors.SearchInputError("evidence 只按 msg_key 取，不做名字解析")
         return res
     if path == "/api/derived":
-        chat = _one(qs, "chat") or None
+        chat = _opt(qs, "chat")
         if chat:
             retrieval.ensure_allowed(chat, denied)
         # 拒读会话在 SQL 里排除：先截断再滤，被拒会话占满窗口时结果变少、total 少报

@@ -35,6 +35,8 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
 
     `out_dir` 落在微信容器目录之内时**拒绝**（C-11）——在任何读取之前叫停。
     """
+    contact = _core.norm_text("contact", contact)
+    validate_months(months)           # 先于任何落盘（`ensure_home_dirs` 会建目录）
     if out_dir:
         private.refuse_container_out(out_dir)
     # F1 的同族入口（review-T9 复验条件 3）：默认产物根在 HOME 下（`HOME_DIR/moments`），
@@ -48,7 +50,6 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         return author
     retrieval.ensure_allowed(author, deny, shown=contact)
     denied_md5 = {messages.chat_md5(c) for c in deny}
-    validate_months(months)
     cap = _core.clamp_limit(limit)          # 不再硬卡 2000
     do_fetch = fetch if fetch is not None else sns_media.fetch
 
