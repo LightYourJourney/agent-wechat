@@ -92,6 +92,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     # 本机终端原样回显条目；MCP 那边只报序号
     for note in usecases.deny_notes(show_entries=True):
         print(f"读取范围: {note}")
+    for note in usecases.artifact_notes():
+        print(f"导出产物: {note}")
     return 0
 
 

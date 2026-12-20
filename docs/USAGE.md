@@ -361,7 +361,7 @@ agent-wechat chat index
 ```
 
 **产物按账号分目录**（ADR-0004）：`<--out>/<账号目录>/<会话md5>/…`。账号目录是 `acct-` + 账号名哈希的前 16 位十六进制，稳定、不含 wxid 明文。此前（≤0.6.1）按 `<会话md5>` 直接放在 `--out` 下、不分账号：同一联系人在两个账号里时后导出的会覆盖先导出的。
-**旧布局不会被猜归属**：`<--out>/<32 位 hex>/` 与 `<--out>/index.html` 里的文件不会被判为任何账号的「已导出」，也不会被改写或删除；导出 / `media locate` / `chat index` 发现它们时在 degraded 里提示一次，并给出手工归属的命令（确认属于当前账号后 `mv <--out>/<md5> <--out>/<账号目录>/`）。不手工移动也不影响使用——只是新位置会重新导出一份。
+**旧布局不会被猜归属**：`<--out>/<32 位 hex>/` 与 `<--out>/index.html` 里的文件不会被判为任何账号的「已导出」，也不会被改写或删除；导出 / `media locate` / `chat index` 发现它们时在 degraded 里提示一次，并给出手工归属的命令（确认属于当前账号后 `mv <--out>/<md5> <--out>/<账号目录>/`）。不手工移动也不影响使用——只是新位置会重新导出一份。`agent-wechat status`（及 MCP `get_account_status` 的 `artifact_notes`）也会在默认导出根下发现旧布局产物时说一句「发现旧布局产物 N 处」。
 
 `chat index` 与 `purge --chat` **互斥**（输出根落在数据目录内且已存在时——默认导出根，或落在
 `$AGENT_WECHAT_HOME` 内的自定义 `--out`）：purge 会删总目录页与 `media/<账号目录>/<md5>/`，
@@ -717,7 +717,7 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 `messages.source_gone_at` 非空的消息（微信里已删、源库已不存在，只在索引里还留着一份；
 `retention.CATALOG` 的「只能部分重建」类）重扫读不到它们的载荷。预览（dry-run）与直接 `--yes`
 （删前，stderr）都会提示这类消息的条数（该类消息的总数，是影响上限；读不出来印「未知」，不当 0；
-没有这类消息则不提示）。要保留这部分，别用这两个范围，或先 `export --full` 之外另行备份。
+没有这类消息则不提示）。要保留这部分，就不要用这两个范围。
 
 `--keys` 除了密钥缓存 `passphrase.json`，还会删 `passphrase.json.corrupt`（缓存损坏时留的底副本，
 **含密钥**，与缓存同级敏感）与 `passphrase.json.lock`（空锁文件），以及写缓存时进程被杀留下的临时文件 `passphrase.json.*.tmp` /

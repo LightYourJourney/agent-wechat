@@ -8,7 +8,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
 from .. import (appmsg, artifacts, chatview, errors, exclusions, export, keys, media, messages,
-                migrations, msgextra, private, reader, retrieval, search, store, tasks)
+                migrations, moments, msgextra, private, reader, retrieval, search, store, tasks)
 from .. import account as acc_mod
 from .. import chat_index as index_html
 from . import _core
@@ -64,6 +64,13 @@ def index_snapshot() -> tuple[dict, list[str]]:
                 + ("多半是别的进程正持写锁（导出 / 构建 / 另一个 MCP server），等它结束再试"
                    if stale else errors.INDEX_REPAIR_HINT)]
     return index, schema_notes
+
+
+def artifact_notes() -> list[str]:
+    """导出产物的诊断说明（`get_account_status` 与 CLI `status` 共用）：默认导出根下有旧布局产物
+    （ADR-0004 之后不读不改不删）时说一句。只读、只数名字；`--out` 指到别处的导出根不在此列。"""
+    note = artifacts.legacy_status_notice(media.export_root(), moments.export_root())
+    return [note] if note else []
 
 
 # 条目尾句：两种提示（查不到 / 无法核实）共用
@@ -145,6 +152,8 @@ def account_status(account: str | None = None) -> dict:
                         "unrecognized": st.unrecognized}}
     if scope := deny_notes():          # 配置正常时不占篇幅
         out["scope_notes"] = scope
+    if art := artifact_notes():        # 同上：没有旧布局产物时不出现这个键
+        out["artifact_notes"] = art
     return out
 
 

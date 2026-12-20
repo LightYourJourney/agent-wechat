@@ -39,7 +39,7 @@ from ._core import (DEGRADE_EFFECT, LIMIT_RECENT, LIMIT_SEMANTIC, LIMIT_UNBOUNDE
                     RecentMessages, check_keys_count, clamp_limit, collect_degradations,
                     norm_text, split_csv, to_accounts, validate_months)
 from .chat import (ChatExportResult, ChatIndexResult, ExtraPart, MessagePart,
-                   MessagePartsResult, account_status, chat_export, chat_index, chats,
+                   MessagePartsResult, account_status, artifact_notes, chat_export, chat_index, chats,
                    contacts, deny_notes, export_history, export_plan, index_snapshot,
                    message_parts, recent_messages, timeline, warm_up)
 from .foreground import (ForegroundExport, IndexlessChatPurge, build_vectors_now, export_now,
