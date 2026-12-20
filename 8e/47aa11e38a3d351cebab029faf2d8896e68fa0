@@ -1,0 +1,21 @@
+src/agent_wechat/export.py
+  s_b885f4d47f0229::t_f93912d588eea1 86-93
+tests/test_reliability_07.py
+  s_b885f4d47f0229::t_e7aae974f7f5d6 211-248
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8e47aa11e38a3d351cebab029faf2d8896e68fa0",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
