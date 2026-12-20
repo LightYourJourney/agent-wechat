@@ -103,33 +103,45 @@ def _long_key(cm: str, i: int) -> str:
 
 
 def test_media_all_unanswered_keys_fit_when_dropping_one_would_not(tmp_path, monkeypatch):
-    """外部审查的反例（375 个未命中键 = 366 个完整键 + 9 个短键）：全放得下，但少放 1 个——多出
-    omitted_unanswered / hint / truncated——更长。修前返回 373 个未答，现在必须全给。"""
+    """外部审查的反例（约 375 个未命中键 = 约 366 个完整键 + 9 个短键）：全放得下，但少放 1 个——多出
+    omitted_unanswered / hint / truncated——更长。修前返回 373 个未答，现在必须全给。
+
+    完整键的确切条数随信封长度（如 `out_dir` 的账号目录段）漂移，所以从 366 往下找第一个
+    「默认预算下全量恰好放得下、少放 1 个反而放不下」的（完整键, 短键）条数组合，而不是写死 366 + 9。"""
     _rows, _out, cm = _seed_exported_images(tmp_path, monkeypatch, 1)   # 索引非空，keys 里不含它
-    long_keys = [_long_key(cm, i) for i in range(366)]
     short_keys = [f"{cm[:8]}:{i}:{TS0 + i}" for i in range(9)]
-    keys = long_keys + short_keys
     spy = _Spy(monkeypatch)
-    out = mcp_server.get_message_media(contact=CHAT, keys=",".join(keys), account=ACCT)
-    assert out["unanswered"] == keys and out["truncated"] is False      # 默认预算下放得下
-    sizes = tuple(a.size for a in spy.axes)
-    assert sizes == (0, 375)
-    tk = {n: _measure(spy.render((0, n))) for n in (373, 374, 375)}
+    budget = (mcp_budget.OUTPUT_CHAR_BUDGET, mcp_budget.OUTPUT_TOKEN_BUDGET)
+
+    def fits(m: tuple[int, int]) -> bool:
+        return m[0] <= budget[0] and m[1] <= budget[1]
+
+    for n_long, n_short in itertools.product(range(366, 340, -1), range(9, -1, -1)):
+        keys = [_long_key(cm, i) for i in range(n_long)] + short_keys[:n_short]
+        n = len(keys)
+        out = mcp_server.get_message_media(contact=CHAT, keys=",".join(keys), account=ACCT)
+        tk = {c: _measure(spy.render((0, c))) for c in (n - 2, n - 1, n)}
+        if fits(tk[n]) and not fits(tk[n - 1]):
+            break
+    else:
+        pytest.fail("找不到「全量放得下、少放 1 个放不下」的条数：场景构造失效")
+    assert out["unanswered"] == keys and out["truncated"] is False      # 默认预算下放得下（修前给 n-2 个）
+    assert tuple(a.size for a in spy.axes) == (0, n)
     # 场景成立的前提：少放 1 个比全放更长（非单调），而少放 2 个又更短
-    assert tk[374][0] > tk[375][0] and tk[374][1] > tk[375][1]
-    assert tk[373][0] < tk[374][0]
+    assert tk[n - 1][0] > tk[n][0] and tk[n - 1][1] > tk[n][1]
+    assert tk[n - 2][0] < tk[n - 1][0]
     # 预算卡在「全放刚好放下」：token 与字符两种口径各卡一次
-    for tb, cb in ((tk[375][1], 10**9), (10**9, tk[375][0])):
-        assert mcp_budget.fit_axes(spy.axes, spy.render, token_budget=tb, char_budget=cb) == (0, 375)
-    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", tk[375][1])
+    for tb, cb in ((tk[n][1], 10**9), (10**9, tk[n][0])):
+        assert mcp_budget.fit_axes(spy.axes, spy.render, token_budget=tb, char_budget=cb) == (0, n)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", tk[n][1])
     out = mcp_server.get_message_media(contact=CHAT, keys=",".join(keys), account=ACCT)
-    assert len(out["unanswered"]) == 375 and out["truncated"] is False
+    assert len(out["unanswered"]) == n and out["truncated"] is False
     assert "omitted_unanswered" not in out
     # 再收紧 1 个 token：全放不下了，只能给部分（且部分满足预算、条数最大）
-    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", tk[375][1] - 1)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", tk[n][1] - 1)
     out = mcp_server.get_message_media(contact=CHAT, keys=",".join(keys), account=ACCT)
-    assert out["truncated"] is True and len(out["unanswered"]) < 375
-    assert out["omitted_unanswered"] == 375 - len(out["unanswered"])
+    assert out["truncated"] is True and len(out["unanswered"]) < n
+    assert out["omitted_unanswered"] == n - len(out["unanswered"])
 
 
 def test_media_messages_axis_also_jumps_between_full_and_partial(tmp_path, monkeypatch):

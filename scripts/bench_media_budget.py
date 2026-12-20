@@ -27,7 +27,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
-from agent_wechat import mcp_server, media, messages, private, store  # noqa: E402
+from agent_wechat import artifacts, mcp_server, media, messages, private, store  # noqa: E402
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -60,7 +60,9 @@ def _prepare(root: pathlib.Path) -> str:
             sender_name=None, is_self=0, content=None, media_hint=None)
         rows.append(row)
         refs.append((row["msg_key"], "image", file_key, None))
-        p = media.out_path(out_root, cm, "image", media.month_of(ts), file_key, "jpg")
+        # 导出产物按账号分目录（ADR-0004）：写在账号根下才算「已导出」
+        p = media.out_path(artifacts.account_root(out_root, ACCT), cm, "image", media.month_of(ts),
+                           file_key, "jpg")
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x")
         keys.append(row["msg_key"])
