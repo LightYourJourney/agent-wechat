@@ -1085,12 +1085,18 @@ def test_search_does_not_refresh_within_ttl(env, monkeypatch):
 def test_search_still_works_when_roster_refresh_fails(env, monkeypatch):
     """**刷新是尽力而为**：contact.db 读不到不该让检索也查不了——那是两条独立的能力。
     没有这条，`_refresh_roster` 里那个 try/except 被删掉也不会有测试红（spec §9）。"""
+    export.run_export(ACCT, full=True)                # 先有索引：否则下面的检索对空库本来就答空，断言恒真
+    refreshes = []
+
     def boom(self):
+        refreshes.append(1)
         raise errors.DataNotFound("模拟：contact.db 不可用")
 
     monkeypatch.setattr(reader.MessageReader, "roster", boom)
     res = usecases.search_history("开会", contact=GROUP, account=ACCT)
-    assert "hits" in res, f"刷新失败不该阻断检索：{res}"
+    assert refreshes, "名册刷新根本没被触发：本用例没有测到「刷新失败不阻断检索」"
+    assert res["hits"] and all("开会" in h["content"] for h in res["hits"]), \
+        f"刷新失败不该阻断检索：{res}"
 
 
 def test_search_still_works_when_roster_degrades_on_drift(env, tmp_path, monkeypatch):

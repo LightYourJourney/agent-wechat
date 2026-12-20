@@ -42,6 +42,40 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
 新增功能时：先写能复现问题的测试，再修；涉及数据写入的功能必须补幂等性测试
 （连续跑两次结果一致）。
 
+### 3.1 跨模块、一致性与性质测试（Phase 08）
+
+| 文件 | 钉的是什么 |
+|---|---|
+| `tests/test_e2e_synthetic_flow.py` | 双账号、同一联系人的**全流程**：导入 → 检索 → 上下文 → 媒体 → 人工编辑（OCR/ASR 校正、事实记忆）→ 切号 → 再导 → 增量 → purge 预览（必须列出人工记录）→ 备份 / 销毁 / 重导 / 恢复。夹具复用 `test_reader_export_pipeline` 的加密合成库 |
+| `tests/test_cli_mcp_consistency.py` | 同一用例经 CLI（`cli.main`）、MCP（直调工具函数）、WebUI（`webui._route`）结果一致：search / context / export_plan（歧义、未命中、实际导出）/ 媒体；以及全部 MCP 读工具的双向账号隔离。**只比语义**（命中集合与顺序、正文、候选集合），不比各入口自己的包装字段 |
+| `tests/test_seeded_properties.py` | 固定种子的随机循环（`random.Random(种子)`，不加新依赖）：增量导出 ≡ 一次全量导出、长任务中途被杀后续跑得到同一索引、人工备份经「销毁索引 → 重导 → 恢复」摘要不变、`msg_key` 往返。失败信息带 `seed=`，可逐字复现 |
+| `tests/test_check_package.py` | 打包门禁（`scripts/check_package.py`）自己的红绿：合规的 wheel / sdist 通过，逐项破坏（混进 tests/、少模块、模块被改、数据库、绝对路径、入口点写错…）必须被点名 |
+
+写新测试时的**有效性约定**（本轮审查发现过两类「绿但不再测原场景」的失效，见
+[audit/quality-08-testing.md](audit/quality-08-testing.md)）：
+
+- **「不存在」类断言必须有正对照**。`assert not path.exists()` 只有在「同一夹具撤掉故障 / 守卫后，产物恰好落在这个 path」时才有意义；
+  产物布局变过一次（ADR-0004 的账号级目录），指向旧布局的「不存在」断言就恒真。路径一律由 `helpers.acct_root` / `artifacts.account_root` 构造，不要手拼 `out / cm`。
+- **注入故障的用例要证明故障真的被触发**：桩里记一个标志、`faultkit` 的 `assert_fired()`，或断言只有故障路径才会有的结果。
+  只断言「没抛 / 结果是 None / 是空」的用例，在被测逻辑整段消失时照样绿。
+- **绝对耗时断言**只留「不等满超时」这一类（上界取超时的一个分数，并留出余量），不写「应在 N 毫秒内」；
+  复杂度类用例（ReDoS）用大输入 + 宽松上界，红了先怀疑回归、再怀疑机器。
+- **性能门槛分两类**（`scripts/check_bench.py` 文件头与输出里逐个标注）：**确定性**（结果等价、调用 / 查询次数、执行计划、`sys.modules`
+  内容）红了就是回归，不要「重跑看看」；**墙钟**（`bench_search_dense` ≤200 ms、`bench_chats_index` ≤300 ms、`bench_cli_import` ≤120 ms）
+  受机器负载影响，红了先在空闲机器上单独重跑该脚本，复现才是回归。**不得靠调高数值放行**。
+
+### 3.2 CI 与本地门禁
+
+`.github/workflows/ci.yml` 三个 job：`gate`（`scripts/check.sh` 全量门禁 + 回退后端 `AGENT_WECHAT_DECRYPT=cli` 重跑全部用例）、
+`base-install`（不装 `[semantic]` 的基础安装跑全部用例）、`package`（`python scripts/check_package.py`）。
+
+`scripts/check_package.py` 本地同一入口，四步：① pyproject / `__version__` / `uv.lock` 版本一致且 `uv lock --check`；
+② `uv build`（sdist → wheel）；③ 包内容（`src/agent_wechat/**/*.py` 一个不缺且与源码逐字节相同，没有 tests / docs / 数据库 /
+密钥形文件 / 构建机绝对路径，入口点与元数据齐全，sdist 只含白名单）；④ 隔离 venv 只装这份 wheel：`agent-wechat --help`、
+`agent-wechat-mcp` 在 stdin 关闭时干净退出、MCP 恰好注册 `docs/TOOLS.md` 里的 15 个工具。
+退出码 0 通过 / 1 有检查不通过 / 2 这一步没跑起来（缺 uv、构建失败——不能当通过）。`scripts/check.sh` 全量门禁里带 `--skip-smoke` 的前三步
+（④ 要联网装依赖，留给 CI 与手动运行）。增删 MCP 工具时同步改脚本里的 `EXPECTED_TOOLS`（`tests/test_check_package.py` 会在漂移时红）。
+
 ## 4. 提交规范
 
 - 提交信息用中文祈使句概括变更，正文说明动机与验证方式（参考根提交格式）

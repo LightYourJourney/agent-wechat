@@ -169,8 +169,12 @@ def test_current_account_parses_stdout(monkeypatch):
 
 
 def test_current_account_timeout_returns_none(monkeypatch):
+    ran: list[int] = []
+
     def fake_run(*a, **k):
+        ran.append(1)
         raise subprocess.TimeoutExpired(cmd="lsof", timeout=15)
 
     monkeypatch.setattr(account, "_run", fake_run)
     assert account.current_account(4321) is None
+    assert ran, "lsof 根本没被调用：None 可能来自别的原因，本用例没有测到超时"
