@@ -783,3 +783,43 @@ def test_ensure_tree_illegal_part_stays_media_output_error(tmp_path, monkeypatch
     monkeypatch.setattr(private, "CONTAINER_DATA", tmp_path / "bundle" / "Data")
     with pytest.raises(errors.MediaOutputError, match="非法输出路径段"):
         private.ensure_tree(tmp_path / "out", "..")
+
+
+# ---------- sudo 下的属主闸门：数据目录属于 sudo 发起者时放行 ----------
+# 回归：`sudo agent-wechat bootstrap` 以 root 运行，而 ~/.agent-wechat 早已由本人建好（属主 = SUDO_UID）。
+# 属主闸门只认 euid（0）时整个引导在落缓存前被拒：「数据目录不归当前用户所有」。
+
+def _as_sudo_root(monkeypatch, sudo_uid: int) -> None:
+    monkeypatch.setattr(private.os, "geteuid", lambda: 0)
+    monkeypatch.setenv("SUDO_UID", str(sudo_uid))
+
+
+def test_tighten_home_mode_accepts_sudo_caller_owned_dir(monkeypatch):
+    private.HOME_DIR.mkdir(mode=0o700, parents=True)
+    _as_sudo_root(monkeypatch, os.getuid())
+    private._tighten_home_mode()
+
+
+def test_tighten_home_mode_still_refuses_other_owner_under_sudo(monkeypatch):
+    private.HOME_DIR.mkdir(mode=0o700, parents=True)
+    _as_sudo_root(monkeypatch, os.getuid() + 1)
+    with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
+        private._tighten_home_mode()
+
+
+def test_sudo_uid_ignored_when_not_root(monkeypatch):
+    """不是 root 时 SUDO_UID 不算数（`sudo -u 别人` 的进程不能借发起者的身份放行）。"""
+    private.HOME_DIR.mkdir(mode=0o700, parents=True)
+    real_uid = os.geteuid()
+    monkeypatch.setattr(private.os, "geteuid", lambda: real_uid + 1)
+    monkeypatch.setenv("SUDO_UID", str(real_uid))
+    with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
+        private._tighten_home_mode()
+
+
+def test_open_append_private_accepts_sudo_caller_owned_file(tmp_path, monkeypatch):
+    p = tmp_path / "lock"
+    p.touch(mode=0o600)
+    _as_sudo_root(monkeypatch, os.getuid())
+    with private.open_append_private(p):
+        pass
