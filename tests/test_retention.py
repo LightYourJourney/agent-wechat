@@ -292,6 +292,57 @@ def test_parts_and_media_scopes_do_not_print_manual_block(home, capsys):
     assert "数据销毁" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("scope", ["--parts", "--extras"])
+def test_row_scopes_preview_warns_about_source_gone_messages(home, capsys, scope):
+    """`--parts` / `--extras` 清的是可重扫的派生行，但「微信里已删除、源库已不存在」的消息（CATALOG 的
+    PARTIAL 类）重扫读不回来：预览要说有多少条（同一份计数，不另写）。"""
+    _seed()
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["purge", scope])
+    assert ei.value.code == 0
+    out = capsys.readouterr().out
+    assert "源库已不存在" in out and "1 条" in out and "读不回来" in out
+    assert "数据销毁" not in out                       # 不是整库销毁：不借用 --index 的那块文案
+
+
+def test_row_scopes_direct_yes_warns_before_deleting(home, capsys):
+    _seed()
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["purge", "--parts", "--yes"])
+    assert ei.value.code == 0
+    cap = capsys.readouterr()
+    assert "源库已不存在" in cap.err and "1 条" in cap.err      # 删前 stderr，与 --index 的风险提示同口径
+
+
+def test_row_scopes_say_nothing_when_no_source_gone_messages(home, capsys):
+    with store.open() as con:
+        store.upsert_batch(con, [_row(1)])
+        con.commit()
+    with pytest.raises(SystemExit):
+        cli.main(["purge", "--parts"])
+    assert "源库已不存在" not in capsys.readouterr().out
+
+
+def test_row_scopes_unreadable_count_is_unknown_not_zero(home, capsys, monkeypatch):
+    _seed()
+    unknown = retention.Inventory(present=True, counts={"messages_source_gone": None})
+    monkeypatch.setattr(retention, "inventory", lambda *a, **k: unknown)
+    with pytest.raises(SystemExit):
+        cli.main(["purge", "--extras"])
+    out = capsys.readouterr().out
+    assert "未知" in out and "0 条" not in out
+
+
+def test_other_scopes_do_not_carry_the_source_gone_note(home, capsys):
+    _seed()
+    assert purge.plan(frozenset({"media"})).gone is None
+    assert purge.plan(frozenset({"index"})).gone is None      # 整库销毁的块里已经列了这一类
+    assert purge.plan(frozenset({"parts"})).gone is not None
+    with pytest.raises(SystemExit):
+        cli.main(["purge", "--media"])
+    assert "源库已不存在" not in capsys.readouterr().out
+
+
 def test_existing_exclusions_still_reported_with_manual_block(home, capsys):
     _seed()
     with store.open() as con:

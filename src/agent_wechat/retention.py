@@ -160,15 +160,17 @@ def _open_ro(path: pathlib.Path) -> sqlite3.Connection:
     return sqlite3.connect(private.sqlite_ro_uri(path), uri=True)
 
 
-def inventory(db_path: pathlib.Path | None = None) -> Inventory:
-    """数各类人工记录。**纯只读**（`mode=ro`）：不建库、不迁移。**绝不抛**。
+def inventory(db_path: pathlib.Path | None = None, *,
+              only: tuple[str, ...] | None = None) -> Inventory:
+    """数各类人工记录（`only`：只数这些 key，其余不碰，省得为一个类扫整张表）。**纯只读**（`mode=ro`）：不建库、不迁移。**绝不抛**。
 
     三种结果各有各的含义、不许合并：文件不在 → `present=False`（没有记录可丢）；表 / 列不在 →
     该项 0（旧库没有这类数据）；任何读取失败 → 该项 `None`（未知，**不是** 0）。
     单项失败不连累别的项：能数出来的照样给，数不出来的各自标未知。
     """
     p = pathlib.Path(db_path or store.DB_PATH)
-    keys = [c.key for c in counted()]
+    cls = [c for c in counted() if only is None or c.key in only]
+    keys = [c.key for c in cls]
     try:
         os.lstat(p)
     except FileNotFoundError:
@@ -181,7 +183,7 @@ def inventory(db_path: pathlib.Path | None = None) -> Inventory:
         return Inventory(present=True, counts=dict.fromkeys(keys), error=errors.redact(str(exc)))
     counts: dict[str, int | None] = {}
     try:
-        for c in counted():
+        for c in cls:
             assert c.count is not None
             sql, params = c.count
             try:
@@ -229,6 +231,24 @@ def loss_lines(inv: Inventory, *, backup_hint: bool = True) -> list[str]:
         out.append("  销毁前要保留人工记录：先运行 `agent-wechat manual export <文件>`；"
                    "本命令不会替你备份，也不会偷偷留副本。")
     return out
+
+
+SOURCE_GONE_KEY = "messages_source_gone"
+
+
+def source_gone_lines(inv: Inventory) -> list[str]:
+    """`purge --parts` / `--extras`（按行清派生行）的提示：微信里已删除、源库已不存在的消息
+    （CATALOG 的 PARTIAL 类 `messages_source_gone`）重扫读不回来。预览与直接执行共用。
+
+    数量是这类消息的**总数**（上限，不是「必有载荷行」的条数）；读不出来印「未知」，不当 0；
+    确实为 0（或索引不存在）就没有可说的，返回空。"""
+    c = next(c for c in CATALOG if c.key == SOURCE_GONE_KEY)
+    n = inv.counts.get(SOURCE_GONE_KEY)
+    if n == 0 or not inv.present:
+        return []
+    shown = "未知（读不出来，不要当作 0）" if n is None else f"{n:,} 条"
+    return [f"⚠️ 索引里有「{c.label}」：{shown}。这个范围清掉的派生行平时可重扫重建，"
+            "但这些消息的部分在微信源库里已不存在，清掉后重扫读不回来。"]
 
 
 def destroyed_summary(inv: Inventory) -> str | None:

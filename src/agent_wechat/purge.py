@@ -197,6 +197,9 @@ class PurgePlan:
     # 仅 `--index` / `--all`：index.db 里不可重建 / 只能部分重建的人工记录盘点（只读；读不出来的项
     # 为 None = 未知）。预览与直接执行用的是**同一份**计划，所以两条路径看到的风险提示一致。
     manual: retention.Inventory | None = None
+    # 仅 `--parts` / `--extras`（且不删整库时）：「微信里已删除、源库已不存在」的消息数
+    # （retention.CATALOG 的 PARTIAL 类）。这两个范围清掉的派生行重扫读不回来这部分。
+    gone: retention.Inventory | None = None
 
 
 def _table_rows(a: Artifact) -> int | None:
@@ -631,7 +634,9 @@ def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
     destroys_index = all_ or "index" in scopes
     return PurgePlan(all_=all_, items=items, loose=loose,
                      leftovers=_purging_leftovers(home) if all_ else (),
-                     manual=retention.inventory() if destroys_index else None)
+                     manual=retention.inventory() if destroys_index else None,
+                     gone=(retention.inventory(only=(retention.SOURCE_GONE_KEY,))
+                           if not destroys_index and scopes & {"parts", "extras"} else None))
 
 
 @dataclass(frozen=True)
@@ -765,11 +770,14 @@ def execute(plan: PurgePlan) -> PurgeReport:
         # 记录进 claim 前的整树体积（供 --all 计算 freed，不把本次 claim 临时写入的 tasks.json 算进去）
         pre_size = _tree_size(private.HOME_DIR) if plan.all_ else 0
         with contextlib.ExitStack() as stack:
-            # **只容忍「登记不进注册表」**（任务表坏了、写不动）：那时没有互斥、照常删。
+            # **只容忍「登记不进注册表」**（写不动）：那时没有互斥、照常删。读不出来（损坏 / 无权限）
+            # 不在此列——看不见别的进程的在飞任务，fail closed（`tasks.registry_unreadable`）。
             # 此前 try 包住的是整个 `_execute_locked`——删到一半抛 OSError 也会落进这里，
             # 对着已经半删的树在**没有 claim** 的情况下整个再跑一遍。
             try:
                 own: str | None = stack.enter_context(tasks.claim("purge"))
+            except errors.PurgeRefused:
+                raise                     # 注册表读不出来：销毁类 fail closed，不当成「登记不进」放行
             except (OSError, errors.AgentWeChatError):
                 own = None
             try:
@@ -842,10 +850,8 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
                  "请先处理那些链接（`ls -li` 看 inode 相同的就是）再重试")
 
     # 在飞任务检查（排除本次 claim 自身）：避免导出/向量构建/同步中途被整库删掉或删后写回。
-    try:
-        running = [t for t in tasks.running() if t.get("id") != own_task]
-    except Exception:                     # noqa: BLE001
-        running = []
+    # 注册表读不出来 → `PurgeRefused`（fail closed）：不能把「看不见」当成「没有」。
+    running = [t for t in tasks.running(strict=True) if t.get("id") != own_task]
     if running:
         kinds = sorted({t.get("kind") or "?" for t in running})
         raise errors.PurgeRefused(
@@ -1567,10 +1573,7 @@ def execute_chat(plan: ChatPlan) -> tuple[ChatReport, ...]:
 
 def _refuse_if_running(own_task: str) -> None:
     """按会话销毁的在飞任务闸门（排除本次 claim 自身）：有长任务在跑就拒绝。"""
-    try:
-        running = [t for t in tasks.running() if t.get("id") != own_task]
-    except Exception:                     # noqa: BLE001 —— 注册表读不出来不挡删除
-        running = []
+    running = [t for t in tasks.running(strict=True) if t.get("id") != own_task]
     if running:
         kinds = sorted({t.get("kind") or "?" for t in running})
         raise errors.PurgeRefused(

@@ -361,7 +361,7 @@ agent-wechat chat index
 ```
 
 **产物按账号分目录**（ADR-0004）：`<--out>/<账号目录>/<会话md5>/…`。账号目录是 `acct-` + 账号名哈希的前 16 位十六进制，稳定、不含 wxid 明文。此前（≤0.6.1）按 `<会话md5>` 直接放在 `--out` 下、不分账号：同一联系人在两个账号里时后导出的会覆盖先导出的。
-**旧布局不会被猜归属**：`<--out>/<32 位 hex>/` 与 `<--out>/index.html` 里的文件不会被判为任何账号的「已导出」，也不会被改写或删除；导出 / `media locate` / `chat index` 发现它们时在 degraded 里提示一次，并给出手工归属的命令（确认属于当前账号后 `mv <--out>/<md5> <--out>/<账号目录>/`）。不手工移动也不影响使用——只是新位置会重新导出一份。
+**旧布局不会被猜归属**：`<--out>/<32 位 hex>/` 与 `<--out>/index.html` 里的文件不会被判为任何账号的「已导出」，也不会被改写或删除；导出 / `media locate` / `chat index` 发现它们时在 degraded 里提示一次，并给出手工归属的命令（确认属于当前账号后 `mv <--out>/<md5> <--out>/<账号目录>/`）。不手工移动也不影响使用——只是新位置会重新导出一份。`agent-wechat status`（及 MCP `get_account_status` 的 `artifact_notes`）也会在默认导出根下发现旧布局产物时说一句「发现旧布局产物 N 处」。
 
 `chat index` 与 `purge --chat` **互斥**（输出根落在数据目录内且已存在时——默认导出根，或落在
 `$AGENT_WECHAT_HOME` 内的自定义 `--out`）：purge 会删总目录页与 `media/<账号目录>/<md5>/`，
@@ -713,6 +713,12 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 `--extras` 是同一套机制，删的是 `msg_extras` 表的全部行（位置的坐标与地址、名片里的微信号，
 `extras rebuild` 回填的那张表），删后重跑 `extras rebuild` 即可回填；与 `--parts` 互不牵连。
 
+**微信里已删除的消息读不回来**：`--parts` / `--extras` 清掉的派生行平时重扫就回来，但
+`messages.source_gone_at` 非空的消息（微信里已删、源库已不存在，只在索引里还留着一份；
+`retention.CATALOG` 的「只能部分重建」类）重扫读不到它们的载荷。预览（dry-run）与直接 `--yes`
+（删前，stderr）都会提示这类消息的条数（该类消息的总数，是影响上限；读不出来印「未知」，不当 0；
+没有这类消息则不提示）。要保留这部分，就不要用这两个范围。
+
 `--keys` 除了密钥缓存 `passphrase.json`，还会删 `passphrase.json.corrupt`（缓存损坏时留的底副本，
 **含密钥**，与缓存同级敏感）与 `passphrase.json.lock`（空锁文件），以及写缓存时进程被杀留下的临时文件 `passphrase.json.*.tmp` /
 `passphrase.json.corrupt.*.tmp`（**同样含密钥**，只在存在时列出）。翻页提示缓存 `shard_hints.json`
@@ -749,6 +755,10 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
   `chat index` / 派生识别 / 派生编辑与删除 / 事实记忆写操作**拒绝开始**，报「正在销毁数据（purge…），本次操作没有开始」（MCP 返回 error + hint；
   `sync` 记为 `concurrent` 且不写终态——终态写在索引库里，正是 `purge --all` / `--index` 在删的东西）。
   只做 purge 查任务表这一半的话，purge 通过检查、开始删除之后才登记的导出照样会把产物写回去。
+  **任务注册表本身读不出来**（`tasks.json` 损坏或无权限读）时，所有 purge 路径同样拒绝（fail closed）：
+  看不见别的进程登记的在飞任务，不能当成「没有任务」放行，也不会拿内存视图把坏文件覆写掉。报错的 hint 给恢复步骤——
+  先确认没有任务在跑（关掉 MCP server 与终端里的 agent-wechat 进程，`pgrep -fl agent-wechat` 无输出），再 `rm` 掉
+  `tasks.json`（它只是任务进度表，缺失按空表处理），重跑同一条命令。导出 / 同步等非销毁操作不受影响，照旧会把坏文件重写修好。
   `--all` 先把数据目录**原子改名**为同级的 `<数据目录名>.purging-<pid>-<时刻>` 再删：改名之前进场的写入者
   被 purge 记录拒绝，改名之后进场的写入者看到数据目录不在、建的是全新目录（purge 之后的正常数据），不会写进
   正在删的树、也不会让收尾失败。改名前后核对目录身份，期间数据目录被替换就改回去、一个字节都不删。中途被打断

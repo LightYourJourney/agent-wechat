@@ -134,14 +134,36 @@ def legacy_notice(out_root: pathlib.Path, account: str | None,
             + "归属不明时不要合并。")
 
 
+_LEGACY_MOMENTS = ("index.html", "media")      # 朋友圈根下旧布局的两个顶层名字
+
+
 def legacy_moments_notice(moments_root: pathlib.Path, account: str) -> str | None:
     """朋友圈根下旧布局产物（`{root}/index.html`、`{root}/media/`）的提示；没有返回 `None`。
     旧页是哪个账号导出的无从判断：不读、不改、不删，由用户确认后手工移入账号目录。"""
     root = pathlib.Path(moments_root)
-    names = [n for n in ("index.html", "media") if _name_there(root / n)]
+    names = [n for n in _LEGACY_MOMENTS if _name_there(root / n)]
     if not names:
         return None
     return (f"朋友圈导出根下有旧版布局的产物（{'、'.join(names)}）：旧布局不分账号，归属不明——"
             "本次未读取、未修改、未删除。确认它们属于当前账号后可手工移入该账号目录："
             f"`mv <导出根>/index.html <导出根>/media <导出根>/{account_namespace(account)}/`；"
             "归属不明时不要合并。")
+
+
+def legacy_artifact_count(out_root: pathlib.Path, moments_root: pathlib.Path) -> int:
+    """两个导出根下旧布局产物的处数（会话目录 + 旧总目录页 + 朋友圈根下的旧页 / media）。
+    **只数名字**（识别同上面几个函数），不读内容；`status` 用，不带账号。"""
+    return (len(legacy_chat_dirs(out_root))
+            + int(_name_there(legacy_index_page(out_root)))
+            + sum(_name_there(pathlib.Path(moments_root) / n) for n in _LEGACY_MOMENTS))
+
+
+def legacy_status_notice(out_root: pathlib.Path, moments_root: pathlib.Path) -> str | None:
+    """`status` / `get_account_status` 的一句话：有旧布局产物就报处数与手工迁移的出处，没有返回 `None`。
+    不列目录名、不带路径（这句话会进 MCP 信封）；做法见 ADR-0004 与 USAGE.md。"""
+    n = legacy_artifact_count(out_root, moments_root)
+    if not n:
+        return None
+    return (f"发现旧布局产物 {n} 处（导出根下的会话目录 / 总目录页，朋友圈根下的旧页）：归属不明，"
+            "本工具不读不改不删，导出时也只在 degraded 里提示；手工迁移见 ADR-0004"
+            "（docs/adr/0004-account-scoped-artifacts.md）与 docs/USAGE.md「旧布局不会被猜归属」")

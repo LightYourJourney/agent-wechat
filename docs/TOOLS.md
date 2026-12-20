@@ -31,7 +31,7 @@
   | `incomplete` | 最近一次同步没完整完成（`partial` 跳过了分片，或中途失败） | 不一定：索引可能缺部分消息，重跑导出补齐 |
 
   旧版只看整张 `messages` 表有没有数据：A、B 已导入、C 没导入时查 C 得到一个与「C 里确实没有匹配」逐字节相同的空结果。
-  状态只在答案为空时才查（非空结果不多付一次查询）。`get_recent_messages` / `list_contacts` 读的是微信库、不走索引，不带此字段。
+  状态只在答案为空时才查（非空结果不多付一次查询）。CLI 的 `search` / `semantic` / `retrieve` 在 0 命中时按同一判定把说明打到 stderr（`提示：…`，命令名换成 `agent-wechat export` / `agent-wechat doctor`），stdout 不变。`get_recent_messages` / `list_contacts` 读的是微信库、不走索引，不带此字段。
 - `contact` 支持直接传会话 id（如 `wxid_*`、`*@chatroom`、`gh_*`、`filehelper`、`md5:<hex>`）。
   其它输入先与展示名、备注、昵称、微信号和 username 做忽略大小写的完整匹配，没有完整匹配才查子串。
   恰好一个匹配时直接选中，多个时返回 `need_confirm`。解析后仍检查读取范围。
@@ -161,6 +161,11 @@
 自定义微信号不像 `wxid_*`，但索引里有这个会话、或名册（`display_names`）里有这个 username 时不提示；
 索引里还没有名册（没导出过、名册没刷过或库读不出来）时判不了，只说「无法核实」，不下「挡不住」的结论。
 CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机终端）。
+
+`artifact_notes`（只在有话要说时出现）：默认导出根（`media/`、`moments/`）下发现 ADR-0004 之前的**旧布局产物**
+（会话目录 `<md5>/`、`index.html`、朋友圈根下的 `index.html` / `media/`）时给一句「发现旧布局产物 N 处」，指向
+ADR-0004 与 USAGE 的手工迁移说明。只数名字、不读内容、不改不删，文案不带路径与目录名；`--out` 指到别处的导出根
+不在其中（导出 / `media locate` / `chat index` 仍在 degraded 里提示）。CLI `status` 以「导出产物:」行印出。
 
 ---
 

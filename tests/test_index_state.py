@@ -146,3 +146,54 @@ def test_get_message_media_empty_on_unimported_account(idx):
     assert res["messages"] == [] and res["index_state"] == "account_not_imported"
     res = mcp_server.get_message_media(CHAT, account=A)
     assert "index_state" not in res
+
+
+# ---- CLI：同样的 0 命中，同一份判定（`usecases.index_state`），说明走 stderr ----
+
+def _cli(argv, capsys):
+    from agent_wechat import cli
+    with pytest.raises(SystemExit) as ei:
+        cli.main(argv)
+    rc = ei.value.code
+    cap = capsys.readouterr()
+    return rc, cap.out, cap.err
+
+
+def test_cli_search_on_unimported_account_says_so_on_stderr(idx, capsys):
+    rc, out, err = _cli(["search", "苹果", "--account", C], capsys)
+    assert rc == 0 and "total=0" in out
+    assert "还没有导入记录" in err and C in err and "agent-wechat export" in err
+    assert "export_full_history" not in err           # MCP 的工具名不进 CLI
+
+
+def test_cli_search_genuine_no_match_and_hits_stay_quiet(idx, capsys):
+    rc, out, err = _cli(["search", "不存在的词", "--account", A], capsys)
+    assert rc == 0 and "total=0" in out and err == ""
+    rc, out, err = _cli(["search", "苹果", "--account", A], capsys)
+    assert "total=3" in out and err == ""
+
+
+def test_cli_search_building_names_the_task(idx, capsys):
+    with tasks.claim("export", account=C):
+        rc, out, err = _cli(["search", "苹果", "--account", C], capsys)
+    assert "正在进行" in err and "agent-wechat export" not in err.split("正在进行")[0]
+
+
+def test_cli_retrieve_zero_hits_keeps_stdout_json_clean(idx, capsys):
+    import json
+    rc, out, err = _cli(["retrieve", "苹果", "--account", C, "--mode", "keyword"], capsys)
+    assert json.loads(out)["total"] == 0              # stdout 仍可被脚本直接解析
+    assert "还没有导入记录" in err
+    rc, out, err = _cli(["retrieve", "不存在的词", "--account", A, "--mode", "keyword"], capsys)
+    assert err == ""
+
+
+def test_cli_semantic_zero_hits_says_why_before_the_existing_hint(idx, capsys, monkeypatch):
+    empty = {"mode": "semantic", "total": 0, "hits": [], "degraded": [],
+             "hint": "候选都在默认距离上限之外"}
+    monkeypatch.setattr(usecases, "semantic_search", lambda *a, **k: dict(empty))
+    rc, out, err = _cli(["semantic", "苹果", "--account", C], capsys)
+    assert "还没有导入记录" in err and "候选都在默认距离上限之外" in err
+    assert err.index("还没有导入记录") < err.index("候选都在默认距离上限之外")
+    rc, out, err = _cli(["semantic", "苹果", "--account", A], capsys)
+    assert "还没有导入记录" not in err and "候选都在默认距离上限之外" in err

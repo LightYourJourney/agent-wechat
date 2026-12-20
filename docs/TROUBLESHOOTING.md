@@ -132,6 +132,17 @@ sudo chown -R "$USER" ~/.agent-wechat
 会把刚删掉的索引库建回来，所以这时什么都不删。先重跑 `agent-wechat export` 把索引建回来再
 `purge --chat`，或手工删除那个目录。
 
+### 2.7 `purge` 报「任务注册表读不出来」（退出码 1）
+
+`~/.agent-wechat/tasks.json`（任务进度表）损坏或读不了。purge 要靠它确认没有导出 / 向量构建 / 同步在跑，
+读不出来就**拒绝销毁、什么都不删**（不会把坏文件覆写掉）。恢复：
+
+1. 确认没有任务在跑——关掉 MCP server，`pgrep -fl agent-wechat` 应当没有输出；
+2. 删掉坏文件：`rm ~/.agent-wechat/tasks.json`（缺失按空表处理，丢的只是任务历史）；权限问题则先修权限；
+3. 重跑同一条 `purge` 命令。
+
+`agent-wechat doctor` 的 problems 里会列「任务注册表读不出来」，MCP 的 `get_task_status` 在同一情形下也会报读不出来。导出 / 同步等非销毁操作遇到坏文件会自己重写修好，不需要手工处理。
+
 ## 3. 检索相关
 
 ### 3.1 检索 0 命中，信封带 `index_state`
@@ -140,6 +151,9 @@ MCP 的检索类工具答 0 条时按**账号**说明原因（TOOLS.md「空答�
 别的账号可能有）→ 先跑 `agent-wechat export --account …`（见 USAGE.md 场景三）；`building` → 等导出 / 同步完成；
 `incomplete` → 最近一次同步没完整完成，跑 `agent-wechat doctor` 看原因再重跑 `export`；`unavailable` → 索引库读不出来，
 先按 §2 排查。没有 `index_state` 的 0 命中是真的没有匹配。
+
+CLI 的 `search` / `semantic` / `retrieve` 同样判定：0 命中且不是「真没有匹配」时，stderr 打一行 `提示：…`（同样的五种原因，命令名是 CLI 的）；
+有命中、或真没有匹配时不打印任何额外内容，stdout 不变。
 
 ### 3.2 1-2 个字的查询很慢
 

@@ -2422,7 +2422,7 @@ def test_chat_purge_refuses_while_a_long_task_is_running(tmp_path, monkeypatch):
     from agent_wechat import tasks
 
     monkeypatch.setattr(tasks, "running",
-                        lambda: [{"task_id": "t1", "kind": "vector_build",
+                        lambda **_: [{"task_id": "t1", "kind": "vector_build",
                                   "status": "running"}])
     with store.open():
         pass                       # plan_chat 走只读作用域，库文件必须先存在

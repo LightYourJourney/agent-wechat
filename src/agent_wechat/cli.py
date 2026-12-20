@@ -92,6 +92,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     # 本机终端原样回显条目；MCP 那边只报序号
     for note in usecases.deny_notes(show_entries=True):
         print(f"读取范围: {note}")
+    for note in usecases.artifact_notes():
+        print(f"导出产物: {note}")
     return 0
 
 
@@ -335,6 +337,18 @@ def _require_index_for_cli() -> None:
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
 
 
+def _render_index_note(account: str | None) -> None:
+    """0 命中时说明「为什么空」（索引没建 / 读不出 / 正在导出 / 该账号没导入 / 上次同步不完整）。
+
+    判定与 MCP 同源（`usecases.index_state`）；真没有匹配时什么都不印。走 stderr，stdout 不变。
+    命令名是 CLI 专属渲染：用例只给状态，文案里的命令由入口填。"""
+    from . import usecases
+    note = usecases.index_state(account).note(export="`agent-wechat export`",
+                                              tasks="`agent-wechat doctor`")
+    if note:
+        print(f"提示：{note['hint']}", file=sys.stderr)
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     from . import store, usecases
     with store.readonly_scope():
@@ -349,6 +363,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
               f"{_matched_suffix(h)}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
+    if not res["hits"]:
+        _render_index_note(args.account)
     return 0
 
 
@@ -403,6 +419,8 @@ def cmd_retrieve(args: argparse.Namespace) -> int:
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    if not res.get("hits"):
+        _render_index_note(args.account)    # stderr：stdout 保持可被脚本直接 json 解析
     return 0
 
 
@@ -626,6 +644,8 @@ def cmd_semantic(args: argparse.Namespace) -> int:
         print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
               f"  distance={h['distance']:.4f}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
+    if not res["hits"]:
+        _render_index_note(args.account)    # 先说「为什么空」，再接下面各条既有提示
     if res.get("hint") == vector.SEMANTIC_CHAT_EMPTY_HINT:
         # 限定会话却一个向量都没有：与「确实没有命中」分开说
         print(f"下一步：{res['hint']}（CLI：`agent-wechat export --contact …` 后"
@@ -977,6 +997,11 @@ def cmd_purge(args: argparse.Namespace) -> int:
         from . import retention
         for line in retention.loss_lines(plan.manual):
             print(line, file=sys.stderr)
+    if plan.gone is not None:
+        # `--parts` / `--extras` 同理：直接 `--yes` 也要当场看见哪些消息重扫读不回来（只提示、不拦）。
+        from . import retention
+        for line in retention.source_gone_lines(plan.gone):
+            print(line, file=sys.stderr)
     if ex_error is not None:
         # 必须印在**删除之前**：`--all` 正要把这份清单连文件一起清掉，那之后再说
         # 「读不出来」就分不清是哪种了（为什么单独一句见 `_note_exclusion_unreadable`）。
@@ -1095,6 +1120,13 @@ def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
         print("  三种行为的区别：")
         for line in retention.behavior_lines():
             print(line)
+    if plan.gone is not None:
+        from . import retention
+        lines = retention.source_gone_lines(plan.gone)
+        if lines:
+            print()
+            for line in lines:
+                print(line)
     print("\n未删除任何文件。加 --yes 执行。")
 
 
