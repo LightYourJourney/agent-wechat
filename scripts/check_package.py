@@ -36,8 +36,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
 import zipfile
+
+try:
+    import tomllib
+except ImportError:           # Python < 3.11：这一步没跑起来，不是「通过」
+    print("⚠️ 需要 Python ≥ 3.11（tomllib）；请用 .venv/bin/python 或 `uv run` 运行", file=sys.stderr)
+    sys.exit(2)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "agent_wechat"
@@ -346,7 +351,7 @@ def smoke(wheel: pathlib.Path, work: pathlib.Path, rep: Report) -> None:
 # ───────────────────────── 入口 ─────────────────────────
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--dist", type=pathlib.Path, help="检查现成的 dist 目录，不构建")
     ap.add_argument("--skip-smoke", action="store_true", help="跳过隔离环境安装冒烟")
     ap.add_argument("--keep", action="store_true", help="保留临时目录")

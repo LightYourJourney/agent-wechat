@@ -15,14 +15,11 @@
 """
 from __future__ import annotations
 
-import json
-import pathlib
 from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (account, cli, derived, errors, export, keys, media, mcp_server,
-                          private, purge, retention, store, usecases)
+from agent_wechat import (account, cli, derived, errors, export, keys, private, purge, retention, store, usecases)
 from helpers import acct_root
 from test_account_switch import FakeWeChat
 from test_derived import FakeAsr, FakeOcr
