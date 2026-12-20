@@ -276,9 +276,9 @@ def search_messages(query: str, *, contact: str | None = None,
                     with_chats: bool = False) -> dict | NeedConfirm:
     """Phase 05 统一检索（关键词 / 语义 / RRF 融合）。返回**片段 + msg_key**。
 
-    `with_chats`（MCP 用，CLI 不传）：顶层补 `chats`（见 `_add_chat_names`）；`keyword` / `hybrid`
-    且不限会话时另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`，按时间窗；`semantic`
-    没有「全部命中」的概念，不补）。"""
+    `with_chats`（MCP 用，CLI 不传）：不限会话时顶层补 `chats`（见 `_add_chat_names`），`keyword` / `hybrid`
+    另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`，按时间窗；`semantic` 没有「全部命中」的概念，
+    不补）；限定会话时只补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
     ctx = _core.ChatContext(account)
     # retrieval.search_messages 自己按 AGENT_WECHAT_DENY 过滤/拒读；这里同步用来过滤歧义候选。
     denied = retrieval.denied_chat_ids()
@@ -295,10 +295,13 @@ def search_messages(query: str, *, contact: str | None = None,
         limit=_core.clamp_limit(limit, LIMIT_RETRIEVAL), mode=mode)
     fell_back = False
     if with_chats:
-        if not chat_id and mode in ("keyword", "hybrid"):
-            _add_chat_hits(res, query, account=ctx.account, after_ts=after_ts,
-                           before_ts=before_ts, deny=denied)
-        fell_back = _add_chat_names(ctx, res)
+        if chat_id:
+            res["chat_id"] = chat_id        # 限定会话：只在顶层给一次（同 search_history），命中里不再重复
+        else:
+            if mode in ("keyword", "hybrid"):
+                _add_chat_hits(res, query, account=ctx.account, after_ts=after_ts,
+                               before_ts=before_ts, deny=denied)
+            fell_back = _add_chat_names(ctx, res)
     res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]
     if fell_back:
         _note_roster_fallback(res)

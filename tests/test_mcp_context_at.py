@@ -242,8 +242,9 @@ def test_recent_text_has_no_msg_key_but_non_text_keeps_key_and_type(wx):
                           (3, 1, 2, BASE + 3, "我说", 0)]}, [FRIEND, SELF])
     export.run_export(ACCT)
     msgs = flat_days(_call("get_recent_messages", {"contact": "张三"})["messages"])
-    assert list(msgs[0]) == ["when", "sender", "content"]
-    assert set(msgs[1]) == {"msg_key", "type", "when", "sender", "content"} and msgs[1]["type"] == "image"
+    # 私聊里对方的名字就是顶层 display：每条重复它只是多花上下文，对方的消息省略 sender（Phase 05-B）
+    assert list(msgs[0]) == ["when", "content"]
+    assert set(msgs[1]) == {"msg_key", "type", "when", "content"} and msgs[1]["type"] == "image"
     assert "msg_key" not in msgs[2] and msgs[2]["sender"] == "我"
 
 

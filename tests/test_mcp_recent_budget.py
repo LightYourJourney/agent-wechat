@@ -62,12 +62,12 @@ def _oldest_first(pages: list[dict]) -> list[str]:
 
 def test_one_short_message_per_day_limit_500_is_within_budget_and_pages_exactly(wx):
     """复现 ②：每天一组的外壳 `{"date":…,"messages":[…]}` 此前不入账，500 条的响应超自己的预算。"""
-    wx([(i, T0 - 600 * DAY + i * DAY, f"d{i:03d}") for i in range(1, 501)])
+    wx([(i, T0 - 600 * DAY + i * DAY, f"d{i:03d}字字字字字字字字") for i in range(1, 501)])
     text, res = _raw({"limit": 500})
     assert _in_budget(text), (len(text), mcp_budget.est_tokens(text))
     assert res["truncated"] is True and "next_before_ts" in res and "next_cursor" not in res
     pages = _walk({"limit": 500})
-    assert _oldest_first(pages) == [f"d{i:03d}" for i in range(1, 501)]
+    assert _oldest_first(pages) == [f"d{i:03d}字字字字字字字字" for i in range(1, 501)]
 
 
 def test_same_second_over_budget_pages_by_cursor_without_loss_or_repeat(wx):

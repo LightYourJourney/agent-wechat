@@ -95,7 +95,7 @@ def test_mcp_returns_short_keys_and_when_and_takes_them_back(wx):
     group = res["messages"][0]
     first = group["messages"][0]
     assert group["date"] + " " + first["when"] == time.strftime("%Y-%m-%d %H:%M", time.localtime(T0 + 180))
-    assert list(first) == ["when", "sender", "content"]   # time/is_self/type=text 与文字消息的 msg_key 省略
+    assert list(first) == ["when", "content"]   # time/is_self/type=text、文字消息的 msg_key 与私聊对方的 sender（= display）省略
     # 文字消息的键从检索拿（get_recent_messages 不给）
     key = _call("search_messages", {"query": "第3条", "mode": "keyword"})["hits"][0]["msg_key"]
     assert key == f"{md5(FRIEND)[:8]}:3:{T0 + 180}"

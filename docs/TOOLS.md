@@ -230,9 +230,9 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
         { "when": "21:03",
           "sender": "我", "content": "今晚一起吃饭吗" },
         { "when": "21:05",
-          "sender": "wxid_abc123def456", "content": "好啊，七点老地方？" },
+          "content": "好啊，七点老地方？" },
         { "msg_key": "01234567:22417:1789045600", "when": "21:06",
-          "sender": "wxid_abc123def456", "type": "image", "content": "[image]" }
+          "type": "image", "content": "[image]" }
       ] },
     { "date": "2026-09-11",
       "messages": [
@@ -255,7 +255,8 @@ CLI `status` 以「读取范围:」行逐条印出，条目原样回显（本机
 少见的时间戳越界、算不出日期的消息并进它前一组（排在最前面时单独成一个没有 `date` 的组）。
 没有名字的类型给 `type<数字>`：
 appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标题]`。**自己发的 `sender` 是「我」**，所以不再单给 `is_self`；
-对方的展示名恰好也叫「我」时，那几条会带 `"is_self": false` 以免认错。本工具直接读微信（不读本地索引），
+对方的展示名恰好也叫「我」时，那几条会带 `"is_self": false` 以免认错。**私聊里对方的消息省略 `sender`**（Phase 05-B）：它就是顶层 `display`，
+每条重复一遍只是多花上下文（50 条约 15%）；`sender` 与 `display` 不同（名册降级、昵称与备注不同）时照给，**群聊每条都保留 `sender`**。本工具直接读微信（不读本地索引），
 返回的消息都还在微信里，所以**没有** `source_deleted`（那是读索引的工具才有的标注，见「通用约定」）。
 
 > 非文本消息的 `msg_key` 是消息的稳定标识（短形态，见「通用约定」），跨导出保持不变；后续
@@ -617,14 +618,17 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   "degraded": [],
   "untrusted": true,
   "hits": [ { "msg_key": "01234567:22415:1757462400",
-              "chat_id": "wxid_xxx", "display": "张三", "ts": 1757462400,
+              "chat_id": "wxid_xxx", "display": "张三",
               "when": "2025-09-10 08:00",
-              "sender": "张三", "is_self": false,
+              "sender": "张三",
               "content": "周末爬山的安排定了吗",
               "distance": 0.1842 } ] }
 ```
 
 - `distance` 为 cosine 距离，越小越相近。命中里值为 null 的字段省略（文本消息没有 `media_hint`）。
+- 命中的形态与 `search_history` / `search_messages` 一致（Phase 05-B）：**没有 `ts`**（秒级时间在 `msg_key` 末段，`when` 到分钟）、
+  **没有 `is_self`**（自己发的 `sender` 是「我」，对方恰好也叫「我」时带 `"is_self": false`）。**限定 `contact` 时**
+  命中同属一个会话：`chat_id` / `display` 只在顶层给一次，每条命中不再带；不限会话时每条各带自己的。
 - 长合并转发有多个向量（§7）：命中按消息去重，每条消息只出现一次，`distance` 取它最近的那一段；`limit` /
   `offset`、时间窗与距离上限都按消息算，翻页一致的保证不变。
 - 微信里已经删掉（索引里还留着）的命中带 `source_deleted: true`，其余不带（见「通用约定」）；CLI `semantic`
@@ -1309,11 +1313,12 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 `window_exhausted`、`snippet_clipped`，口径见下面「条数与截断」；CLI `retrieve` 另有
 `budget{…}`，MCP 不给：它的 `approx_tokens` 严重偏低、会误导）；`chats` = `{chat_id: 显示名}`，含命中里出现过的会话
 与 `chat_hits` 列出的会话（取不到名字时值是 `chat_id`；被 `AGENT_WECHAT_DENY` 拒的会话不会命中，也不会出现；CLI 无此键）。
+**限定 `contact` 时**（Phase 05-B）命中都在同一个会话：顶层给一次 `chat_id`，每条命中不再带 `chat_id`，也没有 `chats`（同 `search_history`）；不限会话时形态不变。
 **`chat_hits` / `chats_complete`**（`mode` 为 `keyword` / `hybrid` 且不传 `contact` 时；口径、上限与 `hint` 同 §6）：
 各会话的**关键词**命中条数（不止本页，按 `after_ts` / `before_ts` 时间窗；`hybrid` 下的语义与 OCR/ASR 派生命中不计入，
 所以 `chat_hits` 里的会话可能少于 `hits` 里的）。`chats_complete=false` 时恒带 `chat_hits_omitted`：`null` = 扫描触顶、总数未知，
 数字 = 没列出的会话数。`semantic` 没有「全部命中」的概念，不给；CLI `retrieve` 也不给。
-每条 hit 有 `msg_key / chat_id / when / sender / snippet`（没有 `ts`：秒级时间在 `msg_key` 末段；**自己发的
+每条 hit 有 `msg_key / chat_id / when / sender / snippet`（限定会话时没有 `chat_id`，见上；没有 `ts`：秒级时间在 `msg_key` 末段；**自己发的
 `sender` 是「我」**，所以不再单给 `is_self`，对方恰好也叫「我」时那条带 `"is_self": false`，口径同 §3；系统消息与撤回消息
 另带 `msg_type`，口径同 §6），`hybrid` 下另有
 `sources / ranks`（命中自哪几路、各路名次；**只在本次结果里出现 ≥2 路时才返回**——单路模式、或 hybrid 但全部命中同出一路（如没有向量索引，只有 keyword）时它们不携带信息，MCP 整体省略；全是 OCR/ASR 命中时来源由 `matched_in` 与片段前缀表达），语义命中另有
