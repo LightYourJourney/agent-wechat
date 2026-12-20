@@ -713,6 +713,12 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 `--extras` 是同一套机制，删的是 `msg_extras` 表的全部行（位置的坐标与地址、名片里的微信号，
 `extras rebuild` 回填的那张表），删后重跑 `extras rebuild` 即可回填；与 `--parts` 互不牵连。
 
+**微信里已删除的消息读不回来**：`--parts` / `--extras` 清掉的派生行平时重扫就回来，但
+`messages.source_gone_at` 非空的消息（微信里已删、源库已不存在，只在索引里还留着一份；
+`retention.CATALOG` 的「只能部分重建」类）重扫读不到它们的载荷。预览（dry-run）与直接 `--yes`
+（删前，stderr）都会提示这类消息的条数（该类消息的总数，是影响上限；读不出来印「未知」，不当 0；
+没有这类消息则不提示）。要保留这部分，别用这两个范围，或先 `export --full` 之外另行备份。
+
 `--keys` 除了密钥缓存 `passphrase.json`，还会删 `passphrase.json.corrupt`（缓存损坏时留的底副本，
 **含密钥**，与缓存同级敏感）与 `passphrase.json.lock`（空锁文件），以及写缓存时进程被杀留下的临时文件 `passphrase.json.*.tmp` /
 `passphrase.json.corrupt.*.tmp`（**同样含密钥**，只在存在时列出）。翻页提示缓存 `shard_hints.json`

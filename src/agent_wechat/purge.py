@@ -197,6 +197,9 @@ class PurgePlan:
     # 仅 `--index` / `--all`：index.db 里不可重建 / 只能部分重建的人工记录盘点（只读；读不出来的项
     # 为 None = 未知）。预览与直接执行用的是**同一份**计划，所以两条路径看到的风险提示一致。
     manual: retention.Inventory | None = None
+    # 仅 `--parts` / `--extras`（且不删整库时）：「微信里已删除、源库已不存在」的消息数
+    # （retention.CATALOG 的 PARTIAL 类）。这两个范围清掉的派生行重扫读不回来这部分。
+    gone: retention.Inventory | None = None
 
 
 def _table_rows(a: Artifact) -> int | None:
@@ -631,7 +634,9 @@ def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
     destroys_index = all_ or "index" in scopes
     return PurgePlan(all_=all_, items=items, loose=loose,
                      leftovers=_purging_leftovers(home) if all_ else (),
-                     manual=retention.inventory() if destroys_index else None)
+                     manual=retention.inventory() if destroys_index else None,
+                     gone=(retention.inventory(only=(retention.SOURCE_GONE_KEY,))
+                           if not destroys_index and scopes & {"parts", "extras"} else None))
 
 
 @dataclass(frozen=True)

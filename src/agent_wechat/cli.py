@@ -995,6 +995,11 @@ def cmd_purge(args: argparse.Namespace) -> int:
         from . import retention
         for line in retention.loss_lines(plan.manual):
             print(line, file=sys.stderr)
+    if plan.gone is not None:
+        # `--parts` / `--extras` 同理：直接 `--yes` 也要当场看见哪些消息重扫读不回来（只提示、不拦）。
+        from . import retention
+        for line in retention.source_gone_lines(plan.gone):
+            print(line, file=sys.stderr)
     if ex_error is not None:
         # 必须印在**删除之前**：`--all` 正要把这份清单连文件一起清掉，那之后再说
         # 「读不出来」就分不清是哪种了（为什么单独一句见 `_note_exclusion_unreadable`）。
@@ -1113,6 +1118,13 @@ def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
         print("  三种行为的区别：")
         for line in retention.behavior_lines():
             print(line)
+    if plan.gone is not None:
+        from . import retention
+        lines = retention.source_gone_lines(plan.gone)
+        if lines:
+            print()
+            for line in lines:
+                print(line)
     print("\n未删除任何文件。加 --yes 执行。")
 
 
