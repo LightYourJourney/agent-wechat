@@ -606,6 +606,10 @@ def delete_derived(derivation_id: str, *, now: int | None = None,
     return {"derivation_id": row["derivation_id"], "status": "deleted"}
 
 
+# 单次返回上限：统一检索的候选窗口最大 100，再多取 1 条只为探「窗口外还有没有」（`retrieval`）。
+SEARCH_MAX_LIMIT = 101
+
+
 def search_derived(query: str, *, account: str, chat_id: str | None = None,
                    after_ts: int | None = None, before_ts: int | None = None,
                    limit: int = 20, exclude_chats: Collection[str] = ()) -> dict:
@@ -620,9 +624,9 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     search.check_text(query)                  # 孤立代理字符：同 `check_ts`，借 search 的闸
     search.check_ts("after_ts", after_ts)
     search.check_ts("before_ts", before_ts)
-    limit = max(1, min(int(limit), 100))
+    limit = max(1, min(int(limit), SEARCH_MAX_LIMIT))
     # 投影与 JOIN 两路（FTS / LIKE）共用：此前各写一份，改一处就得记得改另一处。
-    cols = ("SELECT d.derivation_id, d.msg_key, d.chat_id, d.kind, d.text, d.engine, m.ts,"
+    cols = ("SELECT d.derivation_id, d.msg_key, d.chat_id, d.kind, d.text, d.engine, d.status, m.ts,"
             f" {store.SENDER_EXPR} AS sender, m.is_self, m.sender_id, m.{messages.SOURCE_GONE_COLUMN}")
     joins = f" JOIN messages m ON m.msg_key = d.msg_key {store.SENDER_JOIN}"
     filt = " AND d.status != 'deleted'"
@@ -664,7 +668,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                     cols + " FROM derived_fts JOIN derived_text d"
                     " ON d.rowid = derived_fts.rowid" + joins
                     + " WHERE derived_fts MATCH ? AND d.account = ?" + filt
-                    + " ORDER BY rank LIMIT ?",
+                    + " ORDER BY rank, d.rowid LIMIT ?",
                     (search.fts_phrase(q_stripped), *args, limit)).fetchall()
             except sqlite3.DatabaseError as exc:
                 # 只有「结构不完整」才是 FTS 不可用、可退 LIKE；`database is locked` 这类库侧
@@ -685,7 +689,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                     needle = "%" + (q_stripped.replace("\\", "\\\\")
                                     .replace("%", "\\%").replace("_", "\\_")) + "%"
                 rows = con.execute(
-                    base + f" AND {match} ORDER BY m.ts DESC LIMIT ?",
+                    base + f" AND {match} ORDER BY m.ts DESC, d.rowid DESC LIMIT ?",
                     (*args, needle, limit)).fetchall()
             except (sqlite3.Error, OSError) as exc:
                 raise errors.IndexUnavailable(
@@ -696,7 +700,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
         {"derivation_id": r["derivation_id"], "msg_key": r["msg_key"],
          "chat_id": r["chat_id"], "ts": r["ts"], "sender": r["sender"] or "?",
          **messages.group_sender(r["chat_id"], r["sender_id"]),
-         "kind": r["kind"], "text": r["text"], "engine": r["engine"],
+         "kind": r["kind"], "text": r["text"], "engine": r["engine"], "status": r["status"],
          "content": r["text"], "is_self": bool(r["is_self"]), "media_hint": None,
          messages.SOURCE_GONE_COLUMN: r[messages.SOURCE_GONE_COLUMN]})
         for r in rows]}

@@ -160,7 +160,8 @@ search.search(query)
     （schema v14：单字 + 相邻双字的 UTF-8 十六进制词元，命中集合与 LIKE '%q%' 逐条相同；mode=short）——
     按命中量挑执行方式：少（<2000）由索引驱动回表；中由 (account, ts) 索引从新到旧扫、索引命中做 IN 集合；
     极多（≥2 万）直接从新到旧逐行 LIKE、凑够 limit 即停（答案相同，更便宜）。补建没完成 / 失同步 /
-    结构不完整时退回 LIKE '%q%'（mode=like，degraded 里说明原因与进度）
+    结构不完整时退回 LIKE '%q%'（mode=like，degraded 里说明原因与进度）；≥3 字的 FTS 索引失同步（索引空而消息表非空）
+    同样退回逐行折叠扫描（命中与 trigram 逐条一致），不返回空集
   → 辅助文本（schema v13）：msg_aux_fts（引用原文 / 合并转发子消息，同 trigram；1-2 字直接 LIKE——表小，
     先扫它再按 msg_key 回表），
     与正文同一组 WHERE（账号 / 会话 / 时间窗 / DENY / 墓碑）

@@ -29,7 +29,7 @@ DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 # MAX_LIMIT 是**资源上限（纵深防御）**，不是取值范围归一化：入口层（usecases）也会夹取，
 # 这里再兜一层是为了保护「直接调用 core」的路径；两处的上限值只有这一个来源。
-CANDIDATE_FACTOR = 4           # 每路候选 = limit × 4（封顶 MAX_LIMIT）
+CANDIDATE_FACTOR = 4           # 每路候选窗口 = limit × 4（封顶 MAX_LIMIT）；每路多取 1 条只为探窗口外还有没有
 MAX_QUERY_CHARS = 512
 SNIPPET_CHARS = 200
 TOTAL_CHARS = 8000
@@ -39,6 +39,11 @@ CHARS_PER_TOKEN = 1.5
 MASK = "<已遮盖>"
 _SNIP_LEAD = 40                # 证据片段在命中处之前保留的字数
 _HIT_RE = re.compile(r"【(.+?)】")            # FTS `snippet()` 的命中标记（search.search 里定的）
+# 派生文本（OCR / ASR）命中的片段前缀：识别文本不是聊天原文，别让模型当原话引用（同引用 / 转发的 `appmsg.AUX_LABEL`）
+_DERIVED_LABEL = {"ocr": "OCR", "asr": "语音转写"}
+_DERIVED_EDITED = "已人工校正"
+_WINDOW_HINT = ("候选窗口已取满，窗口外还有命中（candidates 只是下界）：缩小时间窗或限定 contact，"
+                "或用 search_history 翻页穷举关键词命中")
 
 # 明确支持的三种模式；其它值按入参错误拒绝（不静默回退）。
 from .retrieval_modes import MODES as MODES
@@ -224,6 +229,11 @@ def fuse(keyword_hits: list[dict], semantic_hits: list[dict],
                                        "sources": [], "ranks": {}, "score": 0.0}
             elif source == "semantic" and entry["hit"].get("distance") is None:
                 entry["hit"]["distance"] = hit.get("distance")
+            if source == "derived":
+                # 识别文本与来源（kind / 是否人工校正）单独留着：消息本身可能先被别的路带进来，
+                # 但这条的证据是识别文本时片段要取自它、并标明 OCR / ASR（见 `search_messages`）
+                entry["derived"] = {"kind": hit.get("kind"), "text": hit.get("text") or "",
+                                    "edited": hit.get("status") == "edited"}
             if source not in entry["sources"]:
                 entry["sources"].append(source)
             entry["ranks"][source] = rank
@@ -278,7 +288,18 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
     """统一检索：`keyword` / `semantic` / `hybrid`，返回**证据片段**而非全文。
 
     预算：`limit ∈ [1, MAX_LIMIT]`；查询 ≤ 512 字符；每条片段 ≤ 200 字符、总量 ≤ 8000
-    字符（超出即截断并置 `truncated`）。候选每路 `limit×4`（封顶 100）。
+    字符。候选窗口每路 `limit×4`（封顶 100），每路另多取 1 条探窗口外还有没有。
+
+    **几个数各管一件事**（不要互相推算）：
+    - `total`：这次实际返回的条数；
+    - `candidates`：候选窗口里**去重后已知**的命中数——窗口取满时（`window_exhausted`）它只是下界，
+      **不是**全库命中数（全库计数只有 `chat_hits`，且只数关键词）；
+    - `truncated`：命中**没给全**（命中多于 `limit` / 总字符预算用尽 / 某一路窗口取满、窗口外还有）；
+    - `window_exhausted`：有一路取满了窗口且窗口外确有命中（多取的那 1 条证实）；只在为真时有这个键；
+    - `snippet_clipped`：有片段被截短（单条超 200 字，或只剩不足的总预算）；只在为真时有这个键，
+      **不**置 `truncated`（命中都在，只是片段短了；要全文用 `get_context`）。
+    语义一路取不满的「无法确认」另见 `candidates_capped`（`vector.semantic_search`）。本函数不分页：
+    要穷举关键词命中用 `search_history`（`before_ts` 整秒翻页）。
     """
     if not query or not query.strip():
         raise errors.SearchInputError(
@@ -298,7 +319,8 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
             f"未知检索模式：{mode}（可用：{', '.join(MODES)}）")
     limit = max(1, min(int(limit), MAX_LIMIT))
     ensure_allowed(chat_id)
-    candidates = min(limit * CANDIDATE_FACTOR, MAX_LIMIT)
+    window = min(limit * CANDIDATE_FACTOR, MAX_LIMIT)
+    probe = window + 1               # 每路多取 1 条：取到了就证实窗口外还有命中
     # 拒读会话在**三路取数的 SQL / KNN 里**就排除：取回后再滤（哪怕在截断之前），被拒会话
     # 的命中也会先占满每路 limit×4 的候选窗，把放行会话挤出去；`candidates` 还会把它们
     # 数进去——等于透露「那个会话里有几条匹配」。
@@ -310,12 +332,12 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
     degraded: list[dict] = []
     if mode in ("keyword", "hybrid"):
         keyword_hits, notes = _keyword(query, account=account, chat_id=chat_id,
-                                       limit=candidates, after_ts=after_ts,
+                                       limit=probe, after_ts=after_ts,
                                        before_ts=before_ts, exclude_chats=denied)
         degraded.extend(notes)
     if mode in ("semantic", "hybrid"):
         semantic_hits, notes, semantic_extra = _semantic(
-            query, account=account, chat_id=chat_id, limit=candidates, after_ts=after_ts,
+            query, account=account, chat_id=chat_id, limit=probe, after_ts=after_ts,
             before_ts=before_ts, exclude_chats=denied)
         degraded.extend(notes)
     derived_hits: list[dict] = []
@@ -324,7 +346,7 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         try:
             dres = derived.search_derived(query, account=account, chat_id=chat_id,
                                           after_ts=after_ts, before_ts=before_ts,
-                                          limit=candidates, exclude_chats=denied)
+                                          limit=probe, exclude_chats=denied)
             derived_hits = dres["hits"]
         except errors.DerivedInputError:
             derived_hits = []
@@ -334,6 +356,11 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
             degraded.append({"capability": "derived",
                              "effect": f"派生文本检索不可用（{exc}）；结果只来自关键词与语义"})
 
+    # 每路多取的那 1 条只用来证实「窗口外还有命中」，不进融合、不进 `candidates`
+    over = {name: len(hits) > window for name, hits in
+            (("keyword", keyword_hits), ("semantic", semantic_hits), ("derived", derived_hits))}
+    keyword_hits, semantic_hits, derived_hits = (
+        keyword_hits[:window], semantic_hits[:window], derived_hits[:window])
     if mode == "hybrid":
         ordered, deduped_total = fuse(keyword_hits, semantic_hits, derived_hits, limit)
     else:
@@ -355,7 +382,10 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
             break
         hit = entry["hit"]
         # 只在原始文本可能含自定义微信号时读名册。检查完整文本，不能先截片段。
+        # 片段取自哪一路（优先级）：关键词的引用 / 转发文本或正文 > 派生文本（OCR/ASR）> 语义命中的正文
+        recognized = None if "keyword" in entry["sources"] else entry.get("derived")
         raw = (hit.get("matched_text") if hit.get("matched_in")
+               else recognized["text"] if recognized
                else hit.get("content") or hit.get("media_hint"))
         if not checked_ids and raw and _POSSIBLE_ID.search(raw):
             custom_ids = custom_id_pattern(account)
@@ -366,7 +396,15 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
             label = appmsg.AUX_LABEL.get(hit["matched_in"], hit["matched_in"])
             flat = f"[{label}] " + _hit_snippet(
                 hit["matched_text"], hit.get("snip"), custom_ids, query.strip())
-        elif hit.get("content") and entry["sources"][0] in ("keyword", "derived"):
+        elif recognized:
+            # 证据是 OCR / ASR 识别出的文本，不是聊天原文：片段前缀标明来源（被人工校正过的另注明），
+            # 识别文本同样先遮盖整段再切。
+            label = _DERIVED_LABEL.get(recognized["kind"], recognized["kind"]) or "派生文本"
+            if recognized["edited"]:
+                label += f"·{_DERIVED_EDITED}"
+            flat = f"[{label}] " + _hit_snippet(
+                recognized["text"], None, custom_ids, query.strip())
+        elif hit.get("content") and entry["sources"][0] == "keyword":
             flat = _hit_snippet(hit["content"], hit.get("snip"), custom_ids, query.strip())
         else:
             flat = mask_snippet(hit.get("content") or hit.get("media_hint"), custom_ids)
@@ -389,15 +427,21 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         if hit.get("matched_in"):
             # 同理只在非正文命中时出键（与正文同时命中按正文算，`search.search` 已去重）
             out["matched_in"] = hit["matched_in"]
+        elif recognized:
+            out["matched_in"] = recognized["kind"]          # ocr / asr：片段是识别文本，不是原文
+            if recognized["edited"]:
+                out["corrected"] = True                    # 人工校正过（不是引擎的原始输出）
         hits.append(out)
 
     if hits and semantic_extra.get("hint") not in (None, vector.SEMANTIC_CHAT_EMPTY_HINT):
         # 语义一路被距离上限丢光、而别的路有命中：「没有足够相近的」对结果已无意义
         semantic_extra.pop("hint")
-    return {
+    window_exhausted = any(over.values())
+    res = {
         "mode": mode, "total": len(hits), "candidates": deduped_total,
-        "truncated": clipped or len(hits) < len(ordered)
-                     or deduped_total > len(ordered),
+        # 命中没给全：被 limit / 总字符预算挡掉了，或窗口外还有（`candidates` 只是下界）。
+        # 片段被截短不算（命中都在，见 `snippet_clipped`）。
+        "truncated": len(hits) < deduped_total or window_exhausted,
         "budget": {"limit": limit, "snippet_chars": SNIPPET_CHARS,
                    "total_chars": TOTAL_CHARS, "used_chars": used,
                    "approx_tokens": math.ceil(used / CHARS_PER_TOKEN),
@@ -407,6 +451,13 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         # 语义一路的候选上限标记 / 「会话没有向量」提示，有才出键（见 `_SEMANTIC_RELAY`）
         **semantic_extra,
     }
+    if window_exhausted:
+        res["window_exhausted"] = True
+        if over["keyword"] or over["derived"]:      # 精确匹配的两路：给出怎么穷举（语义没有「全部」可言）
+            messages.append_hint(res, _WINDOW_HINT)
+    if clipped:
+        res["snippet_clipped"] = True
+    return res
 
 
 def _context_select() -> str:
