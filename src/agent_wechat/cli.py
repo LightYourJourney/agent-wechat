@@ -1475,7 +1475,9 @@ def _cmd_purge_chat_undo(targets: list[dict], *, yes: bool, all_accounts: bool =
     return 0
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """全部子命令的参数声明（只声明，不解析、不分发）。`main` 解析并分发；
+    `tests/test_cli_doc.py` 的默认值快照也读这一份。"""
     p = argparse.ArgumentParser(prog="agent-wechat",
                                 description="macOS 微信聊天记录读取 + MCP Server（仅限本人已登录账号）")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1778,7 +1780,49 @@ def main(argv: list[str] | None = None) -> None:
     xsp = esp.add_parser("rebuild", help="全量重扫微信库回填 msg_extras")
     xsp.add_argument("--account", default=None)
     xsp.set_defaults(fn=cmd_extras_rebuild)
+    return p
 
+
+def _check_purge_args(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """`purge` 的参数组合闸：违例一律 `p.error`（退 2）。"""
+    # 名单**从产物表演绎**，不再手写第二遍：这里原是一份三元素的手写清单，加上
+    # --media / --moments 之后它会判「没指定范围」——参数明明给了却报用法错。
+    # 「范围名」在本模块此前有三处枚举（purge 那张表、cmd_purge 的 scopes 元组、这里），
+    # 三份要手工同步的东西就是漂移的温床；现在只剩那张表一处。
+    from . import purge as _purge
+    names = [a.scope for a in _purge.artifacts() if a.scope]
+    flags = " / ".join(f"--{s}" for s in names)
+    named = any(getattr(args, s) for s in names)     # 开关缺失就是 AttributeError，响亮
+    # 三条轴各自独立：`--excluded` 是全局查询、`--chat` 问「删哪个会话」、具名范围与
+    # `--all` 问「删哪一类文件」。混着给一律退 2——`purge --chat X --media` 若被接受，
+    # 用户以为只删了那个会话，实际把整棵 media/ 清空了（不可逆）。
+    if args.account and not args.chat:
+        p.error("--account 只与 --chat 同用（用来解析会话名并限定清理的账号），"
+                "具名范围 / --all / --excluded 均作用于整个数据目录")
+    if args.all_accounts and not args.chat:
+        p.error("--all-accounts 只与 --chat 同用（跨账号清理某个会话）；"
+                "具名范围 / --all 本来就覆盖全部账号")
+    if args.excluded:
+        # `--yes` 也是「其它 flag」（spec §3 的字面要求：与其它 flag 同给时退 2）：
+        # 这条命令一次查询、什么都不改，带 `--yes` 只说明用户以为它会动手——那种误解
+        # 必须当场停住，而不是安静地忽略一个「执行」开关（M-2）。
+        if args.chat or args.undo or named or args.all or args.yes:
+            p.error("--excluded 是全局查询，不能与其它参数同用")
+    elif args.undo and not args.chat:
+        # `--undo` 只对会话有意义。少了这一条，`purge --undo --media --yes` 会被当成
+        # 一条普通的范围删除跑掉——`--undo` 毫无效果，而整棵 media/ 没了（不可逆）。
+        p.error("--undo 只与 --chat 同用：它问的是「解除哪个会话的排除」，不是「删哪一类文件」")
+    elif args.chat:
+        if named or args.all:
+            p.error("--chat 与具名范围/--all 互斥：它问的是「删哪个会话」，不是「删哪一类文件」")
+    elif args.all and named:
+        p.error(f"--all 不能与具名范围同时使用：{flags}")
+    elif not args.all and not named:
+        p.error(f"必须指定至少一个范围：{flags} / --all")
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = build_parser()
     args = p.parse_args(argv)
     # 范围类参数给了**空串 / 全空白**一律退 2：它们在下游多处被 `if x:` 当成「没给」，于是
     # `export --contact ""` 扩大成全部会话、`purge --chat "" --media` 扩大成清空整棵 media/、
@@ -1788,40 +1832,7 @@ def main(argv: list[str] | None = None) -> None:
         if isinstance(value, str) and not value.strip():
             p.error(f"--{name} 不能为空（不需要时省略该参数）")
     if args.cmd == "purge":
-        # 名单**从产物表演绎**，不再手写第二遍：这里原是一份三元素的手写清单，加上
-        # --media / --moments 之后它会判「没指定范围」——参数明明给了却报用法错。
-        # 「范围名」在本模块此前有三处枚举（purge 那张表、cmd_purge 的 scopes 元组、这里），
-        # 三份要手工同步的东西就是漂移的温床；现在只剩那张表一处。
-        from . import purge as _purge
-        names = [a.scope for a in _purge.artifacts() if a.scope]
-        flags = " / ".join(f"--{s}" for s in names)
-        named = any(getattr(args, s) for s in names)     # 开关缺失就是 AttributeError，响亮
-        # 三条轴各自独立：`--excluded` 是全局查询、`--chat` 问「删哪个会话」、具名范围与
-        # `--all` 问「删哪一类文件」。混着给一律退 2——`purge --chat X --media` 若被接受，
-        # 用户以为只删了那个会话，实际把整棵 media/ 清空了（不可逆）。
-        if args.account and not args.chat:
-            p.error("--account 只与 --chat 同用（用来解析会话名并限定清理的账号），"
-                    "具名范围 / --all / --excluded 均作用于整个数据目录")
-        if args.all_accounts and not args.chat:
-            p.error("--all-accounts 只与 --chat 同用（跨账号清理某个会话）；"
-                    "具名范围 / --all 本来就覆盖全部账号")
-        if args.excluded:
-            # `--yes` 也是「其它 flag」（spec §3 的字面要求：与其它 flag 同给时退 2）：
-            # 这条命令一次查询、什么都不改，带 `--yes` 只说明用户以为它会动手——那种误解
-            # 必须当场停住，而不是安静地忽略一个「执行」开关（M-2）。
-            if args.chat or args.undo or named or args.all or args.yes:
-                p.error("--excluded 是全局查询，不能与其它参数同用")
-        elif args.undo and not args.chat:
-            # `--undo` 只对会话有意义。少了这一条，`purge --undo --media --yes` 会被当成
-            # 一条普通的范围删除跑掉——`--undo` 毫无效果，而整棵 media/ 没了（不可逆）。
-            p.error("--undo 只与 --chat 同用：它问的是「解除哪个会话的排除」，不是「删哪一类文件」")
-        elif args.chat:
-            if named or args.all:
-                p.error("--chat 与具名范围/--all 互斥：它问的是「删哪个会话」，不是「删哪一类文件」")
-        elif args.all and named:
-            p.error(f"--all 不能与具名范围同时使用：{flags}")
-        elif not args.all and not named:
-            p.error(f"必须指定至少一个范围：{flags} / --all")
+        _check_purge_args(p, args)
     try:
         # 非 UTF-8 的 argv 经 surrogateescape 变成孤立代理字符：在进任何命令之前一处拦下，
         # 免得它在 sqlite 绑定 / 打印处抛裸 UnicodeEncodeError（一整屏 traceback）
