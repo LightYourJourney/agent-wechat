@@ -178,8 +178,9 @@ def _sweep_stale_tmp() -> None:
     private.sweep_stale_tmp(TASKS_FILE)
 
 
-def _load_locked() -> None:
-    """把磁盘现状读进 `_tasks`（调用方必须已持 `_lock`）。
+def _load_locked() -> bool:
+    """把磁盘现状读进 `_tasks`（调用方必须已持 `_lock`）。返回磁盘这次**读成功了没有**
+    （文件缺失算成功 = 空表；读不动 / 解不开 = False，视图沿用内存里的）。
 
     **每次操作都重读**（F2，T7 复审）：旧实现载入一次就早退，长驻进程永远看不见别的
     进程后来写的记录（对它答「未知任务」）。读不动时**保留**现有视图（EA-014 的立场：
@@ -192,6 +193,7 @@ def _load_locked() -> None:
     if disk is not None:
         _tasks = disk
     _apply_unsaved(_tasks)
+    return disk is not None
 
 
 def _apply_unsaved(recs: dict[str, dict]) -> None:
@@ -500,19 +502,28 @@ def update(task_id: str, **fields: object) -> None:
     """就地更新任务字段（供 runner 上报**进度**：rows = 本轮已处理行数，单调递增）。
 
     未知 id 静默忽略：runner 可能在任务被清理后仍在跑（或记录属于别的注册表文件）。
+
+    **进度上报是尽力而为**（Phase 07）：注册表写不动（`HomeUnavailable`：ENOSPC / 锁文件打不开 /
+    `os.replace` 失败）时丢掉这一次上报，不让它穿过 runner。此前一次瞬时失败就会中止正在跑的
+    向量构建 / 导出——数据早已逐批提交，任务却被记成 failed，轮询方据此重建（向量重建 2.5–3 小时）；
+    导出末尾的 `skipped` / `processed` 上报失败还会把已全部入库的导出记成失败。进度是绝对值，
+    下一次上报会补上；终态不走这里（`_finish`，写不动由 `_unsaved` 兜底补写）。
     """
-    with _lock, _file_lock():
-        _load_locked()
-        rec = _tasks.get(task_id)
-        if rec is None:
-            return
-        if (rec.get("status") == "failed" and rec.get("error") == ORPHAN_ERROR
-                and rec.get("pid") == os.getpid()):
-            # F-B（T7 复验）：兜底误伤（真·长任务/心跳过期后又续跑）时——**本进程还在报
-            # 进度**就是「它没死」的直接证据，把它改回 running。
-            rec.update(status="running", error=None)
-        rec.update(fields, updated_at=int(time.time()))
-        _persist_locked({task_id: rec})
+    try:
+        with _lock, _file_lock():
+            _load_locked()
+            rec = _tasks.get(task_id)
+            if rec is None:
+                return
+            if (rec.get("status") == "failed" and rec.get("error") == ORPHAN_ERROR
+                    and rec.get("pid") == os.getpid()):
+                # F-B（T7 复验）：兜底误伤（真·长任务/心跳过期后又续跑）时——**本进程还在报
+                # 进度**就是「它没死」的直接证据，把它改回 running。
+                rec.update(status="running", error=None)
+            rec.update(fields, updated_at=int(time.time()))
+            _persist_locked({task_id: rec})
+    except errors.HomeUnavailable:
+        return
 
 
 def forget(match: Callable[[dict], bool]) -> int:
@@ -552,7 +563,8 @@ def running() -> list[dict]:
 
 
 def status(task_id: str | None = None) -> dict | list:
-    """查询任务；task_id 省略则列出最近 ≤10 条。未知 id 抛 TaskNotFound。
+    """查询任务；task_id 省略则列出最近 ≤10 条。未知 id 抛 TaskNotFound；注册表读不出来（且内存里
+    没有要查的）抛 HomeUnavailable——不把故障答成「空 / 未知」。
 
     每次调用都**重读磁盘**（F2）：两个 MCP server 共享一个 HOME 时，「A 起的任务 B 要
     答得上来」是跨进程可靠性的最低要求。core 只抛项目异常，对外形状（MCP 的
@@ -560,7 +572,15 @@ def status(task_id: str | None = None) -> dict | list:
     """
     flush_unsaved()
     with _lock:
-        _load_locked()
+        readable = _load_locked()
+        # Phase 07：注册表**读不出来**（损坏 / 权限 / I/O 错误）而内存里又没有要查的东西时，不能答
+        # 「空列表 / 未知任务」——那是把真实故障报成「没有任务」，轮询方会据此重起一个别的进程里
+        # 正在跑的任务。缺失文件仍是稳定的空表（`snapshot()` 的 {}）；内存里已有的（本进程登记的）照答。
+        if not readable and (_tasks.get(task_id) is None if task_id else not _tasks):
+            raise errors.HomeUnavailable(
+                f"任务注册表读不出来：{TASKS_FILE}",
+                hint="文件损坏或权限不足（`agent-wechat doctor` 也会报）；下一次登记任务会把它重写修好，"
+                     "在此之前别据此判断任务不存在")
         if task_id:
             task = _tasks.get(task_id)
             if task is None:
