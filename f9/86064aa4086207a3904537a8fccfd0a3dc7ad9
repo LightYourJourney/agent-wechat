@@ -1,0 +1,29 @@
+tests/test_e2e_synthetic_flow.py
+  s_b885f4d47f0229::t_fc320beb524557 22
+docs/CONTRIBUTING.md
+  s_b885f4d47f0229::t_e1d356ea460ec6 45-78
+scripts/check_package.py
+  s_b885f4d47f0229::t_7645252b35bc4b 41-45
+  s_b885f4d47f0229::t_9e45ce328bd3f9 354
+  s_b885f4d47f0229::t_1ca61337d9b183 46
+docs/audit/quality-08-testing.md
+  s_b885f4d47f0229::t_58c13a5a010a26 18,60,74
+  s_b885f4d47f0229::t_15f7eb75364f49 1-17,19-59,61-73,75-148
+  s_b885f4d47f0229::t_c50fb1b3b1cdec 149-168
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f986064aa4086207a3904537a8fccfd0a3dc7ad9",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
