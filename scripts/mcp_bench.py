@@ -236,9 +236,54 @@ async def calls(tmp: pathlib.Path, chats: int, per_chat: int, runs: int = 5,
             lat.append(time.perf_counter() - t)
         out["tools"][label] = {"first_ms": round(lat[0] * 1000, 1), "median_ms": _median_ms(lat),
                               "p95_ms": _p95_ms(lat), **_result_sizes(r)}
+    out["flows"] = await _flows(srv, first["hits"][0])
     out["long_task"] = await _long_task(srv)
     out["first_call"] = await _first_call(srv)
     out["process_peak_rss_mb"] = _peak_rss_mb()     # 含造库与导出的开销，只用来前后对比
+    return out
+
+
+# 典型任务的**脚本化**调用序列（离线，不调模型）：只量「照这个流程走要几次调用、返回合计多少字符 / 估算 token」。
+# 真实 Agent 走哪条路由模型决定，这里不预测；用 `scripts/mcp_agent_eval.py`（会调收费模型）才能量。
+# `$next` = 上一次结果的 next_before_ts；`$key` / `$when` = 样本命中的 msg_key / when。
+FLOWS = {
+    # wechat-reply 0.6.1：一上来读 50 条
+    "reply_simple@skill-0.6.1": [("get_recent_messages", {"contact": "张三", "limit": 50})],
+    # 新流程：先读 15 条，够用就停
+    "reply_simple@skill-05": [("get_recent_messages", {"contact": "张三", "limit": 15})],
+    # 需要背景：旧流程 50 条 + 检索 + 取上下文
+    "reply_background@skill-0.6.1": [
+        ("get_recent_messages", {"contact": "张三", "limit": 50}),
+        ("search_messages", {"query": "会议", "contact": "张三", "limit": 5}),
+        ("get_message_context", {"contact": "张三", "msg_key": "$key"})],
+    # 新流程：15 条 → 再往前 30 条 → 检索 → 小范围上下文
+    "reply_background@skill-05": [
+        ("get_recent_messages", {"contact": "张三", "limit": 15}),
+        ("get_recent_messages", {"contact": "张三", "limit": 30, "before_ts": "$next"}),
+        ("search_messages", {"query": "会议", "contact": "张三", "limit": 5}),
+        ("get_message_context", {"contact": "张三", "msg_key": "$key", "before": 3, "after": 3})],
+    # 限定会话的关键词检索（形态瘦身的收益在这里最直接）
+    "keyword_lookup": [("search_messages", {"query": "会议", "contact": "张三", "limit": 20, "mode": "keyword"})],
+}
+
+
+async def _flows(srv, sample_hit: dict) -> dict:
+    out = {}
+    for name, steps in FLOWS.items():
+        calls_n = chars = tokens = 0
+        nxt = None
+        for tool, args in steps:
+            args = {k: (sample_hit["msg_key"] if v == "$key" else nxt if v == "$next" else v)
+                    for k, v in args.items()}
+            r = await srv.call_tool(tool, args)
+            text = "".join(getattr(c, "text", "") for c in r.content)
+            try:
+                nxt = json.loads(text).get("next_before_ts", nxt)
+            except (ValueError, AttributeError):
+                pass
+            from agent_wechat.mcp_budget import est_tokens as _est_tokens
+            calls_n, chars, tokens = calls_n + 1, chars + len(text), tokens + _est_tokens(text)
+        out[name] = {"calls": calls_n, "chars": chars, "tokens": tokens}
     return out
 
 
