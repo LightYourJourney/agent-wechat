@@ -1,0 +1,40 @@
+tests/test_mcp_server.py
+  s_b885f4d47f0229::t_e7b6928cfcffbc 695-698
+src/agent_wechat/mcp_server.py
+  s_b885f4d47f0229::t_be2f033424a104 251-268,419-420,442-443,492-493,587,600-605,739-742
+docs/TOOLS.md
+  s_b885f4d47f0229::t_517ed3944bdb8c 21-34,483-484,904-905,1249-1250
+docs/MCP_EFFICIENCY.md
+  s_b885f4d47f0229::t_30b5a96e4292f0 60
+src/agent_wechat/usecases/__init__.py
+  s_b885f4d47f0229::t_be2f033424a104 52-53
+tests/test_usecases.py
+  s_b885f4d47f0229::t_33b24c74f87883 797-799,803-808
+docs/TROUBLESHOOTING.md
+  s_b885f4d47f0229::t_517ed3944bdb8c 137,139-142
+docs/USAGE.md
+  s_b885f4d47f0229::t_517ed3944bdb8c 593
+src/agent_wechat/usecases/retrieve.py
+  s_b885f4d47f0229::t_cb0d90daa849ea 361-424,426-428,431,434-446,450-451
+  s_b885f4d47f0229::t_8a69fca1f4a878 10,432-433,447-449
+tests/test_index_state.py
+  s_b885f4d47f0229::t_a47f1667edd50c 44-49
+  s_b885f4d47f0229::t_f818cd7c804d79 126-127
+  s_b885f4d47f0229::t_be2f033424a104 1-43,50-125,128-148
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "667895b2234d4b11be7396745e91683fa725d319",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
