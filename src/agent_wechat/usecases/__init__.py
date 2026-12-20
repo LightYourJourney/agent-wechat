@@ -49,8 +49,8 @@ from .media import (LIMIT_MEDIA, MediaExportResult, MediaRefState, MessageMediaR
 from .memory import (appmsg_rebuild_parts, media_rebuild_refs, msgextra_rebuild,
                      purge_chat_targets)
 from .moments import MomentsExportResult, moments_export
-from .retrieve import (LIMIT_RETRIEVAL, SEMANTIC_WINDOW, SemanticPage, build_vector_index,
-                       index_ready, message_context, search_history, search_messages,
+from .retrieve import (LIMIT_RETRIEVAL, SEMANTIC_WINDOW, IndexState, SemanticPage,
+                       build_vector_index, index_state, message_context, search_history, search_messages,
                        semantic_after_truncation, semantic_search, start_vector_build,
                        task_status, trim_chat_names)
 

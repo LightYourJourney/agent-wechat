@@ -57,7 +57,7 @@ uv run --frozen python scripts/mcp_agent_eval.py --model sonnet --reps 2 --json 
 | 描述去缩进 | `_Server.list_tools` | `inspect.cleandoc` |
 | 返回紧凑 JSON | `_Server.call_tool` | `indent=2` 改为 `separators=(",", ":")`，中文不转义。`json.loads(content[0].text)` 得到的 dict 逐键相同；structuredContent 不动；非 JSON 文本（SDK 的参数校验错误）原样保留 |
 | 媒体查询走主键区间 | `usecases.message_media` | 用会话的 `msg_key` 前缀区间走主键索引，加上 `+m.account` 避免规划器选 `idx_msg_ts`；列谓词照留，答案不变 |
-| `index_ready` 只问「有没有」 | `usecases.retrieve.index_ready` | 改为 `SELECT EXISTS(SELECT 1 FROM messages)` |
+| `index_ready` 只问「有没有」 | `usecases.retrieve.index_ready`（现为按账号的 `index_state`，仍是 `EXISTS`，且只在答案为空时才查） | 改为 `SELECT EXISTS(SELECT 1 FROM messages)` |
 | Skill / 文档里的流程 | `skills/wechat-reply`、USAGE.md、TOOLS.md §1 | 去掉「先 `list_contacts`」这一步，直接用名字调 `get_recent_messages`，重名时再让用户选。补充检索时优先用 `search_messages` 取片段 |
 
 ## 4. 前后对比

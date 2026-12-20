@@ -692,7 +692,10 @@ def test_get_message_media_empty_index_carries_hint(monkeypatch):
     媒体消息」逐字节相同。真实路径：空索引库。"""
     _wx_base(monkeypatch)
     res = mcp_server.get_message_media(contact="张三", account=ACCT)
-    assert res["hint"] == "本地索引为空：请先运行 export_full_history"
+    # 02-C：按账号判。这里索引里一条消息都没有 → 该账号「没有导入记录」（旧文案「本地索引为空」
+    # 只看整张表，别的账号有数据时对本账号一声不吭）
+    assert res["index_state"] == "account_not_imported"
+    assert "export_full_history" in res["hint"] and "一条消息都没有" in res["hint"]
     assert res["counts"] == {"none": 0, "exported": 0, "exportable": 0, "gone": 0}
     assert "error" not in res
 

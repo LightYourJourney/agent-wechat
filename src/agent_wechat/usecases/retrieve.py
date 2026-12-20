@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .. import account as acc_mod
 from .. import errors, messages, retrieval, search, store, tasks, vector
 from . import _core
 from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm,
@@ -357,13 +358,94 @@ def task_status(task_id: str | None = None) -> dict | list:
     return tasks.status(task_id)
 
 
-def index_ready() -> bool:
-    """本地检索库是否已有消息。只读，不建库。空索引的提示文案是 MCP 专属渲染，故不放进用例。"""
+# ---------- 按账号判索引状态 ----------
+
+NO_INDEX = "no_index"                      # 索引库文件不存在
+UNAVAILABLE = "unavailable"                # 存在但读不出来（损坏 / 迁移失败 / 被占用）
+ACCOUNT_NOT_IMPORTED = "account_not_imported"   # 索引可读，但这个账号一条记录都没有
+BUILDING = "building"                      # 这个账号的导出 / 同步正在进行
+INCOMPLETE = "incomplete"                  # 最近一次同步没完整完成
+IMPORTED = "imported"                      # 该账号已有记录（0 命中就是真的没有匹配）
+
+# 会往 `messages` 里写的任务种类（见 `tasks.claim` / `tasks.start` 的调用点）
+_BUILD_KINDS = frozenset({"export", "cli_export", "sync"})
+
+
+@dataclass(frozen=True)
+class IndexState:
+    state: str
+    account: str | None = None
+    detail: str = ""                       # unavailable 的成因 / incomplete 的同步状态
+    task_id: str | None = None             # building 时在跑的任务
+    other_accounts: int = 0                # account_not_imported 时索引里另有几个账号有记录
+
+    def note(self, *, export: str, tasks: str) -> dict:
+        """0 命中时附在信封里的 `index_state` + `hint`；`imported`（真没有匹配）回空 dict。
+
+        `export` / `tasks` 是入口各自的命令名（MCP 的工具名、CLI 的子命令）：文案是入口专属的，
+        用例只给状态，文案里的命令名由入口填（同 `IndexMissing` 的入口后缀约定）。"""
+        who = f"账号 {self.account}" if self.account else "本地索引"
+        if self.state == NO_INDEX:
+            hint = f"本地索引还不存在：请先运行 {export}"
+        elif self.state == UNAVAILABLE:
+            hint = (f"本地索引读不出来（{self.detail}）：这次的 0 命中不代表没有记录，"
+                    "请先修复索引库再重试")
+        elif self.state == BUILDING:
+            hint = (f"{who}的导出 / 同步正在进行（任务 {self.task_id}，用 {tasks} 查进度）："
+                    "还没导完，0 命中可能只是还没导入到，完成后重试")
+        elif self.state == ACCOUNT_NOT_IMPORTED:
+            others = (f"（索引里另有 {self.other_accounts} 个账号有记录）"
+                      if self.other_accounts else "（索引里一条消息都没有）")
+            hint = (f"{who}在本地索引里还没有导入记录{others}：请先运行 {export}，"
+                    "这次的 0 命中不代表没有这类消息")
+        elif self.state == INCOMPLETE:
+            hint = (f"{who}最近一次同步没有完整完成（{self.detail}）：索引可能缺少部分消息，"
+                    f"0 命中不一定代表没有；可重跑 {export} 补齐")
+        else:
+            return {}
+        return {"index_state": self.state, "hint": hint}
+
+
+def index_state(account: str | None = None) -> IndexState:
+    """这个账号的索引处于什么状态：只读，不建库、不迁移。
+
+    取代只看整张 `messages` 有没有数据的旧 `index_ready()`——A、B 已导入、C 没导入时，
+    它对 C 也答「有数据」，于是查 C 的 0 命中与「C 里确实没有匹配」无从区分。
+
+    判定顺序：索引文件不在 → `no_index`；读不出来 → `unavailable`；该账号有导出 / 同步在跑
+    → `building`；该账号一条记录都没有 → `account_not_imported`；最近一次同步没完整完成
+    → `incomplete`；其余 `imported`。`account` 省略 = 当前登录账号；判不出就按「任一账号」判。
+    """
+    acct = _core.norm_text("account", account)
+    if acct is None:
+        try:
+            acct = acc_mod.resolve_account(None)
+        except errors.AccountNotFound:
+            acct = None
     if not store.DB_PATH.exists():
-        return False
+        return IndexState(NO_INDEX, acct)
+    from .. import sync      # 惰性：只为同步终态的状态词（单一来源在 sync），别让每个用例使用者都载入它
+    sync_status: str | None = None
     try:
         with store.open_readonly() as con:
-            # 只问「有没有」：`store.counts` 是三次全表扫描（大索引上几十毫秒），这里用不着
-            return con.execute("SELECT EXISTS(SELECT 1 FROM messages)").fetchone()[0] == 1
-    except Exception:
-        return False
+            where, args = ("WHERE account=?", (acct,)) if acct else ("", ())
+            has = con.execute(
+                f"SELECT EXISTS(SELECT 1 FROM messages {where})", args).fetchone()[0] == 1
+            others = 0
+            if not has:
+                others = con.execute(
+                    "SELECT count(*) FROM (SELECT DISTINCT account FROM messages)").fetchone()[0]
+            elif acct and store.has_table(con, "sync_state"):
+                sync_status = (store.load_sync_state(con, acct) or {}).get("status")
+    except (sqlite3.Error, errors.AgentWeChatError) as exc:
+        return IndexState(UNAVAILABLE, acct, detail=errors.redact(str(exc)))
+    for t in tasks.running():
+        if t.get("kind") in _BUILD_KINDS and t.get("account") in (None, "", acct):
+            return IndexState(BUILDING, acct, task_id=t.get("id"))
+    if not has:
+        return IndexState(ACCOUNT_NOT_IMPORTED, acct, other_accounts=others)
+    # 最近一次同步没把活干完的终态：`partial` 跳过了分片，其余是中途失败
+    if sync_status in {sync.PARTIAL, sync.FAILED, sync.SOURCE_UNAVAILABLE,
+                       sync.INDEX_UNAVAILABLE, sync.DISK_LOW, sync.DISK_ERROR}:
+        return IndexState(INCOMPLETE, acct, detail=str(sync_status))
+    return IndexState(IMPORTED, acct)
