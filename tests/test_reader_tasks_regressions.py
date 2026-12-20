@@ -175,7 +175,8 @@ def _home(*names: str):
         if n.endswith("/"):
             (home / n.rstrip("/")).mkdir()
         else:
-            (home / n).write_text("x")
+            # tasks.json 写成合法的空注册表：内容随意的桩会被当成「读不出来」，销毁类 fail closed
+            (home / n).write_text("{}" if n == "tasks.json" else "x")
     return home
 
 

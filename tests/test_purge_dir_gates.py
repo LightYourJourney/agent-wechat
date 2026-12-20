@@ -150,21 +150,6 @@ def _seed_no_index(tmp_path, monkeypatch) -> tuple[pathlib.Path, str]:
     return home, md5
 
 
-def test_purge_chat_without_index_replaces_an_unreadable_registry(tmp_path, monkeypatch):
-    """第九轮：无索引的 `purge --chat --yes` 也先 `tasks.claim("purge_chat")`（与有索引时同一道
-    在飞任务闸门）。claim 照 tasks 的既有口径把读不出来的注册表换成新表——里面那份可能
-    指名该会话的旧内容随之消失，核查读得出来、也查不到痕迹，退 0。"""
-    _seed_no_index(tmp_path, monkeypatch)
-    tasks.TASKS_FILE.write_text("{ not json victim")
-
-    with pytest.raises(SystemExit) as ei:
-        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
-
-    assert ei.value.code == 0
-    reg = json.loads(tasks.TASKS_FILE.read_text())
-    assert "victim" not in json.dumps(reg)
-
-
 def test_purge_chat_without_index_refuses_while_a_task_is_running(
         tmp_path, monkeypatch, capsys):
     """第九轮：无索引时也走在飞任务闸门——导出正在跑就拒绝（它可能在清完之后把记录写回来）。"""

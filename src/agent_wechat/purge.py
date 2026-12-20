@@ -770,11 +770,14 @@ def execute(plan: PurgePlan) -> PurgeReport:
         # 记录进 claim 前的整树体积（供 --all 计算 freed，不把本次 claim 临时写入的 tasks.json 算进去）
         pre_size = _tree_size(private.HOME_DIR) if plan.all_ else 0
         with contextlib.ExitStack() as stack:
-            # **只容忍「登记不进注册表」**（任务表坏了、写不动）：那时没有互斥、照常删。
+            # **只容忍「登记不进注册表」**（写不动）：那时没有互斥、照常删。读不出来（损坏 / 无权限）
+            # 不在此列——看不见别的进程的在飞任务，fail closed（`tasks.registry_unreadable`）。
             # 此前 try 包住的是整个 `_execute_locked`——删到一半抛 OSError 也会落进这里，
             # 对着已经半删的树在**没有 claim** 的情况下整个再跑一遍。
             try:
                 own: str | None = stack.enter_context(tasks.claim("purge"))
+            except errors.PurgeRefused:
+                raise                     # 注册表读不出来：销毁类 fail closed，不当成「登记不进」放行
             except (OSError, errors.AgentWeChatError):
                 own = None
             try:
@@ -847,10 +850,8 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
                  "请先处理那些链接（`ls -li` 看 inode 相同的就是）再重试")
 
     # 在飞任务检查（排除本次 claim 自身）：避免导出/向量构建/同步中途被整库删掉或删后写回。
-    try:
-        running = [t for t in tasks.running() if t.get("id") != own_task]
-    except Exception:                     # noqa: BLE001
-        running = []
+    # 注册表读不出来 → `PurgeRefused`（fail closed）：不能把「看不见」当成「没有」。
+    running = [t for t in tasks.running(strict=True) if t.get("id") != own_task]
     if running:
         kinds = sorted({t.get("kind") or "?" for t in running})
         raise errors.PurgeRefused(
@@ -1572,10 +1573,7 @@ def execute_chat(plan: ChatPlan) -> tuple[ChatReport, ...]:
 
 def _refuse_if_running(own_task: str) -> None:
     """按会话销毁的在飞任务闸门（排除本次 claim 自身）：有长任务在跑就拒绝。"""
-    try:
-        running = [t for t in tasks.running() if t.get("id") != own_task]
-    except Exception:                     # noqa: BLE001 —— 注册表读不出来不挡删除
-        running = []
+    running = [t for t in tasks.running(strict=True) if t.get("id") != own_task]
     if running:
         kinds = sorted({t.get("kind") or "?" for t in running})
         raise errors.PurgeRefused(

@@ -260,6 +260,20 @@ PURGE_KINDS = ("purge", "purge_chat")
 CLAIM_HEARTBEAT_SECONDS = 600.0
 
 
+def registry_unreadable() -> errors.PurgeRefused:
+    """销毁类操作遇到读不出来的注册表时的拒绝（fail closed）。
+
+    读不出来 = 看不见别的进程登记的在飞任务（导出 / 向量构建 / 同步）：当成「没有任务」放行，
+    删完那些任务照样把数据写回来。所以销毁类拒绝，而不是沿用「保留内存视图、照常落盘」的容错
+    （那是给非销毁类用的：坏文件不能让注册表整体不可用）。hint 给恢复步骤。"""
+    return errors.PurgeRefused(
+        f"任务注册表读不出来（损坏或权限不足）：{TASKS_FILE}——看不见有没有导出 / 向量构建 / 同步在跑，"
+        "拒绝销毁，未做任何删除",
+        hint="先确认没有任务在跑（关掉 MCP server 与终端里的 agent-wechat 进程，"
+             "`pgrep -fl agent-wechat` 应当没有输出）；确认后删掉这个文件（它只是任务进度表，缺失按空表处理）："
+             f"`rm {TASKS_FILE}`，权限问题则先修权限；然后重跑同一条命令")
+
+
 def _refuse_during_purge_locked(kind: str) -> None:
     """有销毁在跑就拒绝新任务入场。**必须在 `_lock` + `_file_lock` 内、`_load_locked()` 之后调**：
     与 purge 的登记在同一把跨进程锁下排队，「purge 先登记」与「本任务先登记」两种顺序各有一方
@@ -355,7 +369,10 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
     rec = {"id": task_id, "kind": kind, "status": "running", "rows": 0,
            "started_at": now, "updated_at": now, "error": None, "pid": os.getpid(), **fields}
     with _lock, _file_lock():
-        _load_locked()
+        readable = _load_locked()
+        if kind in PURGE_KINDS and not readable:
+            # 销毁类 fail closed：不拿内存视图覆写坏文件（那会抹掉别的进程的在飞记录），也不登记
+            raise registry_unreadable()
         _refuse_during_purge_locked(kind)
         _tasks[task_id] = rec
         try:
@@ -549,8 +566,12 @@ def forget(match: Callable[[dict], bool]) -> int:
         return len(drop)
 
 
-def running() -> list[dict]:
+def running(*, strict: bool = False) -> list[dict]:
     """所有 `status == "running"` 的任务。
+
+    `strict=True`（销毁类的在飞闸门用）：注册表**读不出来**就抛 `PurgeRefused`（`registry_unreadable`），
+    不拿内存视图充数；缺失文件仍是稳定的空表。默认 `False`：读不出来沿用内存视图（只读诊断、
+    非销毁类写入者的既有行为）。
 
     **不要用 `status()` 判「有没有在飞的任务」**：那个函数是给展示用的，只回**最近 10 条**
     ——长任务被 10 条更新的任务挤出窗口后就查不到了，判据随之失明。`purge --chat` 的
@@ -558,7 +579,8 @@ def running() -> list[dict]:
     """
     flush_unsaved()
     with _lock:
-        _load_locked()
+        if not _load_locked() and strict:
+            raise registry_unreadable()
         return [t for t in _tasks.values() if t.get("status") == "running"]
 
 
