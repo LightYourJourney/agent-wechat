@@ -116,3 +116,64 @@ def test_a_transient_registry_write_failure_in_progress_does_not_fail_the_task(
     assert reported, "runner 被进度上报的失败打断了"
     assert st["status"] == "done" and st["error"] is None, st
     assert st["rows"] == 25                        # 终值覆盖进度
+
+
+# ---------- 人工数据导入 / 导出的故障注入：不虚假成功、不留半截、可重试且幂等 ----------
+
+def test_import_commit_failure_is_not_reported_as_success_and_retry_is_idempotent(
+        home, tmp_path, monkeypatch):
+    """退出提交失败（磁盘 I/O 错误）：导入必须以项目异常失败、索引里一行都不留、在飞记录释放；
+    故障排除后同一份备份重试得到与首次完全一致的结果（inserted 计数不变）。"""
+    import sqlite3
+
+    _seed()
+    backup = _export(tmp_path)
+    _fresh_home(tmp_path, monkeypatch)
+    with store.open():                      # 先建好新库（建库 / 迁移自己的提交不在注入范围内）
+        pass
+    state = {"fail": True}
+
+    class FailingCommit(sqlite3.Connection):
+        def commit(self):
+            if state["fail"]:
+                raise sqlite3.OperationalError("disk I/O error")
+            return super().commit()
+
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda *a, **kw: real_connect(*a, **{**kw, "factory": FailingCommit}))
+    with pytest.raises(errors.IndexUnavailable):
+        retention.import_manual(backup)
+    state["fail"] = False
+    assert tasks.running() == []
+    with store.open() as con:
+        for t in ("fact_claim", "fact_evidence", "derived_text", "derived_tombstone"):
+            assert con.execute(f"SELECT count(*) FROM {t}").fetchone()[0] == 0, t
+    rep = retention.import_manual(backup)
+    assert rep.tables["fact_claim"]["inserted"] == 4
+    again = retention.import_manual(backup)
+    assert again.tables["fact_claim"]["identical"] == 4 and "inserted" not in again.tables["fact_claim"]
+
+
+def test_export_write_failure_leaves_no_file_and_no_tmp(home, tmp_path, monkeypatch):
+    """备份写盘中途失败（写了一半 ENOSPC）：抛 `ManualBackupError`，目标路径与 tmp 都不留，
+    重试成功——不留一个看似备份、实则残缺的文件。"""
+    import errno
+
+    from helpers import patch_atomic_failure
+
+    _seed()
+    dest = tmp_path / "backup.json"
+    patch_atomic_failure(monkeypatch, lambda p: p.name.startswith("backup.json"),
+                         exc=OSError(errno.ENOSPC, "No space left on device"), partial=True)
+    with pytest.raises(errors.ManualBackupError):
+        retention.export_manual(dest)
+    assert not dest.exists() and not list(tmp_path.glob("backup.json*"))
+    monkeypatch.undo()
+    # monkeypatch.undo 也撤销了 conftest 的隔离 patch：重新来一遍夹具的路径指向
+    h = tmp_path / "home"
+    from agent_wechat import private
+    monkeypatch.setattr(private, "HOME_DIR", h)
+    monkeypatch.setattr(store, "DB_PATH", h / "index.db")
+    monkeypatch.setattr(tasks, "TASKS_FILE", h / "tasks.json")
+    assert retention.export_manual(dest).counts["fact_claim"] == 4
