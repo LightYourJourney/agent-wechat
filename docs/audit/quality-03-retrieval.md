@@ -69,7 +69,7 @@
 文档：`docs/TOOLS.md`（§8 `next_offset` / `semantic_stale`、§6 降级说明、§14 条数与截断/OCR-ASR 来源）、
 `docs/ARCHITECTURE.md`、`docs/TROUBLESHOOTING.md`。未改 CHANGELOG / README / 版本号（交给主代理统一写）。
 
-测试：新增 `tests/test_retrieval_window.py`（77 例）、`tests/test_retrieval_provenance.py`（11 例）、
+测试：新增 `tests/test_retrieval_window.py`（76 例）、`tests/test_retrieval_provenance.py`（11 例）、
 `tests/test_retrieval_consistency.py`（15 例）；改写 `test_retrieval.py`（片段截短）、`test_store.py`（FTS 失同步）、
 `test_mcp_round8.py`（OCR 单路补断言）。
 
