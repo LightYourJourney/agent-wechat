@@ -192,6 +192,38 @@ def group_days(msgs: list[dict]) -> list[dict]:
     return out
 
 
+def body_len(item: dict) -> int:
+    """条目 `content` 的码点数；没有字符串正文返回 0（分段续读的「总长」口径）。"""
+    text = item.get("content")
+    return len(text) if isinstance(text, str) else 0
+
+
+def clip_content(item: dict, start: int, end: int | None = None) -> dict:
+    """条目的 `content` 取 `[start:end]`（Unicode 码点），并在后面补 `content_range: [起, 止, 总]`；
+    整条原样给出（`start == 0` 且取到末尾）或没有字符串正文时返回原对象。各段首尾相接即原文。"""
+    text = item.get("content")
+    if not isinstance(text, str):
+        return item
+    start = min(start, len(text))
+    stop = len(text) if end is None else min(end, len(text))
+    if start == 0 and stop == len(text):
+        return item
+    out: dict[str, Any] = {}
+    for k, v in item.items():
+        out[k] = text[start:stop] if k == "content" else v
+        if k == "content":
+            out["content_range"] = [start, stop, len(text)]
+    return out
+
+
+def cut_first_body(seg_len: int, start: int, build_cut: Callable[[int], Any]) -> int:
+    """起点那条正文自己放不下时的按码点切分：返回最大的截止码点 `seg_end`（`start < seg_end`），
+    使 `build_cut(seg_end)`——该条只给 `[start, seg_end)` 一段的**完整响应**——放得下（再紧也至少多给 1 个码点）。
+    `seg_len` 是正文总码点数，`start` 是已给出的字符数（游标续读）；调用方先判「放不下且 `seg_len - start > 1`」。"""
+    (take,) = fit_axes((Axis(seg_len - start, 1, 1),), lambda c: build_cut(start + c[0]))
+    return start + take
+
+
 def compact_text(text: str) -> str:
     """把 SDK 默认的 `indent=2` JSON 改成紧凑形态，并做 `for_agent` 的形态调整。
     不是 JSON 的原样返回。"""
