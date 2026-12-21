@@ -17,3 +17,5 @@
 - 本机绝对路径（用户名部分）
 
 复现请用合成夹具：仓库测试里的 `wxid_testacct01`、`/Users/you` 那套就是为此准备的。
+
+怎么收集 `status` / `doctor` 诊断输出并脱敏（wxid、路径、聊天内容）：[docs/TROUBLESHOOTING.md §0](../docs/TROUBLESHOOTING.md)。
