@@ -37,6 +37,10 @@ MAX_BATCH = 50
 ENGINE_TIMEOUT = 60
 LOCK_NAME = "derived.lock"
 KINDS = ("ocr", "asr")
+# `derived_text.status` 的取值：这张表的写入（本模块）、备份校验与清单（`retention`）共用，
+# 不各写一份裸字符串。`auto` 是机器识别的，`edited` / `deleted` 是人工的（纠正 / 删除）。
+STATUS_AUTO, STATUS_EDITED, STATUS_DELETED = "auto", "edited", "deleted"
+DERIVED_STATUSES = (STATUS_AUTO, STATUS_EDITED, STATUS_DELETED)
 CLAIM_STATUSES = ("candidate", "confirmed", store.CLAIM_RETRACTED, "disputed")
 
 # msg_type ↔ 派生种类 ↔ 媒体种类：**只有这一份映射**（矩阵/教程/离线路径都引用它）。
@@ -318,15 +322,15 @@ def _insert(con: sqlite3.Connection, *, row: sqlite3.Row, kind: str, text: str,
     cur = con.execute(
         "INSERT INTO derived_text(derivation_id, msg_key, account, chat_id, kind,"
         " text, engine, engine_version, source, quality, status, created_at)"
-        " SELECT ?,?,?,?,?,?,?,?,?,?, 'auto', ?"
+        f" SELECT ?,?,?,?,?,?,?,?,?,?, '{STATUS_AUTO}', ?"
         " WHERE EXISTS (SELECT 1 FROM messages WHERE msg_key = ?)"
         " AND NOT EXISTS (SELECT 1 FROM exclusions.excluded WHERE msg_key IN (?, ?))"
         " AND NOT EXISTS (SELECT 1 FROM derived_tombstone WHERE msg_key IN (?, ?) AND kind = ?)"
         " ON CONFLICT(derivation_id) DO UPDATE SET"
         " text=excluded.text, engine=excluded.engine,"
         " engine_version=excluded.engine_version, source=excluded.source,"
-        " quality=excluded.quality, status='auto', created_at=excluded.created_at"
-        " WHERE derived_text.status = 'auto'",
+        f" quality=excluded.quality, status='{STATUS_AUTO}', created_at=excluded.created_at"
+        f" WHERE derived_text.status = '{STATUS_AUTO}'",
         (f"{row['msg_key']}|{kind}", row["msg_key"], row["account"], row["chat_id"],
          kind, text, engine, version, str(source), quality, now,
          row["msg_key"], row["msg_key"], messages.legacy_key(row["msg_key"]),
@@ -347,11 +351,11 @@ def _unwritten_reason(con: sqlite3.Connection, row: sqlite3.Row, kind: str) -> s
         return "excluded"
     st = con.execute("SELECT status FROM derived_text WHERE derivation_id=?",
                      (f"{key}|{kind}",)).fetchone()
-    if (st is not None and st["status"] == "deleted") or con.execute(
+    if (st is not None and st["status"] == STATUS_DELETED) or con.execute(
             "SELECT 1 FROM derived_tombstone WHERE msg_key IN (?, ?) AND kind=?",
             (key, messages.legacy_key(key), kind)).fetchone():
         return "deleted"
-    if st is not None and st["status"] == "edited":
+    if st is not None and st["status"] == STATUS_EDITED:
         return "edited"
     return "excluded"
 
@@ -427,7 +431,7 @@ def ingest(account: str, chat: str | None = None, *,
                     existing = con.execute(
                         "SELECT status FROM derived_text WHERE derivation_id=?",
                         (f"{row['msg_key']}|{kind}",)).fetchone()
-                    if existing is not None and (existing["status"] in ("edited", "deleted")
+                    if existing is not None and (existing["status"] in (STATUS_EDITED, STATUS_DELETED)
                                                  or not force):
                         # `--force` 重新识别的是**没编辑过**的行（auto）；用户纠正过的与删掉的永不覆盖
                         reason = {"edited": "edited", "deleted": "deleted"}.get(
@@ -563,16 +567,16 @@ def edit_derived(derivation_id: str, text: str, *, now: int | None = None) -> di
     with tasks.claim("derived_edit"), _open_index() as con:
         store.begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
-        if row["status"] == "deleted":
+        if row["status"] == STATUS_DELETED:
             raise errors.DerivedInputError(
                 "这条派生文本已被删除，不能编辑",
                 hint="重新派生需要先清掉墓碑（`derived restore` 未提供，按设计不做）")
         con.execute(
-            "UPDATE derived_text SET text=?, status='edited', edited_at=?"
+            f"UPDATE derived_text SET text=?, status='{STATUS_EDITED}', edited_at=?"
             " WHERE derivation_id=?",
             (text, int(now if now is not None else time.time()), row["derivation_id"]))
         _commit(con)
-    return {"derivation_id": row["derivation_id"], "status": "edited"}
+    return {"derivation_id": row["derivation_id"], "status": STATUS_EDITED}
 
 
 def delete_derived(derivation_id: str, *, now: int | None = None,
@@ -595,7 +599,7 @@ def delete_derived(derivation_id: str, *, now: int | None = None,
                 "该派生文本所属会话不在读取范围内（AGENT_WECHAT_DENY）",
                 hint="从 AGENT_WECHAT_DENY 里去掉它，或改用其它会话")
         con.execute(
-            "UPDATE derived_text SET text='', status='deleted', edited_at=?"
+            f"UPDATE derived_text SET text='', status='{STATUS_DELETED}', edited_at=?"
             " WHERE derivation_id=?", (stamp, row["derivation_id"]))
         con.execute(
             "INSERT INTO derived_tombstone(msg_key, kind, deleted_at)"
@@ -603,7 +607,7 @@ def delete_derived(derivation_id: str, *, now: int | None = None,
             " deleted_at=excluded.deleted_at",
             (row["msg_key"], row["kind"], stamp))
         _commit(con)
-    return {"derivation_id": row["derivation_id"], "status": "deleted"}
+    return {"derivation_id": row["derivation_id"], "status": STATUS_DELETED}
 
 
 # 单次返回上限：统一检索的候选窗口最大 100，再多取 1 条只为探「窗口外还有没有」（`retrieval`）。
@@ -629,7 +633,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     cols = ("SELECT d.derivation_id, d.msg_key, d.chat_id, d.kind, d.text, d.engine, d.status, m.ts,"
             f" {store.SENDER_EXPR} AS sender, m.is_self, m.sender_id, m.{messages.SOURCE_GONE_COLUMN}")
     joins = f" JOIN messages m ON m.msg_key = d.msg_key {store.SENDER_JOIN}"
-    filt = " AND d.status != 'deleted'"
+    filt = f" AND d.status != '{STATUS_DELETED}'"
     args: list[object] = [account]
     if after_ts is not None:
         filt += " AND m.ts >= ?"

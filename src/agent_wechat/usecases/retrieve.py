@@ -496,9 +496,6 @@ BUILDING = "building"                      # 这个账号的导出 / 同步正�
 INCOMPLETE = "incomplete"                  # 最近一次同步没完整完成
 IMPORTED = "imported"                      # 该账号已有记录（0 命中就是真的没有匹配）
 
-# 会往 `messages` 里写的任务种类（见 `tasks.claim` / `tasks.start` 的调用点）
-_BUILD_KINDS = frozenset({"export", "cli_export", "sync"})
-
 
 @dataclass(frozen=True)
 class IndexState:
@@ -590,7 +587,7 @@ def index_state(account: str | None = None) -> IndexState:
     except (sqlite3.Error, errors.AgentWeChatError) as exc:
         return IndexState(UNAVAILABLE, acct, detail=errors.redact(str(exc)))
     for t in tasks.running():
-        if t.get("kind") in _BUILD_KINDS and t.get("account") in (None, "", acct):
+        if t.get("kind") in tasks.BUILD_KINDS and t.get("account") in (None, "", acct):
             return IndexState(BUILDING, acct, task_id=t.get("id"))
     if not has:
         return IndexState(ACCOUNT_NOT_IMPORTED, acct, other_accounts=others)

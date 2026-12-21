@@ -295,6 +295,9 @@ def _persist_locked(changed: dict[str, dict], drop: frozenset[str] = frozenset()
 # 通过检查、开始删除之后才登记的导出 / 同步照样把产物写回去（`purge --chat` 的墓碑只挡索引行，
 # 挡不住 `media/<md5>/` 里的文件；`--all` 之后 `store.open()` 还会把索引库建回来）。
 PURGE_KINDS = ("purge", "purge_chat")
+# 会往 `messages` 里写的任务种类：`index_state` 据此判「这个账号的索引正在建」（building）。
+# 新增写 `messages` 的任务种类要加进来（`tests/test_task_kinds.py` 逼着每个新种类表态）。
+BUILD_KINDS = frozenset({"export", "cli_export", "sync"})
 # 同步任务（`claim`）没有 runner 替它报进度：隔这么久自己刷一次心跳，免得超过
 # STALE_RUNNING_SECONDS 的长操作（全量 OCR/ASR、超大媒体导出）被别的进程当成陈旧记录收割掉，
 # purge 的在飞闸门从此看不见它。

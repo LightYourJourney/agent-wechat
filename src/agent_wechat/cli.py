@@ -502,10 +502,6 @@ def cmd_memory(args: argparse.Namespace) -> int:
     return 0
 
 
-_MANUAL_LABELS = {"fact_claim": "事实主张", "fact_evidence": "事实证据",
-                  "derived_text": "人工编辑 / 删除过的 OCR/ASR 记录", "derived_tombstone": "OCR/ASR 删除墓碑"}
-
-
 def cmd_manual(args: argparse.Namespace) -> int:
     """人工数据（事实记忆、人工编辑 / 删除过的 OCR/ASR 文本、删除墓碑）的本地导出 / 校验 / 恢复。
 
@@ -513,11 +509,12 @@ def cmd_manual(args: argparse.Namespace) -> int:
     备份文件 0600、带计数与 sha256，与 index.db 同级敏感；只在用户显式运行本命令时产生。
     """
     from . import retention
+    table_labels = {t.name: t.label for t in retention.BACKUP_TABLES}
     if args.manual_cmd == "export":
         rep = retention.export_manual(args.file)
         print(f"已导出：{rep.path}（{rep.size:,} 字节，0600）")
         for name, n in rep.counts.items():
-            print(f"  {_MANUAL_LABELS[name]:<24} {n:>7,} 条")
+            print(f"  {table_labels[name]:<24} {n:>7,} 条")
         print(f"sha256：{rep.sha256}")
         print("该文件含你编辑过的文本与事实记忆，与 index.db 同级敏感；用完请自行妥善保管或删除。")
         try:
@@ -536,7 +533,7 @@ def cmd_manual(args: argparse.Namespace) -> int:
                 if back.created_at else "未知")
         print(f"  导出时间 {made}，导出时索引 schema v{back.schema_version or '未知'}")
         for name, n in back.counts.items():
-            print(f"  {_MANUAL_LABELS[name]:<24} {n:>7,} 条")
+            print(f"  {table_labels[name]:<24} {n:>7,} 条")
         print(f"sha256：{back.sha256}（已核对）")
         return 0
     rep = retention.import_manual(args.file)
@@ -548,7 +545,7 @@ def cmd_manual(args: argparse.Namespace) -> int:
               "retracted_for_purge": "证据已被销毁，按 retracted 恢复"}
     for name, stats in rep.tables.items():
         parts = "，".join(f"{labels[k]} {stats[k]:,}" for k in labels if stats.get(k))
-        print(f"  {_MANUAL_LABELS[name]:<24} {parts or '无记录'}")
+        print(f"  {table_labels[name]:<24} {parts or '无记录'}")
     return 0
 
 
