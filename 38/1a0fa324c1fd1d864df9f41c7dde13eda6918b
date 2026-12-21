@@ -1,0 +1,33 @@
+src/agent_wechat/usecases/chat.py
+  s_b885f4d47f0229::t_85c62b13b6710b 976
+src/agent_wechat/media.py
+  s_b885f4d47f0229::t_85c62b13b6710b 1010
+src/agent_wechat/sns_media.py
+  s_b885f4d47f0229::t_acc1f38fed1588 22,532-534,684-685
+  s_b885f4d47f0229::t_85c62b13b6710b 413,497,655,740
+src/agent_wechat/usecases/moments.py
+  s_b885f4d47f0229::t_85c62b13b6710b 59,102
+tests/test_account_scoped_artifacts.py
+  s_b885f4d47f0229::t_acc1f38fed1588 202
+  s_b885f4d47f0229::t_8e0846b7b4903c 301
+src/agent_wechat/artifacts.py
+  s_b885f4d47f0229::t_85c62b13b6710b 29-30,57-62,70-75,87,150
+src/agent_wechat/purge.py
+  s_b885f4d47f0229::t_ccc1f69590599f 1387
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "381a0fa324c1fd1d864df9f41c7dde13eda6918b",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
