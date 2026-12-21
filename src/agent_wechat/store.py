@@ -2893,6 +2893,15 @@ def record_sync_state(con: sqlite3.Connection, account: str, *,
         (account, started_at, finished_at, status, error, stats))
 
 
+def clear_sync_state(con: sqlite3.Connection, account: str, statuses: Iterable[str]) -> None:
+    """删掉该账号的同步终态——仅当它的状态在 `statuses` 里（成功的整账号导出补齐了「没干完」的那次）。
+    不 commit（调用方收口）。"""
+    wanted = list(statuses)
+    ph = ",".join("?" * len(wanted))
+    con.execute(f"DELETE FROM sync_state WHERE account=? AND last_status IN ({ph})",
+                (account, *wanted))
+
+
 def load_sync_state(con: sqlite3.Connection, account: str) -> dict | None:
     row = con.execute(
         "SELECT account, last_started_at, last_finished_at, last_status,"

@@ -10,7 +10,7 @@ import functools
 import pathlib
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import ParamSpec, TypeVar
 
@@ -325,6 +325,12 @@ def legacy_degraded(out_root: pathlib.Path, account: str | None, chat_md5s=None,
         return ()
     return (Degradation(capability="legacy_artifacts", db="", table="", missing_columns=(),
                         drift=False, effect=note),)
+
+
+def skipped_shards(readers: Iterable[reader.MessageReader]) -> list[str]:
+    """这些 reader 上被跳过的（解不开 / 读不了的）消息库的相对路径。`getattr`：测试里的 reader 桩只建模
+    各自用到的状态（同 `sync.run_sync`）。"""
+    return [rel for r in readers for rel, _exc in getattr(r, "skipped_shards", ())]
 
 
 def collect_degradations(rdr: reader.MessageReader) -> tuple[Degradation, ...]:
