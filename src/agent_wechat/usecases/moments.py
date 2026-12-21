@@ -56,7 +56,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     base_root = private.ensure_tree(
         _resolve_out(out_dir) if out_dir else moments.export_root())
     # 账号根：页面与媒体都在 `{朋友圈根}/{ns}` 之下（ADR-0004），另一个账号的朋友圈页不会被覆盖
-    out_root = private.ensure_tree(base_root, artifacts.account_namespace(ctx.account))
+    out_root = artifacts.ensure_account_root(base_root, ctx.account)
     report = moments.MomentsReport()
     if note := artifacts.legacy_moments_notice(base_root, ctx.account):
         report.degraded.append(note)
@@ -99,7 +99,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     report.out_dir = str(out_root)
 
     doc = moments_html.render(kept, report)
-    index = out_root / "index.html"
+    index = artifacts.index_page_in(out_root)
     try:
         private.atomic_write(index, doc.encode("utf-8"))   # 并发/中断不留半截页
     except OSError as exc:

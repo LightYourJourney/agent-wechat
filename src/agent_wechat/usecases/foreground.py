@@ -86,11 +86,11 @@ class IndexlessChatPurge:
 
 
 def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
-                             include_legacy: bool = False) -> IndexlessChatPurge:
+                             cross_account: bool = False) -> IndexlessChatPurge:
     """判据全走 purge 的那一份（`chat_export_dir` / `name_there` / `index_page_listing`）：
     不跟随符号链接、不把 EACCES 吞成「不在」，入口不另写一套存活判据。
 
-    只看**被选账号**（`targets` 的账号）的导出物；旧布局目录（归属不明）仅 `include_legacy`
+    只看**被选账号**（`targets` 的账号）的导出物；旧布局目录（归属不明）仅 `cross_account`
     （= `--all-accounts`）才算在内，否则放进 `legacy` 提示。
 
     `apply` 且导出物都不在时，清掉任务注册表与翻页提示缓存里指名该会话的条目（USAGE「按会话
@@ -123,7 +123,7 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
     except errors.PurgeRefused as exc:
         unknown.append(str(exc))
         legacy = []
-    if include_legacy:
+    if cross_account:
         left += legacy
         legacy = []
         # `--all-accounts`：已不在微信目录、索引里也没有行的账号，其导出目录只能从磁盘上找到

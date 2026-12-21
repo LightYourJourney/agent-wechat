@@ -1007,7 +1007,7 @@ def export_media(account: str, chat_ids: list[str], *, kinds: list[str],
     base_root = private.ensure_tree(pathlib.Path(out_dir) if out_dir else export_root())
     # 账号根：本次所有读写、探测都在 `{输出根}/{ns}` 之下（ADR-0004）——同一联系人在另一个
     # 账号下的产物是另一棵树，互不覆盖、互不冒充「已导出」。
-    out_root = private.ensure_tree(base_root, artifacts.account_namespace(account))
+    out_root = artifacts.ensure_account_root(base_root, account)
     report.out_dir = str(out_root)
     if (note := artifacts.legacy_notice(base_root, account,
                                         (messages.chat_md5(c) for c in chat_ids))):

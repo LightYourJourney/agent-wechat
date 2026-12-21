@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from typing import IO, TYPE_CHECKING
 
-from . import errors, media, moments
+from . import artifacts, errors, media, moments
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -410,7 +410,7 @@ def existing_artifact(out_root: pathlib.Path, kind: str, mon: str, stem: str,
     `not_before`（unix 秒）：给了时只认 `st_mtime` 不早于它的文件（两者都是 epoch 秒，与时区无关）。
     """
     for ext in exts:
-        p = media.out_path(out_root, "media", kind, mon, stem, ext)
+        p = media.out_path(out_root, artifacts.MOMENTS_MEDIA_DIR, kind, mon, stem, ext)
         try:
             st = p.stat() if p.is_file() else None
             if st is not None and st.st_size > 0 and (
@@ -494,7 +494,7 @@ def resolve_post_media(p: moments.SnsPost, out_root: pathlib.Path,
                     report.media_failed += 1
                     out.append(m)
                     continue
-                saved = media.save_artifact(out_root, "media", m.kind, mon, stem, ext, data)
+                saved = media.save_artifact(out_root, artifacts.MOMENTS_MEDIA_DIR, m.kind, mon, stem, ext, data)
                 if saved is None:
                     report.media_failed += 1
                     out.append(m)
@@ -529,8 +529,9 @@ def resolve_post_media(p: moments.SnsPost, out_root: pathlib.Path,
                         elif not media.image_complete(cdata, cext):
                             report.media_failed += 1           # 半截封面：同本体，不落盘
                         else:
-                            csaved = media.save_artifact(out_root, "media", m.kind, mon,
-                                                 f"{stem}_thumb", cext, cdata)
+                            csaved = media.save_artifact(
+                                out_root, artifacts.MOMENTS_MEDIA_DIR, m.kind, mon,
+                                f"{stem}_thumb", cext, cdata)
                             if csaved is None:
                                 report.media_failed += 1
                             else:
@@ -651,7 +652,7 @@ def _comment_emoji(e: moments.SnsCommentEmoji, ctx: _CommentCtx,
             report.comment_media_failed += 1
             report.comment_media_garbage += 1     # 降级说明在收尾处统一写一条
             return e
-        saved = media.save_artifact(ctx.out_root, "media", _CMT_EMOJI, ctx.mon, stem, ext, data)
+        saved = media.save_artifact(ctx.out_root, artifacts.MOMENTS_MEDIA_DIR, _CMT_EMOJI, ctx.mon, stem, ext, data)
         if saved is None:
             seen[e.url] = EmojiOutcome(e.md5, None, media.FETCH_FAILED)
             report.comment_media_failed += 1
@@ -680,8 +681,8 @@ def _reuse_emoji(prior: EmojiOutcome, e: moments.SnsCommentEmoji, ctx: _CommentC
     except OSError:
         report.comment_media_failed += 1
         return None
-    saved = media.save_artifact(ctx.out_root, "media", _CMT_EMOJI, ctx.mon, stem,
-                                prior.saved.suffix.lstrip("."), data)
+    saved = media.save_artifact(ctx.out_root, artifacts.MOMENTS_MEDIA_DIR, _CMT_EMOJI, ctx.mon,
+                                stem, prior.saved.suffix.lstrip("."), data)
     if saved is None:
         report.comment_media_failed += 1
     return saved
@@ -736,7 +737,7 @@ def _comment_image(m: moments.SnsMedia, ctx: _CommentCtx,
             if not media.image_complete(data, ext):
                 report.comment_media_failed += 1      # 半截图：算失败、不落盘，下次重下
                 return m
-            saved = media.save_artifact(ctx.out_root, "media", _CMT_IMAGE, ctx.mon, stem, ext, data)
+            saved = media.save_artifact(ctx.out_root, artifacts.MOMENTS_MEDIA_DIR, _CMT_IMAGE, ctx.mon, stem, ext, data)
             if saved is None:
                 report.comment_media_failed += 1
                 return m

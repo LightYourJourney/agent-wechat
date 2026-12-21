@@ -502,10 +502,6 @@ def cmd_memory(args: argparse.Namespace) -> int:
     return 0
 
 
-_MANUAL_LABELS = {"fact_claim": "事实主张", "fact_evidence": "事实证据",
-                  "derived_text": "人工编辑 / 删除过的 OCR/ASR 记录", "derived_tombstone": "OCR/ASR 删除墓碑"}
-
-
 def cmd_manual(args: argparse.Namespace) -> int:
     """人工数据（事实记忆、人工编辑 / 删除过的 OCR/ASR 文本、删除墓碑）的本地导出 / 校验 / 恢复。
 
@@ -513,11 +509,12 @@ def cmd_manual(args: argparse.Namespace) -> int:
     备份文件 0600、带计数与 sha256，与 index.db 同级敏感；只在用户显式运行本命令时产生。
     """
     from . import retention
+    table_labels = {t.name: t.label for t in retention.BACKUP_TABLES}
     if args.manual_cmd == "export":
         rep = retention.export_manual(args.file)
         print(f"已导出：{rep.path}（{rep.size:,} 字节，0600）")
         for name, n in rep.counts.items():
-            print(f"  {_MANUAL_LABELS[name]:<24} {n:>7,} 条")
+            print(f"  {table_labels[name]:<24} {n:>7,} 条")
         print(f"sha256：{rep.sha256}")
         print("该文件含你编辑过的文本与事实记忆，与 index.db 同级敏感；用完请自行妥善保管或删除。")
         try:
@@ -536,7 +533,7 @@ def cmd_manual(args: argparse.Namespace) -> int:
                 if back.created_at else "未知")
         print(f"  导出时间 {made}，导出时索引 schema v{back.schema_version or '未知'}")
         for name, n in back.counts.items():
-            print(f"  {_MANUAL_LABELS[name]:<24} {n:>7,} 条")
+            print(f"  {table_labels[name]:<24} {n:>7,} 条")
         print(f"sha256：{back.sha256}（已核对）")
         return 0
     rep = retention.import_manual(args.file)
@@ -548,7 +545,7 @@ def cmd_manual(args: argparse.Namespace) -> int:
               "retracted_for_purge": "证据已被销毁，按 retracted 恢复"}
     for name, stats in rep.tables.items():
         parts = "，".join(f"{labels[k]} {stats[k]:,}" for k in labels if stats.get(k))
-        print(f"  {_MANUAL_LABELS[name]:<24} {parts or '无记录'}")
+        print(f"  {table_labels[name]:<24} {parts or '无记录'}")
     return 0
 
 
@@ -1088,6 +1085,10 @@ def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
         # 印「all」与下面 loose 行第一列同形：那一列的含义本来就是「按哪个范围删得掉它」。
         print(f"  {i.artifact.scope or 'all':<7} {i.artifact.path}  {size:>10}  "
               f"{'敏感' if i.artifact.sensitive else '否':<4} {i.artifact.rebuild}{mark}")
+    if any(i.artifact.scope in ("media", "moments") for i in plan.items):
+        # 这两个范围一直是整棵树、跨所有账号删（产物按账号分目录后也一样）：表里只有一行路径，
+        # 看不出会连别的账号和旧布局（归属不明）的产物一起删，要明说。
+        print("  范围：全部账号（含旧布局产物）")
     for e in plan.loose:
         # 走到这里的一定是**没有拥有者**的条目：有拥有者的（含没有开关的 models/、
         # tasks.json）都被 plan() 排进了 items。所以敏感度写「未知」而不是留空——这张表里
@@ -1282,7 +1283,7 @@ def _render_chat_plan(plan: purge.ChatPlan, query: str, *, all_accounts: bool = 
     for d in legacy:
         # 旧布局（`media/<md5>/`）归属不明：只有跨账号授权才删，否则明说「没动」。
         print(f"  旧布局  {d}   归属账号不明（旧版按会话 md5 共享），"
-              + ("--all-accounts 已授权，一并删除" if plan.include_legacy
+              + ("--all-accounts 已授权，一并删除" if plan.cross_account
                  else "**不在本次范围内，不会删除**；确认只属于本次账号后可手工处理，"
                       "或加 --all-accounts 一并销毁"))
     print(f"  随后列入永久排除：{sum(e.tombstone for e in plan.entries):,} 条"
@@ -1394,7 +1395,7 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
         print(f"索引库不在（{store.DB_PATH}）——没有活消息可删；"
               "要解除排除请加 --undo。", file=sys.stderr)
         res = usecases.purge_chat_without_index(targets, apply=args.yes,
-                                                include_legacy=args.all_accounts)
+                                                cross_account=args.all_accounts)
         # **导出物与索引库无关**：它落在 `media/<会话md5>/` 下，索引库不在并不会让它消失。
         # 不说这句，用户会把「没有活消息可删」读成「这个会话在本工具里什么都不剩了」（M-3）。
         if res.legacy:
@@ -1416,7 +1417,7 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
         if res.residue:
             print("核查：仍有指名该会话的痕迹：" + "；".join(res.residue), file=sys.stderr)
         return 0 if res.ok else 1
-    plan = purge.plan_chat(targets, include_legacy=args.all_accounts)
+    plan = purge.plan_chat(targets, cross_account=args.all_accounts)
     _render_chat_plan(plan, args.chat, all_accounts=args.all_accounts)
     if not args.yes:
         print("\n未删除任何文件。加 --yes 执行。")
@@ -1690,11 +1691,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--extras", action="store_true",
                     help="index.db 里的位置 / 名片载荷（msg_extras 表，按行删；`extras rebuild` 可重建）")
     sp.add_argument("--media", action="store_true",
-                    help="媒体与聊天导出（HOME_DIR/media：解密后的图片/视频/语音，及 HTML/MD）")
-    sp.add_argument("--moments", action="store_true", help="朋友圈导出（HOME_DIR/moments）")
+                    help="媒体与聊天导出（HOME_DIR/media：解密后的图片/视频/语音，及 HTML/MD）；整棵树、全部账号，含旧布局")
+    sp.add_argument("--moments", action="store_true",
+                    help="朋友圈导出（HOME_DIR/moments）；整棵树、全部账号，含旧布局")
     sp.add_argument("--tmp", action="store_true", help="解密临时目录")
     sp.add_argument("--all", action="store_true",
-                    help="整个 ~/.agent-wechat（含 models/ 与散落文件），与具名范围互斥")
+                    help="整个 ~/.agent-wechat（含 models/ 与散落文件；全部账号，含旧布局），与具名范围互斥")
     sp.add_argument("--chat", metavar="会话",
                     help="按会话销毁（username 或展示名），与具名范围互斥")
     sp.add_argument("--undo", action="store_true",
@@ -1716,7 +1718,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="逗号分隔：image,voice,video,sticker"
                           "（默认前三项；sticker 需配 --with-cdn 才取得到本体）")
     msp.add_argument("--months", default=None, help="逗号分隔的 YYYY-MM（默认不限）")
-    msp.add_argument("--out", default=None, help="输出目录（默认 ~/.agent-wechat/media/）")
+    msp.add_argument("--out", default=None, help="输出根（默认 ~/.agent-wechat/media/）；产物写在其下的 acct-<账号哈希>/ 里")
     msp.add_argument("--limit", type=int, default=2000, help="本次最多新增文件数（已存在的不计）")
     msp.add_argument("--force", action="store_true",
                      help="忽略已存在的产物，全部重做（默认跳过）")
@@ -1729,7 +1731,7 @@ def build_parser() -> argparse.ArgumentParser:
     msp.add_argument("--chat", required=True, help="会话（名字或 username）")
     msp.add_argument("--keys", default=None, help="逗号分隔的 msg_key（默认整个会话）")
     msp.add_argument("--months", default=None, help="逗号分隔的 YYYY-MM")
-    msp.add_argument("--out", default=None, help="产物根（默认 ~/.agent-wechat/media/）")
+    msp.add_argument("--out", default=None, help="产物根（默认 ~/.agent-wechat/media/）；只读其下该账号的 acct-<账号哈希>/")
     msp.add_argument("--limit", type=int, default=200, help="最多回答几条（1-500）")
     msp.add_argument("--cursor", default=None,
                      help="翻页游标（上一页末尾提示的那一串，原样传入）")
@@ -1747,7 +1749,7 @@ def build_parser() -> argparse.ArgumentParser:
     esp.add_argument("--with-media", action="store_true",
                      help="联网下载远程媒体本体（默认关闭，不联网；开启后本机媒体总量约 1.5 GiB，"
                           "其中本期新增约 0.62 GiB）")
-    esp.add_argument("--out", help="输出目录（默认 $AGENT_WECHAT_HOME/moments）")
+    esp.add_argument("--out", help="输出根（默认 $AGENT_WECHAT_HOME/moments）；页面与媒体写在其下的 acct-<账号哈希>/ 里")
     esp.add_argument("--limit", type=int, default=2000, help="最多导出动态数（下界 1，无上界）")
     esp.add_argument("--account", help="账号目录名")
     esp.set_defaults(fn=cmd_moments_export)
@@ -1760,17 +1762,17 @@ def build_parser() -> argparse.ArgumentParser:
     esp.add_argument("--limit", type=int, default=500,
                      help="最多导出范围内最近 N 条（默认 500）")
     esp.add_argument("--format", default="html,md", help="逗号分隔，html / md（默认两者）")
-    # --out 必须与 media export 同根：产物在 {--out}/{chat_md5}/chat/ 下，媒体以相对路径
-    # 引用它**同级**的既有媒体树（{--out}/{chat_md5}/image|voice|video/…）。
+    # --out 必须与 media export 同根：产物在 {--out}/{ns}/{chat_md5}/chat/ 下，媒体以相对路径
+    # 引用它**同级**的既有媒体树（{--out}/{ns}/{chat_md5}/image|voice|video/…，ns = acct-<账号哈希>）。
     esp.add_argument("--out", default=None,
-                     help="输出根（默认 $AGENT_WECHAT_HOME/media，与 media export 同根）")
+                     help="输出根（默认 $AGENT_WECHAT_HOME/media，与 media export 同根）；产物写在其下的 acct-<账号哈希>/ 里")
     esp.add_argument("--account")
     esp.set_defaults(fn=cmd_chat_export)
 
     isp = csp.add_parser("index", help="列出已导出的会话，生成 {--out}/index.html 索引页")
     # 与 `chat export` 同根：索引页链到的是**同一个 --out** 下的会话产物。
     isp.add_argument("--out", default=None,
-                     help="输出根（默认 $AGENT_WECHAT_HOME/media，与 chat/media export 同根）")
+                     help="输出根（默认 $AGENT_WECHAT_HOME/media，与 chat/media export 同根）；总目录页写在其下的 acct-<账号哈希>/ 里")
     isp.add_argument("--account")
     isp.set_defaults(fn=cmd_chat_index)
 
