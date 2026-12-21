@@ -180,10 +180,14 @@ sudo chown -R "$USER" ~/.agent-wechat
 读不出来就**拒绝销毁、什么都不删**（不会把坏文件覆写掉）。恢复：
 
 1. 确认没有任务在跑——关掉 MCP server，`pgrep -fl agent-wechat` 应当没有输出；
-2. 删掉坏文件：`rm ~/.agent-wechat/tasks.json`（缺失按空表处理，丢的只是任务历史）；权限问题则先修权限；
+2. 删掉坏文件与它的留底（有哪个删哪个，报错里会列出实际存在的）：
+   `rm ~/.agent-wechat/tasks.json ~/.agent-wechat/tasks.json.unreadable`（缺失按空表处理，丢的只是任务历史）；权限问题则先修权限；
 3. 重跑同一条 `purge` 命令。
 
-`agent-wechat doctor` 的 problems 里会列「任务注册表读不出来」，MCP 的 `get_task_status` 在同一情形下也会报读不出来。导出 / 同步等非销毁操作遇到坏文件会自己重写修好，不需要手工处理。
+`agent-wechat doctor` 的 problems 里会列「任务注册表读不出来」，MCP 的 `get_task_status` 在同一情形下也会报读不出来
+（只有本进程自己登记的任务还答得出来）。导出 / 同步等非销毁操作遇到坏文件会**先把它改名留底**为
+`tasks.json.unreadable` 再建新表继续工作，不需要手工处理；但这一刻别的进程登记的在飞任务已经看不见了，
+所以留底还在时 `purge` 仍然拒绝（doctor 也会提示），直到按上面的步骤确认没有任务在跑、删掉留底。
 
 ## 3. 检索相关
 

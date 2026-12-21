@@ -133,12 +133,24 @@ def test_missing_registry_is_an_empty_one_not_a_refusal(home):
         assert tasks.running(strict=True)[0]["id"] == own
 
 
-def test_non_destructive_behaviour_is_unchanged_on_a_corrupt_registry(home):
-    """只读 / 写盘类不 fail closed：claim 照旧把坏文件修好，`running()` 照旧不抛，`status()` 照旧报故障。"""
+def test_non_destructive_behaviour_on_a_corrupt_registry(home):
+    """只读 / 写盘类不 fail closed：`running()` 照旧不抛，`status()` 照旧报故障，非销毁登记照旧成功。
+
+    终审 C 改了一处契约：旧版 claim 直接把坏文件「修好」（覆写成只含自己的新表），那一刻别的进程的在飞
+    记录就永久抹掉了，随后销毁类的闸门放行。现在非销毁登记先把坏文件**改名留底**为
+    `tasks.json.unreadable` 再写新表——登记仍成功（Phase 07 D1：进度写失败不把已提交任务记失败），
+    但留底在时 `running(strict=True)` 与销毁类 claim 继续拒绝，直到人确认没有任务在跑后删掉留底。"""
     _corrupt(home)
     assert tasks.running() == []
     with pytest.raises(errors.HomeUnavailable):
         tasks.status()
     with tasks.claim("sync", account="a") as tid:
-        assert tid in json.loads((home / "tasks.json").read_text())      # 坏文件被重写修好
+        assert tid in json.loads((home / "tasks.json").read_text())      # 新表可用
+    assert (home / "tasks.json.unreadable").read_bytes() == CORRUPT      # 坏文件原样留底，不是被抹掉
     assert tasks.status() == []
+    with pytest.raises(errors.PurgeRefused, match="tasks.json.unreadable"):
+        tasks.running(strict=True)
+    with pytest.raises(errors.PurgeRefused), tasks.claim("purge"):
+        pytest.fail("留底在时销毁类不许登记")
+    (home / "tasks.json.unreadable").unlink()                            # 人确认后删掉留底
+    assert tasks.running(strict=True) == []
