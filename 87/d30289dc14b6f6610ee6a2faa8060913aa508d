@@ -1,0 +1,31 @@
+docs/audit/quality-10-review-c-fixes.md
+  s_b885f4d47f0229::t_04f4b011629c54 1-7,9-11,13-52,54-56
+  s_b885f4d47f0229::t_c5b665e1ea2ae4 12
+  s_b885f4d47f0229::t_89189c9791731e 8,53
+src/agent_wechat/usecases/_core.py
+  s_b885f4d47f0229::t_b87e72ee91d5ea 220
+src/agent_wechat/retention.py
+  s_b885f4d47f0229::t_872eeb6f03d633 165
+src/agent_wechat/artifacts.py
+  s_b885f4d47f0229::t_b87e72ee91d5ea 32
+docs/CHANGELOG.md
+  s_b885f4d47f0229::t_084aa3c7c513cb 34-36
+tests/test_final_review_c.py
+  s_b885f4d47f0229::t_9fd2b207bd0ee2 5-7,18,198-232
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "87d30289dc14b6f6610ee6a2faa8060913aa508d",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
