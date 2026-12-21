@@ -2362,11 +2362,19 @@ def test_core_index_hints_name_no_entry_specific_commands():
     # `usecases` 2026-11-21 拆成包：`getsource` 只读得到一个 `__init__.py`，得扫整个目录。
     src = "\n".join(p.read_text(encoding="utf-8")
                      for p in sorted(pathlib.Path(usecases.__file__).parent.glob("*.py")))
-    hints = re.findall(r'hint="索引库可能损坏；[^"]*"', src)
+    hints = re.findall(r'"索引库可能损坏；[^"]*"', src)
     # Phase 06 把原先四处手写的构造收进 `_core.index_unavailable`：现在只有这一条字面量
     assert len(hints) == 1, f"核心 hint 应只剩 `_core.index_unavailable` 一条，实际 {len(hints)}"
     for h in hints:
         assert "export_full_history" not in h and "agent-wechat" not in h, h
+    # 行为同测：锁 / 损坏两条分支的最终 hint 都不带入口专属命令名
+    import sqlite3
+
+    from agent_wechat.usecases import _core
+    for exc in (sqlite3.OperationalError("database is locked"),
+                sqlite3.DatabaseError("file is not a database")):
+        h = _core.index_unavailable(exc).hint
+        assert "export_full_history" not in h, h
 
 
 def test_render_degradations_marks_only_real_drift(capsys):
