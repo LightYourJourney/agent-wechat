@@ -1251,6 +1251,9 @@ class ChatPlan:
     include_legacy: bool = False
     # 索引 / 排除清单 / 磁盘上也有本会话、但**不在本次范围内**的账号（只提示，不动）。
     other_accounts: tuple[str, ...] = ()
+    # `media/<账号目录>/<md5>/` 里账号**已不在微信目录、索引与排除清单里也没有它**的那些（账号名无从反推，
+    # 只知道目录）。与旧布局同一授权：只有 `include_legacy`（= `--all-accounts`）才进删除面与核查。
+    other_namespace_dirs: tuple[pathlib.Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1364,7 +1367,7 @@ def _export_roots(plan: ChatPlan) -> tuple[pathlib.Path, ...]:
     """本次计划**会删**的导出目录：各账号目录；`include_legacy` 时再加旧布局目录。去重保序。"""
     dirs = [e.export_dir for e in plan.entries]
     if plan.include_legacy:
-        dirs += plan.legacy_dirs
+        dirs += plan.legacy_dirs + plan.other_namespace_dirs
     return tuple(dict.fromkeys(dirs))
 
 
@@ -1380,7 +1383,11 @@ def _live_index_pages(plan: ChatPlan) -> tuple[pathlib.Path, ...]:
         page = legacy_index_page_listing(e.chat_id for e in plan.entries)
         if page is not None:
             pages.append(page)
-    return tuple(pages)
+        for d in plan.other_namespace_dirs:
+            page = _page_listing(d.parent / "index.html", (e.chat_id for e in plan.entries))
+            if page is not None:
+                pages.append(page)
+    return tuple(dict.fromkeys(pages))
 
 
 def _check_export_root_is_sane() -> None:
@@ -1396,6 +1403,53 @@ def _check_export_root_is_sane() -> None:
         raise errors.PurgeRefused(
             f"无法确认导出目录是否落在微信容器内，拒绝销毁：{root}",
             hint="请先修正父目录权限后重试")
+
+
+def _check_export_dir_is_sane(d: pathlib.Path) -> None:
+    """要删的**会话目录**本身的闸门：解析后不得落进微信容器（True 与判不出来 None 都拒绝），
+    且它的父级——账号目录这一层——不得是符号链接。
+
+    `_check_export_root_is_sane` 只判 `media/` 根；ADR-0004 在根与会话目录之间加了账号目录这一层，
+    它若被换成指向容器的链接，`rmtree(media/<账号目录>/<md5>)` 会顺着它删进微信的同名目录，而
+    `_escaping_links` 只看会话目录自身及其内部、不查父级。非容器的链接也一并拒绝：删进去的东西
+    无法证明在本工具的范围内。旧布局目录的父级就是 `media/` 根，根的链接由上面那道闸判。
+    只补不放：根闸门与 `_escaping_links` 照旧。"""
+    verdict = private.container_verdict(d)
+    if verdict is True:
+        raise errors.PurgeRefused(
+            f"拒绝销毁落在微信容器（或其上级目录）的导出目录：{d}",
+            hint="检查数据目录下 media/ 内的账号目录是否为指向微信容器的符号链接；微信容器是只读的")
+    if verdict is None:
+        raise errors.PurgeRefused(
+            f"无法确认导出目录是否落在微信容器内，拒绝销毁：{d}",
+            hint="请先修正父目录权限后重试")
+    if d.parent != media.export_root() and d.parent.is_symlink():
+        raise errors.PurgeRefused(
+            f"拒绝销毁账号目录是符号链接的导出目录：{d.parent} → {_link_target(d.parent)}",
+            hint="`media/` 里的账号目录应是真目录；链接会让删除落到本工具范围之外，请手工处理该链接后重试")
+
+
+def unlisted_namespace_dirs(chat_ids: Iterable[str],
+                            known: Iterable[pathlib.Path]) -> tuple[pathlib.Path, ...]:
+    """`media/acct-*/<md5>/` 里这些会话的目录中、**不在 `known`** 的那些（名字还在的，含符号链接）。
+    账号已不在微信目录、索引与排除清单里也没有它时，只有磁盘上的这些目录还指名该会话；
+    `--all-accounts` 要把它们并进删除面与核查。导出根不存在 → 空；读不了目录 → 抛 OSError。"""
+    root = media.export_root()
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return ()
+    skip = set(known)
+    md5s = list(dict.fromkeys(messages.chat_md5(c) for c in chat_ids))
+    out = []
+    for name in names:
+        if not layout.is_namespace_dir(name):
+            continue
+        for md5 in md5s:
+            d = root / name / private.safe_part(md5)
+            if d not in skip and name_there(d):
+                out.append(d)
+    return tuple(out)
 
 
 def plan_chat(resolved: list[dict], *, include_legacy: bool = False) -> ChatPlan:
@@ -1436,14 +1490,20 @@ def plan_chat(resolved: list[dict], *, include_legacy: bool = False) -> ChatPlan
                 counts = store.chat_row_counts(con, item["account"], item["chat_id"])
             md5 = messages.chat_md5(item["chat_id"])
             d = chat_export_dir(item["account"], item["chat_id"])   # 与 CLI 那条路同一个出处（见本函数）
+            _check_export_dir_is_sane(d)
             exists = d.exists()
             entries.append(ChatEntry(
                 item["account"], item["chat_id"], md5, counts, counts["messages"],
                 d, exists, _tree_size(d) if exists and not d.is_symlink() else 0))
         chat_ids = [e.chat_id for e in entries]
+        other_ns = (unlisted_namespace_dirs(chat_ids, (e.export_dir for e in entries))
+                    if include_legacy else ())
         base = ChatPlan(
             tuple(entries), (), legacy_export_dirs(chat_ids), legacy_index_page_listing(chat_ids),
-            include_legacy, tuple(resolved[0].get("other_accounts", ())) if resolved else ())
+            include_legacy, tuple(resolved[0].get("other_accounts", ())) if resolved else (),
+            other_ns)
+        for d in _export_roots(base):
+            _check_export_dir_is_sane(d)
         pages = _live_index_pages(base)
     except (sqlite3.Error, OSError, errors.IndexUnavailable, errors.SchemaMigrationError) as exc:
         # 索引打不开/读不了（损坏、权限、被别的进程占着）时，裸 `sqlite3.DatabaseError` /
@@ -1595,6 +1655,16 @@ def forget_chat_traces_gated(chat_ids: Iterable[str],
         forget_chat_traces(ids, accounts)
 
 
+def _ann_residue_left(account: str) -> bool:
+    """该账号现在有没有 `verify_chat` 会报的 ANN 残留（同一个 `vector.ann_residue`）。读不出来按「没有」
+    算——不因此无谓地作废账号的 ANN；真有残留时核查那一侧照样读不出来并报出。"""
+    try:
+        with store.readonly_scope(), _open_index() as con:
+            return bool(vector.ann_residue(con, account))
+    except (sqlite3.Error, OSError, errors.AgentWeChatError):
+        return False
+
+
 def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...]:
     """执行：**墓碑先落，然后才删**，两段式（spec §5.4）。
 
@@ -1617,6 +1687,8 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
     index_pages = _live_index_pages(plan)
     # 逃逸链接与硬链接闸门：**必须在任何删除/提交之前**。
     try:
+        for d in _export_roots(plan):
+            _check_export_dir_is_sane(d)
         links = _escaping_links(plan)
         hard = _hardlinked_entries(plan)
     except OSError as exc:
@@ -1698,7 +1770,11 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
             # `store.delete_chat` 里换过，下一次向量构建按删后的向量重建）。删不掉由核查报出。
             # 索引里该账号对本会话一行都没有（只为删导出物而设的目标）时不碰任何账号级向量产物：
             # 否则会无谓地让这个账号的整份 ANN 作废、下次重建。
-            if e.account and any(e.counts.values()):
+            #
+            # 判据与核查同源：计数非零，**或** `vector.ann_residue` 非空（该账号有与当前向量状态对不上的
+            # ANN 文件）。只看计数的话，上一次删行已提交、ANN 没删掉（EACCES / 进程被杀）时重跑计数全 0，
+            # 就再也不删，而核查无条件查残留——永久 ❌；反过来零计数目标撞上陈旧 ANN 又会被报成本次残留。
+            if e.account and (any(e.counts.values()) or _ann_residue_left(e.account)):
                 # `drop_ann` 的容器写闸会抛 `PrivateArtifactRefused`（AgentWeChatError，非
                 # OSError）：删行已提交，这里漏接会跳过导出物删除与后续账号，核查也跑不到。
                 # 吞掉并继续——核查的 ANN 残留一项会把它报出来。
@@ -1743,7 +1819,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
     if plan.include_legacy:
         # 跨账号授权（--all-accounts）覆盖旧布局目录：归属不明，可能属于任何账号。失败不抛，
         # 核查（`export_dirs`）会把还在的列出来；不在授权内时一个字都不碰。
-        for d in plan.legacy_dirs:
+        for d in (*plan.legacy_dirs, *plan.other_namespace_dirs):
             _remove_export_dir(d)
     for index_page in index_pages:
         if not index_page.is_symlink():
@@ -1851,8 +1927,13 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
         # errno 里），那也要翻成 PurgeRefused，不许裸穿、更不许被吞成「不在」。
         surviving = tuple(d for d in _export_roots(plan) if name_there(d))
         # 不在授权范围内、故意没动的旧布局目录：只提示，不算残留
-        untouched = () if plan.include_legacy else tuple(
-            d for d in plan.legacy_dirs if name_there(d))
+        # 旧总目录页同口径：计划表会印它「不会删除」，核查也得说「没动」（重算当下是否仍列着本会话）
+        untouched: tuple[pathlib.Path, ...] = ()
+        if not plan.include_legacy:
+            untouched = tuple(d for d in plan.legacy_dirs if name_there(d))
+            legacy_page = legacy_index_page_listing(e.chat_id for e in plan.entries)
+            if legacy_page is not None and name_there(legacy_page):
+                untouched += (legacy_page,)
         # 重算当下总目录页（含 plan→execute 期间新建或未能删除的符号链接页）
         for live_index in _live_index_pages(plan):
             if name_there(live_index):

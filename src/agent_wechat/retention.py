@@ -290,24 +290,31 @@ class BackupTable:
     pk: tuple[str, ...]
     not_null: tuple[str, ...]
     where: str = ""
+    # 列类型（与表的列亲和性一致：TEXT 列只会是 str、INTEGER 列只会是 int、REAL 列是 int / float）：
+    # 校验认它，所以通过 `load_backup` 的文件，`import_manual` 不会在类型上炸。其余列都是 str。
+    ints: tuple[str, ...] = ()
+    nums: tuple[str, ...] = ()
 
 
 BACKUP_TABLES: tuple[BackupTable, ...] = (
     BackupTable("fact_claim",
                 ("claim_id", "account", "chat_id", "claim", "status", "conflicts_with", "note",
                  "created_at", "updated_at"),
-                ("claim_id",), ("claim_id", "account", "claim", "status", "created_at", "updated_at")),
+                ("claim_id",), ("claim_id", "account", "claim", "status", "created_at", "updated_at"),
+                ints=("created_at", "updated_at")),
     BackupTable("fact_evidence", ("claim_id", "msg_key", "role", "created_at"),
-                ("claim_id", "msg_key"), ("claim_id", "msg_key", "role", "created_at")),
+                ("claim_id", "msg_key"), ("claim_id", "msg_key", "role", "created_at"),
+                ints=("created_at",)),
     BackupTable("derived_text",
                 ("derivation_id", "msg_key", "account", "chat_id", "kind", "text", "engine",
                  "engine_version", "source", "quality", "status", "created_at", "edited_at"),
                 ("derivation_id",),
                 ("derivation_id", "msg_key", "account", "chat_id", "kind", "text", "engine",
                  "status", "created_at"),
-                where="status IN ('edited', 'deleted')"),
+                where="status IN ('edited', 'deleted')",
+                ints=("created_at", "edited_at"), nums=("quality",)),
     BackupTable("derived_tombstone", ("msg_key", "kind", "deleted_at"),
-                ("msg_key", "kind"), ("msg_key", "kind", "deleted_at")),
+                ("msg_key", "kind"), ("msg_key", "kind", "deleted_at"), ints=("deleted_at",)),
 )
 _BY_NAME = {t.name: t for t in BACKUP_TABLES}
 _DERIVED_STATUSES = ("auto", "edited", "deleted")
@@ -335,7 +342,8 @@ class ExportReport:
 class ImportReport:
     """每张表一个 Counter：inserted 新写入 / upgraded 把机器识别的 auto 行升级成人工版本 /
     identical 本来就在 / kept_existing 索引里已有不同的人工记录（保留现有，不覆盖）/
-    skipped_excluded 被排除清单挡下（该会话已被 purge --chat 销毁，不让备份把它带回来）/
+    skipped_excluded 被挡下（属于已被 purge --chat 销毁的内容，不让备份把它带回来）/
+    skipped_orphan 证据的主张既不在备份里也不在索引里（不写孤儿证据）/
     retracted_for_purge 证据全被销毁的主张，按 purge 的口径落成 retracted。"""
     sha256: str
     tables: dict[str, Counter]
@@ -414,8 +422,15 @@ def export_manual(dest: str | pathlib.Path, *,
     return ExportReport(dest, counts, sha, dest.stat().st_size)
 
 
-def _plain(v: object) -> bool:
-    return v is None or (type(v) in (str, int, float))
+def _column_ok(t: BackupTable, col: str, v: object) -> bool:
+    """值是否符合该列的类型（`None` 放行，必填与否由 `not_null` 另判；bool 不是 int）。"""
+    if v is None:
+        return True
+    if col in t.ints:
+        return type(v) is int
+    if col in t.nums:
+        return type(v) in (int, float)
+    return type(v) is str
 
 
 def load_backup(src: str | pathlib.Path) -> Backup:
@@ -445,6 +460,8 @@ def load_backup(src: str | pathlib.Path) -> Backup:
     if (not isinstance(tables, dict) or set(tables) != set(_BY_NAME)
             or not isinstance(counts, dict)):
         raise errors.ManualBackupError("备份的表集合不符（缺表或多表）")
+    if set(counts) != set(_BY_NAME) or any(type(v) is not int for v in counts.values()):
+        raise errors.ManualBackupError("备份的 counts 不符（只认已知的四张表，且为整数）")
     clean: dict[str, list[dict]] = {}
     for name, rows in tables.items():
         t = _BY_NAME[name]
@@ -452,7 +469,7 @@ def load_backup(src: str | pathlib.Path) -> Backup:
             raise errors.ManualBackupError(f"表 {name} 的记录数与 counts 对不上")
         for row in rows:
             if (not isinstance(row, dict) or set(row) != set(t.columns)
-                    or not all(_plain(v) for v in row.values())):
+                    or not all(_column_ok(t, c, v) for c, v in row.items())):
                 raise errors.ManualBackupError(f"表 {name} 有不符合格式的记录")
             if any(row[c] is None for c in t.not_null):
                 raise errors.ManualBackupError(f"表 {name} 有必填列为空的记录")
@@ -465,7 +482,7 @@ def load_backup(src: str | pathlib.Path) -> Backup:
     if doc.get("sha256") != sha:
         raise errors.ManualBackupError("sha256 校验不符：备份被改动或已损坏", hint="换一份备份")
     created, sv = doc.get("created_at"), doc.get("schema_version")
-    return Backup(clean, {k: int(v) for k, v in counts.items()}, sha,
+    return Backup(clean, dict(counts), sha,
                   created if type(created) is int else None, sv if type(sv) is int else None)
 
 
@@ -501,6 +518,45 @@ def _restore(con: sqlite3.Connection, t: BackupTable, rows: list[dict], *,
     return stats
 
 
+class _Destroyed:
+    """「这条人工记录属于已被 `purge --chat` 销毁的内容吗」——`import_manual` 的**唯一判据**，按时间判：
+
+    - 键本身有墓碑（含 4 段旧墓碑）→ 已销毁；
+    - 否则该会话有墓碑，且键的 create_time 不晚于该会话**最晚**销毁时刻（墓碑的 `excluded_at`）→ 已销毁。
+      这一支覆盖「备份之后消息在微信里删了、重导回不来、于是没有墓碑」的键（单按键判会让它复活）；
+      4 段旧键没有 create_time，按已销毁处理；
+    - 会话在销毁**之后**才到的消息（create_time 晚于销毁时刻）及其上的人工数据，不受影响——「新消息照常
+      进索引」，在它们上面建的主张 / 人工 OCR 是合法数据，恢复时不能连坐（按整个会话判会误杀）；
+    - 主张按 `created_at` 同样与销毁时刻比。
+
+    一次导入是一个写事务、且与 `purge` 互斥，墓碑在其间不变，所以每个会话的销毁时刻只查一次。"""
+
+    def __init__(self, con: sqlite3.Connection) -> None:
+        self._con = con
+        self._cutoff: dict[tuple[str, str], int | None] = {}
+
+    def _last(self, account: str, chat_md5: str) -> int | None:
+        k = (account, chat_md5)
+        if k not in self._cutoff:
+            self._cutoff[k] = exclusions.last_excluded_at(self._con, account, chat_md5)
+        return self._cutoff[k]
+
+    def key(self, msg_key: str) -> bool:
+        if exclusions.is_excluded(self._con, msg_key):
+            return True
+        kp = messages.split_key(msg_key)
+        if kp is None:
+            return False
+        last = self._last(kp.account, kp.chat_md5)
+        return last is not None and (kp.create_time is None or kp.create_time <= last)
+
+    def claim(self, account: str, chat_id: str | None, created_at: int) -> bool:
+        if not chat_id:
+            return False
+        last = self._last(account, messages.chat_md5(chat_id))
+        return last is not None and created_at <= last
+
+
 def import_manual(src: str | pathlib.Path, *,
                   db_path: pathlib.Path | None = None) -> ImportReport:
     """把备份恢复进索引（索引不存在就按当前 schema 建一个新的）。**幂等**：再导一次全是 identical。
@@ -509,9 +565,10 @@ def import_manual(src: str | pathlib.Path, *,
     - 先完整校验备份（`load_backup`），校验不过一行都不写；
     - **不覆盖**索引里已有的人工记录（保留较新的现状）；唯一的升级是把机器识别的 `auto` OCR/ASR
       行换成备份里的人工版本；
-    - **尊重排除清单**：被 `purge --chat` 销毁的会话，其证据 / 派生文本 / 墓碑 / 主张一律不恢复
+    - **尊重排除清单**：被 `purge --chat` 销毁的内容，其证据 / 派生文本 / 墓碑 / 主张一律不恢复
       （销毁的承诺是「下次导出也回不来」，备份不能成为后门）；证据全部被销毁的主张按 purge 的口径落成
-      `retracted`；
+      `retracted`。「已销毁」按时间判（`_Destroyed`）：销毁之后新建的人工数据照常恢复；
+    - 证据的 `claim_id` 既不在备份里、也不在索引里（孤儿）→ 不写，计 `skipped_orphan`；
     - 整个恢复在一个写事务里，任何一步失败整体回滚。
     登记在飞任务 `manual_import`：与 `purge` 双向互斥，销毁进行中不会把记录写回来。
     """
@@ -523,27 +580,18 @@ def import_manual(src: str | pathlib.Path, *,
     try:
         with tasks.claim("manual_import"), store.open(db_path) as con:
             store.begin_immediate(con)
-            dead_chats: dict[tuple[str, str], bool] = {}
-
-            def chat_dead(account: str, chat_id: str | None) -> bool:
-                if not chat_id:
-                    return False
-                k = (account, messages.chat_md5(chat_id))
-                if k not in dead_chats:
-                    dead_chats[k] = exclusions.count_chat(con, *k) > 0
-                return dead_chats[k]
-
+            dead = _Destroyed(con)
             skipped_claims: set[str] = set()
             stats: Counter = Counter()
             prepared: list[dict] = []
             for row in back.tables["fact_claim"]:
-                if chat_dead(row["account"], row["chat_id"]):
+                if dead.claim(row["account"], row["chat_id"], row["created_at"]):
                     skipped_claims.add(row["claim_id"])
                     stats["skipped_excluded"] += 1
                     continue
                 evs = set(ev_by_claim.get(row["claim_id"], ()))
                 if (evs and row["status"] != store.CLAIM_RETRACTED
-                        and len(exclusions.excluded_keys(con, list(evs))) == len(evs)):
+                        and all(dead.key(k) for k in evs)):
                     # 证据全被销毁：主张不得继续成立（与 `store.delete_chat` 同口径，保留审计痕迹）
                     row = dict(row, status=store.CLAIM_RETRACTED,
                                note=row["note"] or store.EVIDENCE_PURGED)
@@ -553,12 +601,23 @@ def import_manual(src: str | pathlib.Path, *,
             out["fact_claim"] = stats
 
             def key_skip(row: dict) -> str | None:
-                return "skipped_excluded" if exclusions.is_excluded(con, row["msg_key"]) else None
+                return "skipped_excluded" if dead.key(row["msg_key"]) else None
+
+            backup_claims = {r["claim_id"] for r in back.tables["fact_claim"]}
+
+            def evidence_skip(row: dict) -> str | None:
+                if row["claim_id"] in skipped_claims:
+                    return "skipped_excluded"
+                if (reason := key_skip(row)) is not None:
+                    return reason
+                if row["claim_id"] not in backup_claims and con.execute(
+                        "SELECT 1 FROM fact_claim WHERE claim_id=?", (row["claim_id"],)
+                ).fetchone() is None:
+                    return "skipped_orphan"      # 主张既不在备份里、也不在索引里：不写孤儿证据
+                return None
 
             out["fact_evidence"] = _restore(
-                con, _BY_NAME["fact_evidence"], back.tables["fact_evidence"],
-                skip=lambda r: ("skipped_excluded" if r["claim_id"] in skipped_claims
-                                else key_skip(r)))
+                con, _BY_NAME["fact_evidence"], back.tables["fact_evidence"], skip=evidence_skip)
             out["derived_text"] = _restore(
                 con, _BY_NAME["derived_text"], back.tables["derived_text"], skip=key_skip,
                 upgrade=lambda cur, new: cur["status"] == "auto")

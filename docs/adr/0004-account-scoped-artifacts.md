@@ -88,6 +88,14 @@
 - `purge_chat_targets` 不再回 `account=""` 的占位目标：被选账号恒存在（解析联系人时已确定），
   账号在索引里没有行时 entry 的各项计数为 0，但它的账号目录 `{ns}/{md5}` 仍进计划。
 
+### 5. 修订（独立终审 A，`docs/audit/quality-10-review-a-fixes.md`）
+
+- **账号目录这一层要有闸门**：根与会话目录之间的 `{ns}/` 若是符号链接（尤其指进微信容器），`rmtree({ns}/{md5})` 会顺着它
+  删进容器；原闸门只判 `media/` 根与会话目录自身及内部。补充：对每个待删会话目录调 `private.container_verdict`（True 与 None
+  都拒绝），并拒绝 `{ns}/` 是符号链接；`plan_chat` 与 `_execute_chat_locked` 两处都查。只补不放。
+- **`--all-accounts` 并入磁盘上的 `acct-*/{md5}`**：账号已不在微信目录、索引与排除清单里也没有它时（名字无法由哈希反推），
+  直接从磁盘枚举（`ChatPlan.other_namespace_dirs`），同旧布局一样只在 `--all-accounts` 授权下进删除面与核查。
+
 ## 后果
 
 - **收益**：同一联系人在不同账号下不再共享可变产物；第二次导出不会改另一账号的文件；

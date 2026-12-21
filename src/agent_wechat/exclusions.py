@@ -250,6 +250,15 @@ def count_chat(con: sqlite3.Connection, account: str, chat_md5: str) -> int:
                        "WHERE substr(msg_key, 1, ?) = ?", (len(p), p)).fetchone()[0]
 
 
+def last_excluded_at(con: sqlite3.Connection, account: str, chat_md5: str) -> int | None:
+    """该会话**最晚一次**被销毁的时刻（墓碑的 `excluded_at` 最大值）；没有墓碑为 `None`。
+    谓词与 `count_chat` / `remove_chat` 同源（`msg_key` 前缀）。人工数据恢复用它判「这条记录
+    是销毁之前的、还是之后新建的」（`retention.import_manual`）。"""
+    p = messages.msg_key_prefix(account, chat_md5)
+    return con.execute("SELECT max(excluded_at) FROM exclusions.excluded "
+                       "WHERE substr(msg_key, 1, ?) = ?", (len(p), p)).fetchone()[0]
+
+
 def remove_chat(con: sqlite3.Connection, account: str, chat_md5: str) -> int:
     """按 `msg_key` 前缀删该会话的全部条目——**不用 LIKE**：`_` 与 `%` 都是通配符。
 

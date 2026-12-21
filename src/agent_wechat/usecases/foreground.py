@@ -121,6 +121,12 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
     if include_legacy:
         left += legacy
         legacy = []
+        # `--all-accounts`：已不在微信目录、索引里也没有行的账号，其导出目录只能从磁盘上找到
+        try:
+            left += purge.unlisted_namespace_dirs(
+                chat_ids, (purge.chat_export_dir(t["account"], t["chat_id"]) for t in targets))
+        except OSError as exc:
+            unknown.append(f"导出目录根（{exc}）")
     res = IndexlessChatPurge(left=tuple(dict.fromkeys(left)),
                              unknown=tuple(dict.fromkeys(unknown)), applied=apply,
                              legacy=tuple(legacy))

@@ -133,9 +133,16 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
     # 磁盘上有该会话账号目录的账号也算「持有」：`purge --index` 之后索引里没有行，导出物仍在盘上
     held = {r[0] for r in rows}
     export_root = media.export_root()
-    for a in private.account_dirs():
-        if a not in held and artifacts.chat_dir(export_root, a, md5).exists():
-            held.add(a)
+    from .. import purge      # 惰性：与 `purge_chat_without_index` 同款，别让每个使用者都载入销毁模块
+    try:
+        for a in private.account_dirs():
+            # 存活判据与删除 / 核查同一个（`name_there`）：悬空链接也算「在」，EACCES 不吞成「不在」
+            if a not in held and purge.name_there(artifacts.chat_dir(export_root, a, md5)):
+                held.add(a)
+    except OSError as exc:
+        raise errors.PurgeRefused(
+            f"读不出会话「{contact}」的导出目录状态：{errors.redact(str(exc))}",
+            hint="检查数据目录下 media/ 的权限后重试") from exc
     selected = (sorted(held) or [ctx.account]) if all_accounts else [ctx.account]
     others = tuple(a for a in sorted(held) if a not in selected)
     return [{"account": a, "chat_id": chat_id, "other_accounts": others} for a in selected]
