@@ -497,7 +497,9 @@ def test_usearch_missing_notes_only_above_the_threshold(ann_env, monkeypatch):
     monkeypatch.setattr(vector, "usearch_installed", lambda: False)
     res = vector.semantic_search("第3条消息正文", account=ACCT, embedder=ann_env.emb)
     notes = _ann_notes(res)
-    assert notes and "agent-wechat[semantic]" in notes[0]
+    # 提示改为两个环境的真实装法（项目没发布到 PyPI，`pip install agent-wechat[semantic]` 装不到）
+    assert notes and "--extra semantic" in notes[0] and "uv tool install" in notes[0]
+    assert "pip install" not in notes[0]
     monkeypatch.setattr(vector, "ANN_MIN_VECTORS", 10 ** 9)
     res = vector.semantic_search("第3条消息正文", account=ACCT, embedder=ann_env.emb)
     assert "degraded" not in res

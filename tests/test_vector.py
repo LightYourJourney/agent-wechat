@@ -982,6 +982,15 @@ def test_a_missing_semantic_extra_is_a_vector_error_naming_the_extra(monkeypatch
     assert "--extra semantic" in ei.value.hint
 
 
+def test_the_semantic_hint_covers_both_environments_and_names_no_unpublished_package():
+    """项目 `.venv`（`uv sync --extra semantic`）与 `uv tool install` 的全局工具环境各自独立：
+    只给前一条会让全局命令的用户装完仍报「未安装」；项目没发布到 PyPI，`pip install agent-wechat[…]` 装不到。"""
+    from agent_wechat import vector
+    hints = [vector.SEMANTIC_HINT]
+    assert all("--extra semantic" in h and "uv tool install" in h for h in hints), hints
+    assert not any("pip install" in h for h in hints), hints
+
+
 def test_rebuild_without_the_semantic_extra_refuses_before_dropping_anything(monkeypatch):
     """没装 fastembed 时 `--rebuild` 不许先把现有索引删光、再在第一次嵌入时失败。"""
     from agent_wechat import errors, vector

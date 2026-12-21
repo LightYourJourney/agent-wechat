@@ -344,8 +344,9 @@ def cache_dir_blocks_loading() -> bool:
 
 
 SEMANTIC_MISSING = "未安装语义检索组件（fastembed）"
-SEMANTIC_HINT = ("语义检索是可选安装项：在项目目录跑 `uv sync --extra semantic`"
-                 "（或 `pip install 'agent-wechat[semantic]'`）；不装时关键词检索照常可用")
+SEMANTIC_HINT = ("语义检索是可选安装项：在项目目录跑 `uv sync --extra semantic`；用 `uv tool install` 装的全局命令"
+                 "则改跑 `uv tool install --editable '<仓库路径>[semantic]'`（两个环境各自独立，见 docs/INSTALL.md）；"
+                 "不装时关键词检索照常可用")
 # 限定会话的语义检索 0 命中、且该会话一个向量都没有时的提示。只给中立动作（EA-096）：
 # CLI 与 MCP 的命令名不同，由读者按所在入口对应。
 SEMANTIC_CHAT_EMPTY_HINT = ("该会话还没有任何已嵌入向量的消息（还没导出到本地索引、导出后还没"
@@ -1982,7 +1983,7 @@ def _ann_for(con: sqlite3.Connection, account: str, embedded: int) -> tuple[Any,
     if not usearch_installed():
         return None, _ann_note(
             f"向量数已达 {ANN_MIN_VECTORS} 条，但没装近似索引组件 usearch：`uv sync --extra semantic`"
-            f"（或 `pip install 'agent-wechat[semantic]'`）后{_ANN_REBUILD}")
+            f"（全局命令用 `uv tool install --editable '<仓库路径>[semantic]'`）后{_ANN_REBUILD}")
     st = _ann_status(con, account)
     if st.state != ANN_PRESENT or st.main is None:
         return None, _ann_note(_with_last_error(con, account, st.why or ANN_MISSING))
