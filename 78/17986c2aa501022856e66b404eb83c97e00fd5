@@ -1,0 +1,35 @@
+tests/test_final_review_c.py
+  s_b885f4d47f0229::t_098226810264b1 46-52,55,75,128,136
+  s_b885f4d47f0229::t_275d700d5dd930 86-87
+  s_b885f4d47f0229::t_9ba016412e29d9 1-45,53-54,56-74,76-85,88-127,129-135,137-195
+tests/test_purge_registry_failclosed.py
+  s_b885f4d47f0229::t_71d3485f5847cf 136-142,148-149,151-156
+src/agent_wechat/tasks.py
+  s_b885f4d47f0229::t_782eb74dfe6a2a 7-11,64-68,103-108,197,200,202-203,210-213,239,244,247-255,263-264,269-273,305,309-313,315-316,318-319,418,641,643-644
+  s_b885f4d47f0229::t_b87e72ee91d5ea 240-243,245-246
+  s_b885f4d47f0229::t_06e9a2afbd37e5 491,493,502-508,518-519,544,580-581,588,595,598,600-602,661-664
+src/agent_wechat/sync.py
+  s_b885f4d47f0229::t_985aaba01a2ed1 276-279
+docs/DATA_MODEL.md
+  s_b885f4d47f0229::t_275d700d5dd930 18
+docs/RELEASE_NOTES_0.7.0.md
+  s_b885f4d47f0229::t_275d700d5dd930 24
+docs/TROUBLESHOOTING.md
+  s_b885f4d47f0229::t_275d700d5dd930 183-184,187-190
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7817986c2aa501022856e66b404eb83c97e00fd5",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
