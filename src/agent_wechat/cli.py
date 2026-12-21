@@ -543,7 +543,8 @@ def cmd_manual(args: argparse.Namespace) -> int:
     print(f"已恢复：{args.file}（sha256 {rep.sha256[:12]}… 已核对；重复导入是安全的）")
     labels = {"inserted": "新写入", "upgraded": "升级（机器识别→人工版本）", "identical": "已存在（相同）",
               "kept_existing": "保留现有（索引里已有不同的人工记录，未覆盖）",
-              "skipped_excluded": "未恢复（该会话已被 purge --chat 销毁）",
+              "skipped_excluded": "未恢复（属于已被 purge --chat 销毁的内容）",
+              "skipped_orphan": "未恢复（证据对应的主张既不在备份里也不在索引里）",
               "retracted_for_purge": "证据已被销毁，按 retracted 恢复"}
     for name, stats in rep.tables.items():
         parts = "，".join(f"{labels[k]} {stats[k]:,}" for k in labels if stats.get(k))
@@ -1273,6 +1274,10 @@ def _render_chat_plan(plan: purge.ChatPlan, query: str, *, all_accounts: bool = 
               + ("**是符号链接，不会删除**（删名字不删内容）——请自行处理"
                  if page.is_symlink()
                  else "一并删除（重跑 `agent-wechat chat index` 即重建，不含已删会话）"))
+    for d in plan.other_namespace_dirs:
+        # 账号已不在微信目录、索引里也没有它：账号名无从得知，只知道目录；--all-accounts 授权后一并删除
+        print(f"  其他账号目录  {d}   账号已不在本机微信目录与索引里（只剩磁盘上的导出物），"
+              "--all-accounts 已授权，一并删除")
     legacy = [*plan.legacy_dirs, *([plan.legacy_index_page] if plan.legacy_index_page else [])]
     for d in legacy:
         # 旧布局（`media/<md5>/`）归属不明：只有跨账号授权才删，否则明说「没动」。

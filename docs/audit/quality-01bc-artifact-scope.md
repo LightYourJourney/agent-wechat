@@ -76,7 +76,7 @@
 
 ## 剩余风险 / 延期
 1. **既有导出需手工归属**：升级后旧产物在新位置「看不见」（`message_media` 报 `exportable`，重导会再写一份、占双倍磁盘）；这是「不猜归属」的代价，提示里给了 `mv` 命令。
-2. `--all-accounts` 只能映射到「索引 / 排除清单里持有、或 `XWECHAT_FILES` 下仍有账号目录」的账号；既不在索引也不在微信目录里的已卸载账号，其 `acct-…` 目录无法由名字反推（哈希单向），只能用 `purge --media`（整棵树）清。
+2. ~~`--all-accounts` 漏掉既不在索引也不在微信目录里的账号的导出目录~~：**已修**（终审 A#5，`docs/audit/quality-10-review-a-fixes.md`）——`--all-accounts` 现在直接从磁盘枚举 `acct-*/<md5>` 并入删除面与核查；账号名仍无法反推，计划表只列目录。
 3. `purge --media / --moments / --all` 仍是整棵树（天然含全部账号与旧布局），计划表文案未改（`--index/--all` 预览文案归另一代理）。
 4. `MediaReport.out_dir` / `message_media.out_dir` / `export_moments.out_dir` 现在是**账号目录**（不是 `--out` 本身）；依赖「`out_dir == --out`」的外部脚本需要适配（TOOLS.md 已写）。
 5. `chat index` 在「有账号目录、微信未运行、索引无账号、未给 `--account`」时报错（以前会按 md5 回落）。

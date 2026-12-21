@@ -776,6 +776,12 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 **备份文件格式**（`manual export`，`format: agent-wechat-manual-data`，`version: 1`）：
 `{format, version, created_at, schema_version, counts, sha256, tables}`，`tables` 含 `fact_claim`、`fact_evidence`、
 `derived_text`（只含 `edited` / `deleted`）、`derived_tombstone` 四张表的全部列；`sha256` 对
-`{format, version, tables}` 的规范化 JSON（键排序、无空白、UTF-8）计算。
+`{format, version, tables}` 的规范化 JSON（键排序、无空白、UTF-8）计算。校验按列类型认值（与表的列亲和性一致：
+TEXT 列只能是字符串，INTEGER 列只能是整数，`derived_text.quality`（REAL）可为整数或浮点；布尔、嵌套值一律拒绝），
+`counts` 只认这四张表且值为整数。
+
+**恢复时的「已销毁」判据**（`retention._Destroyed`，唯一实现）：键本身有墓碑（含 4 段旧墓碑），或该会话有墓碑且
+键的 create_time（第 5 段）≤ 该会话墓碑 `excluded_at` 的最大值；4 段旧键无时间，按已销毁处理；主张按
+`created_at` 与同一时刻比。销毁之后新建的数据不受影响。证据的 `claim_id` 须在备份或索引中存在，否则不写。
 
 **是否把人工状态拆成独立数据库**：评估后**本轮不拆**——理由与风险见 `docs/audit/quality-01a-data-retention.md`。
