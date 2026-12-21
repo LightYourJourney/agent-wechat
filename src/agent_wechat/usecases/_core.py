@@ -125,6 +125,17 @@ LIMIT_UNBOUNDED = (1, None)
 _UNBOUNDED_CEIL = (1 << 31) - 1
 
 
+def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
+    """读索引时的裸 `sqlite3.Error` / `OSError` → 项目异常（用例层四处共用）。
+
+    索引读不了就是什么都答不了：一个空产物 / 零计数只会把「库坏了」谎报成「这个会话没有消息 / 媒体」，
+    裸异常也不许逃出 core 层（CLI 印 traceback、MCP 落 generic_payload 兜底）。
+    **不是** `store.index_unavailable`：那条按锁 / 缺表挑 hint，这里沿用的是「库可能损坏」的固定文案。"""
+    return errors.IndexUnavailable(
+        f"本地检索库不可用：{errors.redact(str(exc))}",
+        hint="索引库可能损坏；" + errors.INDEX_REPAIR_HINT)
+
+
 def clamp_limit(n: int, bounds: tuple[int, int | None] = LIMIT_UNBOUNDED) -> int:
     lo, hi = bounds
     return max(lo, min(n, _UNBOUNDED_CEIL if hi is None else hi))

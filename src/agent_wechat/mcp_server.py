@@ -335,6 +335,30 @@ def _clip_content(item: dict, start: int, end: int | None = None) -> dict:
     return out
 
 
+def _fit_ordered(n: int, ts: Sequence[int], seg_len: int, start: int,
+                 build: Callable[..., dict]) -> tuple[int, int | None]:
+    """按时间有序的条目（`ts[0]` 是翻页起点那一端，页尾在 `ts[keep - 1]`）的预算取舍，
+    `get_recent_messages` 与 `search_history` 共用：`(留几条, 起点那条正文的截止码点)`。
+
+    `build(keep, seg_end=None)` 返回留 `keep` 条（`keep=1` 时起点那条可只给 `[start, seg_end)`
+    一段）的**完整响应**，整份按最终序列化判定。三步：
+    ① 放得下的最长前缀；
+    ② 页尾切在同一秒中间时退回上一个秒边界——还能留下至少一条就退，旧的 before_ts 翻页照常工作；
+    ③ 仍放不下（起点那条自己就超预算）且还有字可切，才按码点切这一条的正文，`seg_end` 非 None。
+    `seg_len` 是起点那条正文的码点数，`start` 是它已给出的字符数（游标续读）。"""
+    (keep,) = mcp_budget.fit_axes((mcp_budget.Axis(n, 1, 1 if n else 0),), lambda c: build(*c))
+    if keep < n and ts[keep - 1] == ts[keep]:
+        edge = ts.index(ts[keep - 1])
+        if edge >= 1 and mcp_budget.within_budget(build(edge)):
+            keep = edge
+    seg_end = None
+    if n and not mcp_budget.within_budget(build(keep)) and seg_len - start > 1:
+        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(seg_len - start, 1, 1),),
+                                      lambda c: build(1, start + c[0]))
+        keep, seg_end = 1, start + take
+    return keep, seg_end
+
+
 def _cursor_at(msg_key: str, ts: int, offset: int = 0) -> str:
     """位置 `(ts, local_id, msg_key)` + 正文偏移 → 复合游标（ADR-0005）。"""
     parts = messages.split_key(msg_key)
@@ -395,18 +419,8 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
         out["untrusted"] = True                     # 正文是不可信数据（与 search_messages 同一标记）
         return out
 
-    # 整份响应按最终序列化判定（含按天分组的外壳）：留最新的最长前缀；切在秒中间时退回上一个秒边界
-    # （还能留下至少一条就退，旧的 before_ts 翻页照常工作）；最新一条自己就放不下才切正文。
-    (keep,) = mcp_budget.fit_axes((mcp_budget.Axis(n, 1, 1 if n else 0),), lambda c: build(*c))
-    if keep < n and ts[keep - 1] == ts[keep]:
-        edge = ts.index(ts[keep - 1])
-        if edge >= 1 and mcp_budget.within_budget(build(edge)):
-            keep = edge
-    seg_end = None
-    if n and not mcp_budget.within_budget(build(keep)) and newest_len - start > 1:
-        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(newest_len - start, 1, 1),),
-                                      lambda c: build(1, start + c[0]))
-        keep, seg_end = 1, start + take
+    # 整份响应按最终序列化判定（含按天分组的外壳）：留最新的最长前缀；最新一条自己就放不下才切正文
+    keep, seg_end = _fit_ordered(n, ts, newest_len, start, build)
     return build(keep, seg_end)
 
 
@@ -498,18 +512,9 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
         out["untrusted"] = True
         return out
 
-    # 整份响应（含 next_* / hint / content_range）按最终序列化判定：先取放得下的最长前缀；切在秒中间时
-    # 退回上一个秒边界（还能留下至少一条就退，旧的 before_ts 翻页照常工作）；页首第一条自己就放不下才切正文。
-    (keep,) = mcp_budget.fit_axes((mcp_budget.Axis(n, 1, 1 if n else 0),), lambda c: build(*c))
-    if keep < n and ts[keep - 1] == ts[keep]:
-        edge = ts.index(ts[keep - 1])
-        if edge >= 1 and mcp_budget.within_budget(build(edge)):
-            keep = edge
-    seg_end = None
-    if n and not mcp_budget.within_budget(build(keep)) and first_len - start > 1:
-        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(first_len - start, 1, 1),),
-                                      lambda c: build(1, start + c[0]))
-        keep, seg_end = 1, start + take
+    # 整份响应（含 next_* / hint / content_range）按最终序列化判定：先取放得下的最长前缀；页首第一条
+    # 自己就放不下才切正文
+    keep, seg_end = _fit_ordered(n, ts, first_len, start, build)
     out = build(keep, seg_end)
     if out["total"] == 0:
         _with_index_note(out, account)      # MCP 专属提示（工具名）；CLI 侧不打印，故不放用例层

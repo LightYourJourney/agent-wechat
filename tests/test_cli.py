@@ -2349,7 +2349,7 @@ def test_the_plaintext_watcher_does_catch_a_write_then_chmod_regression(tmp_path
 
 
 def test_core_index_hints_name_no_entry_specific_commands():
-    """F4（复审补强）：`usecases` 里四条 IndexUnavailable hint 只给**中立动作**，
+    """F4（复审补强）：`usecases` 里的 IndexUnavailable hint 只给**中立动作**，
     命令名由适配层追加——把任一条改回 `export_full_history`，本用例必红。
 
     （为什么不用端到端：今天没有 CLI 入口会真抛这条——`search`/`chat index` 在缺表时
@@ -2363,7 +2363,8 @@ def test_core_index_hints_name_no_entry_specific_commands():
     src = "\n".join(p.read_text(encoding="utf-8")
                      for p in sorted(pathlib.Path(usecases.__file__).parent.glob("*.py")))
     hints = re.findall(r'hint="索引库可能损坏；[^"]*"', src)
-    assert len(hints) == 4, f"四条核心 hint，实际 {len(hints)}"
+    # Phase 06 把原先四处手写的构造收进 `_core.index_unavailable`：现在只有这一条字面量
+    assert len(hints) == 1, f"核心 hint 应只剩 `_core.index_unavailable` 一条，实际 {len(hints)}"
     for h in hints:
         assert "export_full_history" not in h and "agent-wechat" not in h, h
 

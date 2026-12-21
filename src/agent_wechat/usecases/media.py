@@ -473,10 +473,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
             # ——那条路降级成「本次不导视频」还有意义，这里没有索引就什么都答不了，一个零
             # 只会把「库坏了」谎报成「这个会话没有媒体」。重新抛成项目异常，让入口层按既有
             # 的翻译路径给出单行中文（CLI）/ 错误信封（MCP），而不是一整个 traceback。
-            raise errors.IndexUnavailable(
-                f"本地检索库不可用：{errors.redact(str(exc))}",
-                hint="索引库可能损坏；" + errors.INDEX_REPAIR_HINT
-            ) from exc
+            raise _core.index_unavailable(exc) from exc
 
     # 语音本体集合**按需**取：这个会话一条语音都没有时，不值得去开 media_*.db
     voice_keys = None

@@ -477,10 +477,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
         except (sqlite3.Error, OSError) as exc:
             # 裸 sqlite3/OSError 会穿透 core 层（CLI 印 traceback、MCP 落 generic_payload 兜底）。
             # 索引读不了就是什么都答不了：一个空产物只会把「库坏了」谎报成「这个会话没有消息」。
-            raise errors.IndexUnavailable(
-                f"本地检索库不可用：{errors.redact(str(exc))}",
-                hint="索引库可能损坏；" + errors.INDEX_REPAIR_HINT
-            ) from exc
+            raise _core.index_unavailable(exc) from exc
 
         # 媒体：直接复用丙的 message_media，`states` 就是 `MediaRefState`。`_ctx=ctx` 复用刚解析
         # 好的会话（省一次 contact.db 解密），`contact` 仍按原样传（入口签名不变）。
@@ -761,10 +758,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
                     f"SELECT msg_key FROM messages WHERE msg_key IN ({','.join('?' * len(chunk))}) "
                     "AND msg_type = ?", (*chunk, messages.TYPE_APPMSG)))
     except (sqlite3.Error, OSError) as exc:
-        raise errors.IndexUnavailable(
-            f"本地检索库不可用：{errors.redact(str(exc))}",
-            hint="索引库可能损坏；" + errors.INDEX_REPAIR_HINT
-        ) from exc
+        raise _core.index_unavailable(exc) from exc
     out: list[MessagePart] = []
     unparsed = rejected = dropped_blobs = 0
     answered: set[str] = set()
@@ -886,18 +880,12 @@ def _index_account(account: str | None) -> str | None:
             accts = [r[0] for r in con.execute(
                 "SELECT DISTINCT account FROM messages ORDER BY account")]
     except (sqlite3.Error, OSError) as exc:
-        raise _index_unavailable(exc) from exc
+        raise _core.index_unavailable(exc) from exc
     if len(accts) <= 1:
         return accts[0] if accts else None
     raise errors.AccountNotFound(
         f"微信未运行，索引里有 {len(accts)} 个账号，无法确定当前账号",
         hint="用 --account 显式指定：" + "、".join(accts))
-
-
-def _index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
-    return errors.IndexUnavailable(
-        f"本地检索库不可用：{errors.redact(str(exc))}",
-        hint="索引库可能损坏；" + errors.INDEX_REPAIR_HINT)
 
 
 def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult:
@@ -966,7 +954,7 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
         except (sqlite3.Error, OSError) as exc:
             # 与 chat_export 同一口径：索引读不了就什么都答不了，且裸异常不得逃出 core 层。
             # 退回「没有已导出的会话」是**谎报**——产物明明在，用户会以为导出白做了。
-            raise _index_unavailable(exc) from exc
+            raise _core.index_unavailable(exc) from exc
     indexed = {r[0]: r for r in rows}
     entries = []
     for chat_md5, names in sorted(found.items()):   # {out}/{ns}/{chat_md5}/chat/index.*
