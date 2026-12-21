@@ -4,7 +4,7 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING
 
-from .. import errors, private
+from .. import artifacts, errors, private
 from . import _core
 from ._core import NeedConfirm, in_flight, validate_months
 from .media import _resolve_out
@@ -35,6 +35,8 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
 
     `out_dir` 落在微信容器目录之内时**拒绝**（C-11）——在任何读取之前叫停。
     """
+    contact = _core.norm_text("contact", contact)
+    validate_months(months)           # 先于任何落盘（`ensure_home_dirs` 会建目录）
     if out_dir:
         private.refuse_container_out(out_dir)
     # F1 的同族入口（review-T9 复验条件 3）：默认产物根在 HOME 下（`HOME_DIR/moments`），
@@ -42,19 +44,22 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     # 建出整棵树（EA-003 的后果换了个入口）。同 `store.connect` / `keys.save_cached_hex` 的立场。
     private.ensure_home_dirs()
     from .. import messages, moments, moments_html, retrieval, sns_media
-    ctx = _core.ChatContext(account)
+    ctx = _core.ChatContext(account, fresh=True)
     author = ctx.resolve_optional(contact, deny=deny)
     if isinstance(author, NeedConfirm):
         return author
     retrieval.ensure_allowed(author, deny, shown=contact)
     denied_md5 = {messages.chat_md5(c) for c in deny}
-    validate_months(months)
     cap = _core.clamp_limit(limit)          # 不再硬卡 2000
     do_fetch = fetch if fetch is not None else sns_media.fetch
 
-    out_root = private.ensure_tree(
+    base_root = private.ensure_tree(
         _resolve_out(out_dir) if out_dir else moments.export_root())
+    # 账号根：页面与媒体都在 `{朋友圈根}/{ns}` 之下（ADR-0004），另一个账号的朋友圈页不会被覆盖
+    out_root = private.ensure_tree(base_root, artifacts.account_namespace(ctx.account))
     report = moments.MomentsReport()
+    if note := artifacts.legacy_moments_notice(base_root, ctx.account):
+        report.degraded.append(note)
     emoji_seen: dict[str, sns_media.EmojiOutcome] = {}   # 本次导出里各表情地址的取件结果（见 `sns_media`）
     kept: list[moments.SnsPost] = []
     lo: int | None = None

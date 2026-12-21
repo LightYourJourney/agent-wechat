@@ -8,12 +8,21 @@ description: 基于本机微信聊天记录为指定联系人生成回复建议�
 ## 前置
 读消息前**不必**先调 `get_account_status`（直接进入流程 1，若未登录或密钥未就绪，工具会直接报错并给出修复 hint）；仅在报错、排查问题或用户要求核对多账号归属时再调 `get_account_status`。
 
-## 流程
-1. `get_recent_messages(<用户提到的名字>, limit=50)` → 拿近期上下文（时间正序）。contact 直接填
+## 流程：由少到多，够用就停
+1. `get_recent_messages(<用户提到的名字>, limit=15)` → 先取少量近期上下文（时间正序）。contact 直接填
    名字即可，不必先 `list_contacts`；若返回 `need_confirm`（重名），**列出候选让用户确认**，
    不要猜，确认后用候选的 username 重试。
-2. 若近期信息不足或需要背景，`search_messages(<关键词>, contact=<username>)` 找证据片段，
-   需要原文再 `get_message_context`；要整段原文命中时用 `search_history`。
+   - 对方最后几条是寒暄、确认、简单提问，这 15 条已能判断 → 直接去第 3 步，不要再取。
+   - 看不懂背景（话题从更早延续、有人名/事项没头没尾）→ 同参数加 `before_ts=<上一次返回的 next_before_ts>`
+     再取 30 条左右；仍不够再翻一页。只有返回里有 `next_before_ts` 才有更早的消息；不要为凑满 50 条而翻页，
+     也不要重复读已经读过的页。
+2. 只有需要背景或证据时才检索，每一步都用上一步的结论缩小范围：
+   - 对方提到「之前说好的 / 上次那个 / 你不是说过」→ `search_messages(<关键词>, contact=<username>, limit=5)`
+     找证据片段（`truncated` 为 `true` 只表示还有更多关键词命中，换更具体的词或加 `after_ts`，别翻页）。
+   - 需要某条的原文与前后文：非文字消息用它的 `msg_key`；文字消息（没有键）用
+     `get_message_context(contact, at=<组的 date> + 空格 + <条目的 when>, before=3, after=3)`，
+     不要为一句话去拉整段历史。要整段原文命中时再用 `search_history`。
+   - 非文字消息（图片/语音/文件/转账等）的内容才用 `get_message_media` / `get_message_parts`，且只传需要的那几个 `msg_key`。
    （检索查询本地索引；若提示索引为空，先让用户运行
    `uv run --directory ~/agent-wechat agent-wechat export`）
 3. 综合分析后生成 **2-3 条风格不同的候选回复**，每条附一句适用场景说明：

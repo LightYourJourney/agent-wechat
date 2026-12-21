@@ -11,6 +11,7 @@ import uuid
 
 import pytest
 import sqlite_vec
+from helpers import acct_root
 
 from agent_wechat import (cli, decrypt, errors, exclusions, keys, messages, private, purge,
                           store, tasks, vector)
@@ -1168,8 +1169,8 @@ def test_plan_chat_purges_every_entry_not_just_the_first(tmp_path):
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1), _keeper_row(1)])
-    d1 = home / "media" / VICTIM_MD5
-    d2 = home / "media" / KEEPER_MD5
+    d1 = acct_root(home / "media", "a") / VICTIM_MD5
+    d2 = acct_root(home / "media", "a") / KEEPER_MD5
     for d in (d1, d2):
         d.mkdir(parents=True); (d / "chat.html").write_text("导出物")
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5},
@@ -1182,26 +1183,31 @@ def test_plan_chat_purges_every_entry_not_just_the_first(tmp_path):
     assert purge.verify_chat(plan).export_still_there is False
 
 
-def test_plan_chat_shares_one_export_dir_across_accounts(tmp_path):
-    """跨账号：同一个会话在两个账号里都有 → 两条 entry **共享同一个** `media/<md5>/`
-    （目录按会话 md5 分，与账号无关，spec §5.1 第 1 步）。
+def test_plan_chat_gives_each_account_its_own_export_dir(tmp_path):
+    """跨账号：同一个会话在两个账号里都有 → 两条 entry 各指**自己账号**的 `media/<账号目录>/<md5>/`
+    （ADR-0004；此前按会话 md5 共享同一个目录，后导出的账号会覆盖前一个）。
 
-    于是删除必须**幂等**：第一条真把它删了，第二条看到的是「已经不在了」——那也算成功。
-    非幂等的实现（目录不存在即报 False）会让一次正常的跨账号 purge 以「导出物没删掉」退 1。
+    删除互不影响：只计划一个账号时另一个账号的目录原样留着；两个都计划时各自删掉、各自核查。
     """
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1), _row(VICTIM, VICTIM_MD5, 1, account="b")])
-    media = home / "media" / VICTIM_MD5
-    media.mkdir(parents=True); (media / "chat.html").write_text("导出物")
-    plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5},
-                            {"account": "b", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
-    assert {e.export_dir for e in plan.entries} == {media}, "同一个会话，同一个目录"
-    assert purge.verify_chat(plan).export_dirs == (media,), "共享的目录只报一次（去重）"
+    da = acct_root(home / "media", "a") / VICTIM_MD5
+    db = acct_root(home / "media", "b") / VICTIM_MD5
+    for d in (da, db):
+        d.mkdir(parents=True); (d / "chat.html").write_text("导出物")
+    only_a = purge.plan_chat([{"account": "a", "chat_id": VICTIM}])
+    assert [e.export_dir for e in only_a.entries] == [da]
+    purge.execute_chat(only_a)
+    assert not da.exists() and db.exists(), "单账号清理不许动另一个账号的导出物"
+    plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM},
+                            {"account": "b", "chat_id": VICTIM}])
+    assert {e.export_dir for e in plan.entries} == {da, db}
+    assert purge.verify_chat(plan).export_dirs == (db,), "只核查还在的那个"
     reports = purge.execute_chat(plan)
     assert [r.export_removed for r in reports] == [True, True], \
-        "第二条看到的是「已经不在了」——那也是成功（幂等）"
-    assert not media.exists()
+        "已经不在的目录也算成功（幂等）"
+    assert not db.exists()
     res = purge.verify_chat(plan)
     assert res.export_still_there is False
     assert "导出目录仍在" not in cli._render_chat_residue(res)
@@ -1214,14 +1220,14 @@ def test_purge_chat_removes_the_index_page_that_lists_the_chat(tmp_path):
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
-    page = home / "media" / "index.html"
+    page = acct_root(home / "media", "a") / "index.html"
     page.parent.mkdir(parents=True)
     page.write_text(f'<a href="{"0" * 32}/chat/index.html">别人</a>')
-    assert purge.plan_chat([{"account": "a", "chat_id": VICTIM}]).index_page is None
+    assert purge.plan_chat([{"account": "a", "chat_id": VICTIM}]).index_pages == ()
 
     page.write_text(f'<a href="{VICTIM_MD5}/chat/index.html">{VICTIM}</a>')
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM}])
-    assert plan.index_page == page
+    assert plan.index_pages == (page,)
     purge.execute_chat(plan)
     assert not page.exists()
     assert not purge.verify_chat(plan).leftover
@@ -1229,7 +1235,7 @@ def test_purge_chat_removes_the_index_page_that_lists_the_chat(tmp_path):
     # 幂等：连跑两次结果一致（第二次没有页可删，也就没有新计划项）
     page.write_text(f'<a href="{VICTIM_MD5}/chat/index.html">{VICTIM}</a>')
     purge.execute_chat(purge.plan_chat([{"account": "a", "chat_id": VICTIM}]))
-    assert purge.plan_chat([{"account": "a", "chat_id": VICTIM}]).index_page is None
+    assert purge.plan_chat([{"account": "a", "chat_id": VICTIM}]).index_pages == ()
 
 
 def test_a_symlinked_index_page_is_reported_not_silently_skipped(tmp_path):
@@ -1239,12 +1245,12 @@ def test_a_symlinked_index_page_is_reported_not_silently_skipped(tmp_path):
         store.upsert_batch(con, [_victim_row(1)])
     real = tmp_path / "elsewhere.html"
     real.write_text(f'<a href="{VICTIM_MD5}/chat/index.html">{VICTIM}</a>')
-    page = home / "media" / "index.html"
+    page = acct_root(home / "media", "a") / "index.html"
     page.parent.mkdir(parents=True)
     page.symlink_to(real)
 
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM}])
-    assert plan.index_page == page, "列着该会话的符号链接页必须进删除面"
+    assert plan.index_pages == (page,), "列着该会话的符号链接页必须进删除面"
     purge.execute_chat(plan)
     assert page.is_symlink() and real.exists(), "删链接不删内容——两条都不该动"
     assert any("总目录页" in x for x in purge.verify_chat(plan).leftover)
@@ -1256,7 +1262,7 @@ def test_an_unreadable_index_page_fails_closed_with_its_own_message(tmp_path, mo
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
-    page = home / "media" / "index.html"
+    page = acct_root(home / "media", "a") / "index.html"
     page.parent.mkdir(parents=True)
     page.write_text("x")
     monkeypatch.setattr(purge.pathlib.Path, "read_text",
@@ -1276,7 +1282,7 @@ def test_plan_chat_does_not_report_a_dangling_export_symlink_as_removed(tmp_path
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
-    media = home / "media"; media.mkdir()
+    media = acct_root(home / "media", "a"); media.mkdir(parents=True)
     link = media / VICTIM_MD5
     link.symlink_to(media / "早就没有了")
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
@@ -1299,7 +1305,7 @@ def test_execute_chat_allows_a_tree_internal_link(tmp_path):
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
-    d = home / "media" / VICTIM_MD5
+    d = acct_root(home / "media", "a") / VICTIM_MD5
     (d / "chat").mkdir(parents=True)
     (d / "chat" / "index.html").write_text("导出物")
     (d / "latest").symlink_to(d / "chat")            # 目标在树内
@@ -1324,7 +1330,7 @@ def test_execute_chat_contains_a_failing_export_recheck(tmp_path, monkeypatch):
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
-    media = home / "media"; media.mkdir()
+    media = acct_root(home / "media", "a"); media.mkdir(parents=True)
     link = media / VICTIM_MD5
     link.symlink_to(media / "早就没有了")   # 先让 rmtree 走 ENOENT 那一支
     # 前提断言（`test_plan_chat_does_not_report_a_dangling_export_symlink_as_removed` 同款）：
@@ -1454,7 +1460,7 @@ def test_execute_chat_refuses_when_a_fresh_index_is_locked(tmp_path):
     holder.execute("CREATE TABLE seed(x)")        # 拿住写锁，但**不建** messages 那些表
     plan = purge.ChatPlan((purge.ChatEntry(
         "a", VICTIM, VICTIM_MD5, {"messages": 1}, 1,
-        home / "media" / VICTIM_MD5, False, 0),))
+        acct_root(home / "media", "a") / VICTIM_MD5, False, 0),))
     try:
         with pytest.raises(errors.PurgeRefused) as ei:
             purge.execute_chat(plan)
@@ -1476,7 +1482,7 @@ def test_verify_chat_turns_an_unsearchable_media_parent_into_purge_refused(tmp_p
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
     media = home / "media"
-    (media / VICTIM_MD5).mkdir(parents=True)
+    (acct_root(home / "media", "a") / VICTIM_MD5).mkdir(parents=True)
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
     os.chmod(media, 0o000)                    # 可读可进入都没有：判不出来
     try:
@@ -1506,7 +1512,7 @@ def test_verify_chat_derives_chat_md5_instead_of_trusting_the_plan(tmp_path):
         store.upsert_batch(con, [_row(chat, "aaaa", 1)])
     plan = purge.plan_chat([{"account": "a", "chat_id": chat,
                              "chat_md5": messages.md5_of(chat)}])
-    assert plan.entries[0].export_dir == home / "media" / "aaaa", \
+    assert plan.entries[0].export_dir == acct_root(home / "media", "a") / "aaaa", \
         "计划侧的目录也要派生（退化形态的 md5 就是那段 hex），不许用传进来的值"
     assert plan.entries[0].chat_md5 == "aaaa", "同理，计划里存的也必须是生效的那个"
     purge.execute_chat(plan)
@@ -1545,7 +1551,7 @@ def test_targets_find_an_account_whose_rows_are_all_degraded(tmp_path, monkeypat
         store.upsert_batch(con, [_row(deg, VICTIM_MD5, n) for n in range(1, 6)]
                            + [_row(VICTIM, VICTIM_MD5, 9, account="b")])
 
-    targets = usecases.purge_chat_targets("victim", account=acct)
+    targets = usecases.purge_chat_targets("victim", account=acct, all_accounts=True)
     assert sorted(t["account"] for t in targets) == ["a", "b"], \
         "只有退化行的账号 a 被漏掉了"
     plan = purge.plan_chat(targets)
@@ -1893,7 +1899,7 @@ def test_execute_chat_refuses_a_hardlinked_export(tmp_path):
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
-    d = home / "media" / VICTIM_MD5
+    d = acct_root(home / "media", "a") / VICTIM_MD5
     (d / "chat").mkdir(parents=True)
     (d / "chat" / "index.html").write_text("明文导出物")
     outside = tmp_path / "keep.html"
@@ -1912,7 +1918,7 @@ def test_execute_chat_deletes_an_export_without_second_names(tmp_path):
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
-    d = home / "media" / VICTIM_MD5
+    d = acct_root(home / "media", "a") / VICTIM_MD5
     (d / "chat").mkdir(parents=True)
     (d / "chat" / "index.html").write_text("导出物")
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
@@ -2279,7 +2285,7 @@ def test_plan_chat_does_not_measure_through_a_symlinked_export_dir(tmp_path, mon
     real = tmp_path / "real"
     real.mkdir()
     (real / "big.bin").write_bytes(b"x" * 4096)
-    d = purge.chat_export_dir("wxid_testacct01_ab12")
+    d = purge.chat_export_dir("acct", "wxid_testacct01_ab12")
     d.parent.mkdir(parents=True, exist_ok=True)
     d.symlink_to(real)
     with purge._open_index() as con:
@@ -2375,7 +2381,7 @@ def test_execute_chat_reports_export_not_removed_when_rmtree_fails(tmp_path, mon
     home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
-    d = home / "media" / VICTIM_MD5
+    d = acct_root(home / "media", "a") / VICTIM_MD5
     d.mkdir(parents=True)
     (d / "a.html").write_text("x")
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
@@ -2416,7 +2422,7 @@ def test_chat_purge_refuses_while_a_long_task_is_running(tmp_path, monkeypatch):
     from agent_wechat import tasks
 
     monkeypatch.setattr(tasks, "running",
-                        lambda: [{"task_id": "t1", "kind": "vector_build",
+                        lambda **_: [{"task_id": "t1", "kind": "vector_build",
                                   "status": "running"}])
     with store.open():
         pass                       # plan_chat 走只读作用域，库文件必须先存在

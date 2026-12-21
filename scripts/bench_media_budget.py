@@ -6,7 +6,8 @@
 整份负载）的次数与耗时。
 更早的逐条递减实现每一步都序列化整份负载（O(n²)，500 keys 约 248 次），上一版 0.4.0
 改为二分查找（约 21 次）；当前实现按价值权重（messages 3 / unanswered 1）在多轴连续前缀间
-做精确最优裁剪，两轴 Pareto 前沿扫描的判定次数 O(size0 + size1)（500 keys 约 458 次）。
+做精确最优裁剪：先判全量，再按「留全 / 没留全」形态分区域扫描前沿，判定次数 O(size0 + size1)
+（500 keys：0.6.1 约 457 次，04-A 起约 426 次）。门槛仍是 600，没有调高。
 
 用法：
 
@@ -26,7 +27,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
-from agent_wechat import mcp_server, media, messages, private, store  # noqa: E402
+from agent_wechat import artifacts, mcp_server, media, messages, private, store  # noqa: E402
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -59,7 +60,9 @@ def _prepare(root: pathlib.Path) -> str:
             sender_name=None, is_self=0, content=None, media_hint=None)
         rows.append(row)
         refs.append((row["msg_key"], "image", file_key, None))
-        p = media.out_path(out_root, cm, "image", media.month_of(ts), file_key, "jpg")
+        # 导出产物按账号分目录（ADR-0004）：写在账号根下才算「已导出」
+        p = media.out_path(artifacts.account_root(out_root, ACCT), cm, "image", media.month_of(ts),
+                           file_key, "jpg")
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x")
         keys.append(row["msg_key"])

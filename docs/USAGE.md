@@ -2,6 +2,11 @@
 
 > 本文档面向使用者，覆盖典型场景与工作流：读取近期记录、生成回复建议、全量导出、
 > 检索历史（关键词与语义）。工具参数与返回结构的完整说明见 [TOOLS.md](TOOLS.md)。
+>
+> **关于文中的「本机实测」数字**：它们是作者在**自己的机器**（Apple M3 8 核 / 16 GB / APFS，微信 4.1.13.63，见
+> [audit/phase-03-acceptance-report.md](audit/phase-03-acceptance-report.md) §1）上、**注明日期的那一次**测得的历史数据，
+> 没有在别的机型 / 微信版本上复测，也不随版本更新；对照版本用日期查 [CHANGELOG.md](CHANGELOG.md)
+> （0.1.0 = 2026-09-10，0.5.0 / 0.6.0 = 2026-12-18，0.6.1 = 2026-12-20）。**示例输出里的计数也是示例**，不是验收基线。
 
 ## 0. 两种使用方式
 
@@ -23,7 +28,7 @@
 帮我回复 XXX
 ```
 
-Agent 会直接调用 `get_recent_messages("XXX")` 读近期 50 条
+Agent 会直接调用 `get_recent_messages("XXX", limit=15)` 先读近期 15 条（够用就停；需要背景再用 `before_ts=next_before_ts` 往前翻，或按关键词检索）
 （名字直接可用，重名时返回候选；未登录或密钥未就绪时工具直接报错给 hint，不必预先调 `get_account_status`）→ 生成 2-3 条不同风格的候选回复。
 若「XXX」匹配多个联系人，Agent 会列出让**你**确认，不会猜。
 
@@ -132,8 +137,10 @@ agent-wechat export --full
     test_rewrites_are_caught_by_the_audit_pass_but_not_by_forward_scan` 把这两半
     （前向看不见 / 回看能看见）都钉住了。
 
-**规模参考（本机实测）**：约 500MB 加密源库、84.1 万条消息 / 772 个会话，
-全量约 1.5-2 分钟；微信在线时的增量更新秒级完成。
+**规模参考（历史测量，不是承诺）**：约 500MB 加密源库、84.1 万条消息 / 772 个会话，首次全量约 1.5-2 分钟
+（**0.1.0，2026-09-10，作者本机**，当时的实现）。较新的一次：Phase 03 验收（2026-11-24，Apple M3 8 核 / 16 GB，77.7 万条，
+测试期间机器负载 load average 10–14）首次全量 **56 s**、增量 **2.6 s**、`--full` 重扫 12.5 s
+（[audit/phase-03-acceptance-report.md](audit/phase-03-acceptance-report.md) §2.4）；之后版本没有重测。微信在线时的增量更新秒级完成。
 
 ## 4. 场景四：语义检索（关键词记不全时）
 
@@ -247,7 +254,7 @@ agent-wechat moments export
 # 覆盖：2013-02 ~ 2026-09（微信本地缓存窗口，非完整历史）
 # 媒体：已下载 0 / 未下载 5304 / 失败 0
 # 评论表情/图片：已下载 0 / 未下载 440 / 失败 0
-# 产物：/Users/you/.agent-wechat/moments/index.html
+# 产物：/Users/you/.agent-wechat/moments/<账号目录>/index.html
 
 # 限定月份（逗号分隔 YYYY-MM）；--chat 按**作者**筛选（名字或 wxid），不是「会话」
 agent-wechat moments export --months 2026-01,2026-02 --chat 小李
@@ -267,12 +274,12 @@ agent-wechat moments export --limit 5 --with-media
 | `--chat <名字\|wxid>` | 按**作者**筛选；省略 = **不限作者**（含自己的动态）。消歧三态（命中 / 多命中 / 未命中）与其它子命令一致 |
 | `--months 2026-01,…` | 逗号分隔的 `YYYY-MM`，按动态时间过滤；省略不限 |
 | `--with-media` | **默认关**。开启才向微信 CDN 下载并解密媒体本体；**本机媒体总量约 1.5 GiB，其中本期新增约 0.62 GiB**（小视频 / 视频号 / 视频封面这批内容此前是 0，见下方「产物与代价」） |
-| `--out DIR` | 输出目录（默认 `$AGENT_WECHAT_HOME/moments`）；目录 0700、文件 0600 |
+| `--out DIR` | 输出根（默认 `$AGENT_WECHAT_HOME/moments`）；页面与媒体落在其下的**账号目录**（`acct-<16 位 hex>`，由账号名算出、不含账号明文）里，两个账号互不覆盖；目录 0700、文件 0600 |
 | `--limit N` | 动态条数上限（下界 1，无上界；默认 2000）；触顶时 stderr 多一行「注意：触及 --limit，还有 N 条更早的动态没进来」。截断按**时间倒序**留最新的那些 |
 
 **产物与代价**：
 
-- 产物是 `index.html`（单文件自包含，内联 CSS）+ `media/<类型>/<月份>/<名>.<ext>`，`<名>` 是
+- 产物在 `<输出根>/<账号目录>/` 下（ADR-0004）：`index.html`（单文件自包含，内联 CSS）+ `media/<类型>/<月份>/<名>.<ext>`，`<名>` 是
   「帖子主键 + 媒体 md5」的哈希（好友可以在帖子里填任意 md5，只按 md5 命名会让不同帖子共用一个文件）；
   升级前按 md5 命名的旧文件仍复用，但只在它的修改时间不早于帖子发布时间时才认。
   视频多一份**封面**，与本体**同目录**：`media/video/<月份>/<名>_thumb.jpg`（本体下载成功
@@ -348,28 +355,31 @@ agent-wechat decrypt message/message_0.db --out m0.db   # 导出明文库（调�
 # 还需跑一次 `appmsg rebuild`），位置/名片的结构化块还需先 `extras rebuild`（都在下面「旁路表」那一节）
 agent-wechat chat export --chat 小李
 # 会话 wxid_abc123def456   58 条   appmsg=12 image=3 system=2 text=41
-# 产物：/Users/you/.agent-wechat/media/<会话md5>/chat/index.html
-# 产物：/Users/you/.agent-wechat/media/<会话md5>/chat/index.md
+# 产物：/Users/you/.agent-wechat/media/<账号目录>/<会话md5>/chat/index.html
+# 产物：/Users/you/.agent-wechat/media/<账号目录>/<会话md5>/chat/index.md
 
 # 限定窗口、调条数上限、只出一种格式
 agent-wechat chat export --chat 小李 --months 2026-08,2026-09 --limit 200 --format md
 
-# 列出已导出的会话，生成索引页（{--out}/index.html）
+# 列出该账号已导出的会话，生成索引页（{--out}/<账号目录>/index.html；按账号，不混列别的账号）
 agent-wechat chat index
 # 已导出的会话：3 个
-# 产物：/Users/you/.agent-wechat/media/index.html
+# 产物：/Users/you/.agent-wechat/media/<账号目录>/index.html
 ```
 
+**产物按账号分目录**（ADR-0004）：`<--out>/<账号目录>/<会话md5>/…`。账号目录是 `acct-` + 账号名哈希的前 16 位十六进制，稳定、不含 wxid 明文。此前（≤0.6.1）按 `<会话md5>` 直接放在 `--out` 下、不分账号：同一联系人在两个账号里时后导出的会覆盖先导出的。
+**旧布局不会被猜归属**：`<--out>/<32 位 hex>/` 与 `<--out>/index.html` 里的文件不会被判为任何账号的「已导出」，也不会被改写或删除；导出 / `media locate` / `chat index` 发现它们时在 degraded 里提示一次，并给出手工归属的命令（确认属于当前账号后 `mv <--out>/<md5> <--out>/<账号目录>/`）。不手工移动也不影响使用——只是新位置会重新导出一份。`agent-wechat status`（及 MCP `get_account_status` 的 `artifact_notes`）也会在默认导出根下发现旧布局产物时说一句「发现旧布局产物 N 处」。
+
 `chat index` 与 `purge --chat` **互斥**（输出根落在数据目录内且已存在时——默认导出根，或落在
-`$AGENT_WECHAT_HOME` 内的自定义 `--out`）：purge 会删总目录页与 `media/<md5>/`，
+`$AGENT_WECHAT_HOME` 内的自定义 `--out`）：purge 会删总目录页与 `media/<账号目录>/<md5>/`，
 而本命令是「先枚举目录、再写页」——两边交错时被删的会话会留在索引页上（死链 + 旧条数）。
 销毁进行中时 `chat index` 报错让你稍后重试；`chat index` 进行中时 `purge --chat` 拒绝执行。
 
-`chat index` 只在索引库存在时查询会话名与条数（只读作用域，不建库、不迁移）：显式 `--account` 照常
+`chat index` 按账号出页（`--account`，缺省当前账号）。它只在索引库存在时查询会话名与条数（只读作用域，不建库、不迁移）：显式 `--account` 照常
 校验账号目录存在；省略 `--account` 时先取当前登录账号，**微信未运行时回落索引里已有的账号**——唯一
 一个就直接用，一个都没有按 `md5:{chat_md5}` 标签回落，多个账号报账号错误并列出候选。索引库不存在
-（例如刚 `purge --index`）时不解析账号、不报错，按 `md5:{chat_md5}` 标签回落；一个已导出产物都没有时
-保持零依赖。
+（例如刚 `purge --index`）时按 `md5:{chat_md5}` 标签回落（账号仍须能确定：`--account` 或当前登录账号）；导出根下一个账号目录都没有时
+保持零依赖、不解析账号。
 
 **参数**（`chat index` 只接受 `--out` 与 `--account`，其余参数只属于 `chat export`）：
 
@@ -528,8 +538,8 @@ agent-wechat media rebuild-refs
 
 **产物与计数**：
 
-- 产物落 `~/.agent-wechat/media/<会话md5>/<类型>/<月份>/`（目录 0700、文件 0600；
-  `--out` 可改根目录）。CLI 只打印计数与「输出目录」，明细自行 `ls`
+- 产物落 `~/.agent-wechat/media/<账号目录>/<会话md5>/<类型>/<月份>/`（目录 0700、文件 0600；
+  `--out` 可改根目录；`<账号目录>` 见上文 chat 一节，同一联系人在不同账号下互不覆盖）。CLI 只打印计数与「输出目录」，明细自行 `ls`
 - **`--months` 的月份口径不统一**：语音、贴纸与视频按**消息时间**归月；**图片按微信源目录的月份**
   （源目录月可能与消息月差一个月）。`--kinds ""`（空串）报错、退出码 1
 - **能导出的远少于会话里的媒体消息数**：微信按需下载并定期清理本地媒体，`missing` 大
@@ -590,7 +600,7 @@ agent-wechat media export --chat 小李
 
 **前提**：先跑过一次 `export`（见场景三）——它读的是本地检索库（`messages` + `media_refs`）。
 索引里一条消息都没有时，答案是一份零（`汇总：exported=0 exportable=0 gone=0 none=0`），
-MCP 侧的信封另带 `hint` 说明「本地索引为空」——别把它当成「这个会话没有媒体」。
+MCP 侧的信封另带 `index_state` 与 `hint`（该账号没导入 / 导出在跑 / 索引不可用等，见 TOOLS.md「空答案」）——别把它当成「这个会话没有媒体」。
 
 它只做路径探测与索引只读查询（索引不存在时直接报 `本地索引还不存在`，不建库、不迁移）：
 **不写微信目录、不写 `--out`、不联网**。磁盘上只会有两类短暂临时快照：解析联系人名字要读
@@ -600,7 +610,7 @@ MCP 侧的信封另带 `hint` 说明「本地索引为空」——别把它当�
 ```bash
 agent-wechat media locate --chat 小李
 # 会话 wxid_abc123def456    产物根 /Users/you/.agent-wechat/media
-#   [exported  ] image 1789046525  /Users/you/.agent-wechat/media/<会话md5>/image/2026-09/<md5>.jpg
+#   [exported  ] image 1789046525  /Users/you/.agent-wechat/media/<账号目录>/<会话md5>/image/2026-09/<md5>.jpg
 #   [gone      ] image 1789045401
 #   [gone      ] sticker 1789045900
 #   [exportable] voice 1789046102
@@ -672,6 +682,23 @@ agent-wechat purge --media --yes      # 只删导出物（见下：它通常是�
 agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、tasks.json、散落文件）
 ```
 
+> **`purge --index` / `--all` 是「数据销毁」，不是「索引重建」。** `index.db` 里除了能重导的消息与向量，
+> 还有**无法从微信重导的人工记录**：事实记忆（`fact_claim` / `fact_evidence`，含确认 / 撤回 / 争议状态与备注）、
+> 人工编辑或删除过的 OCR/ASR 文本与删除墓碑，以及「微信里已删除、只剩索引里这一份」的消息（分类全表见
+> DATA_MODEL.md §15）。预览（不加 `--yes`）和直接 `--yes` **都会**先列出这些记录的种类与数量
+> （读不出来的项印「未知」，**不是 0**；`index.db` 整库读不出来时全部按未知），并区分三种行为：
+>
+> | 行为 | 命令 | 对人工记录 |
+> |---|---|---|
+> | 索引修复 | `export` / `sync`（自动补齐结构、自愈触发器） | 不丢 |
+> | 索引重建 | `export --full`、`vector-build --rebuild`、`appmsg rebuild`、`extras rebuild`、`media rebuild-refs` | 原样保留 |
+> | 数据销毁 | `purge --index` / `purge --all` | **永久丢失** |
+>
+> 要保留人工记录：销毁**之前**先 `agent-wechat manual export <文件>`（见下一节），之后用
+> `manual import` 恢复。`--yes` 是明确授权，命令只提示、不拦、**不替你备份，也不偷偷留副本**。
+> 索引报「损坏 / 读不出来」时也先别 purge：错误提示会指向 `manual export`（读不出来它会如实说，
+> 不会写出空备份冒充成功）。`exclusions.db` 另算：`purge --index` 不动它，`purge --all` 会删它。
+
 七个具名范围：`--keys`（密钥缓存）、`--index`（检索库）、**`--parts`（appmsg 原始 XML）**、
 **`--extras`（位置 / 名片载荷）**、**`--media`（媒体与聊天导出）**、**`--moments`（朋友圈导出）**、`--tmp`（解密临时目录）。
 
@@ -692,6 +719,12 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 
 `--extras` 是同一套机制，删的是 `msg_extras` 表的全部行（位置的坐标与地址、名片里的微信号，
 `extras rebuild` 回填的那张表），删后重跑 `extras rebuild` 即可回填；与 `--parts` 互不牵连。
+
+**微信里已删除的消息读不回来**：`--parts` / `--extras` 清掉的派生行平时重扫就回来，但
+`messages.source_gone_at` 非空的消息（微信里已删、源库已不存在，只在索引里还留着一份；
+`retention.CATALOG` 的「只能部分重建」类）重扫读不到它们的载荷。预览（dry-run）与直接 `--yes`
+（删前，stderr）都会提示这类消息的条数（该类消息的总数，是影响上限；读不出来印「未知」，不当 0；
+没有这类消息则不提示）。要保留这部分，就不要用这两个范围。
 
 `--keys` 除了密钥缓存 `passphrase.json`，还会删 `passphrase.json.corrupt`（缓存损坏时留的底副本，
 **含密钥**，与缓存同级敏感）与 `passphrase.json.lock`（空锁文件），以及写缓存时进程被杀留下的临时文件 `passphrase.json.*.tmp` /
@@ -729,6 +762,11 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
   `chat index` / 派生识别 / 派生编辑与删除 / 事实记忆写操作**拒绝开始**，报「正在销毁数据（purge…），本次操作没有开始」（MCP 返回 error + hint；
   `sync` 记为 `concurrent` 且不写终态——终态写在索引库里，正是 `purge --all` / `--index` 在删的东西）。
   只做 purge 查任务表这一半的话，purge 通过检查、开始删除之后才登记的导出照样会把产物写回去。
+  **任务注册表本身读不出来**（`tasks.json` 损坏或无权限读）时，所有 purge 路径同样拒绝（fail closed）：
+  看不见别的进程登记的在飞任务，不能当成「没有任务」放行，也不会拿内存视图把坏文件覆写掉。报错的 hint 给恢复步骤——
+  先确认没有任务在跑（关掉 MCP server 与终端里的 agent-wechat 进程，`pgrep -fl agent-wechat` 无输出），再 `rm` 掉
+  `tasks.json`（以及留底的 `tasks.json.unreadable`，它们只是任务进度表，缺失按空表处理），重跑同一条命令。导出 / 同步等非销毁操作不受影响：
+  它们先把坏文件改名留底为 `tasks.json.unreadable` 再写新表；留底在时 purge 继续拒绝，直到确认后删掉它。
   `--all` 先把数据目录**原子改名**为同级的 `<数据目录名>.purging-<pid>-<时刻>` 再删：改名之前进场的写入者
   被 purge 记录拒绝，改名之后进场的写入者看到数据目录不在、建的是全新目录（purge 之后的正常数据），不会写进
   正在删的树、也不会让收尾失败。改名前后核对目录身份，期间数据目录被替换就改回去、一个字节都不删。中途被打断
@@ -738,7 +776,7 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
   不在数据目录里留 `sync.lock`。数据目录是符号链接时，具名范围同样登记（只有 `--all` 本就拒绝链接目录）；
 - 待删路径是符号链接。**文件型产物（`--keys`/`--index` 的目标）本身是链接时无条件拒绝**
   ——unlink 只删链接、目标必留存，核查会报「已清空」；**目录型产物（`--media`/`--moments`/
-  `--tmp` 的目标）以及 `purge --chat` 的 `media/<会话md5>/` 走 rmtree，还会扫各自那棵树，
+  `--tmp` 的目标）以及 `purge --chat` 的 `media/<账号目录>/<会话md5>/` 走 rmtree，还会扫各自那棵树，
   只拒绝解析目标落在「本次删除的目录之外」（包括数据目录内的其它位置）或判不出来的链接**，
   目标落在本次一并删除的目录里的随整树一并删除；**`--all` 扫整棵数据目录，判据是目标落在
   `~/.agent-wechat` 之外（或判不出来）**，数据目录本身是链接也拒绝；
@@ -777,16 +815,33 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 ）：
 
 ```bash
-agent-wechat purge --chat 小李             # 预览：将删哪些行、哪份导出物
+agent-wechat purge --chat 小李             # 预览：将删哪些行、哪份导出物（**只**清当前登录账号）
+agent-wechat purge --chat 小李 --account <账号目录名> --yes   # 只清指定账号
+agent-wechat purge --chat 小李 --all-accounts --yes          # 跨账号：持有该会话的全部账号 + 旧布局目录
 agent-wechat purge --chat 小李 --yes       # 执行：删 + 写入永久排除
 agent-wechat purge --chat 小李 --undo      # 预览：从排除清单里移出（**不立刻恢复数据**）
 agent-wechat purge --chat 小李 --undo --yes
 agent-wechat purge --excluded              # 列出排除清单的规模（按会话 md5 分组）
 ```
 
+- **账号范围（0.6.2 起）**：`--account A` 既决定用哪个账号的通讯录解析会话名，**也限定清理范围**——只清账号 A
+  （省略 = 当前登录账号）。该会话在别的账号里也有数据时，计划表会点名「另外 N 个账号也有数据，不在本次范围内、
+  一个字节不动」；要一并销毁必须显式加 `--all-accounts`（可与 `--account` 同用，那时 `--account` 只管解析会话名）。
+  dry-run 与 `--yes` 走同一条目标解析与计划，范围由构造一致；`--undo` 同一口径，只解除被选账号的墓碑。
+  此前（≤0.6.1）`--account` 只管解析、清理范围却是索引里所有账号。
+- **旧布局目录**（`media/<会话md5>/`、`media/index.html`，ADR-0004 之前的产物，归属不明）：单账号清理**不删**，
+  计划表单列一行「旧布局 … 不在本次范围内」，核查以 ℹ️ 提示、不算残留（旧总目录页 `media/index.html` 列着该会话时同样列出）；
+  `--all-accounts` 视为跨账号授权，一并删除。
+- **`--all-accounts` 与已不在本机的账号**：账号已不在微信目录、索引与排除清单里也没有它时，名字无从反推，但它在盘上的
+  `media/acct-…/<会话md5>/` 仍指名该会话——`--all-accounts` 直接从磁盘枚举这些目录并入删除面与核查（计划表单列
+  「其他账号目录」；不加 `--all-accounts` 一个字节不动）。
+- **账号目录是符号链接 → 拒绝**：`media/<账号目录>/` 若是符号链接（尤其指进微信容器），销毁会顺着它删到别处，计划与执行
+  都会拒绝（`未做任何删除`），请手工处理该链接后重试。
+- **重跑收敛**：删行已提交而近似索引（`vector_ann/`）没删掉（权限 / 进程被杀）时，重跑同一条命令会按核查同一判据
+  （该账号有与当前向量状态对不上的 ANN 文件）补删，核查随之转 ✅。
 - 删的是**本工具的副本**——该会话在 `messages` / 向量 / `msg_parts` / `msg_extras` /
   `media_refs` / `display_names` / `derived_text`（OCR/ASR 派生文本）/ `derived_tombstone` 里的行、该会话的事实主张
-  `fact_claim` 与证据 `fact_evidence`（证据被销毁后不再有证据的其它主张转 `retracted`）、`media/<会话md5>/` 整份导出物，以及任务注册表 `tasks.json` 里指名该
+  `fact_claim` 与证据 `fact_evidence`（证据被销毁后不再有证据的其它主张转 `retracted`）、`media/<账号目录>/<会话md5>/` 整份导出物（及该账号的总目录页，若它列着该会话），以及任务注册表 `tasks.json` 里指名该
   会话的**已结束**任务记录（会话导出把会话 id 写进记录，最长留 30 天；核查会把还在的记录列为残留），以及翻页提示缓存
   `shard_hints.json` 里该会话的条目（其余条目保留；文件不在或读不出来时写一个空表并换一个新的
   `epoch`，常驻进程见到计数变了就丢掉未存盘的条目）；**不是微信里的记录**
@@ -797,12 +852,12 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
 - 删除期间正在跑的 `media export` 会在写完最后一个文件后再判一次墓碑：这个会话被销毁了，
   就把它在默认导出根下的目录删掉并报错退出（自定义 `--out` 根只报错、不删）。
 - **索引库不在、导出物还在时 `--yes` 什么都不删、退出码 1**：删除路线要开索引，会把刚删掉的 `index.db`
-  建回来，所以这时明确失败（导出物在不在判不出来时同样如此；默认导出根的总目录页 `media/index.html` 还列着
+  建回来，所以这时明确失败（导出物在不在判不出来时同样如此；默认导出根下该账号的总目录页 `media/<账号目录>/index.html` 还列着
   该会话也算导出物还在），提示先重跑 `export` 把索引建回来再 `purge --chat`，
   或手工删除那个目录。预览照常印。索引库与导出物都不在时 `--yes` 仍会清掉任务注册表与翻页提示缓存里
   该会话的条目，清完再核查一遍：都清干净退 0；注册表或提示缓存读不出、或还有指名该会话的记录（如在跑的任务）
   则印出残留并退 1。
-- **朋友圈不在范围内**（spec §3.1 / §9）：`moments/` 是一份 HTML 装所有人，不按会话分目录，
+- **朋友圈不在范围内**（spec §3.1 / §9）：`moments/<账号目录>/` 是一份 HTML 装该账号所有人，不按会话分目录，
   那个人的动态与互动**仍可能留在其中**——计划表会把这句原样印出来。
 - **只清当时已有的**（spec §4.1②）：墓碑逐条记在那批 `msg_key` 上，删除之后新来的消息
   照常进索引。
@@ -818,7 +873,7 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
   **purge 自己拿不到写锁时**会以 `PurgeRefused` 退 1，不许接住异常继续删（spec §6）。
   （`tasks` 注册表的 `running` 状态由写它的那个进程维护，跨进程可读。）
 - **会话一条消息都没有时照样走完整流程**（spec §5.7）：计划表照印（各项 0 条、不写墓碑），
-  但**导出物那一行是真的**——`media/<会话md5>/` 里解密出的图/语音/HTML 与索引里有没有行
+  但**导出物那一行是真的**——`media/<账号目录>/<会话md5>/` 里解密出的图/语音/HTML 与索引里有没有行
   无关（典型是 `purge --index` 之后索引被逐会话重建、这个会话还没被重新导出）。`--yes`
   会把它删掉。
 - 计划表第一行印**解析结果的真身**（`将删除（会话：小李 → wxid_testacct01_ab12）：`）——
@@ -846,7 +901,8 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
   游标走到表尾再从头）在若干轮里逐步回来，想一次回来可重跑 `export --full`（那时它们不再被排除）。
   它在索引已被 `purge --index` 删掉时**照样能用**——走排除清单那一支，不会把刚删掉的索引重建回来。
 - **OCR/ASR 的删除记录不跨 purge 保留**：`purge --chat` 会连同该会话的派生文本删除墓碑
-  （`derived_tombstone`）一起销毁，`purge --index` 也一样。之后 `--undo` + `export --full`
+  （`derived_tombstone`）一起销毁，`purge --index` 也一样（后者可事先 `manual export` 备份，恢复时被
+  `purge --chat` 排除的会话不会带回）。之后 `--undo` + `export --full`
   再跑识别，你删过的 OCR/ASR 文本会**重新生成**——撤销销毁并重新导出，等于恢复这个会话的全部派生数据。
 
 **dry-run 不改索引内容，但别读成「磁盘零变化」**：写命令（`export` / `sync` / `derived ingest` 等）
@@ -866,11 +922,45 @@ WAL 库以只读方式 ATTACH 时 SQLite 可能留下空的 `-wal` / `-shm` 辅�
 不跑 schema 自愈/迁移、不补建排除清单；旧 schema 库需先跑一次 `export` / `sync` 升级。它们仍可能写两处小缓存：
 名册缓存（索引库内）与翻页提示缓存 `shard_hints.json`，以及 `tmp/` 下的短暂快照。
 
+### manual（人工数据的导出与恢复）
+
+```bash
+agent-wechat manual export ~/Documents/aw-manual.json   # 导出（不覆盖已有文件；建议放数据目录之外）
+agent-wechat manual verify ~/Documents/aw-manual.json   # 只校验文件：格式 / 计数 / sha256，不碰索引
+agent-wechat manual import ~/Documents/aw-manual.json   # 恢复进索引（索引不存在就建一个新的）
+```
+
+- **备份什么**：事实主张（全部状态与备注）、事实证据、人工编辑 / 删除过的 OCR/ASR 记录、OCR/ASR 删除墓碑。
+  机器识别的 `auto` 文本不备份（重算即可）；消息、向量等可重导的东西不备份；`exclusions.db` 不在内
+  （要保留就连同 `-wal` / `-shm` 一起复制，见 DATA_MODEL.md §9）。
+- **文件**：JSON，`0600`（原子写；目标已存在则拒绝覆盖）；含各表计数与 sha256（对规范化内容计算，
+  同一份数据反复导出得到同一个 sha256）。写完立刻按导入同一套校验重读一遍，读不回来就删掉文件并报错。
+  内容是你编辑过的文本与事实记忆，**与 `index.db` 同级敏感**；它在数据目录内时 `purge --all` 会把它一起删，
+  CLI 会提示。
+- **读不出来**：`index.db` 损坏时 `manual export` 报错、不写文件，并建议先复制 `index.db`（连同 `-wal` / `-shm`）
+  留底再尝试抢救。
+- **恢复是幂等的**：导入前先完整校验备份（不符一行都不写）；整个恢复在一个写事务里，失败整体回滚；
+  再导一次全是「已存在（相同）」。**不覆盖**索引里已有的人工记录（保留现状，报「保留现有」）；唯一的升级是把
+  新索引里机器识别的 `auto` 文本换成备份里的人工版本。
+- **尊重排除清单**：被 `purge --chat` 销毁的内容，其主张 / 证据 / 派生文本 / 墓碑**不会**被备份带回来
+  （报「未恢复」）；证据全被销毁的主张按 purge 的口径落成 `retracted`。备份不是销毁的后门。
+  「已销毁」**按时间判**：键本身有墓碑，或该会话有墓碑且该消息的时间（`msg_key` 第 5 段）不晚于该会话最晚一次销毁
+  （覆盖「之后在微信里删了、重导回不来、所以没有墓碑」的消息）；4 段旧键按已销毁处理；主张按 `created_at` 同样判。
+  **销毁之后才到的新消息**及其上建的主张 / 人工 OCR 不受影响，照常恢复。
+- **校验更严**：备份里每列的类型（文本 / 整数 / 数值）与 `counts` 的形状都要符合，不符报「备份不合格式」而不是半途炸；
+  证据的主张既不在备份里也不在索引里（孤儿）不写（报「未恢复」）。
+- 恢复的证据 / 派生文本挂在 `msg_key` 上；索引里还没有对应消息时它们暂时「悬空」，重新 `export` 之后自然对上。
+- 登记在飞任务 `manual_import`，与 `purge` 双向互斥。只在 CLI，不进 MCP。
+
 ## 8. 账号切换
 
 - 读取/导出/`semantic` **默认操作当前登录账号**；`--account <wxid_xxx_hex4>` 可显式指定
 - **例外**：`vector-build` 省略 `--account` 表示索引**全部账号**（见场景四）
-- 微信内切换登录后，重新运行 `status` 即可看到 `当前登录` 变化，无需其他配置
+- 微信内切换登录后，重新运行 `status` 即可看到 `当前登录` 变化，无需其他配置。进程内对「当前账号」有 60 秒
+  短缓存（常驻的 MCP server 省掉每次调用的 pgrep + lsof）；`status`、`get_account_status`、同步、引导，以及
+  所有写入 / 导出 / 重建 / 销毁类命令在启动前**现探一次**、不信缓存，长任务启动后固定在那个账号上。
+  只读检索在同一微信进程里切号后最多滞后 60 秒——要立刻确认就先跑 `status`。判不出当前账号
+  （微信未运行、登录中、同时见到多个账号目录）时一律报错，不猜
 - 每个账号首次使用前需**在该账号登录状态下**各跑一次 `bootstrap`
   （passphrase 按账号独立缓存，详见 FAQ）
 
@@ -882,12 +972,19 @@ WAL 库以只读方式 ATTACH 时 SQLite 可能留下空的 `-wal` / `-shm` 辅�
   一行「无法唯一解析…」打到 **stderr**，退出码 **1**——歧义不会被当成「找不到」，
   也不会替你猜。请核对候选后用明确的会话 ID 重试。
   读取时优先采用唯一的整串匹配。`purge --chat` 对名字使用更严格的规则：输入（忽略大小写）整串等于某个候选的 username，且只有这一个候选的任一名字字段（展示名 / 备注 / 昵称 / 微信号 / username）与输入整串相等时直接选中；否则有多个子串候选就要求确认，即使传了 `--yes`。
+- 范围类参数（`--account` / `--contact` / `--chat` / `--months` / `--keys` / `--kinds` / `--format`）
+  **给了空串或全空白一律退出码 2**（逗号分隔的参数拆完一项不剩也报错）：不需要时省略该参数。
+  空串不会被当成「不限」——`export --contact ""` 不会变成导出全部会话，`purge --chat "" --media --yes`
+  不会变成清空整棵 `media/`，`vector-build --account ""` 不会变成索引全部账号
 - `contact` 传展示名且未命中任何联系人时，报错并提示用 `contacts`（MCP 侧为
   `list_contacts`）查询，不会静默扩大到全部会话
 - 非文本消息以 `[image]` / `[appmsg: 标题]` / `[voice]` 等提示代替正文，
   XML 内容不会进入索引。**贴纸例外**：它的正文是可读标识 `[贴纸:名称]` /
   `[贴纸#md5前8位]`（源 XML 里没有合法 md5 时回落 `[sticker]`），而 `media_hint`
   仍是 `[sticker]`
+- 「索引库读不出来 / 疑似损坏」的错误提示不再让人直接 `purge --index`：它是**数据销毁**（会删人工记录），
+  提示先 `manual export` 备份、确认后再销毁、之后 `manual import` 恢复（全文 `errors.INDEX_REPAIR_HINT`）；
+  只是索引结构不全时，重跑一次 `export` 会自动补齐，不必 purge
 - 时间一律为 unix 秒；`is_self` 为布尔值（CLI 文本中本人消息显示为「我」）
 
 
@@ -975,6 +1072,11 @@ agent-wechat ui --host ::1          # 只解析 IPv6 的机器：监听 [::1]，
 请求以 `X-AW-Token` 头携带；不用 cookie（cookie 不按端口隔离，见 SECURITY.md）。没有令牌时页面只提示「请用终端里
 打印的链接打开」，接口一律 401。令牌每次启动重新生成：重启后旧标签页要用新链接重新打开；每个新标签页也要用终端
 里的链接打开。链接别贴给别人。
+
+账号下拉框**默认选中微信此刻登录的账号**（`/api/status` 的 `default_account`，每次开页 / 刷新现探，不用缓存）；
+确认不了当前登录账号时：本机只有一个账号就选它，有多个则停在「请选择账号」，在选定之前不发任何查询
+（后端也从不替前端默认账号）。页面「查询账号」一行显示的就是之后每个请求带的账号；切换账号后清空会话、
+结果与证据，旧账号的在途请求会被作废，迟到的响应在渲染前再核对一次账号、对不上就丢弃。
 
 可选账号/会话、日期范围、keyword/semantic/hybrid
 检索；日期筛选按**本地日界**、「止」含当天（此前按 UTC 零点且不含当天）；会话输入框**不解析展示名**，

@@ -794,15 +794,18 @@ def test_sniff_ext_reads_the_magic_bytes():
     assert sns_media.sniff_ext(b"not an image") is None
 
 
-def test_index_ready_reports_false_when_the_index_cannot_be_opened(monkeypatch):
-    """判不出来时必须是 `False`（而不是 None / 抛出）：调用方拿它决定要不要印
-    「索引为空」的提示。删掉 `except` 里的 `return False` 会返回 None——真值判断下
-    看起来一样，类型契约上不是 bool。"""
+def test_index_state_reports_unavailable_when_the_index_cannot_be_opened(monkeypatch, tmp_path):
+    """读不出来必须是 `unavailable`（而不是抛出，也不是「空」）：调用方拿它决定提示说什么——
+    库坏了却印「索引为空：请先导出」会把 Agent 引向再起一个写入者。"""
     def boom(*a, **k):
         raise sqlite3.DatabaseError("disk I/O error（桩）")
 
-    monkeypatch.setattr(store, "open", boom)
-    assert usecases.index_ready() is False
+    monkeypatch.setattr(account, "resolve_account", lambda a: "acct")
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
+    store.DB_PATH.touch()
+    monkeypatch.setattr(store, "open_readonly", boom)
+    st = usecases.index_state()
+    assert st.state == "unavailable" and "disk I/O error" in st.detail
 
 
 def test_every_entry_point_hands_back_the_ambiguity_instead_of_guessing(stub):
@@ -967,3 +970,15 @@ def test_media_export_refuses_when_the_exclusion_list_is_unreadable(stub, monkey
 
     with pytest.raises(errors.IndexUnavailable, match="排除清单读不出来"):
         usecases.media_export("张三", kinds=["image"])
+
+
+def test_usecase_index_unavailable_says_locked_not_corrupt_when_locked():
+    """用例层翻译读索引故障：库只是被别的写者锁住时，提示不能说「可能损坏」并把人引向销毁类修复。"""
+    import sqlite3
+
+    from agent_wechat.usecases import _core
+
+    locked = _core.index_unavailable(sqlite3.OperationalError("database is locked"))
+    assert "锁" in locked.hint and "损坏" not in locked.hint
+    broken = _core.index_unavailable(sqlite3.DatabaseError("file is not a database"))
+    assert "损坏" in broken.hint

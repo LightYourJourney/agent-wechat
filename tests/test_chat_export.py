@@ -7,7 +7,7 @@ import pytest
 
 from agent_wechat import (errors, exclusions, keys, media, messages, private, purge, store,
                           tasks, usecases)
-from helpers import patch_atomic_failure
+from helpers import acct_root, patch_atomic_failure
 from test_reader_export_pipeline import PW, build_shard, enc_db
 
 ACCT = "acct_ab12"
@@ -241,7 +241,7 @@ def _seed_images(con, out_root, n, *, ts_base=100):
         rows.append((key, ACCT, cm, CHAT, "message_0.db", i, ts,
                      messages.TYPE_IMAGE, 0, "[图片]", 0))
         refs.append((key, "image", fk, fk))
-        p = pathlib.Path(out_root) / cm / "image" / media.month_of(ts) / f"{fk}.jpg"
+        p = acct_root(pathlib.Path(out_root), ACCT) / cm / "image" / media.month_of(ts) / f"{fk}.jpg"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"\xff\xd8\xffx")
     con.executemany(_MSG_SQL, rows)
@@ -262,8 +262,8 @@ def test_chat_export_writes_both_files_under_the_chat_media_tree(con, chat_env):
     assert sorted(pathlib.Path(f).name for f in res.files) == ["index.html", "index.md"]
     for f in res.files:
         p = pathlib.Path(f)
-        assert p.is_file() and p.parent == chat_env / "aaaa" / "chat"
-    assert "第1条" in (chat_env / "aaaa" / "chat" / "index.html").read_text(encoding="utf-8")
+        assert p.is_file() and p.parent == acct_root(chat_env, "acct_ab12") / "aaaa" / "chat"
+    assert "第1条" in (acct_root(chat_env, "acct_ab12") / "aaaa" / "chat" / "index.html").read_text(encoding="utf-8")
 
 
 def test_chat_export_degrades_loudly_when_msg_parts_is_empty(con, chat_env, capsys):
@@ -450,7 +450,7 @@ def test_chat_export_resolves_a_relative_out_dir(con, chat_env, tmp_path, monkey
                            messages.TYPE_IMAGE, 0, "[图片]", 0))
     store.upsert_media_refs(con, [(key, "image", "x", None)])
     con.commit()
-    img = tmp_path / "media" / cm / "image" / mon / "x.jpg"
+    img = acct_root(tmp_path / "media", ACCT) / cm / "image" / mon / "x.jpg"
     img.parent.mkdir(parents=True, exist_ok=True)
     img.write_bytes(b"\xff\xd8\xffx")
     res = usecases.chat_export(CHAT, out_dir="media", account=ACCT)
@@ -607,7 +607,7 @@ def test_chat_export_rejects_an_empty_format_list(con, chat_env):
     with pytest.raises(errors.SearchInputError):
         usecases.chat_export("wxid_testacct02", formats=(), out_dir=str(chat_env),
                              account="acct_ab12")
-    assert not (chat_env / "aaaa" / "chat").exists()
+    assert not (acct_root(chat_env, "acct_ab12") / "aaaa" / "chat").exists()
 
 
 def test_chat_export_reports_only_the_files_it_actually_wrote(con, chat_env, monkeypatch):
@@ -624,7 +624,7 @@ def test_chat_export_reports_only_the_files_it_actually_wrote(con, chat_env, mon
                          exc=lambda: OSError(28, "No space left on device"))
     res = usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
     assert sorted(pathlib.Path(f).name for f in res.files) == ["index.html"]
-    assert not (chat_env / "aaaa" / "chat" / "index.md").exists()
+    assert not (acct_root(chat_env, "acct_ab12") / "aaaa" / "chat" / "index.md").exists()
     assert "第1条" in _html(res)          # 写成了的那份照常可用
 
 
@@ -651,8 +651,8 @@ def test_chat_index_lists_a_markdown_only_export(con, chat_env):
     _seed(con)
     usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12",
                          formats=["md"])
-    assert (chat_env / "aaaa" / "chat" / "index.md").exists()
-    assert not (chat_env / "aaaa" / "chat" / "index.html").exists()
+    assert (acct_root(chat_env, "acct_ab12") / "aaaa" / "chat" / "index.md").exists()
+    assert not (acct_root(chat_env, "acct_ab12") / "aaaa" / "chat" / "index.html").exists()
 
     res = usecases.chat_index(out_dir=str(chat_env), account="acct_ab12")
     assert res.chats == 1, "只有 md 的会话被漏掉了"
@@ -845,7 +845,7 @@ def test_chat_export_cli_splits_months_and_format_and_prints_artifacts(con, chat
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "会话 wxid_testacct02   3 条" in out
-    assert f"产物：{chat_env}/aaaa/chat/index.html" in out
+    assert f"产物：{acct_root(chat_env, ACCT)}/aaaa/chat/index.html" in out
     assert "index.md" not in out, "只点了 html，却印了 md 的路径（拆表或 files 口径错了）"
 
 
@@ -866,7 +866,7 @@ def test_chat_export_cli_warns_on_stderr_when_truncated(con, chat_env, capsys):
     assert "触及 --limit" in cap.err and "触及 --limit" not in cap.out
     # 产物那一侧用的是 `chat_text.TRUNCATED_NOTE` 的措辞（**不是**终端这一句）：两处都印，
     # 但各说各的话，所以这里不能拿终端的字串去产物里找。
-    page = (chat_env / "aaaa" / "chat" / "index.html").read_text(encoding="utf-8")
+    page = (acct_root(chat_env, "acct_ab12") / "aaaa" / "chat" / "index.html").read_text(encoding="utf-8")
     assert "本次导出被 limit 截断" in page, "产物顶部没印截断提示（spec §4.5）"
 
 
@@ -929,7 +929,7 @@ def test_chat_index_cli_prints_the_artifact_path(con, chat_env, capsys):
     assert ei.value.code == 0
     out = capsys.readouterr().out
     assert "已导出的会话：1 个" in out
-    assert f"产物：{chat_env}/index.html" in out
+    assert f"产物：{acct_root(chat_env, ACCT)}/index.html" in out
 
 
 def test_a_purge_between_reading_and_writing_leaves_no_artifact(con, chat_env, monkeypatch):
@@ -946,7 +946,7 @@ def test_a_purge_between_reading_and_writing_leaves_no_artifact(con, chat_env, m
     monkeypatch.setattr(chatview, "write", purge_then_write)
     with pytest.raises(errors.ScopeDenied, match="导出期间"):
         usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
-    chat_dir = chat_env / "aaaa" / "chat"
+    chat_dir = acct_root(chat_env, "acct_ab12") / "aaaa" / "chat"
     assert not chat_dir.exists() or not any(chat_dir.iterdir())
 
 
@@ -977,7 +977,7 @@ def test_an_unreadable_exclusion_list_after_writing_discards_the_artifact(con, c
     monkeypatch.setattr(chatview, "write", write_then_break)
     with pytest.raises(errors.ScopeDenied, match="导出期间"):
         usecases.chat_export("wxid_testacct02", out_dir=str(chat_env), account="acct_ab12")
-    chat_dir = chat_env / "aaaa" / "chat"
+    chat_dir = acct_root(chat_env, "acct_ab12") / "aaaa" / "chat"
     assert not chat_dir.exists() or not any(chat_dir.iterdir())
 
 

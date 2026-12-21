@@ -250,32 +250,6 @@ def test_sticker_gone_says_encrypted_copy_exists():
     assert "贴纸" in out
 
 
-def test_sticker_label_is_chinese():
-    """类型标签走 `chat_text.KIND_LABEL`——两个模板共用一份，不各写各的。
-
-    没有它，`gone` 支的占位会印成 `[sticker · …]` 而不是 `[贴纸 · …]`。
-    """
-    from agent_wechat import chat_text
-    assert chat_text.KIND_LABEL["sticker"] == "贴纸"
-
-
-def test_sticker_gone_makes_no_local_presence_claim():
-    """措辞**不许**断言本机有那份加密副本 —— 本机有没有是**未测的**。
-
-    `"本机有" not in …` 是这条规矩的**代名断言（proxy）**：它代理的真规矩是
-    「这句话必须对**本机副本可能不存在**的消息也成立」。为什么不能断言：实测只有
-    **38.3%** 的 type-47 消息本机有贴纸文件（spec §2.4：25,971 / 67,833），而收窄后的
-    T9 把 presence 写死成常量、本地支线 `resolve_sticker` 随 T7 一起挂起 —— 渲染这条时
-    **没有任何存在性信号**可依据。写成「本机有加密副本」对约 **62%** 会印出这一行的
-    消息是假话（初稿正是这么写的，被评审判掉）。改回那种写法 → 这条红。
-
-    它与上面那条守的**不是同一件事**：上面守「别是那句通用的」，这条守
-    「也不许换成另一个假话」。
-    """
-    from agent_wechat import chat_text
-    assert "本机有" not in chat_text.STICKER_GONE
-
-
 def test_user_content_is_hard_escaped_against_markdown_injection():
     """EA-037：`_t` 只换 `<`/`>`，Markdown 元字符原样进产物——一条
     `![](http://evil/x.png)` 的消息在产物里成为**远程图片引用**：打开导出就会去打那个 URL

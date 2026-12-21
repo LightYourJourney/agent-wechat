@@ -15,11 +15,12 @@
 ├── exclusions.db-wal / -shm / -journal # 排除清单也是 WAL（`-wal` 里可能有还没 checkpoint 的墓碑，与基库同样不可重建）
 ├── tasks.json              # 导出长任务的状态与进度（已结束的最多留 200 条、30 天；purge --chat 删掉指名该会话的已结束记录）
 ├── tasks.json.lock         # tasks.json 的跨进程锁（空文件）
+├── tasks.json.unreadable   # 仅在 tasks.json 损坏时出现：坏文件的改名留底；它在时 purge 拒绝，确认无任务在跑后手工删除
 ├── sync.lock               # sync 的全局互斥锁（空文件）
 ├── derived.lock            # 本地 OCR/ASR 识别（derived ingest）的互斥锁（空文件）
 ├── vector_build.lock       # 向量构建的跨进程互斥锁（MCP build_vector_index / CLI vector-build / sync 向量阶段；空文件）
-├── media/                  # 媒体导出产物（图片/语音 WAV/视频，0700，明文）
-├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）
+├── media/                  # 媒体导出产物（图片/语音 WAV/视频 + 会话 HTML/MD，0700，明文）。**按账号分目录**：`media/<账号目录>/<会话md5>/…`，`<账号目录>` = `acct-` + sha256(账号)[:16]（ADR-0004，唯一来源 `artifacts.py`）；旧版 `media/<会话md5>/` 归属不明，只提示不读不删
+├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）：`moments/<账号目录>/index.html` + `media/…`
 ├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）
 ├── vector_ann/             # 全局语义检索的近似近邻索引（usearch，int8；0700）。每账号一份**主文件** `<md5(账号)>.usearch` / `.json`（元数据：格式 2、模型、维度、写成时的向量状态 token、向量数、文件字节数、sha256、gen / seq（增量的底子）、写入方式 full / consolidated 与时间——这个时间也是「上次合并」）与可选的**增量** `<md5>.delta.usearch` / `.delta.json`（增量格式 1：`base_gen` = 建在哪一份主文件上、墓碑 `tombstones` = 主文件写成之后变过的全部 rowid、其余字段同主文件）。主文件只在合并 / 整份重建时重写，平时只读 mmap；增量每次刷新从头建、只含墓碑里现存行的当前向量。向量数 ≥ 5 万的账号才有，由向量构建在末尾建 / 刷新；最近写的那一份的 token 对不上 `vector_state` 即过期不用，sha256 或条数对不上、增量的 `base_gen` 对不上主文件即作废；写到一半被杀留下的 `<…>.usearch.<pid>.tmp` 由下一次构建清掉（只清死 pid 的）；`purge --chat` 删该账号的（含增量）、`purge --parts` 删受辅助文本影响账号的、`purge --index` / `--all` 整个删
 ├── shard_hints.json.lock   # 翻页缓存读-改-写的跨进程锁（空文件；数据目录存在时才建）
@@ -368,7 +369,7 @@ CREATE TABLE IF NOT EXISTS exclusions.excluded (
 CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, chat_md5);
 ```
 
-- 一行 = 一条「被用户明确要求销毁过」的消息。**它是本工具唯一删了就不可重建的产物**：
+- 一行 = 一条「被用户明确要求销毁过」的消息。**它是本工具唯一删了就不可重建的独立文件**（`index.db` 里的人工记录见 §15）：
   `index.db` 能重扫微信库重建、`media/` 能从本机重新导出（仅贴纸在显式开启 `--with-cdn` 时联网取件；历史媒体可能已被微信清理）、密钥能重新 bootstrap，而这张表没了，
   被删的会话会在下一次全量导出时**整批复活**（见 §9）。
 - `account` / `chat_md5` 两列是 `msg_key` 前两段的投影，存下来只为能建上面那条索引：
@@ -462,7 +463,7 @@ CREATE TABLE watermark (
 | 贴纸 `msg_type=47` 的 `<emoji>` XML | 解析**只保留两样**：`md5` 与名称——**原始 XML 不入库**（它满是凭据）。`content` = `[贴纸:名称]` / `[贴纸#md5前8位]`；名称先取 XML 的 `desc/emojiattr`，取不到再按 md5 查本机 `emoticon.db`（见 §7）；源 XML 无合法 md5 时不改 `content`，`media_hint` 与 `content` 都保持 `[sticker]`。解析器还会返回 `pack_id`（包归属），但**解析后即丢弃、不落库**——没有任何列存它 |
 | `real_sender_id`（整数） | 经同库 `Name2Id` 表解析为 username |
 | 表 md5 无法反查会话名 | `chat_id = "md5:<hash>"`（数据不丢，展示降级） |
-| 图片 dat（V2：15B 头 + AES-128-ECB 段 + XOR 尾段） | `media export` 解密为明文图片，扩展名按解密后魔数判定（jpg/png/gif/webp/wxgf），落 `media/<会话md5>/image/<月份>/`（按 `msg/attach/<md5(会话)>/<月份>/Img/` 目录枚举定位） |
+| 图片 dat（V2：15B 头 + AES-128-ECB 段 + XOR 尾段） | `media export` 解密为明文图片，扩展名按解密后魔数判定（jpg/png/gif/webp/wxgf），落 `media/<账号目录>/<会话md5>/image/<月份>/`（按 `msg/attach/<md5(会话)>/<月份>/Img/` 目录枚举定位） |
 | 语音 `VoiceInfo.voice_data`（明文 SILK，`\x02#!SILK_V3` 开头） | pilk 解码 + 自封 44B RIFF 头 → 24kHz 单声道 WAV；pilk 缺失时回退存原始 `.slk`（`\x02` 前缀保留） |
 | 视频（`msg/video/{YYYY-MM}/{file_key}.mp4`，本身是明文，微信按需下载） | 按 `media_refs` 的 `file_key` 定位后复制为 `.mp4`；本体不在时回退缩略图 `{file_key}_thumb.jpg`（视频树是账号级的，只能靠引用归属到会话；索引打不开时本次不导视频，并在 `degraded` 里说明） |
 
@@ -471,7 +472,7 @@ CREATE TABLE watermark (
 朋友圈**不进本地检索库**：`moments export` 直接从微信的 `db_storage/sns/sns.db`
 （sqlcipher，复用同一套 passphrase）读取，产出单文件 HTML 时间线（默认档；开 `--with-media`
 后另写同级 `media/` 目录），不写 `index.db`。
-产物落 `~/.agent-wechat/moments/`（目录 0700、文件 0600）。
+产物落 `~/.agent-wechat/moments/<账号目录>/`（目录 0700、文件 0600）。
 
 源头是一张表：
 
@@ -587,10 +588,10 @@ for chat, in con.execute("SELECT DISTINCT chat_id FROM messages"):
 
 - 备份：拷贝 `index.db` **与 `exclusions.db`**，两个都连同各自的 `-wal`/`-shm`/`-journal`（两个库都是 WAL，最新的写入可能还在 `-wal` 里；回滚日志窗口或崩溃残留也可能带 `-journal`；
   或先确认没有进程开着库——最后一条连接关闭时会把 `-wal` 并回基库）；`~/.agent-wechat/` 会自动尝试排除出
-  Time Machine（用 `status` 的「备份排除」一行确认）。**`exclusions.db` 不能漏**：它是唯一不可重建的产物，只恢复 `index.db` 的话，
+  Time Machine（用 `status` 的「备份排除」一行确认）。**`exclusions.db` 不能漏**：它是不可重建的**文件**（`index.db` 里另有不可重建的人工记录，见 §15），只恢复 `index.db` 的话，
   被销毁的会话会在下次 `export --full` 时**整批复活**——索引里没有墓碑可拦，而文件系统上看
   不出任何异常
-- 销毁：`agent-wechat purge --all --yes`（密钥缓存与全部索引一并清除；微信源数据不受影响）。默认 dry-run，手工 `rm -rf ~/.agent-wechat` 仍是等价后备
+- 销毁：`agent-wechat purge --all --yes`（密钥缓存与全部索引一并清除；微信源数据不受影响）。默认 dry-run，手工 `rm -rf ~/.agent-wechat` 仍是等价后备。**销毁会永久删掉 `index.db` 里的人工记录**（§15）；预览与直接 `--yes` 都会列出种类与数量，销毁前用 `manual export` 备份（USAGE.md §7「manual」）
 
 ## 10. Schema 版本与迁移
 
@@ -745,3 +746,43 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 
 
 > Phase 07 没有 schema 变更（当时为 main v7，当前最新为 v14）；工作台只读索引库，唯一写操作是派生文本删除。
+
+## 15. 数据分类与重建能力（单一来源：`retention.py`）
+
+`index.db` 不只有「导出就能重建的索引」。**分类的唯一来源是 `retention.CATALOG`**；`purge` 的预览与执行提示、
+错误提示（`errors.INDEX_REPAIR_HINT`）、`manual export` 的备份范围、本节都从它来。
+`tests/test_retention.py` 钉住两件事：真实 schema 里每张表都在清单里分过类；备份表的列与真实 schema 逐列一致。
+
+| 类别 | 内容（表 / 条件） | 重建能力 |
+|---|---|---|
+| **不可重建** | 事实主张 `fact_claim`（候选 / 已确认 / 争议 / 已撤回，含备注 `note`、`conflicts_with`） | 只在索引里；重导消息恢复不了 |
+| | 事实证据 `fact_evidence` | 同上 |
+| | 人工编辑过的 `derived_text`（`status='edited'`） | 重新识别只得到机器结果 |
+| | 人工删除过的 `derived_text`（`status='deleted'`） | 只剩「用户删过」这个决定 |
+| | `derived_tombstone` | 没了，重扫会让用户删过的识别结果复活 |
+| **只能部分重建** | `messages` 中 `source_gone_at` 非空（微信里已删除、源库已无）及其连带的 `msg_parts` / 辅助文本 / 向量 | 重导读不到；只在索引里还有一份 |
+| | 机器识别的 `derived_text`（`status='auto'`） | 可重算，但要 `media/` 里的原文件与本机引擎 |
+| **可重建** | `messages` 及全文 / 短词索引、`msg_parts` / `msg_extras` / `msg_aux_text` / `media_refs` | `export --full`、`appmsg rebuild`、`extras rebuild`、`media rebuild-refs` |
+| | 向量与近似索引元数据（`vec_*`、`vector_*`、`pending_reembed`、`reembed_failures`） | `vector-build`（约 2.5–3 小时 / 68 万向量） |
+| | 水位线 / 回看游标 / 同步终态 / 名册（`watermark`、`audit_cursor`、`sync_state`、`display_names`、`roster_meta`） | 下一次导出 / 同步自动重建 |
+| 另一个文件 | `exclusions.db`（被销毁会话的墓碑） | **不可重建**；`purge --index` 不动，`purge --all` 会删 |
+
+**三种行为**（预览里印一次，`retention.BEHAVIORS`）：索引修复（`export` / `sync`，不丢）、索引重建（
+`export --full` / `vector-build --rebuild` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs`，人工记录原样保留）、
+数据销毁（`purge --index` / `--all`，人工记录永久丢失）。
+
+**读不出来 ≠ 没有**：盘点（`retention.inventory`，只读 `mode=ro`）里，文件不在 = 没有记录可丢；表 / 列不在 = 该项 0；
+任何读取失败 = 该项「未知」（`None`），单项失败不连累别的项，整库读不出时全部未知并带原因。
+
+**备份文件格式**（`manual export`，`format: agent-wechat-manual-data`，`version: 1`）：
+`{format, version, created_at, schema_version, counts, sha256, tables}`，`tables` 含 `fact_claim`、`fact_evidence`、
+`derived_text`（只含 `edited` / `deleted`）、`derived_tombstone` 四张表的全部列；`sha256` 对
+`{format, version, tables}` 的规范化 JSON（键排序、无空白、UTF-8）计算。校验按列类型认值（与表的列亲和性一致：
+TEXT 列只能是字符串，INTEGER 列只能是整数，`derived_text.quality`（REAL）可为整数或浮点；布尔、嵌套值一律拒绝），
+`counts` 只认这四张表且值为整数。
+
+**恢复时的「已销毁」判据**（`retention._Destroyed`，唯一实现）：键本身有墓碑（含 4 段旧墓碑），或该会话有墓碑且
+键的 create_time（第 5 段）≤ 该会话墓碑 `excluded_at` 的最大值；4 段旧键无时间，按已销毁处理；主张按
+`created_at` 与同一时刻比。销毁之后新建的数据不受影响。证据的 `claim_id` 须在备份或索引中存在，否则不写。
+
+**是否把人工状态拆成独立数据库**：评估后**本轮不拆**——理由与风险见 `docs/audit/quality-01a-data-retention.md`。

@@ -149,6 +149,8 @@ def test_hybrid_single_non_keyword_route_also_dropped(monkeypatch):
     assert len(out["hits"]) == 1
     hit = out["hits"][0]
     assert "sources" not in hit and "ranks" not in hit
+    # 单路时省掉 sources/ranks 之后，识别文本的来源由 matched_in 与片段前缀保住（03-B）
+    assert hit["matched_in"] == "ocr" and hit["snippet"].startswith("[OCR] ")
 
 
 def test_hybrid_multiple_routes_keep_sources_and_ranks_on_every_hit(monkeypatch):

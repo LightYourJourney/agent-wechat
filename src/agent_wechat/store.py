@@ -18,7 +18,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 from . import appmsg, errors, exclusions, messages, migrations, private
 
@@ -991,9 +991,9 @@ def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
     """
     msg = str(exc)
     hint = ("索引库可能损坏、数据目录不可写或正被另一个进程写锁住；"
-            "确认磁盘空间与目录权限、且没有其它导出在跑，"
-            # 不让人手删 index.db：会留下装着明文页的 -wal / -shm（`purge --index` 连它们一起删）
-            "仍失败则可 `agent-wechat purge --index` 后重跑一次导出")
+            "确认磁盘空间与目录权限、且没有其它导出在跑。仍失败时：" + errors.INDEX_REPAIR_HINT)
+    # 不让人手删 index.db：会留下装着明文页的 -wal / -shm（销毁要走 `purge --index`，它连这些一起删）；
+    # 也不能把 purge 说成「修复」——它会永久删掉人工记录（`errors.INDEX_REPAIR_HINT` 的来历）
     if is_lock_error(exc):
         hint = "数据库被锁住——稍后重试，或确认没有其它导出 / 向量构建在跑"
     elif "no such table: messages" in msg:
@@ -2018,6 +2018,34 @@ def message_page(con: sqlite3.Connection, account: str, chat_id: str, *,
             "next_cursor": cursor}
 
 
+def _upsert_unexcluded(con: sqlite3.Connection, rows: Sequence[tuple], sql: str, *,
+                       after: Callable[[list], None] | None = None) -> int:
+    """`media_refs` / `msg_extras` / `msg_parts` 三张**按 msg_key 键控**的表共用的写入骨架：
+    排除清单判据与写入**同一事务**（spec §5.4 第 2、3 条）——`rows[i][0]` 是 msg_key，被排除的
+    一条都不落库；返回被排除而跳过的行数（`0` = 全写入）。
+
+    这条规则只在这里实现一次：新增一张按 msg_key 键控的重扫回填表，走本函数就自动带上 guard，
+    不必记得再抄一遍（漏抄 = `purge --chat` 删掉的数据在下一次全量重扫时复活）。
+
+    没开事务就先 `BEGIN IMMEDIATE`（理由与窗口形状见 `upsert_media_refs`）；**不 commit**；`rows`
+    为空时提前返回、不开事务。`after(keep)`：在同一事务、同一 try 里，对**真正写入**的行做的附加写
+    （`msg_parts` 的辅助文本）。读写任一步的 sqlite / OS 错误都翻成 `index_unavailable`。"""
+    if not rows:
+        return 0
+    if not con.in_transaction:
+        begin_immediate(con)
+    try:  # 排除库的读也在内（与 upsert_batch 同款）
+        skip = _filter_excluded(con, [r[0] for r in rows])
+        keep = [r for r in rows if r[0] not in skip]
+        if keep:
+            con.executemany(sql, keep)
+            if after is not None:
+                after(keep)
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
+    return len(rows) - len(keep)
+
+
 def upsert_media_refs(con: sqlite3.Connection,
                       rows: list[tuple[str, str, str | None, str | None]]) -> int:
     """批量幂等写 media_refs。返回**被排除而跳过的**行数（`0` = 全写入）。
@@ -2041,21 +2069,11 @@ def upsert_media_refs(con: sqlite3.Connection,
 
     仍**不 commit**（契约不变，提交由调用方收口）；`rows` 为空时提前返回，不开事务。
     """
-    if not rows:
-        return 0
-    if not con.in_transaction:
-        begin_immediate(con)
-    try:  # 排除库的读也在内（与 upsert_batch 同款）
-        skip = _filter_excluded(con, [r[0] for r in rows])
-        keep = [r for r in rows if r[0] not in skip]
-        if keep:
-            con.executemany(
-                "INSERT INTO media_refs (msg_key, media_kind, file_key, xml_md5) VALUES (?,?,?,?) "
-                "ON CONFLICT(msg_key) DO UPDATE SET media_kind=excluded.media_kind, "
-                "file_key=excluded.file_key, xml_md5=excluded.xml_md5", keep)
-    except (sqlite3.Error, OSError) as exc:
-        raise index_unavailable(exc) from exc
-    return len(rows) - len(keep)
+    return _upsert_unexcluded(
+        con, rows,
+        "INSERT INTO media_refs (msg_key, media_kind, file_key, xml_md5) VALUES (?,?,?,?) "
+        "ON CONFLICT(msg_key) DO UPDATE SET media_kind=excluded.media_kind, "
+        "file_key=excluded.file_key, xml_md5=excluded.xml_md5")
 
 
 def media_refs_by_keys(con: sqlite3.Connection,
@@ -2167,21 +2185,11 @@ def upsert_extras(con: sqlite3.Connection,
     调用方（`usecases.msgextra_rebuild`）**不开事务**：它没有 TEMP 表的缓冲，
     所以这里那句 guard 真的会触发（`upsert_msg_parts` 的 docstring 记着它那边的例外形态）。
     """
-    if not rows:
-        return 0
-    if not con.in_transaction:
-        begin_immediate(con)
-    try:  # 排除库的读也在内（与 upsert_batch 同款）
-        skip = _filter_excluded(con, [r[0] for r in rows])
-        keep = [r for r in rows if r[0] not in skip]
-        if keep:
-            con.executemany(
-                "INSERT INTO msg_extras (msg_key, msg_type, payload) VALUES (?,?,?) "
-                "ON CONFLICT(msg_key) DO UPDATE SET msg_type=excluded.msg_type, "
-                "payload=excluded.payload", keep)
-    except (sqlite3.Error, OSError) as exc:
-        raise index_unavailable(exc) from exc
-    return len(rows) - len(keep)
+    return _upsert_unexcluded(
+        con, rows,
+        "INSERT INTO msg_extras (msg_key, msg_type, payload) VALUES (?,?,?) "
+        "ON CONFLICT(msg_key) DO UPDATE SET msg_type=excluded.msg_type, "
+        "payload=excluded.payload")
 
 
 def extras_by_keys(con: sqlite3.Connection,
@@ -2226,27 +2234,17 @@ def upsert_msg_parts(con: sqlite3.Connection,
     辅助文本（只有测试夹具这样调）。引用原文真的变了就投递重嵌（不看向量水位线：在飞的构建可能已读过旧文本，
     与正文触发器同口径；`doc_text` 含引用原文，见 `vector.doc_text`）。
     """
-    if not rows:
-        return 0
-    if not con.in_transaction:
-        begin_immediate(con)
-    try:  # 排除库的读也在内（与 upsert_batch 同款）
-        skip = _filter_excluded(con, [r[0] for r in rows])
-        keep = [r for r in rows if r[0] not in skip]
-        if keep:
-            con.executemany(
-                "INSERT INTO msg_parts (msg_key, appmsg_type, ref_svrid, ref_msg_key, raw_xml) "
-                "VALUES (?,?,?,?,?) "
-                "ON CONFLICT(msg_key) DO UPDATE SET appmsg_type=excluded.appmsg_type, "
-                "ref_msg_key=CASE WHEN excluded.ref_msg_key IS NULL "
-                "  AND msg_parts.ref_svrid IS excluded.ref_svrid "
-                "  THEN msg_parts.ref_msg_key ELSE excluded.ref_msg_key END, "
-                "ref_svrid=excluded.ref_svrid, raw_xml=excluded.raw_xml", keep)
-            if aux is not None:
-                _replace_aux(con, {r[0]: aux.get(r[0]) for r in keep})
-    except (sqlite3.Error, OSError) as exc:
-        raise index_unavailable(exc) from exc
-    return len(rows) - len(keep)
+    return _upsert_unexcluded(
+        con, rows,
+        "INSERT INTO msg_parts (msg_key, appmsg_type, ref_svrid, ref_msg_key, raw_xml) "
+        "VALUES (?,?,?,?,?) "
+        "ON CONFLICT(msg_key) DO UPDATE SET appmsg_type=excluded.appmsg_type, "
+        "ref_msg_key=CASE WHEN excluded.ref_msg_key IS NULL "
+        "  AND msg_parts.ref_svrid IS excluded.ref_svrid "
+        "  THEN msg_parts.ref_msg_key ELSE excluded.ref_msg_key END, "
+        "ref_svrid=excluded.ref_svrid, raw_xml=excluded.raw_xml",
+        after=(None if aux is None
+               else lambda keep: _replace_aux(con, {r[0]: aux.get(r[0]) for r in keep})))
 
 
 def _replace_aux(con: sqlite3.Connection, want: Mapping[str, tuple[str, str] | None]) -> None:
@@ -2893,6 +2891,15 @@ def record_sync_state(con: sqlite3.Connection, account: str, *,
         "last_status=excluded.last_status, last_error=excluded.last_error, "
         "stats_json=excluded.stats_json",
         (account, started_at, finished_at, status, error, stats))
+
+
+def clear_sync_state(con: sqlite3.Connection, account: str, statuses: Iterable[str]) -> None:
+    """删掉该账号的同步终态——仅当它的状态在 `statuses` 里（成功的整账号导出补齐了「没干完」的那次）。
+    不 commit（调用方收口）。"""
+    wanted = list(statuses)
+    ph = ",".join("?" * len(wanted))
+    con.execute(f"DELETE FROM sync_state WHERE account=? AND last_status IN ({ph})",
+                (account, *wanted))
 
 
 def load_sync_state(con: sqlite3.Connection, account: str) -> dict | None:

@@ -5,7 +5,19 @@
 便于按词索骥。
 
 ## 账号（account）
-一个已登录微信账号的目录名（形如 `wxid_xxx_abcd`）。出处：`private.py` / `account.py`。
+一个已登录微信账号的目录名，形如 `<微信号>_<hex4>`（默认微信号是 `wxid_xxx`，自己设过微信号的老账号是 `zhangsan_ab12` 这种；
+须字母开头，且目录下有 `db_storage/`）。出处：`private.py`（`ACCOUNT_RE`）/ `account.py`，issue #1。
+
+## 账号目录（artifact namespace）
+导出产物里的账号级目录名 `acct-<16 位 hex>`（账号名的哈希，稳定、不含 wxid 明文）：`media/<账号目录>/<会话md5>/…`、
+`moments/<账号目录>/…`。**与上面的「账号」（微信自己的数据目录名）不是一个东西。** 路径规则唯一来源 `artifacts.py`；
+ADR-0004 之前的 `media/<会话md5>/` 等布局叫**旧布局产物**——归属不明，只识别与提示，不读不改不删。
+出处：`artifacts.py`、[ADR-0004](docs/adr/0004-account-scoped-artifacts.md)。
+
+## 索引状态（index_state）
+检索类工具 / CLI 在 0 命中时按**账号**说明「为什么是 0」：`no_index`（索引还没建）、`account_not_imported`（该账号没导入，别的账号可能有）、
+`building`（导出 / 同步在跑）、`incomplete`（上次同步没完整完成）、`unavailable`（索引读不出来）；`imported` 表示真没有匹配，不附说明。
+MCP 与 CLI 同源（`usecases.index_state(account).note(…)`，只把命令名换成各自入口的）。出处：`usecases/retrieve.py`。
 
 ## 私有产物（private artifact）
 本工具在数据目录 / 导出目标里创建或持有的本地文件与目录：`index.db`、`exclusions.db`、
@@ -14,6 +26,13 @@
 容器/位置写闸门、私有文件族与目录树的 0600/0700 加固、安全/策略拒绝的错误类
 （`errors.PrivateArtifactRefused`）统一归 `private.py`。出处：`private.py`、
 [docs/SECURITY.md](docs/SECURITY.md)、[ADR-0001](docs/adr/0001-private-artifacts-module.md)。
+
+## 人工数据（manual data）
+`index.db` 里无法从微信重导的记录：事实主张与证据（`fact_claim` / `fact_evidence`，含确认 / 撤回 / 争议状态与备注）、
+人工编辑或删除过的 OCR/ASR 文本（`derived_text` 的 `edited` / `deleted` 行）与删除墓碑（`derived_tombstone`）。
+「只能部分重建」另指微信里已删除、只剩索引里一份的消息与机器识别的 OCR/ASR。`purge --index` / `--all` 会永久删掉它们
+（**数据销毁**，区别于**索引修复**与**索引重建**）；`manual export / verify / import` 提供本地导出与恢复。
+唯一来源：`retention.py` 的 `CATALOG` / `BEHAVIORS`、[docs/DATA_MODEL.md](docs/DATA_MODEL.md) §15。
 
 ## 会话（chat_id）
 一段对话的稳定标识：`wxid_*`（单聊）、`*@chatroom`（群）、`gh_*`（公众号）或
@@ -71,6 +90,13 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 「结果过大，已截断：」开头。唯一归属：`mcp_budget.py`。出处：`mcp_budget.py`、
 [docs/MCP_EFFICIENCY.md](docs/MCP_EFFICIENCY.md) §9、[ADR-0002](docs/adr/0002-response-budget-module.md)。
 
+## 复合游标（composite cursor）
+`search_history` / `get_message_context` / `get_recent_messages` 在同一秒、一整分钟的目标或单条消息正文超出篇幅预算时给的 `next_cursor`
+（`h1.` 前缀）：编码时间线全序键 `(ts, local_id, msg_key)` 与这条消息正文已给出的字符数，语义是「下一个要给的位置
+（含）」。页尾在秒边界时仍用 `next_before_ts`；游标只在页首整秒自己放不下时出现，页带 `over_budget: true`。
+出处：`usecases/retrieve.py`（`Position` / `encode_cursor` / `decode_cursor`）、
+[ADR-0005](docs/adr/0005-same-second-pagination.md)。
+
 ## 上文前缀
 向量入库文本的确定性前缀，形如 `[2025-09-10 张三] 上文: … | 正文`——用前一条消息给
 短消息补语义（增量续跑时会自动回查水位线前同会话最近一条可嵌入消息，不设条数上限；真名与 `md5:`
@@ -104,9 +130,9 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 ## 任务注册表（tasks）
 长任务与互斥任务的内存记录 + `~/.agent-wechat/tasks.json` 持久化（通过独立锁文件 `tasks.json.lock`
 每次操作跨进程重读合并写回，重启后 `get_task_status` 仍答得上来）。`rows` 有**两个写入方**：运行中
-`tasks.update(rows=)` 写进度（本轮已处理行数，单调递增），跑完由 runner 返回值覆盖为终值。`_harvest()`
+`tasks.update(rows=)` 写进度（本轮已处理行数，单调递增；**尽力而为**——注册表写不进去只丢这一次上报，不中止 runner、不把已提交的任务记成失败），跑完由 runner 返回值覆盖为终值。`_harvest()`
 按 PID 存活（`pid_alive`）、进程启动时刻（防 PID 复用）与 24 小时心跳过期把死掉的 `running` 收割为
-`failed`（无 `interrupted` 枚举值），不会误杀另一进程正在跑的任务。收尾写盘失败时终态（runner 成功就是 `done` 并保留 `rows`）先记在本进程内存里，
+`failed`（无 `interrupted` 枚举值），不会误杀另一进程正在跑的任务。注册表文件读不出来（损坏 / 权限）时 `status()` 抛 `HomeUnavailable`，不答「空 / 未知任务」（文件缺失才是空表）。收尾写盘失败时终态（runner 成功就是 `done` 并保留 `rows`）先记在本进程内存里，
 本进程下一次 `status()` / `running()`（`get_task_status` 走这里）、任何注册表写入或（常驻 MCP 进程）任何一次工具调用时补写落盘。**任务登记归 usecases / 运维编排**，
 core 管道只负责执行。同步执行的写盘工作（`media_export` / `chat_export` / `moments_export` / `chat_index` /
 `cli_export` / `cli_vector` / `rebuild` / `sync` / `derived_ingest` / `derived_edit` / `derived_delete` /

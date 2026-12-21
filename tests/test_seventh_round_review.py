@@ -17,6 +17,7 @@ from agent_wechat import mcp_budget
 from agent_wechat import (errors, keys, media, messages, mcp_server, msgextra, private, purge,
                           store, sync, usecases, vector, webui)
 from test_reader_export_pipeline import PW, enc_db
+from helpers import acct_root
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -106,7 +107,7 @@ def test_chat_export_keeps_a_malformed_chat_md5_inside_the_out_root(tmp_path, mo
             p = pathlib.Path(f)
             assert p.is_relative_to(out.resolve())
         assert not (tmp_path / "escape").exists()
-        assert (out / _md5(CHAT) / "chat" / "index.html").exists()
+        assert (acct_root(out, ACCT) / _md5(CHAT) / "chat" / "index.html").exists()
     finally:
         c.close()
 
@@ -146,7 +147,7 @@ def test_execute_chat_continues_when_drop_ann_refuses(tmp_path, monkeypatch):
             account=ACCT, chat_md5=md5, chat_id=CHAT, shard="message_0.db", local_id=1,
             ts=1700000000, msg_type=1, sender_id=None, sender_name=None, is_self=0,
             content="要删的", media_hint=None)])
-    export_dir = home / "media" / md5
+    export_dir = acct_root(home / "media", ACCT) / md5
     export_dir.mkdir(parents=True)
     (export_dir / "x.txt").write_text("x", encoding="utf-8")
     monkeypatch.setattr(vector, "drop_ann", lambda acct: (_ for _ in ()).throw(
@@ -257,8 +258,9 @@ def _chat_index_env(tmp_path, monkeypatch, accounts=("acct",)):
                  "message_0.db", 1, 101, 1, 0, "正文", 0))
         con.commit()
     out = tmp_path / "media"
-    (out / _md5(CHAT) / "chat").mkdir(parents=True)
-    (out / _md5(CHAT) / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
+    ns = acct_root(out, accounts[0])        # 总目录页按账号分目录（ADR-0004）
+    (ns / _md5(CHAT) / "chat").mkdir(parents=True)
+    (ns / _md5(CHAT) / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
     return out
 
 
@@ -275,15 +277,23 @@ def test_chat_index_wechat_not_running_and_empty_index_falls_back_to_md5(
     home.mkdir(mode=0o700)
     monkeypatch.setattr(private, "HOME_DIR", home)
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "index.db")
-    monkeypatch.setattr("agent_wechat.account.resolve_account",
-                        lambda account: (_ for _ in ()).throw(errors.AccountNotFound("x")))
+    def _resolve(account):
+        if account:
+            return account
+        raise errors.AccountNotFound("x")
+    monkeypatch.setattr("agent_wechat.account.resolve_account", _resolve)
     with store.open():
         pass
     out = tmp_path / "media"
-    (out / _md5(CHAT) / "chat").mkdir(parents=True)
-    (out / _md5(CHAT) / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
-    res = usecases.chat_index(out_dir=str(out))
+    ns = acct_root(out, "acct")
+    (ns / _md5(CHAT) / "chat").mkdir(parents=True)
+    (ns / _md5(CHAT) / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
+    res = usecases.chat_index(out_dir=str(out), account="acct")
     assert "md5:" in pathlib.Path(res.file).read_text(encoding="utf-8")
+    # 产物按账号分目录后：微信没运行、索引里也没有账号、又没给 --account → 无从知道看哪个账号目录
+    with pytest.raises(errors.AccountNotFound) as ei:
+        usecases.chat_index(out_dir=str(out))
+    assert "--account" in str(ei.value.hint or "")
 
 
 def test_chat_index_wechat_not_running_with_multiple_accounts_asks_for_account(
@@ -331,5 +341,5 @@ def test_purge_chat_targets_does_not_create_the_missing_exclusions_db(tmp_path, 
     home, ex = _purge_ro_env(tmp_path, monkeypatch)
     _wx_contact(tmp_path, monkeypatch, [(CHAT, "小李")])
     targets = memory.purge_chat_targets("小李", account=ACCT)
-    assert targets == [{"account": ACCT, "chat_id": CHAT}]
+    assert [(t["account"], t["chat_id"]) for t in targets] == [(ACCT, CHAT)]
     assert not ex.exists(), "解析销毁目标不许补建 exclusions.db"

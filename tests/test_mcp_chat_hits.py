@@ -194,10 +194,11 @@ def test_exactly_at_the_row_cap_is_still_complete(spread, monkeypatch):
 
 
 def test_the_partial_hint_survives_a_budget_truncation_hint(wx, monkeypatch):
+    # 800：放得下一条命中（连同信封），放不下两条——预算再小，第一条正文自己会被切段（ADR-0005）
     wx([(1, T0, "x")])
     _index([mk_row(ACCT, FRIEND, 1, "会议" + "长" * 400, ts=T0 + 100, sender_id=FRIEND),
             mk_row(ACCT, ROOM_B, 1, "会议" + "长" * 400, ts=T0 + 10, sender_id=ROOM_B)])
-    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 600)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 800)
     monkeypatch.setattr(search, "CHAT_HITS_MAX_CHATS", 1)
     res = _call("search_history", {"query": "会议"})
     assert res["truncated"] is True and "next_before_ts" in res
@@ -212,7 +213,7 @@ def test_the_budget_cut_still_names_every_chat_in_chat_hits(wx, monkeypatch):
     wx([(1, T0, "x")])
     _index([mk_row(ACCT, FRIEND, 1, "会议" + "长" * 400, ts=T0 + 100, sender_id=FRIEND),
             mk_row(ACCT, ROOM_B, 1, "会议" + "长" * 400, ts=T0 + 10, sender_id=ROOM_B)])
-    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 600)
+    monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 800)
     res = _call("search_history", {"query": "会议"})
     assert res["truncated"] is True and len(res["hits"]) == 1
     assert res["chat_hits"] == {FRIEND: 1, ROOM_B: 1} and res["chats"] == {FRIEND: "张三", ROOM_B: ROOM_B}

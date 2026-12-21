@@ -73,10 +73,25 @@ def test_pages_partition_the_history_exactly(wx):
 # ---------- 2. 同一秒的消息多到超预算：整秒给出，不原地打转 ----------
 
 def test_recent_over_budget_within_one_second_does_not_loop(wx, monkeypatch):
+    """ADR-0005：同一秒放不下时不再整秒硬给，改在秒中间切页并给 next_cursor；跟着它翻完，
+    10 条一条不重不漏、每页都在预算内（旧契约：整秒一次给出，只认 next_before_ts）。"""
     wx([(i, T0, f"{i:02d}" + "长" * 400) for i in range(1, 11)])
     monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
-    pages = _pages("get_recent_messages", {"contact": "张三"}, "messages")
-    seen = [m["content"] for p in pages for m in p["messages"]]
+    seen, args = [], {}
+    for _ in range(12):
+        res = _call("get_recent_messages", {"contact": "张三", **args})
+        assert "error" not in res, res
+        assert mcp_budget.est_tokens(json.dumps(res, ensure_ascii=False, separators=(",", ":"))) <= 1500
+        seen += [m["content"] for m in flat_days(res["messages"])]
+        if "next_cursor" in res:
+            assert res["over_budget"] is True and "next_before_ts" not in res
+            args = {"cursor": res["next_cursor"]}
+        elif "next_before_ts" in res:
+            args = {"before_ts": res["next_before_ts"]}
+        else:
+            break
+    else:
+        pytest.fail("12 页还没翻完")
     assert len(seen) == len(set(seen)) == 10
 
 
@@ -89,11 +104,27 @@ def test_recent_limit_full_of_one_second_does_not_loop(wx):
 
 
 def test_search_history_over_budget_within_one_second_does_not_loop(wx, monkeypatch):
+    """ADR-0005：同一秒放不下时不再整秒硬给，改在秒中间切页并给 next_cursor；跟着它（秒边界仍用
+    next_before_ts）翻完，11 条一条不重不漏、每页都在预算内。"""
     wx([(1, T0 - 60, "预算更早")] + [(i, T0, "预算" + "长" * 400) for i in range(2, 12)])
     export.run_export(ACCT)
     monkeypatch.setattr(mcp_budget, "OUTPUT_TOKEN_BUDGET", 1500)
-    pages = _pages("search_history", {"query": "预算"}, "hits")
-    assert len({h["msg_key"] for p in pages for h in p["hits"]}) == 11
+    seen, args = [], {"query": "预算"}
+    for _ in range(12):
+        res = _call("search_history", args)
+        assert "error" not in res, res
+        assert mcp_budget.est_tokens(json.dumps(res, ensure_ascii=False, separators=(",", ":"))) <= 1500
+        seen += [h["msg_key"] for h in res["hits"]]
+        if "next_cursor" in res:
+            assert res["over_budget"] is True and "next_before_ts" not in res
+            args = {"query": "预算", "cursor": res["next_cursor"]}
+        elif "next_before_ts" in res:
+            args = {"query": "预算", "before_ts": res["next_before_ts"]}
+        else:
+            break
+    else:
+        pytest.fail("12 页还没翻完")
+    assert len(seen) == len(set(seen)) == 11
 
 
 # ---------- 3/4. 上下文的归属校验按 chat_md5；错误 hint 与入口无关 ----------

@@ -12,7 +12,8 @@
 
 **Q3：支持微信 3.x 或 4.0 吗？**
 不支持。4.1+ 与 4.0.x 的密钥内存形态不同（passphrase vs raw key），本项目只实现了
-4.1+ 路线。其他 4.1.x 小版本理论同族，**需自行验证**（见 INSTALL.md §4）。
+4.1+ 路线。其他 4.1.x 小版本理论同族，4.2 及更新没有任何验证记录——**都需自行验证**；哪些组合有依据见
+[INSTALL.md](INSTALL.md) §4.1 兼容性矩阵（也欢迎用「兼容性报告」issue 模板补充）。
 
 **Q4：多账号如何处理？**
 - 数据目录天然按 `wxid` 隔离，互不干扰
@@ -23,8 +24,8 @@
   逐账号的密钥校验状态用 CLI `agent-wechat status --verify-keys` 查看
 
 **Q5：导出规模有上限吗？内存会爆吗？**
-导出是流式批处理，内存占用恒定（与库大小无关）。本机实测 84.1 万条消息 / 772 个
-会话 / 约 500MB 加密源库，全量约 1.5-2 分钟。SQLite 单文件在该量级下检索流畅；
+导出是流式批处理，内存占用恒定（与库大小无关）。历史测量（0.1.0，2026-09-10，作者本机 Apple M3 / 16 GB）：84.1 万条消息 / 772 个
+会话 / 约 500MB 加密源库，全量约 1.5-2 分钟；更新的 Phase 03 验收（2026-11-24，77.7 万条）为 56 s（USAGE.md §3）。别的机器与微信数据量会不同。SQLite 单文件在该量级下检索流畅；
 千万级以上建议分库（见 ARCHITECTURE.md §6）。
 
 **Q6：会导出图片 / 语音 / 视频吗？**
@@ -104,16 +105,17 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 只删某一个会话：`agent-wechat purge --chat 小李`（预览）→ `--yes`（执行）——它删的是**本工具里的
 副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、
 同会话事实主张与证据、该会话的导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行）、
-`media/<会话md5>/`、`tasks.json` 里指名该会话的已结束任务记录、翻页提示缓存 `shard_hints.json` 里该会话的条目），**不是微信里
+`media/<账号目录>/<会话md5>/`、`tasks.json` 里指名该会话的已结束任务记录、翻页提示缓存 `shard_hints.json` 里该会话的条目），**不是微信里
 的记录**（微信目录只读）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，那个人的
-动态与互动仍可能留在其中）。那批内容的 `msg_key` 会写进 `~/.agent-wechat/exclusions.db`，
+动态与互动仍可能留在其中）。**缺省只清一个账号**（`--account` 或当前登录账号），别的账号里的同一会话不动，要跨账号加 `--all-accounts`。那批内容的 `msg_key` 会写进 `~/.agent-wechat/exclusions.db`，
 所以重跑 `export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建都不会把它们带回来，而删除
 之后新来的消息照常进索引。**删除是永久的，但保证的是「索引里没有存活行 + `msg_key` 已入排除
-清单」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`。
+清单」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`（它是数据销毁，会同时删掉
+人工编辑的 OCR/ASR 文本、事实记忆等不可重建的记录：先 `agent-wechat manual export <文件>`，预览会列出数量）。
 `--undo` 只解除排除、**不直接恢复数据**：`purge --chat` 同时删掉了该会话的水位线，若之后未再同步，
 下一次普通 `export` 会从 0 重扫该会话并带回旧消息；若水位线已被新同步重建，旧消息要靠历史回看或
-`export --full` 才回来（见 USAGE.md §7）。另外：`exclusions.db` 是唯一删了就不可重建的
-产物，`purge --index` 不动它，但 `purge --all` 会连它一起清掉——清了之后那些内容下次导出就会回来。
+`export --full` 才回来（见 USAGE.md §7）。另外：`exclusions.db` 是不可重建的独立文件（`index.db` 里另有
+人工记录，见 DATA_MODEL.md §15），`purge --index` 不动它，但 `purge --all` 会连它一起清掉——清了之后那些内容下次导出就会回来。
 细节见 USAGE.md §7「按会话销毁」。
 
 **Q13：为什么有的会话显示为 `md5:xxxx…` 而不是名字？**
@@ -184,3 +186,15 @@ DATA_MODEL.md §3）。
 （成因是导出写 `msg_parts` 之前入库的历史，或载荷本身为空 / 解不开 / 被守卫拒绝；跑一次
 `agent-wechat appmsg rebuild` 后仍没有的就是后者）。
 用法见 USAGE.md §7 的 `appmsg` 与 `chat` 两节。
+
+**Q18：怎么升级、卸载？数据怎么备份、恢复？**
+都在 [INSTALL.md](INSTALL.md)：§8 升级（含 0.6.x → 后续改动：**不用重建索引**，只有导出产物布局要手工归位）、§9 卸载（先停 MCP，数据最后删）、
+§10 数据位置、清理有几档、备份什么（**人工记录要 `manual export`**，消息可重导，密钥不建议备份）与恢复。项目没有发布到 PyPI，只有 `git pull` 一条升级路径。
+
+**Q19：装了语义检索，为什么还报「未安装语义检索组件」？**
+`uv sync` 装的项目虚拟环境与 `uv tool install` 装的全局工具环境是**两套独立环境**，MCP 又取决于配置里的 `command`。把 `[semantic]`
+装进你实际运行的那个环境，然后重启 MCP 客户端；`agent-wechat doctor` 的 `vector.installed` 能告诉你**当前这条命令**的环境有没有（INSTALL.md §2.2）。
+
+**Q20：想提 issue，怎么避免泄露隐私？**
+先读 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §0：用只读命令收集 `status` / `doctor` 输出，过一遍给出的脱敏过滤再贴，并逐行通读。
+不要贴聊天正文、联系人 / 群名、真实 wxid / 微信号、密钥、导出产物与带用户名的路径。本仓库不接受 Pull Request，Issue 欢迎。

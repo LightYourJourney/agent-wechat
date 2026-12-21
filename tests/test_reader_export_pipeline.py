@@ -18,7 +18,7 @@ import zstandard
 from agent_wechat import (errors, export, keys, messages, private, reader, search, store,
                           usecases, vector)
 
-from helpers import ext_buffer, member, mk_row
+from helpers import acct_root, ext_buffer, member, mk_row
 
 PW = "0123456789abcdef0123456789abcdef"   # 文本 passphrase；sqlcipher 默认 KDF 与 keys.derive_key 一致
 ACCT = "wxid_t_a1b2"
@@ -760,7 +760,7 @@ def test_chat_export_renders_media_blocks_without_stubs(env, tmp_path):
 
     out = tmp_path / "out"
     usecases.chat_export(chat_id, out_dir=str(out), account=ACCT)
-    html = (out / chat_md5 / "chat" / "index.html").read_text(encoding="utf-8")
+    html = (acct_root(out, ACCT) / chat_md5 / "chat" / "index.html").read_text(encoding="utf-8")
     # F1：断言必须**落在媒体块本身**——`"media" in html`/`"ph" in html` 会命中静态 CSS
     # （chat_html.py 的 `.media img{…}` / `.ph{…}` 无条件输出），整段调用删掉也照样绿。
     # 媒体块的可判别形态：`<div class="ph">[图片 · <理由>]</div>`（四态里的某一句）。
@@ -1085,12 +1085,18 @@ def test_search_does_not_refresh_within_ttl(env, monkeypatch):
 def test_search_still_works_when_roster_refresh_fails(env, monkeypatch):
     """**刷新是尽力而为**：contact.db 读不到不该让检索也查不了——那是两条独立的能力。
     没有这条，`_refresh_roster` 里那个 try/except 被删掉也不会有测试红（spec §9）。"""
+    export.run_export(ACCT, full=True)                # 先有索引：否则下面的检索对空库本来就答空，断言恒真
+    refreshes = []
+
     def boom(self):
+        refreshes.append(1)
         raise errors.DataNotFound("模拟：contact.db 不可用")
 
     monkeypatch.setattr(reader.MessageReader, "roster", boom)
     res = usecases.search_history("开会", contact=GROUP, account=ACCT)
-    assert "hits" in res, f"刷新失败不该阻断检索：{res}"
+    assert refreshes, "名册刷新根本没被触发：本用例没有测到「刷新失败不阻断检索」"
+    assert res["hits"] and all("开会" in h["content"] for h in res["hits"]), \
+        f"刷新失败不该阻断检索：{res}"
 
 
 def test_search_still_works_when_roster_degrades_on_drift(env, tmp_path, monkeypatch):

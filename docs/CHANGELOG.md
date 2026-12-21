@@ -3,6 +3,44 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 0.7.0：全面质量提升（2026-12-21）
+
+- 版本号 `0.6.1` → `0.7.0`，发布说明与升级步骤见 [RELEASE_NOTES_0.7.0.md](RELEASE_NOTES_0.7.0.md)，各阶段审计报告见
+  [docs/audit/quality-*.md](audit/)（总报告 [QUALITY_REVIEW_FINAL.md](audit/QUALITY_REVIEW_FINAL.md)）。
+
+- **破坏性 / 可感知变更**：
+  - 导出产物按账号分目录（[ADR-0004](adr/0004-account-scoped-artifacts.md)）：`{out}/acct-<哈希16位>/{chat_md5}/…`，朋友圈与会话总目录同理；
+    旧布局不读、不改、不删，只在导出 / `status` 中提示，需手工迁移（INSTALL §8.2）。导出类结果的 `out_dir` 现为账号目录。
+  - `purge --chat` 默认只清一个账号；跨账号须显式 `--all-accounts`；dry-run / `--yes` / `--undo` 同一范围。
+  - 范围类参数的空串 / 全空白 / 空列表一律报错（CLI 退出码 2、WebUI 400、MCP error），不再被当作「不限」而扩大范围。
+  - 检索：`truncated` 只表示命中没给全（片段截短改由 `snippet_clipped` 表示；语义一路「窗口外还有」只记 `window_exhausted` /
+    `candidates_capped`）；`candidates` 是窗口内下界；OCR / ASR 命中带 `matched_in` 与片段前缀，人工校正另带 `corrected`。
+  - 分页（[ADR-0005](adr/0005-same-second-pagination.md)）：`search_history` / `get_message_context` / `get_recent_messages` 同一秒或单条超预算时给复合游标
+    `next_cursor`（+ `over_budget`、`content_range` 分段）；页尾在秒边界时仍给 `next_before_ts`；同秒内顺序固定为 `local_id` 降序。
+  - 0 命中时 MCP 附 `index_state`（no_index / unavailable / building / account_not_imported / incomplete / imported）与提示，替代「本地索引为空」；
+    `usecases.index_ready()` 删除。CLI 检索 0 命中时在 stderr 打印同源说明。
+  - 返回值去重：限定 contact 时 `chat_id` 只在顶层；私聊里对方的 `sender`（等于会话显示名）省略；`semantic_search` 命中改用 `when` 与合并的 `sender`。
+  - 任务注册表读不出时 `get_task_status` 报错（不再答空 / 未知任务），销毁类操作拒绝执行（fail closed）。
+- **数据保护**：新增 `retention.py`（索引内数据分类与重建能力单一来源）；`purge --index` / `--all` 预览与直接执行列出会丢失的人工记录（读不出显示「未知」），
+  `--parts` / `--extras` 提示源库已删、读不回的消息；全仓「删索引当修复」的提示改为 `errors.INDEX_REPAIR_HINT`；新增 `manual export / verify / import`。
+- **正确性**：切号后写入 / 导出 / 重建 / 销毁前现探当前账号；检索候选窗口取满时不再误报「没截断」；FTS 失同步退回扫描并给降级说明；向量落后给 `semantic_stale`；
+  `fit_axes` 不再假设单调（全量放得下时不再少给）；`get_recent_messages` 按整份序列化判定预算（含按天分组外壳）；进度上报写盘失败不再把已提交的长任务记为失败；
+  `run_export` 起手读故障收口为项目异常；读不出名册时检索遮盖响亮失败（不再漏遮他人的自定义微信号）；用例层读索引被锁时不再提示「可能损坏」。
+- **终审修复**（[A](audit/quality-10-review-a-fixes.md) / [B](audit/quality-10-review-b-fixes.md)）：`purge --chat` 拒绝删除落在微信容器内或经符号链接账号目录的会话目录；
+  `manual import` 按销毁时刻判定（墓碑 `excluded_at` 对比消息 create_time / 主张 created_at），不复活被销毁的内容、也不丢销毁之后新建的人工数据；
+  ANN 残留重跑可收敛；`--all-accounts` 按磁盘枚举 `media/acct-*/<会话>`；备份逐列类型校验、孤儿证据跳过计数；
+  成功的整账号导出清掉 `index_state` 的 `incomplete`；`semantic_search` 整份响应按预算裁剪；目标分页时 hint 指向可执行的续读；
+  游标篡改 / 偏移错位校验，`cursor=""` 视为未给；合成测试默认把微信账号目录根指向不存在的临时路径。
+- **终审 C**（[报告](audit/quality-10-review-c-fixes.md)）：非销毁登记遇到损坏的 `tasks.json` 先改名留底为 `tasks.json.unreadable` 再建新表，不再直接覆写
+  （别的进程的在飞记录不会被抹掉）；留底在时 `purge` 仍拒绝、`doctor` 报出；注册表读不出来时 `get_task_status` 只答本进程自己的任务；
+  进度上报写失败不再丢 `skipped` / `degraded` / `processed`；显式 `--account` 不再清账号缓存；旧布局识别只认 32 位 hex 目录。
+- **性能**：工具定义估算 token −4.9%；`bench_media_budget` 完整序列化 457 → 约 426 次、耗时约 −33%（门槛 600 未变）；`wechat-reply` 改渐进读取。
+- **架构**（[ADR-0006](adr/0006-module-boundaries-phase06.md)）：`cli.main` 拆为 `build_parser` / `_check_purge_args` / `main`；预算取舍 `_fit_ordered`、回填排除 guard、用例层异常翻译各收成一处。
+- **测试与 CI**：修复 4 处静默失效的断言；新增合成全流程 e2e、CLI / MCP / WebUI 一致性、固定种子性质测试；CI 新增 `package` 任务与
+  `scripts/check_package.py`（版本一致性、`uv build`、包内容、隔离安装冒烟）。
+- **文档**：README 重排；INSTALL 区分项目 venv / 全局工具 / MCP 运行环境，补兼容性矩阵、升级 / 卸载 / 备份恢复；新增 Issue / PR 模板；
+  语义检索安装提示不再指向不存在的 PyPI 包。
+
 ### 0.6.1：sudo 引导修复（2026-12-20）
 
 - 版本号 `0.6.0` → `0.6.1`。

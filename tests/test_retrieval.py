@@ -433,14 +433,17 @@ def test_missing_embedder_dependency_degrades_instead_of_failing(tmp_path, monke
     assert any(d["capability"] == "semantic" for d in res["degraded"])
 
 
-def test_a_clipped_last_snippet_counts_as_truncated(tmp_path, monkeypatch):
+def test_a_clipped_last_snippet_is_snippet_clipped_not_truncated(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch, with_vector=False)
     monkeypatch.setattr(retrieval, "TOTAL_CHARS", 250)
     with store.open() as con:
         store.upsert_batch(con, [_row(CHAT_A, 20, "剪裁检索" + "乙" * 300)])
     res = retrieval.search_messages("剪裁检索", account=ACCT, mode="keyword", limit=1)
     assert res["budget"]["used_chars"] <= 250
-    assert res["truncated"] is True, "最后一条被预算剪裁也要标 truncated"
+    # 命中一条不少，只是片段被总预算剪短：`snippet_clipped` 说片段，`truncated` 只说命中没给全
+    # （旧契约把两者混在 `truncated` 里，agent 无从分辨「该翻页」还是「该取全文」）
+    assert res["snippet_clipped"] is True and res["truncated"] is False
+    assert res["total"] == 1
 
 
 def test_context_uses_the_same_display_names_as_phase_one(tmp_path, monkeypatch):

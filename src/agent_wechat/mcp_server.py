@@ -33,7 +33,7 @@ _INSTRUCTIONS = "\n".join((
     "遇 need_confirm 让用户选候选，按 username 重试，勿猜。account 默认当前账号（build_vector_index 例外，默认全部）。",
     "error 按 hint 处理。degraded 列出受限能力及影响。空字段省略，source_deleted 表示微信已删、索引仍有。"
     "AGENT_WECHAT_DENY 会话不返回内容，点名拒读。",
-    "返回 truncated=true 表示没取全（体积预算或条数上限）：按 next_before_ts / next_offset / next_cursor 续取，或照 hint 缩小范围，不要当作已取全。",
+    "返回 truncated=true 表示没取全（体积预算或条数上限）：按 next_before_ts / next_offset / next_cursor（连同原参数）续取，或照 hint 缩小范围，不要当作已取全。",
     "检索、上下文和媒体依赖索引，空库需 export_full_history。仅查询时不要自行导出或重建。",
     "检索命中或非文字消息的 msg_key（<会话前缀>:<local_id>:<create_time> 或 | 分隔长键）原样交给上下文、媒体、解析工具。"
     "最近消息按天分组，里面的文字消息没有键，用 get_message_context(contact,at=组的 date + 空格 + 条目的 when)。"
@@ -248,6 +248,24 @@ def _needs_index(fn: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
+def _index_note(account: str | None) -> dict:
+    """0 命中 / 空答案的「为什么空」：按**该账号**判索引状态（`usecases.index_state`）。
+
+    真没有匹配（账号已导入、索引完好）回 `{}`，信封保持原样；其余各态（索引不存在 / 不可用 /
+    导出在跑 / 该账号还没导入 / 最近一次同步没完整完成）给 `index_state` + `hint`。
+    文案里的工具名是 MCP 专属渲染，故留在这里，不放用例层。"""
+    return usecases.index_state(account).note(export="export_full_history",
+                                              tasks="get_task_status")
+
+
+def _with_index_note(res: dict, account: str | None) -> None:
+    """`res` 是 0 命中的信封：补上 `index_state`，hint 排在已有提示之前（不盖掉它）。"""
+    if note := _index_note(account):
+        old = res.get("hint")
+        res["index_state"] = note["index_state"]
+        res["hint"] = f"{note['hint']}；{old}" if old else note["hint"]
+
+
 def _msg_dict(m: reader.Message) -> dict:
     return {"msg_key": m.msg_key,
             "time": m.ts,
@@ -299,35 +317,111 @@ def list_contacts(query: str = "", limit: int = 20, offset: int = 0,
     return out
 
 
+def _clip_content(item: dict, start: int, end: int | None = None) -> dict:
+    """条目的 `content` 取 `[start:end]`（Unicode 码点），并在后面补 `content_range: [起, 止, 总]`；
+    整条原样给出（`start == 0` 且取到末尾）或没有字符串正文时返回原对象。各段首尾相接即原文。"""
+    text = item.get("content")
+    if not isinstance(text, str):
+        return item
+    start = min(start, len(text))
+    stop = len(text) if end is None else min(end, len(text))
+    if start == 0 and stop == len(text):
+        return item
+    out: dict[str, Any] = {}
+    for k, v in item.items():
+        out[k] = text[start:stop] if k == "content" else v
+        if k == "content":
+            out["content_range"] = [start, stop, len(text)]
+    return out
+
+
+def _fit_ordered(n: int, ts: Sequence[int], seg_len: int, start: int,
+                 build: Callable[..., dict]) -> tuple[int, int | None]:
+    """按时间有序的条目（`ts[0]` 是翻页起点那一端，页尾在 `ts[keep - 1]`）的预算取舍，
+    `get_recent_messages` 与 `search_history` 共用：`(留几条, 起点那条正文的截止码点)`。
+
+    `build(keep, seg_end=None)` 返回留 `keep` 条（`keep=1` 时起点那条可只给 `[start, seg_end)`
+    一段）的**完整响应**，整份按最终序列化判定。三步：
+    ① 放得下的最长前缀；
+    ② 页尾切在同一秒中间时退回上一个秒边界——还能留下至少一条就退，旧的 before_ts 翻页照常工作；
+    ③ 仍放不下（起点那条自己就超预算）且还有字可切，才按码点切这一条的正文，`seg_end` 非 None。
+    `seg_len` 是起点那条正文的码点数，`start` 是它已给出的字符数（游标续读）。"""
+    (keep,) = mcp_budget.fit_axes((mcp_budget.Axis(n, 1, 1 if n else 0),), lambda c: build(*c))
+    if keep < n and ts[keep - 1] == ts[keep]:
+        edge = ts.index(ts[keep - 1])
+        if edge >= 1 and mcp_budget.within_budget(build(edge)):
+            keep = edge
+    seg_end = None
+    if n and not mcp_budget.within_budget(build(keep)) and seg_len - start > 1:
+        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(seg_len - start, 1, 1),),
+                                      lambda c: build(1, start + c[0]))
+        keep, seg_end = 1, start + take
+    return keep, seg_end
+
+
+def _cursor_at(msg_key: str, ts: int, offset: int = 0) -> str:
+    """位置 `(ts, local_id, msg_key)` + 正文偏移 → 复合游标（ADR-0005）。"""
+    parts = messages.split_key(msg_key)
+    return usecases.encode_cursor(usecases.Position(ts, parts.local_id if parts else 0,
+                                                    msg_key, offset))
+
+
 @server.tool(annotations=_READ_ONLY)
 @_guard
 def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = None,
-                        account: str | None = None) -> dict:
+                        account: str | None = None, cursor: str | None = None) -> dict:
     """读个人或群聊近况、拟回复，按时间正序。只问最后一句先取 5 条，简短概括先取 15 条，不足再往前翻。
-    messages 按天分组 [{date, messages}]，组内 when 为 HH:MM，另有 sender（我=自己）、content。非文字另有 type、msg_key 和 [image] 等提示。
-    文字消息取前后文用 get_message_context 的 at。before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新。"""
+    messages 按天分组 [{date, messages}]，组内 when 为 HH:MM，另有 sender（我=自己；私聊对方的省略，即 display）、content。非文字另有 type、msg_key 和 [image] 等提示。
+    before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新。"""
     res = usecases.recent_messages(contact, limit=limit, account=account, before_ts=before_ts,
-                                   deny=retrieval.denied_chat_ids(), whole_second=True)
+                                   cursor=cursor, deny=retrieval.denied_chat_ids(),
+                                   whole_second=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
+    raw = list(reversed(res.messages))                     # 新 → 旧：翻页用的位置（瘦身前）
     msgs = [mcp_budget.slim_message(_msg_dict(m), drop_text_key=True) for m in res.messages]
-    ts = [m.ts for m in reversed(res.messages)]            # 新 → 旧
-    # 留下的是最新的那些（与「最近 N 条」的语义一致）；用例已保证页尾是完整的整秒
-    keep = mcp_budget.whole_second(ts, mcp_budget.fit_budget(msgs, newest_first=False))
-    n_drop = len(msgs) - keep
-    out: dict[str, Any] = {"chat_id": res.chat_id, "display": res.display,
-                           "messages": mcp_budget.group_days(msgs[n_drop:]),   # 截断之后再按天分组
-                           "truncated": n_drop > 0}
-    # 页尾停在整秒边界上：从本页最早那一秒之前接着读，下一页与这一页不重复、也不漏
-    if n_drop > 0 or res.earlier:
-        out["next_before_ts"] = ts[keep - 1]
-    if n_drop > 0:
-        out["hint"] = mcp_budget.truncation_hint(
-            "传 before_ts=next_before_ts 继续向前翻页")
-    out["degraded"] = [d if isinstance(d, dict) else d.envelope()
-                       for d in res.degraded]   # EA-013：两种形态都收
-    out["untrusted"] = True                     # 正文是不可信数据（与 search_messages 同一标记）
-    return out
+    if not res.chat_id.endswith("@chatroom") and res.display != "我":
+        for m in msgs:                  # 私聊：对方的名字就是顶层 display，每条重复一遍只是多花上下文
+            if m.get("sender") == res.display:
+                del m["sender"]
+    n = len(msgs)
+    ts = [m.ts for m in raw]
+    start = res.offset                                     # 游标续读：最新一条正文已给出的字符数
+    newest_len = len(msgs[-1]["content"]) if n and isinstance(msgs[-1].get("content"), str) else 0
+
+    def build(keep: int, seg_end: int | None = None) -> dict:
+        """留最新的 keep 条（keep=1 时它可只给 `[start, seg_end)` 一段）的完整响应：按天分组的外壳、
+        next_* / hint / content_range 都在内。页尾在秒边界上给 next_before_ts；切在同一秒中间或切在
+        一条正文中间时给复合游标 next_cursor 并标 over_budget（ADR-0005）。"""
+        shown = msgs[n - keep:]
+        if keep and (start or seg_end is not None):
+            shown = [*shown[:-1], _clip_content(shown[-1], start, seg_end)]
+        cut = seg_end is not None and seg_end < newest_len
+        out: dict[str, Any] = {"chat_id": res.chat_id, "display": res.display,
+                               "messages": mcp_budget.group_days(shown),   # 截断之后再按天分组
+                               "truncated": keep < n or cut}
+        action = None
+        if cut and seg_end is not None:
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[0].msg_key, ts[0], seg_end)
+            action = "这条消息正文自身超出预算，只给了一段（content_range=[起,止,总] 为码点范围）：传 cursor=next_cursor 续读后文"
+        elif keep < n and ts[keep - 1] == ts[keep]:
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[keep].msg_key, ts[keep])
+            action = "同一秒的消息超出预算：传 cursor=next_cursor 续取，不要改用 before_ts（会漏掉本秒剩下的）"
+        elif keep < n or res.earlier:
+            # 页尾停在整秒边界上：从本页最早那一秒之前接着读，下一页与这一页不重复、也不漏
+            out["next_before_ts"] = ts[keep - 1]
+            if keep < n:
+                action = "传 before_ts=next_before_ts 继续向前翻页"
+        if action:
+            out["hint"] = mcp_budget.truncation_hint(action)
+        out["degraded"] = [d if isinstance(d, dict) else d.envelope()
+                           for d in res.degraded]   # EA-013：两种形态都收
+        out["untrusted"] = True                     # 正文是不可信数据（与 search_messages 同一标记）
+        return out
+
+    # 整份响应按最终序列化判定（含按天分组的外壳）：留最新的最长前缀；最新一条自己就放不下才切正文
+    keep, seg_end = _fit_ordered(n, ts, newest_len, start, build)
+    return build(keep, seg_end)
 
 
 @server.tool(annotations=_IDEMPOTENT)
@@ -363,13 +457,15 @@ def get_task_status(task_id: str | None = None, wait: int = 0) -> dict | list | 
 @_guard
 @_needs_index
 def search_history(query: str, contact: str | None = None, limit: int = 20,
-                   before_ts: int | None = None, account: str | None = None) -> dict:
+                   before_ts: int | None = None, account: str | None = None,
+                   cursor: str | None = None) -> dict:
     """按精确子串搜完整原文（支持单字），从新到旧。只需片段、会话统计或语义用 search_messages。
     hits 含 msg_key、when、sender_name（我=自己）、content、snip 等。群消息可带 sender_id，系统与撤回带 msg_type。降级时名字可能是 wxid。
     不限 contact 的首页另有 chats、chat_hits、chats_complete（含义同 search_messages）。仅引用或转发子消息命中带 matched_in。
     传 before_ts=next_before_ts 整秒续搜，不重不漏。"""
     res = usecases.search_history(query, contact=contact, limit=limit, account=account,
-                                  before_ts=before_ts, deny=retrieval.denied_chat_ids(),
+                                  before_ts=before_ts, cursor=cursor,
+                                  deny=retrieval.denied_chat_ids(),
                                   whole_second=True, with_chats=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
@@ -379,29 +475,50 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     drop = {"shard", "local_id", "id", "matched_text", "msg_type", "sender_id"}
     if "chat_id" in res:
         drop.add("chat_id")
-    ts = [h.get("ts") for h in res["hits"]]                 # 翻页要用的秒，瘦身后命中里不再有它
+    raw = [(h.get("ts"), h.get("msg_key")) for h in res["hits"]]     # 翻页要用的位置，瘦身后命中里不再有它
+    ts = [t for t, _ in raw]
+    start = res.pop("offset", 0)                    # 游标续读：第一条正文已给出的字符数
     hits = [mcp_budget.slim_hit(h, "sender_name", drop) for h in res["hits"]]
     more = res.pop("more", False)                   # 用例：还有更早的命中（边界那一秒已给全）
-    hint = mcp_budget.truncation_hint("传 before_ts=next_before_ts 续搜更早的命中",
-                                      existing=res.get("hint"))    # 预算估算按最终的完整提示算
-    # 先为续页位置和截断提示留位，再按秒补齐边界。单条或同一秒本身超限时仍完整返回。
-    envelope = {**res, "untrusted": True, "truncated": True, "hint": hint,
-                "next_before_ts": ts[-1] if ts else None}
-    keep = mcp_budget.whole_second(ts, mcp_budget.fit_budget(hits, newest_first=True, envelope=envelope))
-    res["hits"], res["total"], res["truncated"] = hits[:keep], keep, keep < len(hits)
-    if keep < len(hits):
-        usecases.trim_chat_names(res)
-    # 页尾停在整秒边界上：从本页最早那一秒之前接着搜，与 get_recent_messages 同一口径
-    if more or keep < len(hits):
-        res["next_before_ts"] = ts[keep - 1]
-    if keep < len(hits):
-        # 说明放在截断时的结果里而不是工具描述里：只在真截断时才付这几十个 token
-        res["hint"] = hint   # 不盖掉 chat_hits 的提示
-    res["untrusted"] = True
-    if res["total"] == 0 and not usecases.index_ready():
-        # MCP 专属提示（文案里是工具名 export_full_history）；CLI 侧不打印，故不放用例层
-        res["hint"] = "本地索引为空：请先运行 export_full_history"
-    return res
+    n = len(hits)
+    first_len = len(hits[0]["content"]) if n and isinstance(hits[0].get("content"), str) else 0
+
+    def build(keep: int, seg_end: int | None = None) -> dict:
+        """前 keep 条命中（keep=1 时第一条可只给 `[start, seg_end)` 一段）的完整响应。页尾在秒边界上
+        给 next_before_ts（与 get_recent_messages 同一口径）；切在同一秒中间或切在一条正文中间时
+        给复合游标 next_cursor 并标 over_budget（ADR-0005）。"""
+        shown = hits[:keep]
+        if keep and (start or seg_end is not None):
+            shown = [_clip_content(shown[0], start, seg_end), *shown[1:]]
+        out = dict(res)
+        out["hits"], out["total"] = shown, keep
+        out["truncated"] = keep < n or (seg_end is not None and seg_end < first_len)
+        if keep < n:
+            usecases.trim_chat_names(out)
+        action = None
+        if seg_end is not None and seg_end < first_len:
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[0][1], raw[0][0], seg_end)
+            action = "第一条正文自身超出预算，只给了一段（content_range=[起,止,总] 为码点范围）：传 cursor=next_cursor 续读后文"
+        elif keep < n and ts[keep - 1] == ts[keep]:
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[keep][1], raw[keep][0])
+            action = "同一秒的命中超出预算：传 cursor=next_cursor 续取，不要改用 before_ts（会漏掉本秒剩下的）"
+        elif keep < n or more:
+            out["next_before_ts"] = ts[keep - 1]
+            if keep < n:
+                action = "传 before_ts=next_before_ts 续搜更早的命中"
+        if action:
+            # 说明放在截断时的结果里而不是工具描述里：只在真截断时才付这几十个 token
+            out["hint"] = mcp_budget.truncation_hint(action, existing=res.get("hint"))   # 不盖掉 chat_hits 的提示
+        out["untrusted"] = True
+        return out
+
+    # 整份响应（含 next_* / hint / content_range）按最终序列化判定：先取放得下的最长前缀；页首第一条
+    # 自己就放不下才切正文
+    keep, seg_end = _fit_ordered(n, ts, first_len, start, build)
+    out = build(keep, seg_end)
+    if out["total"] == 0:
+        _with_index_note(out, account)      # MCP 专属提示（工具名）；CLI 侧不打印，故不放用例层
+    return out
 
 
 @server.tool(annotations=_READ_ONLY)
@@ -411,25 +528,63 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
                     offset: int = 0, account: str | None = None,
                     max_distance: float | None = None) -> dict:
     """按意思找完整原文。精确词用 search_history，片段用 search_messages(mode=semantic)。
-    需 uv sync --extra semantic 和 build_vector_index。hits 含 display、ts、sender、content、distance（余弦距离，越小越近）。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096。"""
+    需 uv sync --extra semantic 和 build_vector_index。hits 含 when、sender、content、msg_key、distance（余弦距离，越小越近），限定 contact 时 chat_id、display 在顶层。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
     res = usecases.semantic_search(query, contact=contact, limit=limit, account=account,
                                    offset=offset, deny=retrieval.denied_chat_ids(),
                                    max_distance=max_distance)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
-    # 空值不占篇幅（与 search_history 同口径）
-    hits = [{k: v for k, v in h.items() if v is not None} for h in res.get("hits", [])]
-    keep = mcp_budget.fit_budget(hits, newest_first=True)        # 按相似度排序：留下最相近的
-    res["hits"], res["truncated"], res["untrusted"] = hits[:keep], keep < len(hits), True
-    res["total"] = keep
-    if keep < len(hits):
-        res["omitted"] = len(hits) - keep
-        # 下一页能不能取、提示说什么由用例答（窗口上限是业务规则）；这里只管截断与渲染
-        page = usecases.semantic_after_truncation(offset=offset, shown=keep, limit=limit)
-        if page.next_offset is not None:
-            res["next_offset"] = page.next_offset
-        res["hint"] = page.hint
-    return res
+    # 空值不占篇幅（与 search_history 同口径）；ts 换成 when、is_self 并进 sender（`slim_hit`，与 search_* 同形）。
+    # 限定会话时命中同属一个会话：chat_id / display 只在顶层给一次
+    raw = res.get("hits", [])
+    one_chat = bool(contact) and bool(raw) and len({h["chat_id"] for h in raw}) == 1
+    if one_chat:
+        res["chat_id"], res["display"] = raw[0]["chat_id"], raw[0].get("display")
+    hits = [mcp_budget.slim_hit(h, "sender", {"chat_id", "display"} if one_chat else ()) for h in raw]
+    n = len(hits)
+    if n == 0:
+        _with_index_note(res, account)
+    res["untrusted"] = True
+    res_next, res_hint = res.pop("next_offset", None), res.get("hint")
+    first_len = len(hits[0]["content"]) if n and isinstance(hits[0].get("content"), str) else 0
+
+    def build(keep: int, seg_end: int | None = None) -> dict:
+        """留前 `keep` 条（最相近的；`keep=1` 时那条可只给 `[0, seg_end)` 一段）的完整响应：
+        顶层信封（degraded / chat_id / next_offset / hint …）都在账里。"""
+        out = dict(res)
+        shown = hits[:keep]
+        if seg_end is not None:
+            shown = [_clip_content(shown[0], 0, seg_end), *shown[1:]]
+        out["hits"], out["total"] = shown, keep
+        clipped = seg_end is not None
+        out["truncated"] = keep < n or clipped
+        if res_next is not None:
+            out["next_offset"] = res_next
+        if keep < n:
+            out["omitted"] = n - keep
+            # 下一页能不能取、提示说什么由用例答（窗口上限是业务规则）；这里只管截断与渲染。
+            # 预算只留了前 keep 条，续读位置以 keep 为准
+            page = usecases.semantic_after_truncation(offset=offset, shown=keep, limit=limit)
+            out.pop("next_offset", None)
+            if page.next_offset is not None:
+                out["next_offset"] = page.next_offset
+            out["hint"] = page.hint
+        if clipped:
+            out["hint"] = mcp_budget.truncation_hint(
+                "第一条正文自身超出预算，只给了开头一段（content_range=[起,止,总] 为码点范围）："
+                "用 get_message_context(contact, msg_key=该条) 取全文（它超长时带 cursor 续读）",
+                existing=out.get("hint") if keep < n else res_hint)
+        return out
+
+    # 整份响应按最终序列化判定（含 degraded / next_offset / hint 等顶层字段）：先取放得下的最长前缀；
+    # 第一条自己就放不下才切它的正文
+    (keep,) = mcp_budget.fit_axes((mcp_budget.Axis(n, 1, 1 if n else 0),), lambda c: build(*c))
+    seg_end = None
+    if n and not mcp_budget.within_budget(build(keep)) and first_len > 1:
+        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(first_len, 1, 1),),
+                                      lambda c: build(1, c[0]))
+        keep, seg_end = 1, take
+    return build(keep, seg_end)
 
 
 @server.tool(annotations=_DESTRUCTIVE_NET)
@@ -449,8 +604,8 @@ def search_messages(query: str, contact: str | None = None,
                     account: str | None = None) -> dict:
     """首选检索，返回片段和 msg_key。仅举例或列会话用 keyword、limit=1。任选一条看前后文时先取 5 条，优先用较早候选的键调 get_message_context，最新的可能无下文。
     mode 可选 keyword、semantic 或默认 hybrid（关键词、语义、OCR/ASR 按键去重，多路才含 sources/ranks）。无向量时 hybrid 查关键词和派生文本，semantic 返回空，见 degraded。
-    仅引用或转发子消息命中带 matched_in，系统与撤回命中带 msg_type。片段每条≤200 字、共≤8000 字，截短或命中多于 limit 标 truncated。candidates 为去重候选数。
-    chats 给显示名。不限 contact 的 keyword/hybrid 另给时间窗内全部关键词命中数 chat_hits 和完整标记 chats_complete，与 limit 无关。after_ts 含，before_ts 不含。"""
+    仅引用、转发或 OCR/ASR 命中带 matched_in（ocr/asr 是识别文本非原话，人工校正的另带 corrected），系统与撤回命中带 msg_type。片段每条≤200 字、共≤8000 字，截短标 snippet_clipped。关键词/OCR 命中没给全（多于 limit、窗口取满、预算用尽）标 truncated，语义按相似度排名、不计入；candidates 是窗口内去重数，非全库命中数。
+    不限 contact 时 chats 给显示名，keyword/hybrid 另给时间窗内全部关键词命中数 chat_hits 和 chats_complete，与 limit 无关；限定 contact 时 chat_id 只在顶层。after_ts 含，before_ts 不含。"""
     res = usecases.search_messages(query, contact=contact, account=account,
                                    after_ts=after_ts, before_ts=before_ts,
                                    limit=limit, mode=mode, with_chats=True)
@@ -459,7 +614,8 @@ def search_messages(query: str, contact: str | None = None,
     # 每条的 untrusted 与顶层重复；单路模式下 sources/ranks 恒为那一路，不携带信息——hybrid 里
     # 全部命中也只来自同一路时（无向量索引的默认态）同理，出现 ≥2 路才保留。budget 里
     # 的 approx_tokens 严重偏低、只会误导，整块不给（CLI 的 retrieve 仍有）
-    drop = {"untrusted"} | ({"sources", "ranks"} if len(_routes(res["hits"])) <= 1 else set())
+    drop = ({"untrusted"} | ({"sources", "ranks"} if len(_routes(res["hits"])) <= 1 else set())
+            | ({"chat_id"} if "chat_id" in res else set()))      # 限定会话：chat_id 只在顶层给一次
     res.pop("budget", None)
     hits = [mcp_budget.slim_hit(h, "sender", drop) for h in res["hits"]]
     keep = mcp_budget.fit_budget(hits, newest_first=True, envelope=res)
@@ -470,6 +626,8 @@ def search_messages(query: str, contact: str | None = None,
             h.pop("ranks", None)
     res["hits"] = kept
     res["total"] = keep
+    if keep == 0:
+        _with_index_note(res, account)
     res["truncated"] = bool(res.get("truncated", False)) or keep < len(hits)
     if keep < len(hits):
         usecases.trim_chat_names(res)
@@ -483,32 +641,79 @@ def search_messages(query: str, contact: str | None = None,
 @_needs_index
 def get_message_context(contact: str, msg_key: str | None = None, before: int = 2,
                         after: int = 2, account: str | None = None,
-                        at: str | None = None) -> dict:
+                        at: str | None = None, cursor: str | None = None) -> dict:
     """按 msg_key 或 at（二选一）取原文及前后文（before/after 各≤10）。校验 contact，已销毁消息拒读。
     at 填完整 when（YYYY-MM-DD HH:MM），从整分钟首尾向外取。messages 为平铺列表，每条 when 带完整日期；目标带 target=true 和 msg_key。超预算舍远邻、保目标。"""
     res = usecases.message_context(msg_key, contact=contact, before=before,
-                                   after=after, account=account, at=at)
+                                   after=after, account=account, at=at, cursor=cursor)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     res.pop("notice", None)       # 提醒不可信的那段话与顶层 untrusted 重复（instructions 里也有）
-    res["truncated"] = bool(res.get("truncated", False))
+    start = res.pop("offset", 0)  # 游标续读：目标正文已给出的字符数
+    next_anchor = res.pop("next_anchor", None)
+    res["truncated"] = False
     # 目标：msg_key 路径是那一条，at 路径由核心标了 target（整分钟的每一条）
     for m in res["messages"]:
         if m["msg_key"] == res.get("msg_key"):
             m["target"] = True
-    msgs = [mcp_budget.slim_message(m, drop_text_key=not m.get("target")) for m in res["messages"]]
-    # 篇幅预算（与检索类工具同一口径）：目标必留，从离最近一条目标最远的两头往里丢
-    anchors = [i for i, m in enumerate(res["messages"]) if m.get("target")] or [0]
-    near = sorted(range(len(msgs)), key=lambda i: min(abs(i - a) for a in anchors))
-    keep = max(mcp_budget.fit_budget([msgs[i] for i in near], newest_first=True), len(anchors))
-    kept = set(near[:keep])
-    res["messages"] = [m for i, m in enumerate(msgs) if i in kept]
-    if len(kept) < len(msgs):
-        res["truncated"] = True
-        res["hint"] = mcp_budget.truncation_hint(
-            f"丢掉了离目标最远的 {len(msgs) - len(kept)} 条：缩小 before/after 重试",
-            existing=res.get("hint"))
-    return res
+    raw = res["messages"]
+    targets = [i for i, m in enumerate(raw) if m.get("target")] or [0]
+    first, last = targets[0], targets[-1]
+    msgs = [mcp_budget.slim_message(m, drop_text_key=not m.get("target")) for m in raw]
+    pre, anc, post = msgs[:first], msgs[first:last + 1], msgs[last + 1:]
+    anc_at = [(m["msg_key"], m["time"]) for m in raw[first:last + 1]]     # 续取要用的位置（瘦身前）
+    # 邻居按离目标的远近取（同距先前文）：预算只丢最远的，两侧大致对称
+    near = sorted([(len(pre) - i, 0, i) for i in range(len(pre))]
+                  + [(j + 1, 1, j) for j in range(len(post))])
+    first_len = len(anc[0]["content"]) if isinstance(anc[0].get("content"), str) else 0
+    ctx_ts = raw[first]["time"]                  # 第一个目标的时间（unix 秒）：「前文」从它之前往前读
+
+    def build(a: int, n: int, seg_end: int | None = None) -> dict:
+        """留 a 个目标（a=1 时第一个可只给 `[start, seg_end)` 一段）、最近的 n 个邻居的完整响应。
+        目标没取尽或正文切了段时，后面的邻居不与最后一个目标相邻，不给（取尽那一页才给）。"""
+        cut = seg_end is not None and seg_end < first_len
+        more_targets = a < len(anc) or cut or next_anchor is not None
+        picked = near[:n]
+        pre_k = sorted(i for _, side, i in picked if side == 0)
+        post_k = sorted(j for _, side, j in picked if side == 1) if not more_targets else []
+        shown = anc[:a]
+        if start or seg_end is not None:
+            shown = [_clip_content(shown[0], start, seg_end), *shown[1:]]
+        out = dict(res)
+        out["messages"] = [pre[i] for i in pre_k] + shown + [post[j] for j in post_k]
+        dropped = len(pre) + (0 if more_targets else len(post)) - len(pre_k) - len(post_k)
+        actions: list[str] = []
+        if cut and seg_end is not None:
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(anc_at[0][0], anc_at[0][1], seg_end)
+            actions.append("目标正文自身超出预算，只给了一段（content_range=[起,止,总] 为码点范围）：传 cursor=next_cursor（与原 msg_key/at 同传）续读后文")
+        elif a < len(anc):
+            out["over_budget"], out["next_cursor"] = True, _cursor_at(*anc_at[a])
+            actions.append("目标多到超出预算：传 cursor=next_cursor（与原 at 同传）续取剩下的目标")
+        elif next_anchor is not None:
+            out["next_cursor"] = _cursor_at(next_anchor[2], next_anchor[0])
+            actions.append(f"目标多于 {retrieval.AT_MAX_ANCHORS} 条：传 cursor=next_cursor（与原 at 同传）续取")
+        if dropped and more_targets:
+            # 目标本身分页时，续读页不再给前文（`before=0`），缩小 before/after 重试也换不来：
+            # 前文改用 get_recent_messages 往前读（`before_ts` 不含上界，同一秒更早的消息不在内）
+            actions.append(f"丢掉了离目标最远的 {dropped} 条（目标自身占满预算，续读页不再给前文）："
+                           f"要前文用 get_recent_messages(before_ts={ctx_ts})")
+        elif dropped:
+            actions.append(f"丢掉了离目标最远的 {dropped} 条：缩小 before/after 重试")
+        out["truncated"] = bool(actions)
+        if actions:
+            out["hint"] = mcp_budget.truncation_hint("；".join(actions), existing=res.get("hint"))
+        return out
+
+    # 目标先于邻居（目标轴权重大于全部邻居之和）：整份响应按最终序列化判定，先尽量多留目标，再留近邻；
+    # 一个目标连同零个邻居都放不下时，目标正文按码点切段。
+    a, n = mcp_budget.fit_axes((mcp_budget.Axis(len(anc), 100, 1), mcp_budget.Axis(len(near), 1)),
+                               lambda c: build(*c))
+    seg_end = None
+    if not mcp_budget.within_budget(build(a, n)) and first_len - start > 1:
+        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(first_len - start, 1, 1),),
+                                      lambda c: build(1, 0, start + c[0]))
+        a, n, seg_end = 1, 0, start + take
+    return build(a, n, seg_end)
 
 
 @server.tool(annotations=_IDEMPOTENT_NET)
@@ -523,8 +728,8 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
     默认离线。贴纸需显式加 sticker 和 with_cdn=true，腾讯 CDN 明文 HTTP 传 filekey，失败计 counts.sticker.failed 不重试。"""
     private.refuse_mcp_out(out_dir)
     res = usecases.media_export(
-        contact, kinds=[k.strip() for k in kinds.split(",") if k.strip()],
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        contact, kinds=usecases.split_csv("kinds", kinds) or [],
+        months=usecases.split_csv("months", months),
         # EA-028：out_dir 此前只在**描述**里承诺、签名里没有——SDK 静默丢弃未知实参，
         # 「照描述行事」的调用落到默认根（与 export_chat 的 out_dir 组合即全死链，§12）。
         out_dir=out_dir,
@@ -544,16 +749,16 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
 def get_message_media(contact: str, keys: str | None = None, months: str | None = None,
                       limit: int = 200, cursor: str | None = None, out_dir: str | None = None,
                       account: str | None = None) -> dict:
-    """查会话媒体是否存在、可否导出和本机路径。省略 keys 查全部图片、语音、视频、贴纸。也可逗号分隔≤500 个 msg_key，未答见 unanswered（超预算时截短并见 omitted_unanswered）。out_dir 须与导出一致，避免误判。
+    """查会话媒体是否存在、可否导出和本机路径。省略 keys 查全部图片、语音、视频、贴纸。也可逗号分隔≤500 个 msg_key，未答见 unanswered。out_dir 须与导出一致，避免误判。
     按 by_kind 看状态。exported 有 path，exportable 本体可导（视频可能仅缩略图），gone 本机缺失（图片视频常见，贴纸可用 export_chat_media 加 sticker 和 with_cdn=true），none 类型不支持。
     truncated 时 counts/by_kind 仅本页，传 cursor=next_cursor。查无记录且无截断时按当前索引回答，无需额外导出。"""
     private.refuse_mcp_out(out_dir)
-    key_list = [k.strip() for k in keys.split(",") if k.strip()] if keys else None
+    key_list = usecases.split_csv("keys", keys)
     usecases.check_keys_count(key_list or [], usecases.MAX_MEDIA_KEYS)
     res = usecases.message_media(
         contact,
         keys=key_list,
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        months=usecases.split_csv("months", months),
         limit=limit, cursor=cursor, out_dir=out_dir, account=account,
         deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
@@ -563,7 +768,7 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
                                "kind": s.kind, "status": s.status, "path": s.path}.items()
              if v not in (None, "")} for s in res.states]
     unanswered = list(res.unanswered) if keys else []
-    empty_hint = not res.states and not usecases.index_ready()
+    empty_note = _index_note(account) if not res.states else {}
 
     def _build(keep: int, u_keep: int) -> dict[str, Any]:
         # by_kind 由用例层从 states 派生（cli.py 读的是同一份）：两个入口逐字重复过这段推导，
@@ -576,12 +781,12 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
             "messages": msgs[:keep], "degraded": [d.envelope() for d in page.degraded]}
         if page.next_cursor is not None:
             out["next_cursor"] = page.next_cursor
-        if empty_hint:
-            # 与 search_history 同一个道理（文案是 MCP 专属渲染，故留在这里）：索引里一条消息
-            # 都没有时，上面那份信封（counts 全 0、messages 为空、degraded 为空）与「这个会话
-            # 没有媒体消息」逐字节相同，不给 hint 就无从区分。`not res.states` 是**便宜的前置
-            # 条件**——非空答案不必再去开一次索引库。
-            out["hint"] = "本地索引为空：请先运行 export_full_history"
+        if empty_note:
+            # 与 search_history 同一个道理（文案是 MCP 专属渲染，故留在这里）：该账号在索引里
+            # 没有记录（或索引不可用 / 正在导入）时，上面那份信封（counts 全 0、messages 为空、
+            # degraded 为空）与「这个会话没有媒体消息」逐字节相同，不给 hint 就无从区分。
+            # `not res.states` 是**便宜的前置条件**——非空答案不必再去开一次索引库。
+            out["index_state"], out["hint"] = empty_note["index_state"], empty_note["hint"]
         actions: list[str] = []
         if keep < len(msgs):
             actions.append("传 cursor=next_cursor 续取")
@@ -619,7 +824,7 @@ def export_moments(contact: str | None = None, months: str | None = None,
     private.refuse_mcp_out(out_dir, default_root=moments.export_root())
     res = usecases.moments_export(
         contact,
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        months=usecases.split_csv("months", months),
         out_dir=out_dir,                                # EA-028：描述承诺过、签名此前没有
         with_media=with_media, limit=limit, account=account,
         deny=retrieval.denied_chat_ids())
@@ -651,9 +856,9 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
     private.refuse_mcp_out(out_dir)
     res = usecases.chat_export(
         contact,
-        months=[m.strip() for m in months.split(",") if m.strip()] if months else None,
+        months=usecases.split_csv("months", months),
         limit=limit,
-        formats=tuple(f.strip() for f in format.split(",") if f.strip()),
+        formats=tuple(usecases.split_csv("format", format) or ()),
         out_dir=out_dir, account=account, deny=retrieval.denied_chat_ids())
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
@@ -677,10 +882,10 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
 @_guard
 @_needs_index
 def get_message_parts(contact: str, keys: str, account: str | None = None) -> dict:
-    """取指定会话的引用、链接、文件、转账等 appmsg 及 extras 位置、名片。keys 逗号分隔≤50 个 msg_key，未答见 unanswered，parts/extras/unanswered 超预算分别按 omitted_keys/omitted_extra_keys/omitted_unanswered 分批再查；结果顶层带 untrusted。
+    """取指定会话的引用、链接、文件、转账等 appmsg 及 extras 位置、名片。keys 逗号分隔≤50 个 msg_key，未答见 unanswered，超预算的见 omitted_*，缩小 keys 分批再查；结果顶层带 untrusted。
     parts 含 kind/kind_name、title、fields（路径值对，已剔凭据）、quote/link/file/transfer、可空 ref_msg_key。合并转发 children≤200 条×500 字，超限见 children_omitted/children_clipped。
     unparsed/rejected/dropped_blobs 计解析失败、拒绝危险载荷和凭据块。金额与双方用户名照实返回。缺内容按 degraded 和 hint 跑 agent-wechat appmsg rebuild，extras 需另跑 agent-wechat extras rebuild，缺失无提示。"""
-    key_list = [k.strip() for k in keys.split(",") if k.strip()]
+    key_list = usecases.split_csv("keys", keys) or []
     usecases.check_keys_count(key_list, usecases.MAX_PART_KEYS)
     res = usecases.message_parts(contact, keys=key_list, account=account,
                                  deny=retrieval.denied_chat_ids())
@@ -715,14 +920,18 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
         # 「没回填」/「这几条 appmsg 缺内容」的降级与下一步由用例结果答（判据与文案同处）
         "degraded": list(res.degraded), "untrusted": True}
     base_hints = [res.hint] if res.hint else []
+    if not parts and not extras and (note := _index_note(account)):
+        # 空答案先自证是哪一种空：该账号还没导入，比「msg_parts 没回填」更根本
+        base["index_state"] = note["index_state"]
+        base_hints.insert(0, note["hint"])
 
     def _render(kp: int, ke: int, uk: int) -> dict[str, Any]:
         payload = {**base, "truncated": False,
                    "unanswered": unanswered[:uk], "parts": parts[:kp],
                    "extras": extras[:ke]}
         actions: list[str] = []
-        omitted_parts = [messages.short_key(p["msg_key"]) for p in parts[kp:]]
-        omitted_extras = [messages.short_key(e["msg_key"]) for e in extras[ke:]]
+        omitted_parts = [mcp_budget.short_key(p["msg_key"]) for p in parts[kp:]]
+        omitted_extras = [mcp_budget.short_key(e["msg_key"]) for e in extras[ke:]]
         if omitted_parts:
             payload["omitted_keys"] = omitted_parts
         if omitted_extras:

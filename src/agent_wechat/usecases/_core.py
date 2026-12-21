@@ -7,14 +7,15 @@
 from __future__ import annotations
 
 import functools
+import pathlib
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import ParamSpec, TypeVar
 
 from .. import account as acc_mod
-from .. import errors, messages, reader, store, tasks
+from .. import artifacts, errors, messages, reader, store, tasks
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -53,9 +54,53 @@ MEDIA_KINDS = ("image", "voice", "video", "sticker")
 MONTH_RE = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
 
 
+def norm_text(name: str, value: str | None) -> str | None:
+    """可选的单值字符串入参（contact / account / chat 等）：只有 `None` 是「没给」。
+
+    空串、全空白是**错误**，不是「没给」——否则 `export --contact ""` 会扩大成全部会话、
+    `build_vector_index(account="")` 扩大成全部账号、`account=""` 悄悄落到当前登录账号。
+    「显式全部」只能由各入口文档化的写法（省略参数 / `--all`）表达。返回去掉首尾空白的值。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise errors.SearchInputError(f"{name} 必须是字符串")
+    v = value.strip()
+    if not v:
+        raise errors.SearchInputError(
+            f"{name} 不能为空", hint=f"不需要时省略 {name}（不要传空串或空白）")
+    return v
+
+
+def need_text(name: str, value: str | None) -> str:
+    """必填的单值字符串入参（会话 contact）：`None`、空串、全空白都是错误。"""
+    v = norm_text(name, value)
+    if v is None:
+        raise errors.SearchInputError(f"{name} 必填", hint="传会话的备注、昵称或 username")
+    return v
+
+
+def split_csv(name: str, raw: str | None) -> list[str] | None:
+    """逗号分隔的入参（MCP 的 months / keys / kinds / format 与 CLI 同名 flag 共用）。
+
+    `None` = 没给；空串、全空白、全是逗号（拆完一项都不剩）= 错误。多余的逗号与项两侧的
+    空白照旧容忍（`image,voice,` 是常见写法）。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise errors.SearchInputError(f"{name} 必须是逗号分隔的字符串")
+    items = [p.strip() for p in raw.split(",") if p.strip()]
+    if not items:
+        raise errors.SearchInputError(
+            f"{name} 不能为空", hint=f"不需要时省略 {name}（不要传空串或只有逗号的串）")
+    return items
+
+
 def validate_months(months: Sequence[str] | None) -> None:
     """格式错的月份串永远比不中磁盘目录，不拦就是静默 0 命中、exit 0（用户看到「这个月没有
-    媒体」而不是「月份写错了」）：各用例共用这一句报错。"""
+    媒体」而不是「月份写错了」）：各用例共用这一句报错。空列表同样拒绝：下游 `if months`
+    会把它当成「不限月份」，一个空的筛选变成了全量。"""
+    if months is not None and len(months) == 0:
+        raise errors.SearchInputError("months 不能是空列表", hint="不需要时省略 months")
     bad = [m for m in (months or []) if not MONTH_RE.fullmatch(m)]
     if bad:
         raise errors.SearchInputError(f"月份格式应为 YYYY-MM：{', '.join(bad)}")
@@ -80,6 +125,20 @@ LIMIT_UNBOUNDED = (1, None)
 _UNBOUNDED_CEIL = (1 << 31) - 1
 
 
+def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
+    """读索引时的裸 `sqlite3.Error` / `OSError` → 项目异常（用例层四处共用）。
+
+    索引读不了就是什么都答不了：一个空产物 / 零计数只会把「库坏了」谎报成「这个会话没有消息 / 媒体」，
+    裸异常也不许逃出 core 层（CLI 印 traceback、MCP 落 generic_payload 兜底）。
+    **不是** `store.index_unavailable`（那条还管缺表 → IndexMissing）；但锁判据同源（`store.is_lock_error`）：
+    库只是被别的写者锁住时不能说「可能损坏」，那会把人引向销毁类修复。"""
+    if store.is_lock_error(exc):
+        hint = "数据库被锁住——稍后重试，或确认没有其它导出 / 向量构建在跑"
+    else:
+        hint = "索引库可能损坏；" + errors.INDEX_REPAIR_HINT
+    return errors.IndexUnavailable(f"本地检索库不可用：{errors.redact(str(exc))}", hint=hint)
+
+
 def clamp_limit(n: int, bounds: tuple[int, int | None] = LIMIT_UNBOUNDED) -> int:
     lo, hi = bounds
     return max(lo, min(n, _UNBOUNDED_CEIL if hi is None else hi))
@@ -92,7 +151,8 @@ def to_accounts(account: str | None) -> list[str] | None:
     登记长任务），但「一个字符串还是一个列表」的翻译必须是同一份——否则又是一处两写，
     正是 C2/C4 要消的那类重复。
     """
-    return [account] if account else None
+    acct = norm_text("account", account)
+    return [acct] if acct else None
 
 
 # ---------- 结果类型 ----------
@@ -133,6 +193,8 @@ class RecentMessages:
     degraded: tuple[Degradation, ...] = ()
     # 只在 whole_second 补全了一整秒时有值：更早是否还有消息（None = 没补全，按条数自己判）
     earlier: bool | None = None
+    # 复合游标续读时，页内最新一条的正文已给出的字符数（否则 0）
+    offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -151,7 +213,12 @@ class ChatContext:
     （contact.db 只解密一次），两个入口也不再各自构造 MessageReader。
     """
 
-    def __init__(self, account: str | None = None) -> None:
+    def __init__(self, account: str | None = None, *, fresh: bool = False) -> None:
+        # `fresh`：会写盘 / 导出 / 重建 / 销毁的用例传 True——启动前现探一次当前账号，不信
+        # 进程内缓存（同 pid 切号时缓存会滞后至 `ACCOUNT_TTL`）；只读检索沿用缓存。
+        account = norm_text("account", account)
+        if fresh and account is None:       # 显式给了账号就不探测当前账号，也不清别人在用的缓存
+            acc_mod.invalidate()
         self.account = acc_mod.resolve_account(account)
         self._reader: reader.MessageReader | None = None
 
@@ -168,6 +235,7 @@ class ChatContext:
         `deny`（`AGENT_WECHAT_DENY`）命中的候选从列表里排除，且不计入 `total`；全部被拒时
         按找不到处理，不泄露被拒联系人的元数据（显示名 / username / 数量）。
         """
+        contact = need_text("contact", contact)
         chat_id, cands = self.reader.resolve_one(contact, prefer_exact=prefer_exact)
         if chat_id:
             if deny and messages.chat_md5(chat_id) in {
@@ -194,11 +262,13 @@ class ChatContext:
     def resolve_optional(self, contact: str | None, *,
                          deny: frozenset[str] = frozenset()
                          ) -> str | None | NeedConfirm:
-        """可选 contact：空 → None（不限会话）；否则同 resolve（歧义给候选、未命中抛错）。
+        """可选 contact：`None` → None（不限会话）；空串 / 全空白报错（不是「不限」）；
+        否则同 resolve（歧义给候选、未命中抛错）。
 
-        三个「可选 contact」的用例共用，省得同一段判断在每处重写。
+        「可选 contact」的用例共用，省得同一段判断在每处重写。
         """
-        return self.resolve(contact, deny=deny) if contact else None
+        contact = norm_text("contact", contact)
+        return self.resolve(contact, deny=deny) if contact is not None else None
 
     def drift(self) -> tuple[Degradation, ...]:
         """本次调用见过的降级（`Degradation` 元组——结果类型里装的是它，转成信封归入口层）。
@@ -245,6 +315,22 @@ class Degradation:
     def envelope(self) -> dict[str, str]:
         """对外信封里的形状（MCP / 任务记录 / sync 结果）：只给能力与「少了什么」，不给表名。"""
         return {"capability": self.capability, "effect": self.effect}
+
+
+def legacy_degraded(out_root: pathlib.Path, account: str | None, chat_md5s=None, *,
+                    index: bool = False) -> tuple[Degradation, ...]:
+    """旧布局产物的提示，装成降级信封的形状（没有旧产物时为空）。"""
+    note = artifacts.legacy_notice(out_root, account, chat_md5s, index=index)
+    if note is None:
+        return ()
+    return (Degradation(capability="legacy_artifacts", db="", table="", missing_columns=(),
+                        drift=False, effect=note),)
+
+
+def skipped_shards(readers: Iterable[reader.MessageReader]) -> list[str]:
+    """这些 reader 上被跳过的（解不开 / 读不了的）消息库的相对路径。`getattr`：测试里的 reader 桩只建模
+    各自用到的状态（同 `sync.run_sync`）。"""
+    return [rel for r in readers for rel, _exc in getattr(r, "skipped_shards", ())]
 
 
 def collect_degradations(rdr: reader.MessageReader) -> tuple[Degradation, ...]:

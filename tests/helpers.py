@@ -12,7 +12,7 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import messages
+from agent_wechat import artifacts, messages
 
 
 def patch_atomic_failure(monkeypatch, match, *, exc, partial: bool = False):
@@ -143,3 +143,9 @@ def flat_days(groups):
     每条的 `when` 还原成完整的「YYYY-MM-DD HH:MM」。断言分组形态本身的用例不要用它。"""
     return [{**m, "when": f"{g['date']} {m['when']}"} if "when" in m else m
             for g in groups for m in g["messages"]]
+
+
+def acct_root(out, account="wxid_testacct01_ab12"):
+    """账号根 `{out}/{账号目录}`（ADR-0004）：导出产物按账号分目录后，测试里「`out / cm / …`」
+    一律写成 `acct_root(out, account) / cm / …`。默认账号是各媒体测试夹具共用的那个。"""
+    return artifacts.account_root(out, account)

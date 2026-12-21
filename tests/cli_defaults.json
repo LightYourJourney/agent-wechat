@@ -128,6 +128,7 @@
   "purge": {
     "account": null,
     "all": false,
+    "all_accounts": false,
     "chat": null,
     "excluded": false,
     "extras": false,

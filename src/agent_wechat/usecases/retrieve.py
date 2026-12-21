@@ -1,12 +1,15 @@
 """检索与长任务用例：关键词/统一检索、上下文、向量构建与任务查询。"""
 from __future__ import annotations
 
+import base64
 import functools
+import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .. import account as acc_mod
 from .. import errors, messages, retrieval, search, store, tasks, vector
 from . import _core
 from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm,
@@ -15,6 +18,59 @@ from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm,
 # 返回完整正文的工具要有上界：只夹下界时 `limit=10**8` 会在体积预算之前把全部命中的正文读进内存。
 # 整秒补全那次内部查询（`1 << 31`）是有意不设限的，见 search_history。
 LIMIT_HISTORY = (1, 1000)
+
+# ---- 复合游标（ADR-0005）：同一秒 / 一整分钟超出体积预算时，在秒中间切页并续读 ----
+_CURSOR_TAG = "h1."
+_INT64 = (-(1 << 63), (1 << 63) - 1)
+_MAX_OFFSET = 1 << 31
+
+
+@dataclass(frozen=True)
+class Position:
+    """时间线全序键 `(ts, local_id, msg_key)`（与 `retrieval._neighbours` 同一排序）+ 这条消息
+    正文**已给出的字符数**（Unicode 码点；0 = 整条都还没给）。游标语义是「下一个要给的位置（含）」。"""
+    ts: int
+    local_id: int
+    msg_key: str
+    offset: int = 0
+
+    @property
+    def key(self) -> tuple[int, int, str]:
+        return (self.ts, self.local_id, self.msg_key)
+
+
+def encode_cursor(pos: Position) -> str:
+    raw = json.dumps([pos.ts, pos.local_id, pos.msg_key, pos.offset],
+                     ensure_ascii=False, separators=(",", ":"))
+    return _CURSOR_TAG + base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def decode_cursor(cursor: str, account: str) -> Position:
+    """游标 → 位置。不是 `encode_cursor` 编出来的形状、账号不符、类型或值域不对、键不是键或与 `local_id`
+    对不上，一律报参数错误（不抛裸异常，也不回显游标内容）。
+
+    **不绑定** query / contact / 工具（游标里没有它们，格式也因此保持向后兼容）：把别处的游标用在别的查询上
+    不报错，只是从该位置起读——游标的作用域是调用方的责任（TOOLS.md「cursor」）。"""
+    try:
+        if not cursor.startswith(_CURSOR_TAG):
+            raise ValueError
+        body = cursor[len(_CURSOR_TAG):]
+        ts, local_id, msg_key, offset = json.loads(
+            base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode())
+        if (type(ts) is not int or not _INT64[0] <= ts < _INT64[1]
+                or type(local_id) is not int or not 0 <= local_id <= _INT64[1]
+                or type(offset) is not int or not 0 <= offset < _MAX_OFFSET
+                or not isinstance(msg_key, str) or msg_key.split("|", 1)[0] != account):
+            raise ValueError
+        msg_key.encode()                         # 孤立代理字符绑不进 SQLite
+        parts = messages.split_key(msg_key)      # 位置必须与它指的那条消息自洽：`local_id` 就是键里那一段
+        if parts is None or parts.local_id != local_id:
+            raise ValueError
+    except (ValueError, TypeError, UnicodeError):    # 含 binascii.Error / JSONDecodeError
+        raise errors.SearchInputError(
+            "cursor 无效：请原样传上一页返回的 next_cursor（账号与其余参数都要和上一页一致）",
+            hint="从第一页重新翻：不传 cursor 即可") from None
+    return Position(ts, local_id, msg_key, offset)
 
 
 def _one_connection(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -86,9 +142,56 @@ def _note_roster_fallback(res: dict) -> None:
         res["degraded"].append({"capability": "roster", "effect": DEGRADE_EFFECT["roster"]})
 
 
+def _position_of(h: dict) -> tuple[int, int, str]:
+    """命中的时间线全序键：同秒内的顺序由 `(local_id, msg_key)` 定，不依赖 SQL 的并列顺序。"""
+    return (h.get("ts") or 0, h.get("local_id") or 0, h.get("msg_key") or "")
+
+
+def _history_page(query: str, chat_id: str | None, account: str, deny: frozenset[str],
+                  lim: int, before_ts: int | None, pos: Position | None
+                  ) -> tuple[dict, list[dict], bool]:
+    """整秒为界的一页命中（新→旧，位置全序）。返回 `(search 的结果壳, hits, more)`。
+
+    页尾那一秒被 `lim` 切开时整秒取全（可超过 `lim`；MCP 再按体积预算切，见 ADR-0005）；
+    `more` 答「还有没有更早的命中」。`pos`（复合游标）：先取该秒位置 ≤ pos 的剩余命中，
+    再接更早的秒；`before_ts` 与 `pos` 不同时给。"""
+    def run(limit: int, **window: int | None) -> dict:
+        return search.search(query, chat_id=chat_id, limit=limit, account=account,
+                             exclude_chats=deny, **window)
+
+    everything = _core.clamp_limit(1 << 31)        # 整秒补全那次内部查询有意不设限
+    seed: list[dict] = []
+    shell: dict | None = None
+    upper = before_ts
+    if pos is not None:
+        shell = run(everything, after_ts=pos.ts, before_ts=pos.ts + 1)
+        seed = [h for h in shell["hits"] if _position_of(h) <= pos.key]
+        upper = pos.ts
+    older: list[dict] = []
+    if len(seed) <= lim:
+        fetched = run(lim + 1 - len(seed), before_ts=upper)
+        shell = shell or fetched
+        older = fetched["hits"]
+    page = sorted(seed + older, key=_position_of, reverse=True)
+    more = len(page) > lim
+    if more and page[lim].get("ts") == page[lim - 1].get("ts") is not None:
+        t = page[lim]["ts"]                    # 页尾那一秒被 limit 切开：整秒取全
+        second = ([h for h in page if h.get("ts") == t] if pos is not None and t == pos.ts
+                  else run(everything, after_ts=t, before_ts=t + 1)["hits"])
+        page = ([h for h in page if (h.get("ts") or 0) > t]
+                + sorted(second, key=_position_of, reverse=True))
+        # 补全 t 秒后重新判断是否真有 < t 的更早命中，避免末尾多吐一次虚假 next_before_ts
+        more = bool(run(1, before_ts=t)["hits"])
+    else:
+        page = page[:lim]                      # 边界落在整秒上（或本来就取尽了）
+    assert shell is not None
+    return shell, page, more
+
+
 @_one_connection
 def search_history(query: str, contact: str | None = None, limit: int = 20,
                    account: str | None = None, before_ts: int | None = None, *,
+                   cursor: str | None = None,
                    deny: frozenset[str] = frozenset(),
                    whole_second: bool = False,
                    with_chats: bool = False) -> dict | NeedConfirm:
@@ -100,43 +203,44 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
 
     `whole_second`（MCP 翻页用，同 `recent_messages`）：每一页都以整秒为界。多取一条只为看出
     页尾那一秒是否被 limit 切开——切开了就把这一秒的命中全部取回（可能超过 limit），并在
-    `more` 里答「还有没有更早的」；于是下一页传「本页最早一条的秒」既不重复也不漏。
+    `more` 里答「还有没有更早的」；于是下一页传「本页最早一条的秒」既不重复也不漏。命中在同一秒内
+    按 `(local_id, msg_key)` 降序，顺序确定。
+
+    `cursor`（只与 `whole_second` 一起用，优先于 `before_ts`）：复合游标（`encode_cursor`），
+    从该位置（含）起往更早读；同一秒的命中多到 MCP 的体积预算放不下时用它在秒中间续读
+    （ADR-0005）。命中里的 `ts` / `local_id` / `msg_key` 是 MCP 编下一个游标的依据。
 
     `with_chats`（MCP 用，CLI 不传）：不限会话时顶层补 `chats`（见 `_add_chat_names`）；第一页
-    （`before_ts` 为空）另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`）；限定会话时
-    补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
+    （`before_ts` 与 `cursor` 都为空）另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`），
+    限定会话时补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
     ctx = _core.ChatContext(account)
+    pos = None
+    cursor = cursor or None          # 空串当作没给（模型常把没用的参数填成 ""）
+    if cursor is not None:
+        if not whole_second:
+            raise errors.SearchInputError("cursor 只用于分页入口（MCP search_history）")
+        pos = decode_cursor(cursor, ctx.account)
+        before_ts = None       # 游标已含位置：以它为准，调用方沿用首页的 before_ts 也无妨
     chat_id = ctx.resolve_optional(contact, deny=deny)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     retrieval.ensure_allowed(chat_id, deny, shown=contact)
     _refresh_roster(ctx)
     lim = _core.clamp_limit(limit, LIMIT_HISTORY)
-    res = search.search(query, chat_id=chat_id, limit=lim + 1 if whole_second else lim,
-                        account=ctx.account, before_ts=before_ts, exclude_chats=deny)
-    hits = res.get("hits", [])
     if whole_second:
-        more = len(hits) > lim
-        if more and hits[lim].get("ts") == hits[lim - 1].get("ts") is not None:
-            t = hits[lim]["ts"]           # 页尾那一秒被 limit 切开：整秒取全
-            res["hits"] = ([h for h in hits if (h.get("ts") or 0) > t]
-                           + search.search(query, chat_id=chat_id,
-                                           limit=_core.clamp_limit(1 << 31),
-                                           account=ctx.account, after_ts=t, before_ts=t + 1,
-                                           exclude_chats=deny)["hits"])
-            # 补全 t 秒后重新判断是否真有 < t 的更早命中，避免末尾多吐一次虚假 next_before_ts
-            more = bool(search.search(query, chat_id=chat_id, limit=1,
-                                      account=ctx.account, before_ts=t,
-                                      exclude_chats=deny).get("hits"))
-        else:
-            res["hits"] = hits[:lim]      # 边界落在整秒上（或本来就取尽了）
-        res["total"], res["more"] = len(res["hits"]), more
+        res, hits, more = _history_page(query, chat_id, ctx.account, deny, lim, before_ts, pos)
+        res["hits"], res["total"], res["more"] = hits, len(hits), more
+        if pos is not None and pos.offset and hits and hits[0].get("msg_key") == pos.msg_key:
+            res["offset"] = pos.offset         # 游标指向的那条正文已给出的字符数
+    else:
+        res = search.search(query, chat_id=chat_id, limit=lim, account=ctx.account,
+                            before_ts=before_ts, exclude_chats=deny)
     fell_back = False
     if with_chats:
         if chat_id:
             res["chat_id"] = chat_id
         else:
-            if before_ts is None:
+            if before_ts is None and pos is None:
                 _add_chat_hits(res, query, account=ctx.account, deny=deny)
             fell_back = _add_chat_names(ctx, res)   # 先取名、后收降级：取名漂移的说明也要带出去
     res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]   # EA-013：合并 FTS 降级说明
@@ -179,9 +283,9 @@ def search_messages(query: str, *, contact: str | None = None,
                     with_chats: bool = False) -> dict | NeedConfirm:
     """Phase 05 统一检索（关键词 / 语义 / RRF 融合）。返回**片段 + msg_key**。
 
-    `with_chats`（MCP 用，CLI 不传）：顶层补 `chats`（见 `_add_chat_names`）；`keyword` / `hybrid`
-    且不限会话时另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`，按时间窗；`semantic`
-    没有「全部命中」的概念，不补）。"""
+    `with_chats`（MCP 用，CLI 不传）：不限会话时顶层补 `chats`（见 `_add_chat_names`），`keyword` / `hybrid`
+    另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`，按时间窗；`semantic` 没有「全部命中」的概念，
+    不补）；限定会话时只补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
     ctx = _core.ChatContext(account)
     # retrieval.search_messages 自己按 AGENT_WECHAT_DENY 过滤/拒读；这里同步用来过滤歧义候选。
     denied = retrieval.denied_chat_ids()
@@ -198,10 +302,13 @@ def search_messages(query: str, *, contact: str | None = None,
         limit=_core.clamp_limit(limit, LIMIT_RETRIEVAL), mode=mode)
     fell_back = False
     if with_chats:
-        if not chat_id and mode in ("keyword", "hybrid"):
-            _add_chat_hits(res, query, account=ctx.account, after_ts=after_ts,
-                           before_ts=before_ts, deny=denied)
-        fell_back = _add_chat_names(ctx, res)
+        if chat_id:
+            res["chat_id"] = chat_id        # 限定会话：只在顶层给一次（同 search_history），命中里不再重复
+        else:
+            if mode in ("keyword", "hybrid"):
+                _add_chat_hits(res, query, account=ctx.account, after_ts=after_ts,
+                               before_ts=before_ts, deny=denied)
+            fell_back = _add_chat_names(ctx, res)
     res["degraded"] = [*res.get("degraded", []), *ctx.degradations()]
     if fell_back:
         _note_roster_fallback(res)
@@ -210,12 +317,18 @@ def search_messages(query: str, *, contact: str | None = None,
 
 def message_context(msg_key: str | None = None, *, contact: str | None = None,
                     before: int = 2, after: int = 2,
-                    account: str | None = None, at: str | None = None) -> dict | NeedConfirm:
+                    account: str | None = None, at: str | None = None,
+                    cursor: str | None = None) -> dict | NeedConfirm:
     """Phase 05 第二阶段：按 `msg_key` 取完整原文与同会话上下文。
 
     也可改按 `at`（`YYYY-MM-DD HH:MM`，本机时间）定位那一分钟里该会话的每一条消息
-    （`retrieval.get_context_at`，要求给 contact）；`msg_key` 与 `at` 二选一。"""
-    msg_key, at = msg_key or None, at or None       # 空串当作没给（模型常把没用的参数填成 ""）
+    （`retrieval.get_context_at`，要求给 contact）；`msg_key` 与 `at` 二选一。
+
+    `cursor`（MCP 续取用，ADR-0005）：复合游标，**必须与首次调用同一个 `msg_key` / `at`**。续读页不再给
+    `before` 邻居；按 `at` 时从游标位置起取这一分钟剩下的目标（上限 `AT_MAX_ANCHORS`，还有则给顶层
+    `next_anchor`）；按 `msg_key` 时游标指向这条消息正文已给出的字符数。结果顶层的 `offset` 是游标里的
+    字符偏移（无游标不出现），入口据此从该条正文的那个位置继续给。"""
+    msg_key, at, cursor = msg_key or None, at or None, cursor or None   # 空串当作没给（模型常把没用的参数填成 ""）
     if (msg_key is None) == (at is None):
         raise errors.SearchInputError(
             "msg_key 与 at 必须二选一" + ("（两个都给了）" if msg_key else "（两个都没给）"),
@@ -228,6 +341,7 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
     if not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     ctx = _core.ChatContext(account)
+    pos = decode_cursor(cursor, ctx.account) if cursor is not None else None
     # retrieval.get_context / get_context_at 自己按 AGENT_WECHAT_DENY 拒读；候选同步过滤。
     chat_id = (ctx.resolve(contact, deny=retrieval.denied_chat_ids())
                if contact is not None else None)
@@ -240,12 +354,16 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
         if not chat_id:
             raise errors.SearchInputError("按 at 定位必须给 contact",
                                           hint="at 只在一个会话里找：传 contact")
-        return retrieval.get_context_at(chat_id, at, account=ctx.account,
-                                        before=before, after=after)
+        res = retrieval.get_context_at(chat_id, at, account=ctx.account, before=before,
+                                       after=after, resume=pos.key if pos else None)
+        first = next((m for m in res["messages"] if m.get("target")), None)
+        if pos is not None and first is not None and first["msg_key"] == pos.msg_key:
+            res["offset"] = pos.offset        # 偏移只属于游标指的那条（同 search_history / recent_messages）
+        return res
     assert msg_key is not None
     try:
         res = retrieval.get_context(msg_key, account=ctx.account,
-                                    before=before, after=after)
+                                    before=0 if pos else before, after=after)
     except errors.ScopeDenied:
         if chat_id is not None:
             # contact 已在上面的 ensure_allowed 过关，这里被拒的只可能是 msg_key 所属的
@@ -261,6 +379,11 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
         raise errors.DataNotFound(
             "msg_key 不属于该联系人",
             hint="核对 contact 是否就是该 msg_key 所属的会话")
+    if pos is not None:
+        if pos.msg_key != res["msg_key"]:
+            raise errors.SearchInputError(
+                "cursor 不属于这条 msg_key", hint="续取要带首次调用的同一个 msg_key，cursor 原样用上一页的 next_cursor")
+        res["offset"] = pos.offset
     return res
 
 
@@ -277,11 +400,18 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
         return chat_id
     retrieval.ensure_allowed(chat_id, deny, shown=contact)
     _refresh_roster(ctx)
-    res = vector.semantic_search(query, chat_id=chat_id,
-                                 limit=_core.clamp_limit(limit, LIMIT_SEMANTIC),
+    lim = _core.clamp_limit(limit, LIMIT_SEMANTIC)
+    # 多取 1 条探「后面还有没有」（页取满了才需要；`offset + limit` 已到向量层上限时探不了，也翻不了页）。
+    # 探到了就给 `next_offset`：与 search_history 的 `next_before_ts` 同一立场——有下一页才给。
+    probe = 1 if offset + lim < SEMANTIC_WINDOW else 0
+    res = vector.semantic_search(query, chat_id=chat_id, limit=lim + probe,
                                  account=ctx.account, offset=offset, exclude_chats=deny,
-                                 max_distance=max_distance)
+                                 max_distance=max_distance, page_size=lim)
     hits = res.get("hits", [])
+    if len(hits) > lim:
+        hits = res["hits"] = hits[:lim]
+        res["total"] = lim
+        res["next_offset"] = offset + lim
     # 同一页可能命中几十个不同会话，复用关键词检索的批量取名和离线回退。
     names, fell_back = _lookup_names(ctx, list(dict.fromkeys(h["chat_id"] for h in hits)))
     for h in hits:
@@ -341,6 +471,7 @@ def build_vector_index(account: str | None = None, rebuild: bool = False) -> dic
 
     调用同模块的 `start_vector_build`：任务登记是本体，入口只负责参数翻译与校验。
     """
+    account = _core.norm_text("account", account)      # 空串不是「全部账号」
     if account:
         # 显式账号先校验（与其它工具一致：不存在就报错）——否则 `account="typo"` 会登记一条
         # 什么都不嵌的任务正常结束，调用方以为建好了。
@@ -356,13 +487,113 @@ def task_status(task_id: str | None = None) -> dict | list:
     return tasks.status(task_id)
 
 
-def index_ready() -> bool:
-    """本地检索库是否已有消息。只读，不建库。空索引的提示文案是 MCP 专属渲染，故不放进用例。"""
+# ---------- 按账号判索引状态 ----------
+
+NO_INDEX = "no_index"                      # 索引库文件不存在
+UNAVAILABLE = "unavailable"                # 存在但读不出来（损坏 / 迁移失败 / 被占用）
+ACCOUNT_NOT_IMPORTED = "account_not_imported"   # 索引可读，但这个账号一条记录都没有
+BUILDING = "building"                      # 这个账号的导出 / 同步正在进行
+INCOMPLETE = "incomplete"                  # 最近一次同步没完整完成
+IMPORTED = "imported"                      # 该账号已有记录（0 命中就是真的没有匹配）
+
+# 会往 `messages` 里写的任务种类（见 `tasks.claim` / `tasks.start` 的调用点）
+_BUILD_KINDS = frozenset({"export", "cli_export", "sync"})
+
+
+@dataclass(frozen=True)
+class IndexState:
+    state: str
+    account: str | None = None
+    detail: str = ""                       # unavailable 的成因 / incomplete 的同步状态
+    task_id: str | None = None             # building 时在跑的任务
+    other_accounts: int = 0                # account_not_imported 时索引里另有几个账号有记录
+
+    def note(self, *, export: str, tasks: str) -> dict:
+        """0 命中时附在信封里的 `index_state` + `hint`；`imported`（真没有匹配）回空 dict。
+
+        `export` / `tasks` 是入口各自的命令名（MCP 的工具名、CLI 的子命令）：文案是入口专属的，
+        用例只给状态，文案里的命令名由入口填（同 `IndexMissing` 的入口后缀约定）。"""
+        who = f"账号 {self.account}" if self.account else "本地索引"
+        if self.state == NO_INDEX:
+            hint = f"本地索引还不存在：请先运行 {export}"
+        elif self.state == UNAVAILABLE:
+            hint = (f"本地索引读不出来（{self.detail}）：这次的 0 命中不代表没有记录，"
+                    "请先修复索引库再重试")
+        elif self.state == BUILDING:
+            hint = (f"{who}的导出 / 同步正在进行（任务 {self.task_id}，用 {tasks} 查进度）："
+                    "还没导完，0 命中可能只是还没导入到，完成后重试")
+        elif self.state == ACCOUNT_NOT_IMPORTED:
+            others = (f"（索引里另有 {self.other_accounts} 个账号有记录）"
+                      if self.other_accounts else "（索引里一条消息都没有）")
+            hint = (f"{who}在本地索引里还没有导入记录{others}：请先运行 {export}，"
+                    "这次的 0 命中不代表没有这类消息")
+        elif self.state == INCOMPLETE:
+            hint = (f"{who}最近一次同步没有完整完成（{self.detail}）：索引可能缺少部分消息，"
+                    f"0 命中不一定代表没有；运行 {export}（不限定 contact / 会话）补齐，"
+                    "成功后这条提示即消失（仍有读不了的消息库时会保留，见 doctor）")
+        else:
+            return {}
+        return {"index_state": self.state, "hint": hint}
+
+
+def settle_sync_state(account: str, *, chat_id: str | None, skipped_shards: Sequence[Any] = ()) -> None:
+    """一次**成功**的导出收尾：该账号的同步终态若是「没干完」（`sync.INCOMPLETE_STATUSES`），清掉它。
+
+    `sync_state` 只由 `sync` 写，它的 `partial` / 失败终态没有别的消除途径——不清的话，手动导出补齐了、
+    `index_state` 仍答 `incomplete`，hint 叫人重跑导出也永远消不掉。只有**整账号**的导出才算数
+    （限定会话的导出没读别的会话）、且本轮没有消息库被跳过（`skipped_shards` 为空；被跳过的库仍缺消息）。
+    只删「没干完」的那一行：`ok` / `no_new` / `vector_*` 等终态原样保留；`sync` 自己的记账不受影响
+    （它在导出之后照常写自己的终态，覆盖这里）。清不掉（库忙 / 读写出错）不让导出失败——
+    最坏是提示多留一轮。"""
+    if chat_id is not None or skipped_shards:
+        return
+    from .. import sync      # 惰性：同 `index_state`
+    try:
+        with store.open() as con:
+            store.clear_sync_state(con, account, sync.INCOMPLETE_STATUSES)
+            con.commit()
+    except (sqlite3.Error, OSError, errors.AgentWeChatError):
+        pass
+
+
+def index_state(account: str | None = None) -> IndexState:
+    """这个账号的索引处于什么状态：只读，不建库、不迁移。
+
+    取代只看整张 `messages` 有没有数据的旧 `index_ready()`——A、B 已导入、C 没导入时，
+    它对 C 也答「有数据」，于是查 C 的 0 命中与「C 里确实没有匹配」无从区分。
+
+    判定顺序：索引文件不在 → `no_index`；读不出来 → `unavailable`；该账号有导出 / 同步在跑
+    → `building`；该账号一条记录都没有 → `account_not_imported`；最近一次同步没完整完成
+    → `incomplete`；其余 `imported`。`account` 省略 = 当前登录账号；判不出就按「任一账号」判。
+    """
+    acct = _core.norm_text("account", account)
+    if acct is None:
+        try:
+            acct = acc_mod.resolve_account(None)
+        except errors.AccountNotFound:
+            acct = None
     if not store.DB_PATH.exists():
-        return False
+        return IndexState(NO_INDEX, acct)
+    from .. import sync      # 惰性：只为同步终态的状态词（单一来源在 sync），别让每个用例使用者都载入它
+    sync_status: str | None = None
     try:
         with store.open_readonly() as con:
-            # 只问「有没有」：`store.counts` 是三次全表扫描（大索引上几十毫秒），这里用不着
-            return con.execute("SELECT EXISTS(SELECT 1 FROM messages)").fetchone()[0] == 1
-    except Exception:
-        return False
+            where, args = ("WHERE account=?", (acct,)) if acct else ("", ())
+            has = con.execute(
+                f"SELECT EXISTS(SELECT 1 FROM messages {where})", args).fetchone()[0] == 1
+            others = 0
+            if not has:
+                others = con.execute(
+                    "SELECT count(*) FROM (SELECT DISTINCT account FROM messages)").fetchone()[0]
+            elif acct and store.has_table(con, "sync_state"):
+                sync_status = (store.load_sync_state(con, acct) or {}).get("status")
+    except (sqlite3.Error, errors.AgentWeChatError) as exc:
+        return IndexState(UNAVAILABLE, acct, detail=errors.redact(str(exc)))
+    for t in tasks.running():
+        if t.get("kind") in _BUILD_KINDS and t.get("account") in (None, "", acct):
+            return IndexState(BUILDING, acct, task_id=t.get("id"))
+    if not has:
+        return IndexState(ACCOUNT_NOT_IMPORTED, acct, other_accounts=others)
+    if sync_status in sync.INCOMPLETE_STATUSES:
+        return IndexState(INCOMPLETE, acct, detail=str(sync_status))
+    return IndexState(IMPORTED, acct)

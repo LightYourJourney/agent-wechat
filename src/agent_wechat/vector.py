@@ -141,7 +141,7 @@ def _attach_vec(con: sqlite3.Connection) -> sqlite3.Connection:
         con.close()
         raise VectorError(
             f"向量索引库不可用：{redact(str(exc))}",
-            hint="确认数据目录可写、且有足够空间；仍失败可 agent-wechat purge --index 后重跑导出并重建向量索引"
+            hint="确认数据目录可写、且有足够空间；仍失败时：" + errors.INDEX_REPAIR_HINT
         ) from exc
     return con
 
@@ -344,8 +344,9 @@ def cache_dir_blocks_loading() -> bool:
 
 
 SEMANTIC_MISSING = "未安装语义检索组件（fastembed）"
-SEMANTIC_HINT = ("语义检索是可选安装项：在项目目录跑 `uv sync --extra semantic`"
-                 "（或 `pip install 'agent-wechat[semantic]'`）；不装时关键词检索照常可用")
+SEMANTIC_HINT = ("语义检索是可选安装项：在项目目录跑 `uv sync --extra semantic`；用 `uv tool install` 装的全局命令"
+                 "则改跑 `uv tool install --editable '<仓库路径>[semantic]'`（两个环境各自独立，见 docs/INSTALL.md）；"
+                 "不装时关键词检索照常可用")
 # 限定会话的语义检索 0 命中、且该会话一个向量都没有时的提示。只给中立动作（EA-096）：
 # CLI 与 MCP 的命令名不同，由读者按所在入口对应。
 SEMANTIC_CHAT_EMPTY_HINT = ("该会话还没有任何已嵌入向量的消息（还没导出到本地索引、导出后还没"
@@ -1499,6 +1500,35 @@ _SELECT_MSGS = ("SELECT " + (
     + f" FROM messages m {store.SENDER_JOIN} WHERE m.id IN ({{ph}})")
 
 
+STALE_CAPABILITY = "semantic_stale"
+_STALE_PROBE = 1000        # 数「水位线之后还没扫过的消息」最多数到这么多（只为说一句「落后了」，不求精确）
+
+
+def _stale_note(con: sqlite3.Connection, account: str) -> dict | None:
+    """向量索引没跟上消息库时的降级说明：水位线之后还有没扫过的消息（导出之后没再构建向量），或有内容变更
+    还在重嵌队列里。语义一路只认已嵌入的向量，这些消息关键词能搜到、语义搜不到——不说的话这与「语义上不相关」
+    长得一样。`unscanned` 里含将被跳过的非文本消息（水位线按扫描位置推进，扫过才算）；数到
+    `_STALE_PROBE` 为止。探针读失败（库忙等）只是不出说明、返回 None。"""
+    try:
+        unscanned = con.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM messages WHERE account=? AND id>? LIMIT ?)",
+            (account, _vector_watermark(con, account), _STALE_PROBE)).fetchone()[0]
+        queued = store.reembed_queue_stats(con, account)["pending"]
+    except sqlite3.Error:
+        return None          # 只是附带的说明：探针读不出来就不出说明，别让语义检索整条路跟着不可用
+    if not unscanned and not queued:
+        return None
+    what = []
+    if unscanned:
+        what.append(f"{unscanned}{'+' if unscanned >= _STALE_PROBE else ''} 条较新的消息还没有向量")
+    if queued:
+        what.append(f"{queued} 条消息的内容变了、向量待重新嵌入")
+    return {"capability": STALE_CAPABILITY,
+            "effect": "向量索引落后于消息库：" + "；".join(what)
+                      + "——语义结果可能缺最近的消息（关键词一路不受影响）；"
+                        "运行一次向量构建（build_vector_index）即可补齐"}
+
+
 def _check_max_distance(value: object) -> None:
     """`max_distance` 必须是 cosine 距离取值范围内的有限数；None = 用默认上限。"""
     if value is None:
@@ -1956,7 +1986,7 @@ def _ann_for(con: sqlite3.Connection, account: str, embedded: int) -> tuple[Any,
     if not usearch_installed():
         return None, _ann_note(
             f"向量数已达 {ANN_MIN_VECTORS} 条，但没装近似索引组件 usearch：`uv sync --extra semantic`"
-            f"（或 `pip install 'agent-wechat[semantic]'`）后{_ANN_REBUILD}")
+            f"（全局命令用 `uv tool install --editable '<仓库路径>[semantic]'`）后{_ANN_REBUILD}")
     st = _ann_status(con, account)
     if st.state != ANN_PRESENT or st.main is None:
         return None, _ann_note(_with_last_error(con, account, st.why or ANN_MISSING))
@@ -2534,8 +2564,11 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
                     after_ts: int | None = None,
                     before_ts: int | None = None,
                     exclude_chats: Collection[str] = (), offset: int = 0,
-                    max_distance: float | None = None) -> dict:
+                    max_distance: float | None = None, page_size: int | None = None) -> dict:
     """KNN 语义检索。account 必传（多账号隔离，与 search.search 规则一致）。
+
+    `page_size`：调用方真正要的一页条数，只用于 `SEMANTIC_THRESHOLD_HINT` 里的「最近的 N 条」；省略 = `limit`。
+    调用方多取了探测「后面还有没有」的那几条放进 `limit` 时，别让探测量漏进文案。
 
     `offset`：跳过按距离排在前面的这么多条，用来续读下一页（同一份索引上结果确定）。
     `offset + limit` 不得超过 `K_MAX`（sqlite-vec 的 k 硬上限）：更靠后的结果取不到，明确报错。
@@ -2677,15 +2710,16 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             k = min(k * 2, K_MAX)
         page = hits[offset:offset + limit]
         out: dict = {"mode": "semantic", "model": MODEL_ID, "total": len(page), "hits": page}
-        if note:
-            out["degraded"] = [note]
+        notes = [n for n in (note, _stale_note(con, account)) if n]
+        if notes:
+            out["degraded"] = notes
         if not got_any and chat_id:
             # 限定了会话而 KNN 一行都没取回 ⇒ 该会话的分区里**一个向量都没有**（分区非空时
             # KNN 恒返回最近的那些）。不说的话这与「确实没有命中」长得一样，用户会以为
             # 那个会话里没聊过这件事。时间窗 / 墓碑把候选全滤掉不走这里（rows 非空）。
             out["hint"] = SEMANTIC_CHAT_EMPTY_HINT
         elif not hits and far and max_distance is None:
-            out["hint"] = SEMANTIC_THRESHOLD_HINT.format(cutoff=cutoff, n=limit)
+            out["hint"] = SEMANTIC_THRESHOLD_HINT.format(cutoff=cutoff, n=page_size or limit)
         if len(hits) < need and stop:
             out["candidates_capped"] = True
             out["capped_hint"] = _capped_hint() if stop == "k_max" else _budget_hint()

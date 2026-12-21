@@ -11,7 +11,7 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .. import appmsg, errors, media, messages, msgextra, private, retrieval, search, store, tasks
+from .. import appmsg, artifacts, errors, media, messages, msgextra, private, retrieval, search, store, tasks
 from . import _core
 from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, validate_months)
 
@@ -55,6 +55,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     先过闸，`--kinds image`（默认根）就会把图片写进容器的 `media/`（整支复审实测）。
     `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
     """
+    contact = _core.need_text("contact", contact)
     if out_dir:
         private.refuse_container_out(out_dir)
     if not kinds:
@@ -69,7 +70,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     # 不能等 `store.open()` 把刚被 purge --index 删掉的空索引库已建出来才发现。
     with tasks.claim("media_export", account=account) as in_flight_id:
         private.ensure_home_dirs()
-        ctx = _core.ChatContext(account)
+        ctx = _core.ChatContext(account, fresh=True)
         chat_id = ctx.resolve(contact, deny=deny)
         if isinstance(chat_id, NeedConfirm):
             return chat_id
@@ -245,7 +246,7 @@ def _state_of(row: dict, ref: tuple[str, str | None] | None, *,
         return MediaRefState(row["msg_key"], row["ts"], None, "none", None)
     file_key = ref[1] if ref else None
     local_id = row["local_id"]
-    p = media.exported_path(out_root, chat_md5=row["chat_md5"], kind=kind,
+    p = media.exported_path(out_root, account=account, chat_md5=row["chat_md5"], kind=kind,
                             ts=row["ts"], file_key=file_key, local_id=local_id)
     if p is not None and not media.is_thumbnail(p):
         # EA-036：命中的可能是**视频缩略图**（`{stem}_thumb.jpg`）——它不是本体，报
@@ -376,6 +377,9 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     `_voice_memo`：调用方给一个空 dict，同一个 dict 跨多次调用复用语音本体集合（会话导出按 500
     条一批调本函数：每批都去快照、打开全部 `media_*.db` 是白付的）。只在第一次真的需要时取。
     """
+    if _chat_id is None:                          # 批量调用方（chat_export）已解析过会话，不再校验 contact
+        contact = _core.need_text("contact", contact)
+    cursor = cursor or None                      # 空串当作没给（同检索类工具）
     if cursor is not None:
         _decode_cursor(cursor, "")               # 形状先验（在解析会话之前叫停）
     validate_months(months)         # 与 media_export / moments_export 同一口径
@@ -470,10 +474,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
             # ——那条路降级成「本次不导视频」还有意义，这里没有索引就什么都答不了，一个零
             # 只会把「库坏了」谎报成「这个会话没有媒体」。重新抛成项目异常，让入口层按既有
             # 的翻译路径给出单行中文（CLI）/ 错误信封（MCP），而不是一整个 traceback。
-            raise errors.IndexUnavailable(
-                f"本地检索库不可用：{errors.redact(str(exc))}",
-                hint="索引库可能损坏；用 CLI 的 purge --index 清掉索引库（连同 -wal / -shm / -journal）后重跑一次导出即可重建"
-            ) from exc
+            raise _core.index_unavailable(exc) from exc
 
     # 语音本体集合**按需**取：这个会话一条语音都没有时，不值得去开 media_*.db
     voice_keys = None
@@ -496,8 +497,11 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     states = [_state_of(r, refs.get(r["msg_key"]), out_root=out_root,
                         account=ctx.account, voice_keys=voice_keys) for r in rows]
     counts, by_kind = _tally(states)
+    # 旧布局（`{out}/{chat_md5}/`，归属不明）里的文件**不算**已导出：提示一次，不读、不动、不删
+    degraded.extend(_core.legacy_degraded(out_root, ctx.account, [cm]))
     # `Degradation` 元组，同 recent_messages 的口径（转换归入口层）。
-    return MessageMediaResult(chat_id=chat_id, out_dir=str(out_root),
+    return MessageMediaResult(chat_id=chat_id,
+                              out_dir=str(artifacts.account_root(out_root, ctx.account)),
                               states=states, counts=counts, by_kind=by_kind,
                               truncated=truncated, unanswered=unanswered,
                               degraded=tuple(degraded) + ctx.drift(),

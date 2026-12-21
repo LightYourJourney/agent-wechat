@@ -80,13 +80,17 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                     raise store.index_unavailable(exc) from exc
             resume = {} if full else None
             anchors: dict[tuple[str, str], int | None] = {}
-            if resume is None:
-                resume = store.load_export_watermarks(con, acct)
-                anchors = store.load_export_anchors(con, acct)
             # `full` = 前向扫描已经读完整段历史，回看是纯重复（而游标刚被清零，不回看的话
             # 下一轮会从 0 重新走）。全量时不回看，也别读游标。
             audit_window = 0 if full else (store.audit_rows() if audit_rows is None else audit_rows)
-            audit_cursors = store.load_audit_cursors(con, acct) if audit_window > 0 else {}
+            try:
+                if resume is None:
+                    resume = store.load_export_watermarks(con, acct)
+                    anchors = store.load_export_anchors(con, acct)
+                audit_cursors = store.load_audit_cursors(con, acct) if audit_window > 0 else {}
+            except (sqlite3.Error, OSError) as exc:
+                # 起手三次读的磁盘 I/O 错误 / 库页损坏此前裸穿 core（逐语句注入扫描发现）
+                raise store.index_unavailable(exc) from exc
             def _audit_sink(rows: list, refs: list, parts: list) -> None:
                 """回看批次：写法与前向一致，但**不计入** `total`（见 run_export 的契约）。"""
                 if refs:

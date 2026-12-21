@@ -20,6 +20,7 @@
 ```
 src/agent_wechat/
 ├── private.py      私有产物：路径常量与账号目录解析 + 容器/位置写闸门 + 私有文件族/目录树加固（0600/0700）+ 原子写（安全/策略拒绝抛 `PrivateArtifactRefused`）
+├── artifacts.py    导出产物的账号级定位规则（`{out}/acct-<哈希>/{chat_md5}/…`，**唯一来源**，ADR-0004）；旧布局只识别、提示，不读不改不删
 ├── account.py      登录态检测：pgrep -x -u <当前用户> WeChat + lsof -n -P 判定当前账号
 ├── keys.py         passphrase 缓存、PBKDF2 派生、page1 HMAC 自验证
 ├── bootstrap.py    lldb 断点捕获 passphrase（唯一 sudo 环节）
@@ -57,7 +58,9 @@ src/agent_wechat/
 │   ├── foreground.py 前台写盘编排：CLI export / vector-build 的登记 + 执行、无索引时的 purge --chat
 │   └── moments.py  朋友圈导出
 ├── purge.py        数据销毁：清单 → 计划 → 执行 → 核查（只做 CLI，不进 MCP）
-├── exclusions.py   被销毁会话的排除清单（`exclusions.db` 的墓碑；**唯一不可重建的产物**，
+├── retention.py    `index.db` 数据分类与重建能力（单一来源）、销毁前的人工记录盘点、
+│                   人工数据的导出 / 校验 / 恢复（`manual`，CLI）
+├── exclusions.py   被销毁会话的排除清单（`exclusions.db` 的墓碑；**不可重建的独立文件**，
 │                   由 `store.connect()` ATTACH 进来，写入端的拦截判据与写入同事务）
 ├── webui.py       本地只读工作台（Phase 07）：stdlib HTTP + loopback/Host/访问令牌头/CSP；
 │                   无文件服务、无访问日志、无遥测；只调用 core/usecases
@@ -160,7 +163,8 @@ search.search(query)
     （schema v14：单字 + 相邻双字的 UTF-8 十六进制词元，命中集合与 LIKE '%q%' 逐条相同；mode=short）——
     按命中量挑执行方式：少（<2000）由索引驱动回表；中由 (account, ts) 索引从新到旧扫、索引命中做 IN 集合；
     极多（≥2 万）直接从新到旧逐行 LIKE、凑够 limit 即停（答案相同，更便宜）。补建没完成 / 失同步 /
-    结构不完整时退回 LIKE '%q%'（mode=like，degraded 里说明原因与进度）
+    结构不完整时退回 LIKE '%q%'（mode=like，degraded 里说明原因与进度）；≥3 字的 FTS 索引失同步（索引空而消息表非空）
+    同样退回逐行折叠扫描（命中与 trigram 逐条一致），不返回空集
   → 辅助文本（schema v13）：msg_aux_fts（引用原文 / 合并转发子消息，同 trigram；1-2 字直接 LIKE——表小，
     先扫它再按 msg_key 回表），
     与正文同一组 WHERE（账号 / 会话 / 时间窗 / DENY / 墓碑）
@@ -234,7 +238,7 @@ vector.semantic_search(query, chat_id, limit, account, offset, max_distance)
 ```
 media.export_media(account, chat_ids, kinds, months, con)
   → 图片：kvcomm 文件名取 code + md5(code+裸wxid) + 样本 dat 尾部统计 xorKey → 样本 dat 验证
-      → 解密 dat（V2 = AES-128-ECB 段 + XOR 尾）→ 明文图片落 media/<会话md5>/image/<月份>/
+      → 解密 dat（V2 = AES-128-ECB 段 + XOR 尾）→ 明文图片落 media/<账号目录>/<会话md5>/image/<月份>/（路径规则唯一来源 `artifacts.py`，ADR-0004）
   → 语音：media_*.db 快照解密（HOME/tmp，用后即焚）→ VoiceInfo.voice_data（明文 SILK）
       → pilk 解 SILK（每次导出一个隔离子进程，带超时）→ 自封 44B 头的 24kHz 单声道 WAV
   → 视频：查 media_refs 取该会话的 file_key → 定位 msg/video/{月份}/ 下的明文 mp4
@@ -264,7 +268,7 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
      + 精确主机 `wxapp.tc.qq.com`）→ WX-ISAAC64 解密
   → 正文媒体（含视频封面）：sns_media.resolve_post_media（探测上次产物 → 取件 → 魔数 / 完整性 → 落盘）
   → 评论表情 / 图片：sns_media.resolve_comment_media（表情走贴纸 CDN 的 media.fetch_cdn_bytes）
-  → moments_html.render → 单文件 HTML 落 $AGENT_WECHAT_HOME/moments/index.html（`--out` 可改）
+  → moments_html.render → 单文件 HTML 落 $AGENT_WECHAT_HOME/moments/<账号目录>/index.html（`--out` 可改；路径规则唯一来源 `artifacts.py`，ADR-0004）
 ```
 
 产物页首固定标注「这是微信本地缓存窗口，不是完整历史」——`createTime` 覆盖的只是

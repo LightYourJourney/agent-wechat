@@ -233,6 +233,11 @@ class PrivateArtifactRefused(AgentWeChatError):
     """
 
 
+class ManualBackupError(AgentWeChatError):
+    """人工数据备份文件（`manual export` 的产物）不可用：格式/版本不认、校验和或计数对不上、
+    目标已存在或不可写。**导入前必须先校验**——校验不过就一行都不写进索引。"""
+
+
 class MediaOutputError(AgentWeChatError):
     """媒体输出目录不可建或不可写（`--out` 指向只读目录、不可写 HOME、磁盘满）。
 
@@ -241,6 +246,18 @@ class MediaOutputError(AgentWeChatError):
     不包装的话裸 PermissionError/OSError 会穿透适配层（本模块开篇的契约）：CLI 那边
     是一整个 traceback，MCP 落到 generic_payload 兜底，agent 只拿到「内部错误: …」。
     """
+
+
+# 「索引库读不出来 / 疑似损坏」时给的修法，**全仓唯一一份**（store / search / vector / usecases 共用）。
+# 不许再写成「`purge --index` 清掉重建」那样的一句话：`purge --index` 是**数据销毁**，
+# 会把 index.db 里无法从微信重导的人工记录（事实记忆、人工编辑 / 删除过的 OCR/ASR 文本、
+# 删除墓碑，见 retention.py）一起永久删掉；而「读不出来」恰恰最容易被当成「删了重来」的理由。
+# 正确顺序是：先备份人工数据（读不出来就如实说读不出来），再决定要不要销毁，之后恢复。
+INDEX_REPAIR_HINT = (
+    "先别删索引：`agent-wechat purge --index` 是数据销毁而不是修复，会连同人工编辑的 OCR/ASR 文本、"
+    "事实记忆等无法从微信重导的记录一起永久删除。先用 CLI 的 `agent-wechat manual export <文件>` "
+    "备份这些人工数据（读不出来会如实说明）；确认要重建索引再 purge --index（预览会列出将丢失的记录），"
+    "重跑一次导出后用 `agent-wechat manual import <文件>` 恢复")
 
 
 def to_payload(exc: AgentWeChatError) -> dict:

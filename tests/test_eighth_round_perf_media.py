@@ -7,7 +7,7 @@ import pstats
 
 import pytest
 
-from agent_wechat import mcp_server, media, messages, private, store
+from agent_wechat import artifacts, mcp_server, media, messages, private, store
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -38,7 +38,9 @@ def _seed_exported_images(tmp_path, monkeypatch, n: int) -> tuple[list[dict], pa
             sender_name=None, is_self=0, content=None, media_hint=None)
         rows.append(row)
         refs.append((row["msg_key"], "image", file_key, None))
-        p = media.out_path(out_root, cm, "image", media.month_of(ts), file_key, "jpg")
+        # 导出产物按账号分目录（ADR-0004）：写在账号根下才算「已导出」
+        p = media.out_path(artifacts.account_root(out_root, ACCT), cm, "image", media.month_of(ts),
+                           file_key, "jpg")
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x")
     with store.open() as con:

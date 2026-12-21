@@ -17,6 +17,8 @@
 #   ④ security/scan.py --all（占位符/形状扫描）
 #   ④′ security/scan.py --verify-allowlist（allowlist 校验）
 #   ⑤ security/scan.py --check-hooks（钩子自检）
+#   ⑦ 打包：版本一致性 + `uv build` + 包内容（scripts/check_package.py --skip-smoke；
+#      隔离 venv 装 wheel 的冒烟要联网装依赖，留给 CI 的 `package` job 与手动 `python scripts/check_package.py`）
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -70,6 +72,7 @@ if [ "${1:-}" != "--fast" ]; then
   step "④ scan --all" "$PY" security/scan.py --all
   step "④′ allowlist 校验" "$PY" security/scan.py --verify-allowlist
   step "⑤ 钩子自检" "$PY" security/scan.py --check-hooks
+  step "⑦ 打包内容与版本一致性" "$PY" scripts/check_package.py --skip-smoke
 fi
 
 if [ ${#FAILED[@]} -gt 0 ]; then

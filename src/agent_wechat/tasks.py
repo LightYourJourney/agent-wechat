@@ -4,8 +4,11 @@ export 与向量索引共用；任务记录持久化到 ~/.agent-wechat/tasks.js
 重读、只把本操作改动的记录合并回去**（F2，T7 复审）：注册表是多个进程共享的状态——两个
 MCP server 指向同一个 HOME 是文档推荐的部署，长驻进程必须看见别的进程刚写的记录，写回时
 也不许把别人的记录整表抹掉（2026-10-14 01:33 那次真实覆写事故正是这一族）。文件缺失 =
-空注册表；读不动/解不开 = **保留内存视图**并照常落盘（下一次写会把坏文件修好）——
-「坏文件不能让注册表整体不可用」是模块承诺。
+空注册表；读不动/解不开 = 注册表**仍可用**（「坏文件不能让注册表整体不可用」是模块承诺），
+但看不见别人的记录：读路径只照答**本进程自己**登记的记录；写路径先把坏文件**改名留底**为
+`tasks.json.unreadable`（终审 C），再只带本进程自己的记录落盘——不能直接覆写：别的进程的
+在飞记录就此抹掉，销毁类的 fail-closed 随即放行。留底在时销毁类继续拒绝，直到人确认没有
+任务在跑后删掉它。
 
 `rows` 有意保留两个写入方，语义不同、概不合并：
 - `update(..., rows=n)` 写的是运行中的**进度**：本轮已处理行数，单调递增
@@ -58,6 +61,11 @@ _lock = threading.Lock()
 # 收尾没能落盘的终态（task_id → 要盖上去的字段，见 `_run`）：载入时盖回、落盘成功后清掉；
 # 读接口（`status` / `running`）会补写一次（`flush_unsaved`）
 _unsaved: dict[str, dict] = {}
+# 进度上报（`update`）写失败时没能落盘的字段（task_id → 字段）。`rows` 是绝对值、下一次上报会补上，
+# 但 `skipped` / `degraded` / `processed` 这类一次性字段不会再报第二遍：并进这里，下一次成功的
+# `update` 或 `_finish` 先写出它们、再盖上更新的值（与 `_unsaved` 不同：它**不**在落盘时覆盖
+# 新值，所以不进 `_apply_unsaved`）
+_pending: dict[str, dict] = {}
 
 # 本进程里有任务走到终态就唤醒等它的人（`wait_finished`）：MCP 的 `wait` 不必一直 0.5 s 轮询，
 # 318 ms 的任务也不用多等近 200 ms。只管本进程的后台线程；别的进程起的任务照旧靠轮询超时发现。
@@ -90,6 +98,12 @@ def lock_file() -> pathlib.Path:
     """跨进程互斥的锁文件（F-A）。**调用时求值**（本仓约定：路径的唯一来源是拥有它的
     模块，且测试要能把 TASKS_FILE 重定向后跟着走）。`purge --all` 会在锁文件上看到它。"""
     return TASKS_FILE.with_name(TASKS_FILE.name + ".lock")
+
+
+def quarantine_file() -> pathlib.Path:
+    """读不出来的注册表被改名留底的位置。**调用时求值**（同 `lock_file`）。它在时销毁类拒绝
+    （见 `registry_unreadable`）；确认没有任务在跑后手工删除即解除。"""
+    return TASKS_FILE.with_name(TASKS_FILE.name + ".unreadable")
 
 
 def _harvest(rec: dict, now: int) -> dict:
@@ -178,20 +192,27 @@ def _sweep_stale_tmp() -> None:
     private.sweep_stale_tmp(TASKS_FILE)
 
 
-def _load_locked() -> None:
-    """把磁盘现状读进 `_tasks`（调用方必须已持 `_lock`）。
+def _load_locked() -> bool:
+    """把磁盘现状读进 `_tasks`（调用方必须已持 `_lock`）。返回磁盘这次**读成功了没有**
+    （文件缺失算成功 = 空表；读不动 / 解不开 = False，视图只留本进程自己的记录）。
 
     **每次操作都重读**（F2，T7 复审）：旧实现载入一次就早退，长驻进程永远看不见别的
-    进程后来写的记录（对它答「未知任务」）。读不动时**保留**现有视图（EA-014 的立场：
+    进程后来写的记录（对它答「未知任务」）。读不动时**保留本进程自己的记录**（EA-014 的立场：
     一次半截读不能被当成「已载入（空表）」缓存住，进而把空表写盘）——旧实现在这里清空
-    内存表（F4），`start` 刚返回的 id 下一次调用就成「未知任务」，runner 收尾还会 KeyError。
+    内存表（F4），`start` 刚返回的 id 下一次调用就成「未知任务」，runner 收尾还会 KeyError；
+    别的进程的记录不留（终审 C：留着就是拿旧视图照答，对方退出后也还是 running）。
     """
     global _tasks
     _sweep_stale_tmp()
     disk = snapshot()
     if disk is not None:
         _tasks = disk
+    else:
+        # 读不出来：上次读到的别人的记录已经不可信（那个进程可能早退出了），不能照答；只留
+        # 本进程自己登记的（pid 相符）——它们的真相就在本进程里
+        _tasks = {tid: r for tid, r in _tasks.items() if r.get("pid") == os.getpid()}
     _apply_unsaved(_tasks)
+    return disk is not None
 
 
 def _apply_unsaved(recs: dict[str, dict]) -> None:
@@ -215,6 +236,23 @@ def _prune(recs: dict[str, dict], now: int) -> dict[str, dict]:
     return {tid: r for tid, r in recs.items() if tid not in drop}
 
 
+def _quarantine_unreadable() -> None:
+    """把读不出来的注册表改名留底（调用方必须已持 `_lock` + `_file_lock`），并收紧到 0600（不跟随
+    符号链接）；已有的旧留底被覆盖（同为读不出来的注册表）。改名 / 收紧失败（权限 / 属主 / 磁盘）→
+    `HomeUnavailable`：宁可这次登记失败，也不退回覆写。"""
+    q = quarantine_file()
+    try:
+        os.replace(TASKS_FILE, q)
+        os.chmod(q, 0o600, follow_symlinks=False)
+    except FileNotFoundError:
+        pass                            # 刚被别人删掉：下面照空表写
+    except OSError as exc:
+        raise errors.HomeUnavailable(
+            f"任务注册表读不出来、也无法改名留底：{TASKS_FILE}",
+            hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写，或手工删除损坏的 tasks.json"
+        ) from exc
+
+
 def _persist_locked(changed: dict[str, dict], drop: frozenset[str] = frozenset()) -> None:
     """把**本操作改动的记录**合并进磁盘现状后原子落盘（EA-014 + F2；调用方必须已持 `_lock`）。
 
@@ -222,12 +260,17 @@ def _persist_locked(changed: dict[str, dict], drop: frozenset[str] = frozenset()
     覆写事故的机制。直接 `write_text`（O_TRUNC 后逐块写）会让并发读者读到空/半截 JSON
     （V2 两进程探针实测 957 次坏读），故写临时文件再 `os.replace`。tmp 名带 pid（F5）：
     固定名会让两个进程共用同一个临时文件，一方的 `os.replace` 撞上另一方刚搬走它的
-    ENOENT 窗口。读不动时以内存视图为准照常写——下一次落盘就把坏文件修好。
+    ENOENT 窗口。读不动时先把坏文件**改名留底**（`quarantine_file`），再只带本进程自己登记的
+    记录落盘：直接覆写会把别的进程的在飞记录抹掉（终审 C），销毁类的在飞闸门随即失明。
     `drop`：本操作要**删掉**的 id（`forget` 用；合并式写回本身只会加、不会删）。
     """
     private.ensure_home_dirs()          # 收口闸：HOME 指进容器时在这里拒绝（复审补）
     disk = snapshot()
-    merged = disk if disk is not None else dict(_tasks)
+    if disk is None:
+        _quarantine_unreadable()
+        merged = {tid: r for tid, r in _tasks.items() if r.get("pid") == os.getpid()}
+    else:
+        merged = disk
     merged.update(changed)
     _apply_unsaved(merged)
     for tid in drop:
@@ -256,6 +299,24 @@ PURGE_KINDS = ("purge", "purge_chat")
 # STALE_RUNNING_SECONDS 的长操作（全量 OCR/ASR、超大媒体导出）被别的进程当成陈旧记录收割掉，
 # purge 的在飞闸门从此看不见它。
 CLAIM_HEARTBEAT_SECONDS = 600.0
+
+
+def registry_unreadable() -> errors.PurgeRefused:
+    """销毁类操作遇到读不出来的注册表（或它的留底还在）时的拒绝（fail closed）。
+
+    读不出来 = 看不见别的进程登记的在飞任务（导出 / 向量构建 / 同步）：当成「没有任务」放行，
+    删完那些任务照样把数据写回来。所以销毁类拒绝，而不是沿用「保留内存视图、照常落盘」的容错
+    （那是给非销毁类用的：坏文件不能让注册表整体不可用）。非销毁登记遇到坏文件会把它改名留底
+    （`quarantine_file`）后继续——那一刻别的进程的记录已经看不见了，所以留底在时同样拒绝，
+    直到人确认没有任务在跑、删掉留底。hint 给恢复步骤。"""
+    bad = [p for p in (TASKS_FILE, quarantine_file()) if p.exists()]
+    files = "、".join(str(p) for p in bad) or str(TASKS_FILE)
+    return errors.PurgeRefused(
+        f"任务注册表读不出来（损坏或权限不足，或曾损坏而留有未处理的留底）：{files}——"
+        "看不见有没有导出 / 向量构建 / 同步在跑，拒绝销毁，未做任何删除",
+        hint="先确认没有任务在跑（关掉 MCP server 与终端里的 agent-wechat 进程，"
+             "`pgrep -fl agent-wechat` 应当没有输出）；确认后删掉这些文件（它们只是任务进度表，缺失按空表处理）："
+             f"`rm {' '.join(str(p) for p in bad) or TASKS_FILE}`，权限问题则先修权限；然后重跑同一条命令")
 
 
 def _refuse_during_purge_locked(kind: str) -> None:
@@ -353,7 +414,10 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
     rec = {"id": task_id, "kind": kind, "status": "running", "rows": 0,
            "started_at": now, "updated_at": now, "error": None, "pid": os.getpid(), **fields}
     with _lock, _file_lock():
-        _load_locked()
+        readable = _load_locked()
+        if kind in PURGE_KINDS and (not readable or quarantine_file().exists()):
+            # 销毁类 fail closed：不拿内存视图覆写坏文件（那会抹掉别的进程的在飞记录），也不登记
+            raise registry_unreadable()
         _refuse_during_purge_locked(kind)
         _tasks[task_id] = rec
         try:
@@ -424,7 +488,9 @@ def _finish(task_id: str, *, status: str, rows: int | None = None,
         _load_locked()
         rec = _tasks.get(task_id)
         if rec is None:
+            _pending.pop(task_id, None)
             return
+        rec.update(_pending.get(task_id, {}))        # 先补上没写出去的进度字段，再盖终态
         rec.update(status=status, finished_at=int(time.time()), updated_at=int(time.time()))
         if rows is not None:             # 终值覆盖进度值
             rec["rows"] = rows
@@ -433,6 +499,13 @@ def _finish(task_id: str, *, status: str, rows: int | None = None,
         elif error is not None:
             rec["error"] = error
         _persist_locked({task_id: rec})
+        _pending.pop(task_id, None)
+
+
+def _stash_unsaved(task_id: str, fields: dict) -> None:
+    """终态没能落盘：记进 `_unsaved`，并把还没写出去的进度字段（`_pending`）并在它下面一起补写。"""
+    with _lock:
+        _unsaved[task_id] = {**_pending.pop(task_id, {}), **fields}
 
 
 def _record_failure(task_id: str, exc: Exception) -> None:
@@ -442,9 +515,8 @@ def _record_failure(task_id: str, exc: Exception) -> None:
     except Exception:
         # 注册表暂时写不动时，下次加载仍应看到终态，避免复用死 id 或阻塞销毁。
         now = int(time.time())
-        with _lock:
-            _unsaved[task_id] = {"status": "failed", "error": error,
-                                 "finished_at": now, "updated_at": now}
+        _stash_unsaved(task_id, {"status": "failed", "error": error,
+                                 "finished_at": now, "updated_at": now})
 
 
 def _run(task_id: str, runner: Callable[[str], int | None]) -> None:
@@ -469,8 +541,7 @@ def _run_and_record(task_id: str, runner: Callable[[str], int | None]) -> None:
         fields: dict = {"status": "done", "error": None, "finished_at": now, "updated_at": now}
         if rows is not None:             # 同 `_finish`：None 保留进度值
             fields["rows"] = rows
-        with _lock:
-            _unsaved[task_id] = fields
+        _stash_unsaved(task_id, fields)
 
 
 def flush_unsaved() -> None:
@@ -500,19 +571,35 @@ def update(task_id: str, **fields: object) -> None:
     """就地更新任务字段（供 runner 上报**进度**：rows = 本轮已处理行数，单调递增）。
 
     未知 id 静默忽略：runner 可能在任务被清理后仍在跑（或记录属于别的注册表文件）。
+
+    **进度上报是尽力而为**（Phase 07）：注册表写不动（`HomeUnavailable`：ENOSPC / 锁文件打不开 /
+    `os.replace` 失败）时丢掉这一次上报，不让它穿过 runner。此前一次瞬时失败就会中止正在跑的
+    向量构建 / 导出——数据早已逐批提交，任务却被记成 failed，轮询方据此重建（向量重建 2.5–3 小时）；
+    导出末尾的 `skipped` / `processed` 上报失败还会把已全部入库的导出记成失败。进度是绝对值，
+    下一次上报会补上；终态不走这里（`_finish`，写不动由 `_unsaved` 兜底补写）。
+    但**一次性字段**（`skipped` / `degraded` / `processed`）不会有第二次上报：写失败的字段并进按任务
+    的待补字典 `_pending`，下一次成功的 `update` 或 `_finish` 一并写出（后到的值盖先到的）。
     """
-    with _lock, _file_lock():
-        _load_locked()
-        rec = _tasks.get(task_id)
-        if rec is None:
-            return
-        if (rec.get("status") == "failed" and rec.get("error") == ORPHAN_ERROR
-                and rec.get("pid") == os.getpid()):
-            # F-B（T7 复验）：兜底误伤（真·长任务/心跳过期后又续跑）时——**本进程还在报
-            # 进度**就是「它没死」的直接证据，把它改回 running。
-            rec.update(status="running", error=None)
-        rec.update(fields, updated_at=int(time.time()))
-        _persist_locked({task_id: rec})
+    try:
+        with _lock, _file_lock():
+            _load_locked()
+            rec = _tasks.get(task_id)
+            if rec is None:
+                _pending.pop(task_id, None)
+                return
+            if (rec.get("status") == "failed" and rec.get("error") == ORPHAN_ERROR
+                    and rec.get("pid") == os.getpid()):
+                # F-B（T7 复验）：兜底误伤（真·长任务/心跳过期后又续跑）时——**本进程还在报
+                # 进度**就是「它没死」的直接证据，把它改回 running。
+                rec.update(status="running", error=None)
+            rec.update(_pending.get(task_id, {}))    # 之前写失败的字段先补上，本次的再盖上去
+            rec.update(fields, updated_at=int(time.time()))
+            _persist_locked({task_id: rec})
+            _pending.pop(task_id, None)
+    except errors.HomeUnavailable:
+        # 终审 C：这次的字段并进待补（一次性的 skipped / degraded / processed 不会再报第二遍）
+        with _lock:
+            _pending[task_id] = {**_pending.get(task_id, {}), **fields}
 
 
 def forget(match: Callable[[dict], bool]) -> int:
@@ -538,8 +625,12 @@ def forget(match: Callable[[dict], bool]) -> int:
         return len(drop)
 
 
-def running() -> list[dict]:
+def running(*, strict: bool = False) -> list[dict]:
     """所有 `status == "running"` 的任务。
+
+    `strict=True`（销毁类的在飞闸门用）：注册表**读不出来**就抛 `PurgeRefused`（`registry_unreadable`），
+    不拿内存视图充数；缺失文件仍是稳定的空表。默认 `False`：读不出来沿用内存视图（只读诊断、
+    非销毁类写入者的既有行为）。
 
     **不要用 `status()` 判「有没有在飞的任务」**：那个函数是给展示用的，只回**最近 10 条**
     ——长任务被 10 条更新的任务挤出窗口后就查不到了，判据随之失明。`purge --chat` 的
@@ -547,12 +638,16 @@ def running() -> list[dict]:
     """
     flush_unsaved()
     with _lock:
-        _load_locked()
+        if strict and (not _load_locked() or quarantine_file().exists()):
+            raise registry_unreadable()
+        if not strict:
+            _load_locked()
         return [t for t in _tasks.values() if t.get("status") == "running"]
 
 
 def status(task_id: str | None = None) -> dict | list:
-    """查询任务；task_id 省略则列出最近 ≤10 条。未知 id 抛 TaskNotFound。
+    """查询任务；task_id 省略则列出最近 ≤10 条。未知 id 抛 TaskNotFound；注册表读不出来（且内存里
+    没有要查的）抛 HomeUnavailable——不把故障答成「空 / 未知」。
 
     每次调用都**重读磁盘**（F2）：两个 MCP server 共享一个 HOME 时，「A 起的任务 B 要
     答得上来」是跨进程可靠性的最低要求。core 只抛项目异常，对外形状（MCP 的
@@ -560,7 +655,17 @@ def status(task_id: str | None = None) -> dict | list:
     """
     flush_unsaved()
     with _lock:
-        _load_locked()
+        readable = _load_locked()
+        # Phase 07：注册表**读不出来**（损坏 / 权限 / I/O 错误）而内存里又没有要查的东西时，不能答
+        # 「空列表 / 未知任务」——那是把真实故障报成「没有任务」，轮询方会据此重起一个别的进程里
+        # 正在跑的任务。缺失文件仍是稳定的空表（`snapshot()` 的 {}）；本进程自己登记的记录照答
+        # （`_load_locked` 读失败时只留这些）。**列表**答的是「所有进程的任务」，读不出来时只剩自己
+        # 那几条就是把残缺的表当成完整的答——所以列表在读不出来时一律报故障（终审 C）。
+        if not readable and (_tasks.get(task_id) is None if task_id else True):
+            raise errors.HomeUnavailable(
+                f"任务注册表读不出来：{TASKS_FILE}",
+                hint="文件损坏或权限不足（`agent-wechat doctor` 也会报）；下一次登记任务会把它改名留底为 tasks.json.unreadable "
+                     "并写新表；在此之前别据此判断任务不存在")
         if task_id:
             task = _tasks.get(task_id)
             if task is None:

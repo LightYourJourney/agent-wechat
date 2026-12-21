@@ -1,4 +1,4 @@
-"""排除清单：被用户删掉的会话里那批消息的墓碑。**唯一一个删了就不可重建的产物。**
+"""排除清单：被用户删掉的会话里那批消息的墓碑。**不可重建的独立文件**（`index.db` 里另有人工记录，见 retention.py）。
 
 四条复活路径的取舍见下方约定。
 
@@ -107,7 +107,8 @@ def standalone(db_path: pathlib.Path | None = None, *,
         # 排除清单是本地状态库，进不去就没有降级可言——按 core 契约只能是项目异常。
         raise errors.IndexUnavailable(
             f"排除清单不可用：{errors.redact(str(exc))}",
-            hint="确认数据目录可写、磁盘有空间；仍失败可删掉排除清单后重跑一次"
+            hint="确认数据目录可写、磁盘有空间；仍失败先别删它：排除清单删不回来，"
+                 "删掉后被 purge --chat 销毁的内容下次导出会回来（可先复制留底，`purge --excluded` 看规模）"
         ) from exc
     try:
         yield con
@@ -246,6 +247,15 @@ def count_chat(con: sqlite3.Connection, account: str, chat_md5: str) -> int:
     """
     p = messages.msg_key_prefix(account, chat_md5)
     return con.execute("SELECT count(*) FROM exclusions.excluded "
+                       "WHERE substr(msg_key, 1, ?) = ?", (len(p), p)).fetchone()[0]
+
+
+def last_excluded_at(con: sqlite3.Connection, account: str, chat_md5: str) -> int | None:
+    """该会话**最晚一次**被销毁的时刻（墓碑的 `excluded_at` 最大值）；没有墓碑为 `None`。
+    谓词与 `count_chat` / `remove_chat` 同源（`msg_key` 前缀）。人工数据恢复用它判「这条记录
+    是销毁之前的、还是之后新建的」（`retention.import_manual`）。"""
+    p = messages.msg_key_prefix(account, chat_md5)
+    return con.execute("SELECT max(excluded_at) FROM exclusions.excluded "
                        "WHERE substr(msg_key, 1, ?) = ?", (len(p), p)).fetchone()[0]
 
 

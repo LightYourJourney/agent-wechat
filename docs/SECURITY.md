@@ -201,7 +201,8 @@ XML 标记 / 长 Base64 块（≥128 字符）/ 超长值（>2000 字符）过�
 - **校验后落盘**：下载内容按 XML 的 `md5` 属性校验，不符即判失败、**不落盘**。
 - **单件上限 200 MB**（`media.CDN_MAX_BYTES`）：超了整件作废、不落盘，计入 `sticker.failed` 并在降级说明里给出条数。
 - **目录只读**：产物只写 `~/.agent-wechat/media/`（或用户显式 `--out`），
-  绝不写回微信目录。
+  绝不写回微信目录。产物按账号分目录（`<根>/<账号目录>/…`，目录名是账号名的哈希、不含 wxid 明文；ADR-0004），
+  两个账号的同名产物互不覆盖。
 
 ## 2. 密钥如何获取（风险最集中的环节）
 
@@ -276,7 +277,7 @@ XML 标记 / 长 Base64 块（≥128 字符）/ 超长值（>2000 字符）过�
 | 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表；写出时的临时文件 `<out>.<pid>.<tid>.tmp` 同为整库明文，进程被强杀留下的残留由下一次写同一个 `--out` 时清掉，只清死进程的）。所有 `atomic_write` / `atomic_copy`（媒体、会话页、朋友圈页、提示缓存、索引页等）写前都会清同目标的死进程残骸（`private.sweep_stale_tmp`），强杀留下的明文 tmp 不会永久留存；临时文件以 `O_EXCL | O_NOFOLLOW` 建出后**持有同一个 fd 写入**（`os.fdopen` + `fchmod` + `fsync`），换名前核对路径与 fd 的 `(st_dev, st_ino)` 一致，不再按路径重开；`private.ensure_tree` 从 `/` 起逐级 `mkdir(dir_fd=…)`/`open(O_DIRECTORY | O_NOFOLLOW, dir_fd=…)`，root 及以下属主不符或 `fchmod(0700)` 失败抛 `PrivateArtifactRefused`（安全拒绝），仅 `mkdir` / 打开失败等 I/O 故障报 `MediaOutputError`（不再静默继续写） |
 | 传输 | MCP 走 stdio。可选工作台只监听本机回环地址，Agent 客户端可能将结果传给云端模型 |
 | 销毁 | `agent-wechat purge --all --yes` 清除**整个 `~/.agent-wechat/` 超集**——不只是「密钥 + 索引」，还包括 `media/`、`moments/`、`models/`、`tasks.json`、`tmp/` 等全部产物；不加 `--yes` 只预览，删完给出残留核查。手工 `rm -rf ~/.agent-wechat` 仍是等价后备 |
-| 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行——删后下次同步重扫该会话，旧行由墓碑挡住、新消息照常进）、`media/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录与翻页提示缓存里该会话的条目——核查同样覆盖任务记录），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）、空锁文件 `passphrase.json.lock`，以及写缓存时被杀留下的 `passphrase.json*.tmp`（同样含密钥）。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别 / 派生编辑与删除 / 事实记忆写操作拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。默认导出根的 `chat index` 总目录页（`media/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
+| 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行——删后下次同步重扫该会话，旧行由墓碑挡住、新消息照常进）、`media/<账号目录>/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录与翻页提示缓存里该会话的条目——核查同样覆盖任务记录），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）、空锁文件 `passphrase.json.lock`，以及写缓存时被杀留下的 `passphrase.json*.tmp`（同样含密钥）。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别 / 派生编辑与删除 / 事实记忆写操作拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。**账号范围**：缺省只清当前登录账号（`--account` 指定则只清它），别的账号里的同一会话不动、计划表点名提示；跨账号必须显式 `--all-accounts`（dry-run、`--yes`、`--undo` 同一口径）。旧布局目录（`media/<会话md5>/`，ADR-0004 之前、归属不明）单账号清理不删、只提示，`--all-accounts` 才一并删。默认导出根下该账号的 `chat index` 总目录页（`media/<账号目录>/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
 | 近似索引里被删 / 被重嵌的向量 | `vector_ann/` 存的是 int8 量化后的向量（消息内容的派生物）。usearch 的删除只打标记、字节原样留在文件里，所以**被删或被重嵌的消息**（撤回、改写、引用 / 转发文字变了之后的重嵌、上文前缀变了的后继）的旧量化向量会**留在该账号的主文件 `<md5>.usearch` 里，直到下一次合并**；查询侧按墓碑丢掉它们、距离一律回 sqlite-vec 重算，结果里不会出现。合并只在向量构建（CLI `vector-build`、MCP `build_vector_index`、`sync` 的向量阶段）末尾发生，触发条件恰好两条：主文件写成之后变过的向量超过它条数的 5%（`ANN_DELTA_MAX_FRACTION`），或**当天（本地日期）第一次构建**时有待合并的增量；合并时把空出的槽位全部写成零向量再删掉（核实不了就整份重建）。所以残留最长到「下一个自然日的第一次向量构建」——`sync` 按小时跑时不超过一天多一点；一直不跑构建就一直在。**手动 `vector-build` 不会提前合并**；要立即清掉：`purge --chat`（删该账号全部 ANN 文件，下次构建整份重建）。增量文件 `<md5>.delta.usearch` 每次从头建，只含现存行的当前向量。`purge --chat` / `--index` / `--all` 连增量一并删，`purge --chat` 的核查（`vector.ann_residue`）报出任何与当前向量状态对不上的残留 |
 | 会话转录 | `~/.claude/projects/`、`~/.claude/file-history/` 等承载内容的位置**已移出 Time Machine 备份范围**（`tmutil addexclusion`），配置与插件照常备份。**注意：这是"移出备份"，不是"清除"——转录本身仍在盘上** |
 
@@ -284,7 +285,16 @@ XML 标记 / 长 Base64 块（≥128 字符）/ 超长值（>2000 字符）过�
 > 不写微信目录、不写产物根。但它**不是「零磁盘活动」**——判定语音本体要解密 `media_*.db`，
 > 默认只有密文快照在 `tmp/`（0700）短暂存在，CLI 回退时才是明文，都用后即焚（即上表「临时文件」那一行的机制，本条不改变它）。
 
-> **`exclusions.db` 是唯一不可重建的产物，且它的保证边界要说准**：其余产物都能重来（索引
+> **`purge --chat` 的导出目录闸门**：除 `media/` 根外，**每个待删的会话目录**也要过容器判据（解析后落进微信容器、或判不出来，
+> 都拒绝），且它的父级——`media/<账号目录>/` 这一层——不得是符号链接（指进容器的、指向别处的一律拒绝；计划与执行两处都查，
+> 在任何删除 / 写墓碑之前）。`manual import` 不会把已销毁的内容带回来：判据按时间（键有墓碑，或该会话有墓碑且消息不晚于
+> 最晚销毁时刻），销毁之后新到的数据不受影响（见 USAGE `manual` 一节）。
+>
+> **`index.db` 里的人工记录**（事实记忆、人工编辑 / 删除过的 OCR/ASR 文本、删除墓碑，以及微信里已删除的消息）同样
+> 不可重建，`purge --index` / `--all` 会永久删掉它们——预览与直接 `--yes` 都会列出种类与数量，且**不会**替你备份、
+> 不会偷偷留副本。`manual export` 的备份文件（0600）与 `index.db` 同级敏感，是用户显式产生的，销毁命令不会去找它。
+>
+> **`exclusions.db` 是不可重建的独立文件，且它的保证边界要说准**：其余产物都能重来（索引
 > ≈2.5–3 小时、密钥要重新 bootstrap、`media/` 要从本机重新导出且历史媒体可能已被微信清理），排除清单不能——它没了，`purge --chat`
 > 删掉的内容下次 `export --full` 就会回来。它**活过** `purge --index`（重建索引后排除仍生效），
 > 但**活不过** `purge --all`（全清就该什么都不剩，CLI 会当场报出有多少条排除随之失效）。

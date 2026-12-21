@@ -13,7 +13,7 @@ import pytest
 
 from agent_wechat import (decrypt, errors, export, keys, mcp_server, private, purge, reader,
                           store, sync, tasks, usecases)
-from helpers import patch_atomic_failure
+from helpers import acct_root, patch_atomic_failure
 from test_chat_export import ACCT as EXPORT_ACCT
 from test_msg_key_v10 import ACCT, T0, wx  # noqa: F401  （夹具）
 from test_reader_export_pipeline import FRIEND, md5
@@ -175,7 +175,8 @@ def _home(*names: str):
         if n.endswith("/"):
             (home / n.rstrip("/")).mkdir()
         else:
-            (home / n).write_text("x")
+            # tasks.json 写成合法的空注册表：内容随意的桩会被当成「读不出来」，销毁类 fail closed
+            (home / n).write_text("{}" if n == "tasks.json" else "x")
     return home
 
 
@@ -293,6 +294,10 @@ def test_chat_index_turns_an_unreadable_tree_into_a_project_error(tmp_path, monk
     def boom(self, pattern):
         raise PermissionError(13, "Permission denied")
 
+    # 有账号目录才会走到枚举（没有任何账号目录时 chat index 直接零依赖返回）
+    from agent_wechat import account as acc_mod
+    monkeypatch.setattr(acc_mod, "resolve_account", lambda a: a)
+    acct_root(out, "acct").mkdir()
     monkeypatch.setattr(pathlib.Path, "glob", boom)
     with pytest.raises(errors.MediaOutputError, match="读不了导出目录"):
         usecases.chat_index(out_dir=str(out), account="acct")

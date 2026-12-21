@@ -1,0 +1,58 @@
+name: 兼容性报告
+description: 你在某个微信 / macOS / 芯片 / Python 组合上跑通或没跑通（补进 INSTALL.md 的兼容性矩阵）
+title: "[兼容性] "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        矩阵只写**有依据**的结论，没验证过的标「未验证」——你的报告就是依据。
+        请只贴**版本信息与脱敏后的 status / doctor 输出**（[TROUBLESHOOTING.md §0](https://github.com/LightYourJourney/agent-wechat/blob/main/docs/TROUBLESHOOTING.md)），
+        不要贴聊天内容、wxid / 微信号、密钥、带用户名的路径。
+  - type: textarea
+    id: combo
+    attributes:
+      label: 组合
+      render: text
+      placeholder: |
+        微信版本（完整）：
+        macOS 版本：
+        芯片（arm64 / x86_64）：
+        Python（uv run python -V）：
+        代码版本（git log --oneline -1）：
+        运行环境：项目 venv / 全局工具 / MCP
+    validations:
+      required: true
+  - type: checkboxes
+    id: steps
+    attributes:
+      label: 跑到哪一步（INSTALL.md §7 验证清单）
+      options:
+        - label: bootstrap 成功，`status --verify-keys` 显示 HMAC N/N
+        - label: "`recent` 读到真实消息"
+        - label: "`export` 完成，`search` 能命中"
+        - label: MCP 接入后 `get_account_status` 正常
+        - label: 语义检索（`vector-build` / `semantic`）可用
+        - label: 媒体 / 朋友圈 / 会话导出可用
+  - type: textarea
+    id: result
+    attributes:
+      label: 结果与卡住的地方
+      description: 每一步成功还是失败；失败的贴脱敏后的报错与 `doctor` 的 `problems`。
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏后的诊断输出
+      description: 过 `redact` 过滤并逐行通读后再贴。
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我没有贴聊天正文、联系人 / 群名、真实 wxid / 微信号、密钥、导出产物或带用户名的路径
+          required: true

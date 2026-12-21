@@ -18,6 +18,7 @@ import test_webui as tw
 from agent_wechat import (appmsg, chat_html, chat_index, chat_md, chat_text, chatview,
                           media, private, sns_media, webui)
 from agent_wechat.usecases import MediaRefState
+from helpers import acct_root
 
 
 # ---------------------------------------------------------------- 1. 工作台访问令牌
@@ -202,7 +203,7 @@ def test_wxgf_is_retranscoded_once_ffmpeg_appears(tmp_path, monkeypatch):
         monkeypatch.setattr(media, "_wxgf_to_jpeg", _fake_transcode)
         rep = run()
         assert rep.sticker.ok == 1, rep.sticker
-        got = media.exported_path(out, chat_md5=cm, kind="sticker", ts=ts, file_key=md5)
+        got = media.exported_path(out, account=account, chat_md5=cm, kind="sticker", ts=ts, file_key=md5)
         assert got is not None and got.suffix == ".jpg"
         assert run().sticker.skipped == 1
     finally:
@@ -374,7 +375,8 @@ def test_cdn_sticker_too_large_is_reported_and_not_written(tmp_path, monkeypatch
         con.close()
     assert rep.sticker.failed == 1
     assert any("上限" in d for d in rep.degraded), rep.degraded
-    assert not (out / cm / "sticker").exists() or not any((out / cm / "sticker").rglob("*.*"))
+    sticker_dir = acct_root(out, account) / cm / "sticker"
+    assert not sticker_dir.exists() or not any(sticker_dir.rglob("*.*"))
 
 
 def test_sns_fetch_is_capped_and_not_retried(monkeypatch):

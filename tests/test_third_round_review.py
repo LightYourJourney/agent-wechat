@@ -15,7 +15,7 @@ import pytest
 from agent_wechat import (appmsg, derived, errors, exclusions, mcp_budget, mcp_server, messages,
                           private, purge, store, sync, tasks, usecases, vector, webui)
 from agent_wechat.usecases import foreground
-from helpers import mk_row, patch_atomic_failure
+from helpers import acct_root, mk_row, patch_atomic_failure
 from test_msg_key_v10 import ACCT, FRIEND, T0, con, md5, wx  # noqa: F401  （夹具）
 from test_webui import srv  # noqa: F401  （夹具）
 
@@ -249,7 +249,7 @@ def test_chat_export_and_message_reads_require_index_without_creating_it(wx):
 def test_chat_index_claims_even_with_custom_out_inside_home(wx, monkeypatch):
     out = private.HOME_DIR / "media" / "sub"
     md5s = messages.chat_md5(FRIEND)
-    chat_dir = out / md5s / "chat"
+    chat_dir = acct_root(out, ACCT) / md5s / "chat"
     chat_dir.mkdir(parents=True)
     (chat_dir / "index.html").write_text("<html></html>", encoding="utf-8")
     kinds: list[str] = []
@@ -265,8 +265,8 @@ def test_chat_index_claims_even_with_custom_out_inside_home(wx, monkeypatch):
 
     outside = private.HOME_DIR.parent / "outside"
     outside.mkdir()
-    (outside / md5s / "chat").mkdir(parents=True)
-    (outside / md5s / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
+    (acct_root(outside, ACCT) / md5s / "chat").mkdir(parents=True)
+    (acct_root(outside, ACCT) / md5s / "chat" / "index.html").write_text("<html></html>", encoding="utf-8")
     kinds.clear()
     res2 = usecases.chat_index(out_dir=str(outside), account=ACCT)
     assert res2.chats == 1 and kinds == [], "HOME 之外的 out 不登记"
