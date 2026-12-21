@@ -26,6 +26,11 @@
 - **正确性**：切号后写入 / 导出 / 重建 / 销毁前现探当前账号；检索候选窗口取满时不再误报「没截断」；FTS 失同步退回扫描并给降级说明；向量落后给 `semantic_stale`；
   `fit_axes` 不再假设单调（全量放得下时不再少给）；`get_recent_messages` 按整份序列化判定预算（含按天分组外壳）；进度上报写盘失败不再把已提交的长任务记为失败；
   `run_export` 起手读故障收口为项目异常；读不出名册时检索遮盖响亮失败（不再漏遮他人的自定义微信号）；用例层读索引被锁时不再提示「可能损坏」。
+- **终审修复**（[A](audit/quality-10-review-a-fixes.md) / [B](audit/quality-10-review-b-fixes.md)）：`purge --chat` 拒绝删除落在微信容器内或经符号链接账号目录的会话目录；
+  `manual import` 按销毁时刻判定（墓碑 `excluded_at` 对比消息 create_time / 主张 created_at），不复活被销毁的内容、也不丢销毁之后新建的人工数据；
+  ANN 残留重跑可收敛；`--all-accounts` 按磁盘枚举 `media/acct-*/<会话>`；备份逐列类型校验、孤儿证据跳过计数；
+  成功的整账号导出清掉 `index_state` 的 `incomplete`；`semantic_search` 整份响应按预算裁剪；目标分页时 hint 指向可执行的续读；
+  游标篡改 / 偏移错位校验，`cursor=""` 视为未给；合成测试默认把微信账号目录根指向不存在的临时路径。
 - **性能**：工具定义估算 token −4.9%；`bench_media_budget` 完整序列化 457 → 约 426 次、耗时约 −33%（门槛 600 未变）；`wechat-reply` 改渐进读取。
 - **架构**（[ADR-0006](adr/0006-module-boundaries-phase06.md)）：`cli.main` 拆为 `build_parser` / `_check_purge_args` / `main`；预算取舍 `_fit_ordered`、回填排除 guard、用例层异常翻译各收成一处。
 - **测试与 CI**：修复 4 处静默失效的断言；新增合成全流程 e2e、CLI / MCP / WebUI 一致性、固定种子性质测试；CI 新增 `package` 任务与
