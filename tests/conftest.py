@@ -94,6 +94,11 @@ def _isolate_index_db(tmp_path, monkeypatch, request):
         # 第六个闸：销毁计划（`purge.known_artifacts`）会列出这两个路径，必须跟着走
         monkeypatch.setattr(keys, "CACHE_FILE", tmp_path / "home" / "passphrase.json")
         monkeypatch.setattr(vector, "MODEL_CACHE_DIR", tmp_path / "home" / "models")
+        # 微信账号目录根默认指向一个不存在的临时路径：合成测试里**没有**显式搭账号目录的用例，
+        # 账号枚举 / 当前账号解析就看到「没有账号」，而不是去列真实微信容器（真实账号目录名不该
+        # 出现在任何测试输出里）。要账号目录的用例照旧自己 `monkeypatch.setattr(private, "XWECHAT_FILES", …)`。
+        # `private.CONTAINER` 不动：写闸门的拒绝判据就是要对着真实容器路径算。
+        monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "xwechat_files_isolated")
         # 只查这两个常量本身：在这里调 `purge.known_artifacts()` 会让**每条**用例都执行到
         # decrypt / media / moments 的代码行，映射探针（tests/test_b_mapping.py）的负对照
         # 就永远报「命中」了。清单里每一项的落点由 tests/test_purge.py 的红线夹具逐条查。
