@@ -1,0 +1,21 @@
+src/agent_wechat/mcp_budget.py
+  s_b885f4d47f0229::t_02f0dbf65d8f94 195-226
+src/agent_wechat/mcp_server.py
+  s_b885f4d47f0229::t_0e9c363980c284 320-323,344,369,376,384,392,470,478,487,535,543,560-562,571,653,666,673,698-699
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "62d8ff21862ee7fe04457813c34046c6a356098f",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
