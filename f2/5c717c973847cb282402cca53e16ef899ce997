@@ -1,0 +1,27 @@
+src/agent_wechat/cli.py
+  s_b885f4d47f0229::t_8b59ebdf2dd8f7 512,517,536,548
+src/agent_wechat/derived.py
+  s_b885f4d47f0229::t_3fb66879f37cc2 40-43,325,332-333,354,358,434,570,575,579,602,610,636
+src/agent_wechat/retention.py
+  s_b885f4d47f0229::t_d52ff01b4d8b23 76,79,90,297,305,308,315-317,319-320,480,625
+src/agent_wechat/tasks.py
+  s_b885f4d47f0229::t_3212fedabde3ba 298-300
+src/agent_wechat/usecases/retrieve.py
+  s_b885f4d47f0229::t_5caa3201476f95 590
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f25c717c973847cb282402cca53e16ef899ce997",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
