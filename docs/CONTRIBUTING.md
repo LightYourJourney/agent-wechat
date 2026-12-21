@@ -19,10 +19,10 @@
 |---|---|
 | 这个词是什么意思（账号 / 会话 / 分片 / 水位线 / 用例…） | [CONTEXT.md](../CONTEXT.md) 领域词表 |
 | 整体怎么分层、数据怎么流 | [ARCHITECTURE.md](ARCHITECTURE.md) §1（原则）、§2（**模块逐个说明**）、§3（数据流） |
-| 为什么这么设计 | [docs/adr/](adr/)：0001 私有产物模块、0002 响应预算、0003 用例层接缝、0004 账号级产物目录、0005 同秒复合游标分页 |
+| 为什么这么设计 | [docs/adr/](adr/)：0001 私有产物模块、0002 响应预算、0003 用例层接缝、0004 账号级产物目录、0005 同秒复合游标分页、0006 模块边界（Phase 06：哪些不拆、为什么） |
 | 表结构、重建能力、人工数据 | [DATA_MODEL.md](DATA_MODEL.md)（§15 分类的唯一来源是 `retention.py`） |
 | 一个 MCP 工具的参数与返回 | [TOOLS.md](TOOLS.md)（`tests/test_tools_doc.py` 与 `mcp_server.py` 逐参数对账） |
-| 一个 CLI 子命令的参数 | `cli.py`（`tests/cli_defaults.json` 是默认值快照）；说明见 [USAGE.md](USAGE.md) |
+| 一个 CLI 子命令的参数 | `cli.py`（Phase 06 起参数声明在 `build_parser()`；`tests/cli_defaults.json` 是默认值快照）；说明见 [USAGE.md](USAGE.md) |
 | 某次质量审计查了什么、留了什么风险 | [audit/](audit/)（`quality-*.md` 是 0.6.1 之后的一轮；`phase-0*.md` 是更早的审计与验收） |
 
 仓库顶层：
