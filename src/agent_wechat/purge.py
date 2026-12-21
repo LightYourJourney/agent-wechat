@@ -1384,7 +1384,7 @@ def _live_index_pages(plan: ChatPlan) -> tuple[pathlib.Path, ...]:
         if page is not None:
             pages.append(page)
         for d in plan.other_namespace_dirs:
-            page = _page_listing(d.parent / "index.html", (e.chat_id for e in plan.entries))
+            page = _page_listing(layout.index_page_in(d.parent), (e.chat_id for e in plan.entries))
             if page is not None:
                 pages.append(page)
     return tuple(dict.fromkeys(pages))

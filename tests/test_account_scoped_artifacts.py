@@ -199,7 +199,7 @@ def test_media_export_of_two_accounts_writes_separate_files(tmp_path, monkeypatc
     fb = next((artifacts.chat_dir(out, B, cm) / "image" / "2026-09").glob("beef.*"))
     assert ra.image.ok == 1 and rb.image.ok == 1, "B 的图被当成「A 已导出」跳过了"
     assert fa != fb and fa.read_bytes() == a_bytes != fb.read_bytes()
-    assert not (out / cm).exists(), "不应再写旧布局的共享目录"
+    assert not artifacts.legacy_chat_dir(out, cm).exists(), "不应再写旧布局的共享目录"
     assert media.exported_path(out, account=A, chat_md5=cm, kind="image", ts=1789046525,
                                file_key="beef") in (fa, None)
 

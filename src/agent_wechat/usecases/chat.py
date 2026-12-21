@@ -973,7 +973,7 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
             messages=row[2] if row else None,  # 查不到时**未知**：`None`，不是 0 条
             has_md="index.md" in names,
             has_html="index.html" in names))
-    target = private.ensure_tree(acct_root) / "index.html"
+    target = artifacts.index_page_in(artifacts.ensure_account_root(out_root, acct))
     try:
         private.atomic_write(target, index_html.render(entries).encode("utf-8"))  # 不留半截页
     except OSError as exc:

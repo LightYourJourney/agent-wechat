@@ -26,6 +26,8 @@ from collections.abc import Iterable
 from . import errors, private
 
 NS_PREFIX = "acct-"
+INDEX_PAGE = "index.html"          # 账号根下的页面名：会话总目录页与朋友圈页同名
+MOMENTS_MEDIA_DIR = "media"        # 朋友圈账号根下的媒体子目录（`{moments}/{ns}/media/…`）
 _NS_DOMAIN = b"agent-wechat/artifact-account/v1\0"
 _NS_HEX = 16                      # 64 bit：同一台机器上的账号数远小于碰撞量级
 _NS_RE = re.compile(rf"{NS_PREFIX}[0-9a-f]{{{_NS_HEX}}}")
@@ -52,6 +54,12 @@ def account_root(out_root: pathlib.Path, account: str) -> pathlib.Path:
     return pathlib.Path(out_root) / account_namespace(account)
 
 
+def ensure_account_root(out_root: pathlib.Path, account: str) -> pathlib.Path:
+    """建出（逐级收紧到 0700）并返回账号根 `{out_root}/{ns}`；`out_root` 本身须已由调用方放行。
+    与 `account_root` 同一路径、同一翻译，只是多建目录——写产物的入口用它，别自己拼 `ns`。"""
+    return private.ensure_tree(pathlib.Path(out_root), account_namespace(account))
+
+
 def chat_dir(out_root: pathlib.Path, account: str, chat_md5: str) -> pathlib.Path:
     """`{out_root}/{ns}/{chat_md5}`：该账号下某会话的产物根（`chat/` 与各媒体 kind 的父目录）。"""
     return account_root(out_root, account) / private.safe_part(chat_md5)
@@ -59,7 +67,12 @@ def chat_dir(out_root: pathlib.Path, account: str, chat_md5: str) -> pathlib.Pat
 
 def index_page(out_root: pathlib.Path, account: str) -> pathlib.Path:
     """`{out_root}/{ns}/index.html`：该账号的会话总目录页。"""
-    return account_root(out_root, account) / "index.html"
+    return index_page_in(account_root(out_root, account))
+
+
+def index_page_in(root: pathlib.Path) -> pathlib.Path:
+    """账号根 `root` 下的总目录页 / 朋友圈页 `index.html`（调用方手里已是账号根，例如 `ensure_account_root` 的返回值）。"""
+    return pathlib.Path(root) / INDEX_PAGE
 
 
 # ---------- 旧布局（只识别、不碰） ----------
@@ -71,7 +84,7 @@ def legacy_chat_dir(out_root: pathlib.Path, chat_md5: str) -> pathlib.Path:
 
 def legacy_index_page(out_root: pathlib.Path) -> pathlib.Path:
     """旧布局的总目录页 `{out_root}/index.html`（归属不明，可能列着多个账号的会话）。"""
-    return pathlib.Path(out_root) / "index.html"
+    return pathlib.Path(out_root) / INDEX_PAGE
 
 
 def _name_there(p: pathlib.Path) -> bool:
@@ -134,7 +147,7 @@ def legacy_notice(out_root: pathlib.Path, account: str | None,
             + "归属不明时不要合并。")
 
 
-_LEGACY_MOMENTS = ("index.html", "media")      # 朋友圈根下旧布局的两个顶层名字
+_LEGACY_MOMENTS = (INDEX_PAGE, MOMENTS_MEDIA_DIR)      # 朋友圈根下旧布局的两个顶层名字
 
 
 def legacy_moments_notice(moments_root: pathlib.Path, account: str) -> str | None:
