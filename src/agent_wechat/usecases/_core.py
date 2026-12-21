@@ -217,7 +217,7 @@ class ChatContext:
         # `fresh`：会写盘 / 导出 / 重建 / 销毁的用例传 True——启动前现探一次当前账号，不信
         # 进程内缓存（同 pid 切号时缓存会滞后至 `ACCOUNT_TTL`）；只读检索沿用缓存。
         account = norm_text("account", account)
-        if fresh:
+        if fresh and account is None:       # 显式给了账号就不探测当前账号，也不清别人在用的缓存
             acc_mod.invalidate()
         self.account = acc_mod.resolve_account(account)
         self._reader: reader.MessageReader | None = None

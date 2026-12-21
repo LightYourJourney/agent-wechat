@@ -29,7 +29,7 @@ NS_PREFIX = "acct-"
 _NS_DOMAIN = b"agent-wechat/artifact-account/v1\0"
 _NS_HEX = 16                      # 64 bit：同一台机器上的账号数远小于碰撞量级
 _NS_RE = re.compile(rf"{NS_PREFIX}[0-9a-f]{{{_NS_HEX}}}")
-_LEGACY_CHAT_DIR = re.compile(r"[0-9a-f]+")     # 旧布局的会话目录名（= chat_index.is_chat_dir）
+_LEGACY_CHAT_DIR = re.compile(r"[0-9a-f]{32}")  # 旧布局的会话目录名（会话 md5）；比 chat_index.is_chat_dir 严：`2024/`、`cafe/` 不算
 
 
 def account_namespace(account: str) -> str:

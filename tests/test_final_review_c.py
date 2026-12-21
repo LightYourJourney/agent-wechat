@@ -2,7 +2,9 @@
 
 1. 坏注册表被非销毁登记「修好」后抹掉别的进程的在飞任务，purge fail-closed 随即放行；
 2. 常驻进程里注册表读不出来时，status / running 用上次读到的旧视图照答；
-3. `tasks.update` 吞掉写失败后一次性字段（skipped / degraded / processed）丢失。
+3. `tasks.update` 吞掉写失败后一次性字段（skipped / degraded / processed）丢失；
+4. `ChatContext(account, fresh=True)` 显式给账号时也清账号缓存；
+5. 旧布局识别正则不限 32 位。
 """
 from __future__ import annotations
 
@@ -13,7 +15,7 @@ import time
 
 import pytest
 
-from agent_wechat import errors, tasks
+from agent_wechat import artifacts, errors, tasks
 
 from test_cli import _isolate
 
@@ -193,3 +195,38 @@ def test_pending_fields_are_written_at_finish_and_never_clobber_newer_values(hom
 
     st2 = _wait_done(tasks.start("vector", runner2, account="b"))
     assert st2["rows"] == 20, st2
+
+
+# ---------- 4. 显式账号不清账号缓存 ----------
+
+def test_fresh_chat_context_only_invalidates_when_account_is_not_given(monkeypatch):
+    from agent_wechat import account as acc_mod
+    from agent_wechat.usecases import _core
+
+    calls = []
+    monkeypatch.setattr(acc_mod, "invalidate", lambda: calls.append(1))
+    monkeypatch.setattr(acc_mod, "resolve_account", lambda a: a or "wxid_cur")
+
+    assert _core.ChatContext("wxid_x", fresh=True).account == "wxid_x"
+    assert calls == [], "显式账号不探测当前账号，也不该清掉别人在用的缓存"
+    assert _core.ChatContext(None, fresh=True).account == "wxid_cur"
+    assert calls == [1], "没给账号才要现探"
+    _core.ChatContext(None)
+    assert calls == [1]
+
+
+# ---------- 5. 旧布局识别只认 32 位 hex ----------
+
+def test_legacy_layout_detection_requires_a_32_hex_md5(tmp_path):
+    real = "0123456789abcdef0123456789abcdef"
+    for name in ("2024", "cafe", "photos", real[:31], real + "0"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "deadbeef").write_text("a file, not a dir")
+    assert [p.name for p in artifacts.legacy_chat_dirs(tmp_path)] == []
+    assert artifacts.legacy_notice(tmp_path, None) is None
+
+    (tmp_path / real).mkdir()
+    assert [p.name for p in artifacts.legacy_chat_dirs(tmp_path)] == [real]
+    notice = artifacts.legacy_notice(tmp_path, None)
+    assert notice and real in notice
+    assert "2024" not in notice and "cafe" not in notice and "photos" not in notice

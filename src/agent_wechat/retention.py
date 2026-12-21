@@ -162,7 +162,7 @@ def _open_ro(path: pathlib.Path) -> sqlite3.Connection:
 
 def inventory(db_path: pathlib.Path | None = None, *,
               only: tuple[str, ...] | None = None) -> Inventory:
-    """数各类人工记录（`only`：只数这些 key，其余不碰，省得为一个类扫整张表）。**纯只读**（`mode=ro`）：不建库、不迁移。**绝不抛**。
+    """数各类人工记录（`only`：只数这些 key，其余不碰，省得为一个类扫整张表）。**不改库内容**（`mode=ro`）：不建库、不迁移；但 WAL 模式的库即便只读打开，sqlite 也可能在数据目录留下 `index.db-shm` / `-wal` 边车文件——所以不是「数据目录零写入」。**绝不抛**。
 
     三种结果各有各的含义、不许合并：文件不在 → `present=False`（没有记录可丢）；表 / 列不在 →
     该项 0（旧库没有这类数据）；任何读取失败 → 该项 `None`（未知，**不是** 0）。
