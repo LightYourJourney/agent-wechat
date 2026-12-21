@@ -1,0 +1,42 @@
+docs/TOOLS.md
+  s_b885f4d47f0229::t_8b6996ee5eb3a2 31,287,491,638,1416,1453
+  s_b885f4d47f0229::t_bf6a7efd01ab34 1429
+docs/TROUBLESHOOTING.md
+  s_b885f4d47f0229::t_bf6a7efd01ab34 194
+tests/test_final_review_b.py
+  s_b885f4d47f0229::t_25d69af2299d8a 206-210
+  s_b885f4d47f0229::t_3a2b4fbc4ab1aa 253
+  s_b885f4d47f0229::t_06fc425f5a12d3 270-271,274
+  s_b885f4d47f0229::t_d9e9a9228fe246 1-205,211-252,254-266,269,272-273,275-315
+  s_b885f4d47f0229::t_3caca106fbf231 267-268
+src/agent_wechat/mcp_server.py
+  s_b885f4d47f0229::t_be4d6acb759191 531,544-545,547-587
+  s_b885f4d47f0229::t_06fc425f5a12d3 669,695-700
+src/agent_wechat/usecases/media.py
+  s_b885f4d47f0229::t_204d2ff289c387 382
+docs/audit/quality-10-review-b-fixes.md
+  s_b885f4d47f0229::t_8c7065c60243af 1-33
+tests/test_mcp_same_second.py
+  s_b885f4d47f0229::t_b084d34838697a 268-270
+src/agent_wechat/vector.py
+  s_b885f4d47f0229::t_118d32e8383c90 1511-1518,2567,2570-2572,2722
+tests/test_media_cursor_paging.py
+  s_b885f4d47f0229::t_b084d34838697a 93,108-111
+  s_b885f4d47f0229::t_e39de0d6c3054f 112-113
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1eda5432913b071d607bcfa093d32321acf0a66a",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
