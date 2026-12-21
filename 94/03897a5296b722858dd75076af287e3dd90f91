@@ -1,0 +1,31 @@
+pyproject.toml
+  s_b885f4d47f0229::t_ae96c71993d21d 3
+docs/RELEASE_NOTES_0.7.0.md
+  s_b885f4d47f0229::t_78c5f32117ea53 1-40
+src/agent_wechat/__init__.py
+  s_b885f4d47f0229::t_ae96c71993d21d 11
+README.md
+  s_b885f4d47f0229::t_ae96c71993d21d 185
+docs/CHANGELOG.md
+  s_b885f4d47f0229::t_c43d57bbcf8c74 6-35
+docs/INSTALL.md
+  s_b885f4d47f0229::t_8266c91819e55f 317
+uv.lock
+  s_b885f4d47f0229::t_da6aa1cdcdfc55 12
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9403897a5296b722858dd75076af287e3dd90f91",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
