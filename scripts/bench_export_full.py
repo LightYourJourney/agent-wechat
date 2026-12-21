@@ -27,6 +27,17 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
+# 必须在 import agent_wechat 之前：`tasks.TASKS_FILE` / `keys.CACHE_FILE` / `vector.MODEL_CACHE_DIR` 等
+# 模块常量在 import 期按 AGENT_WECHAT_HOME 定值，不设就是真实 ~/.agent-wechat（下面只改得了
+# `private.HOME_DIR` 与 `store.DB_PATH`）。
+import atexit  # noqa: E402
+import os  # noqa: E402
+import shutil  # noqa: E402
+
+_AW_HOME = tempfile.mkdtemp(prefix="awbench-home-")
+os.environ["AGENT_WECHAT_HOME"] = _AW_HOME
+atexit.register(shutil.rmtree, _AW_HOME, ignore_errors=True)
+
 from agent_wechat import reader  # noqa: E402
 
 TABLE = "Msg_bench"

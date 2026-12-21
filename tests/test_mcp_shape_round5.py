@@ -279,6 +279,9 @@ def test_export_full_history_without_wait_keeps_the_old_shape(wx):
     wx([(1, T0, "x")])
     res = _call("export_full_history", {})
     assert set(res) == {"task_id", "status"} and res["status"] == "running"
+    # 必须等后台导出线程跑完：否则它会越过本用例的 teardown，在 monkeypatch 还原路径之后才写索引库
+    # ——真实 ~/.agent-wechat/index.db 里那条合成行（wxid_t_a1b2 / wxid_friend01 / T0）就是这么来的。
+    assert _wait_done(res["task_id"])["status"] == "done"
 
 
 def test_export_full_history_wait_returns_the_final_status(wx):

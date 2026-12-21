@@ -38,10 +38,37 @@
 就带着**真实**的 `~/.agent-wechat/passphrase.json` 与 `models/`（核查把它们报成「未删除」，本机
 门禁因此变红；换成 `--keys` 范围就是真的删掉密钥缓存）。现在默认一并指到临时目录；标了
 `real` / `slow` 的真机用例除外——它们要的正是真实的密钥缓存与模型缓存。
-"""
-import pytest
 
-from agent_wechat import exclusions, keys, private, purge, store, tasks, vector
+**第七个闸（会话级环境变量，2026-12-21 补）**：上面各闸都只 patch **进程内**的模块常量，留了两个口子——
+① teardown 时 monkeypatch 把常量**还原成 import 期的值**，而 import 期的值就是真实 `~/.agent-wechat`：
+越过用例存活的后台线程（`tasks.start` 的守护线程跑完导出再 `store.connect()` / `_persist()`）此后写的就是
+真实目录；② 用例 / 脚本起的**子进程**继承真实环境，`AGENT_WECHAT_HOME` 没设就落到默认目录。
+真实 `index.db` 里混进过一条合成行（`wxid_t_a1b2` / `wxid_friend01`）正是这类越界的症状。
+所以在 import agent_wechat **之前**把 `AGENT_WECHAT_HOME` 设成会话临时目录：import 期的常量、
+teardown 还原值、子进程的默认值全部落在里面。`IMPORT_TIME_PATHS` 记下 import 期的值，
+`tests/test_real_home_isolation.py` 钉死它们不在真实默认目录下。
+"""
+import atexit
+import os
+import pathlib
+import shutil
+import tempfile
+
+# 必须早于下面任何 `agent_wechat` import：`private.HOME_DIR` 等模块常量在 import 期按它定值。
+# 不用 setdefault：外面带着真实数据目录的 AGENT_WECHAT_HOME 跑测试，同样不许写进去。
+_SESSION_HOME = pathlib.Path(tempfile.mkdtemp(prefix="aw-test-home-")).resolve()
+os.environ["AGENT_WECHAT_HOME"] = str(_SESSION_HOME)
+atexit.register(shutil.rmtree, _SESSION_HOME, ignore_errors=True)
+
+import pytest  # noqa: E402
+
+from agent_wechat import exclusions, keys, private, purge, store, tasks, vector  # noqa: E402
+
+IMPORT_TIME_PATHS = {
+    "private.HOME_DIR": private.HOME_DIR, "store.DB_PATH": store.DB_PATH,
+    "tasks.TASKS_FILE": tasks.TASKS_FILE, "keys.CACHE_FILE": keys.CACHE_FILE,
+    "vector.MODEL_CACHE_DIR": vector.MODEL_CACHE_DIR,
+}
 
 
 @pytest.fixture(autouse=True)
