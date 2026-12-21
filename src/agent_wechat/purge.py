@@ -1242,17 +1242,17 @@ class ChatEntry:
 class ChatPlan:
     entries: tuple[ChatEntry, ...]
     # 各账号的 `chat index` 总目录页（`media/<账号目录>/index.html`）——**列着本会话时**才进删除面
-    # （见 `index_page_listing`）。`include_legacy` 时再加旧布局的总目录页（若列着本会话）。
+    # （见 `index_page_listing`）。`cross_account` 时再加旧布局的总目录页（若列着本会话）。
     index_pages: tuple[pathlib.Path, ...] = ()
     # 旧布局（`media/<md5>/`，归属不明）里本会话的目录，与列着本会话的旧总目录页。
-    # **只有 `include_legacy`（= `--all-accounts`）才进删除面**；否则只在计划与核查里单列、绝不动。
+    # **只有 `cross_account`（= `--all-accounts`）才进删除面**；否则只在计划与核查里单列、绝不动。
     legacy_dirs: tuple[pathlib.Path, ...] = ()
     legacy_index_page: pathlib.Path | None = None
-    include_legacy: bool = False
+    cross_account: bool = False     # `--all-accounts` 的跨账号授权：旧布局目录与未列出账号的目录才进删除面
     # 索引 / 排除清单 / 磁盘上也有本会话、但**不在本次范围内**的账号（只提示，不动）。
     other_accounts: tuple[str, ...] = ()
     # `media/<账号目录>/<md5>/` 里账号**已不在微信目录、索引与排除清单里也没有它**的那些（账号名无从反推，
-    # 只知道目录）。与旧布局同一授权：只有 `include_legacy`（= `--all-accounts`）才进删除面与核查。
+    # 只知道目录）。与旧布局同一授权：只有 `cross_account`（= `--all-accounts`）才进删除面与核查。
     other_namespace_dirs: tuple[pathlib.Path, ...] = ()
 
 
@@ -1364,22 +1364,22 @@ def legacy_index_page_listing(chat_ids: Iterable[str]) -> pathlib.Path | None:
 
 
 def _export_roots(plan: ChatPlan) -> tuple[pathlib.Path, ...]:
-    """本次计划**会删**的导出目录：各账号目录；`include_legacy` 时再加旧布局目录。去重保序。"""
+    """本次计划**会删**的导出目录：各账号目录；`cross_account` 时再加旧布局目录。去重保序。"""
     dirs = [e.export_dir for e in plan.entries]
-    if plan.include_legacy:
+    if plan.cross_account:
         dirs += plan.legacy_dirs + plan.other_namespace_dirs
     return tuple(dict.fromkeys(dirs))
 
 
 def _live_index_pages(plan: ChatPlan) -> tuple[pathlib.Path, ...]:
-    """**当下**列着本会话的总目录页（各账号页；`include_legacy` 时含旧页）。计划到执行之间别的进程
+    """**当下**列着本会话的总目录页（各账号页；`cross_account` 时含旧页）。计划到执行之间别的进程
     可能刚 `chat index` 建出它，所以执行与核查都重算而不用计划里的旧值。"""
     pages = []
     for account in dict.fromkeys(e.account for e in plan.entries):
         page = index_page_listing(account, (e.chat_id for e in plan.entries if e.account == account))
         if page is not None:
             pages.append(page)
-    if plan.include_legacy:
+    if plan.cross_account:
         page = legacy_index_page_listing(e.chat_id for e in plan.entries)
         if page is not None:
             pages.append(page)
@@ -1452,7 +1452,7 @@ def unlisted_namespace_dirs(chat_ids: Iterable[str],
     return tuple(out)
 
 
-def plan_chat(resolved: list[dict], *, include_legacy: bool = False) -> ChatPlan:
+def plan_chat(resolved: list[dict], *, cross_account: bool = False) -> ChatPlan:
     """**纯只读**：只算将删什么，不建库、不迁移、不改权限、不改任何已有文件——库连接在
     `store.readonly_scope()` 里打开（缺 `exclusions.db` 时用内存空表，旧 schema 不升级）。
     WAL 库以只读方式 ATTACH 时 SQLite 可能留下空的 `-wal` / `-shm` 辅助文件（不是数据
@@ -1478,7 +1478,7 @@ def plan_chat(resolved: list[dict], *, include_legacy: bool = False) -> ChatPlan
     **账号范围（01-C）由 `resolved` 定，不由本函数扩大**：计划只含传进来的那些账号；
     `resolved[0]["other_accounts"]`（`purge_chat_targets` 附带的「有该会话但不在本次范围内」的
     账号）原样带进 `ChatPlan.other_accounts` 供入口提示。旧布局（`media/<md5>/`，归属不明）
-    只有 `include_legacy`（= `--all-accounts` 的跨账号授权）才进删除面，否则只列出、绝不动。
+    只有 `cross_account`（= `--all-accounts` 的跨账号授权）才进删除面，否则只列出、绝不动。
     """
     _check_home_is_sane(private.HOME_DIR)
     _check_export_root_is_sane()
@@ -1497,11 +1497,12 @@ def plan_chat(resolved: list[dict], *, include_legacy: bool = False) -> ChatPlan
                 d, exists, _tree_size(d) if exists and not d.is_symlink() else 0))
         chat_ids = [e.chat_id for e in entries]
         other_ns = (unlisted_namespace_dirs(chat_ids, (e.export_dir for e in entries))
-                    if include_legacy else ())
+                    if cross_account else ())
         base = ChatPlan(
-            tuple(entries), (), legacy_export_dirs(chat_ids), legacy_index_page_listing(chat_ids),
-            include_legacy, tuple(resolved[0].get("other_accounts", ())) if resolved else (),
-            other_ns)
+            entries=tuple(entries), legacy_dirs=legacy_export_dirs(chat_ids),
+            legacy_index_page=legacy_index_page_listing(chat_ids), cross_account=cross_account,
+            other_accounts=tuple(resolved[0].get("other_accounts", ())) if resolved else (),
+            other_namespace_dirs=other_ns)
         for d in _export_roots(base):
             _check_export_dir_is_sane(d)
         pages = _live_index_pages(base)
@@ -1552,7 +1553,7 @@ def _escaping_links(plan: ChatPlan, _home: pathlib.Path | None = None) -> list[p
     保留可选参数 `_home` 兼容既有单测调用签名。
     """
     out: list[pathlib.Path] = []
-    # 本次要删的各目录（账号目录；`include_legacy` 时含旧布局目录）：同一棵树只扫一遍。
+    # 本次要删的各目录（账号目录；`cross_account` 时含旧布局目录）：同一棵树只扫一遍。
     roots = _export_roots(plan)
     for d in roots:
         if d.is_symlink():
@@ -1816,7 +1817,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
         #「当前被挡住的条数」是核查那一侧的事（`ChatResidue.tombstone_written`），
         # 它读的是排除清单的实际条数——核查才是证明不可逆性的那个字段。
         out.append(ChatReport(e.account, deleted, written, removed))
-    if plan.include_legacy:
+    if plan.cross_account:
         # 跨账号授权（--all-accounts）覆盖旧布局目录：归属不明，可能属于任何账号。失败不抛，
         # 核查（`export_dirs`）会把还在的列出来；不在授权内时一个字都不碰。
         for d in (*plan.legacy_dirs, *plan.other_namespace_dirs):
@@ -1919,7 +1920,7 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
             # 要求它们忠实）。判据同源，两处就不可能对同一个会话给出不同的答案。
             written = sum(exclusions.count_chat(con, e.account, messages.chat_md5(e.chat_id))
                           for e in plan.entries)
-        # 导出物**逐条**查，并去重（含 `include_legacy` 时的旧布局目录）：
+        # 导出物**逐条**查，并去重（含 `cross_account` 时的旧布局目录）：
         # 只查第一条会在多会话时漏报；只回一个 bool 则说不出「哪个还在」。
         # 存活判据是 `name_there`（**不跟随符号链接**）：悬空链接在这个字段里也算残留——
         # 这里问的是「这个名字还在吗」，不是「有没有内容」。
@@ -1929,7 +1930,7 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
         # 不在授权范围内、故意没动的旧布局目录：只提示，不算残留
         # 旧总目录页同口径：计划表会印它「不会删除」，核查也得说「没动」（重算当下是否仍列着本会话）
         untouched: tuple[pathlib.Path, ...] = ()
-        if not plan.include_legacy:
+        if not plan.cross_account:
             untouched = tuple(d for d in plan.legacy_dirs if name_there(d))
             legacy_page = legacy_index_page_listing(e.chat_id for e in plan.entries)
             if legacy_page is not None and name_there(legacy_page):

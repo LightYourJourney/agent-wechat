@@ -298,7 +298,7 @@ def test_single_account_purge_leaves_other_accounts_and_legacy_alone(two, tmp_pa
 def test_all_accounts_purge_covers_every_account_and_legacy(two, tmp_path):
     out = _purge_seed(two, tmp_path)
     targets = usecases.purge_chat_targets(FRIEND, account=A, all_accounts=True)
-    plan = purge.plan_chat(targets, include_legacy=True)
+    plan = purge.plan_chat(targets, cross_account=True)
     assert sorted(e.account for e in plan.entries) == sorted([A, B])
     purge.execute_chat(plan)
     res = purge.verify_chat(plan)
