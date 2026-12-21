@@ -664,8 +664,8 @@ def status(task_id: str | None = None) -> dict | list:
         if not readable and (_tasks.get(task_id) is None if task_id else True):
             raise errors.HomeUnavailable(
                 f"任务注册表读不出来：{TASKS_FILE}",
-                hint="文件损坏或权限不足（`agent-wechat doctor` 也会报）；下一次登记任务会把它重写修好，"
-                     "在此之前别据此判断任务不存在")
+                hint="文件损坏或权限不足（`agent-wechat doctor` 也会报）；下一次登记任务会把它改名留底为 tasks.json.unreadable "
+                     "并写新表；在此之前别据此判断任务不存在")
         if task_id:
             task = _tasks.get(task_id)
             if task is None:

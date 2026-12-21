@@ -391,7 +391,7 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 `skipped` 会在下一次上报时补上），不会让正在跑的导出 / 向量构建中止，也不会把已提交的任务记成
 `failed`；终态写不进去时先记在本进程内存里、下次调用补写（`get_task_status` 在本进程里照样答得出）。
 注册表文件**读不出来**（损坏 / 权限 / I/O 错误）时，`get_task_status` 返回 `error`「任务注册表读不出来」，
-**不会**答「空列表」或「未知任务」（那等于说任务不存在）；文件缺失才是空表。下一次登记任务会把坏文件重写修好。
+**不会**答「空列表」或「未知任务」（那等于说任务不存在）；文件缺失才是空表。下一次登记任务会把坏文件改名留底为 `tasks.json.unreadable` 再写新表（留底在时 purge 拒绝，见 TROUBLESHOOTING §2.7）；本进程自己登记的任务带 `task_id` 照常可查。
 
 `status`: `running` / `done` / `failed`；失败时 `error` 含中文原因。`rows` 与 `skipped`
 **按 kind 各有各的口径，别混用**：
