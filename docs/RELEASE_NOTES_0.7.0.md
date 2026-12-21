@@ -38,4 +38,4 @@
 ## 已知限制
 
 见 [QUALITY_REVIEW_FINAL.md](audit/QUALITY_REVIEW_FINAL.md) 的「剩余风险」。其中与日常使用最相关的：
-旧布局产物需手工迁移；`purge --media` / `--moments` / `--all` 仍按整棵树（跨账号）清理；私聊省略 `sender` 的改动未做真实模型评测。
+旧布局产物需手工迁移；`purge --media` / `--moments` / `--all` 仍按整棵树（跨账号）清理；私聊省略 `sender` 的改动未做真实模型评测（决定保留）。
