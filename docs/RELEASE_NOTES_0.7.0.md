@@ -31,7 +31,7 @@
 ## 回退到 0.6.1
 
 - `index.db` schema 未变，0.6.1 可直接读取本版写过的索引；`manual export` 生成的备份文件 0.6.1 不认识，但不会被它修改。
-- 本版写出的 `media/acct-*/`、`moments/acct-*/` 目录 0.6.1 不会读取，也不会删除；回退后它会按旧布局重新导出。
+- 本版写出的 `media/acct-*/`、`moments/acct-*/` 目录 0.6.1 不会读取（`purge --media` / `--moments` / `--all` 仍会连同整棵树删除）；回退后它会按旧布局重新导出。
 - 回退方式：`git checkout fb34cbb`（0.6.1 的提交；仓库没有打 0.6.x 标签）后 `uv tool install --editable --reinstall <仓库>` 并重连 MCP。
 
 ## 已知限制
