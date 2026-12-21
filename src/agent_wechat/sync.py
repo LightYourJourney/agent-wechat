@@ -57,6 +57,10 @@ DISK_ERROR = "disk_error"
 CONCURRENT = "concurrent"
 FAILED = "failed"
 _OK_STATUSES = frozenset({OK, NO_NEW, VECTOR_BUSY, PARTIAL})
+# 最近一次同步没把活干完的终态（`partial` 跳过了分片，其余是中途失败）：`index_state` 据此答 `incomplete`，
+# 成功的整账号导出（`usecases.settle_sync_state`）据此清掉它
+INCOMPLETE_STATUSES = frozenset({PARTIAL, FAILED, SOURCE_UNAVAILABLE, INDEX_UNAVAILABLE,
+                                 DISK_LOW, DISK_ERROR})
 
 
 @dataclasses.dataclass

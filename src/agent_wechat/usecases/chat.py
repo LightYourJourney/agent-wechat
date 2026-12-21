@@ -246,6 +246,7 @@ def recent_messages(contact: str, limit: int = 50,
     search.check_ts("before_ts", before_ts)      # 超出 int64 的值绑定进 SQL 时抛裸 OverflowError
     ctx = _core.ChatContext(account)
     pos = None
+    cursor = cursor or None          # 空串当作没给（模型常把没用的参数填成 ""）
     if cursor is not None:
         if not whole_second:
             raise errors.SearchInputError("cursor 只用于分页入口（MCP get_recent_messages）")
@@ -343,7 +344,10 @@ def export_history(contact: str | None = None, full: bool = False,
         return plan
 
     def _run(tid: str) -> int:
+        used: list[reader.MessageReader] = []
+
         def note_reader(r: reader.MessageReader) -> None:
+            used.append(r)
             # 与 CLI `export` 同一份降级：漂移记在导出用的那个 reader 上（spec §6 的
             # `username_pool`）。此前只有 CLI 接了它，MCP 任务记录里没有这一条。
             found = [d.envelope() for d in _core.collect_degradations(r)]
@@ -354,7 +358,7 @@ def export_history(contact: str | None = None, full: bool = False,
         # `skipped` 随任务记录带回 MCP 信封（与 vector 任务同名字段——`tasks.status()`
         # 原样透出，入口不需要再翻译）。只修 `rows` 那一半的话，agent 见数少了却不知道
         # 少在哪：「导出成功」与实际发生的事不一致，正是 spec §7 要消灭的形态。
-        return export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
+        rows = export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
                                  # EA-082：`rows` 此前恒为 0——progress 没接线（S3-010）。
                                  # progress 的入参正是**已入库行数**，与终值同口径；
                                  # 终值由 tasks._run 用返回值覆盖（既有语义保留）。
@@ -363,6 +367,9 @@ def export_history(contact: str | None = None, full: bool = False,
                                  on_reader=note_reader,
                                  on_processed=(lambda n: tasks.update(tid, processed=n))
                                  if plan.full else None)
+        uc_retrieve.settle_sync_state(plan.account, chat_id=plan.chat_id,
+                                      skipped_shards=_core.skipped_shards(used))
+        return rows
 
     # chat_id/full 一并记进任务元数据（tasks.json 已发布字段），与旧 export.start_task 一致；
     # 两者同时是**准入键**（F1，T7 复审）：缺了 full，「增量在跑时要求全量」会被静默吸收、

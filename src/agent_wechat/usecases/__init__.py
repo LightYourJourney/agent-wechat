@@ -52,7 +52,7 @@ from .moments import MomentsExportResult, moments_export
 from .retrieve import (LIMIT_RETRIEVAL, SEMANTIC_WINDOW, IndexState, Position, SemanticPage,
                        build_vector_index, encode_cursor, index_state, message_context,
                        search_history, search_messages, semantic_after_truncation,
-                       semantic_search, start_vector_build, task_status, trim_chat_names)
+                       semantic_search, settle_sync_state, start_vector_build, task_status, trim_chat_names)
 
 # 这几个 core 模块对象继续挂在 `usecases` 名下：测试用 `monkeypatch.setattr(usecases.tasks,
 # "start", …)` 钉住真身（不是替身），拆包后必须仍然可达，否则那些用例会静默 patch 到

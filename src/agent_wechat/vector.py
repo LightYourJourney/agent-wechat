@@ -1508,11 +1508,14 @@ def _stale_note(con: sqlite3.Connection, account: str) -> dict | None:
     """向量索引没跟上消息库时的降级说明：水位线之后还有没扫过的消息（导出之后没再构建向量），或有内容变更
     还在重嵌队列里。语义一路只认已嵌入的向量，这些消息关键词能搜到、语义搜不到——不说的话这与「语义上不相关」
     长得一样。`unscanned` 里含将被跳过的非文本消息（水位线按扫描位置推进，扫过才算）；数到
-    `_STALE_PROBE` 为止。"""
-    unscanned = con.execute(
-        "SELECT count(*) FROM (SELECT 1 FROM messages WHERE account=? AND id>? LIMIT ?)",
-        (account, _vector_watermark(con, account), _STALE_PROBE)).fetchone()[0]
-    queued = store.reembed_queue_stats(con, account)["pending"]
+    `_STALE_PROBE` 为止。探针读失败（库忙等）只是不出说明、返回 None。"""
+    try:
+        unscanned = con.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM messages WHERE account=? AND id>? LIMIT ?)",
+            (account, _vector_watermark(con, account), _STALE_PROBE)).fetchone()[0]
+        queued = store.reembed_queue_stats(con, account)["pending"]
+    except sqlite3.Error:
+        return None          # 只是附带的说明：探针读不出来就不出说明，别让语义检索整条路跟着不可用
     if not unscanned and not queued:
         return None
     what = []
@@ -2561,8 +2564,11 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
                     after_ts: int | None = None,
                     before_ts: int | None = None,
                     exclude_chats: Collection[str] = (), offset: int = 0,
-                    max_distance: float | None = None) -> dict:
+                    max_distance: float | None = None, page_size: int | None = None) -> dict:
     """KNN 语义检索。account 必传（多账号隔离，与 search.search 规则一致）。
+
+    `page_size`：调用方真正要的一页条数，只用于 `SEMANTIC_THRESHOLD_HINT` 里的「最近的 N 条」；省略 = `limit`。
+    调用方多取了探测「后面还有没有」的那几条放进 `limit` 时，别让探测量漏进文案。
 
     `offset`：跳过按距离排在前面的这么多条，用来续读下一页（同一份索引上结果确定）。
     `offset + limit` 不得超过 `K_MAX`（sqlite-vec 的 k 硬上限）：更靠后的结果取不到，明确报错。
@@ -2713,7 +2719,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             # 那个会话里没聊过这件事。时间窗 / 墓碑把候选全滤掉不走这里（rows 非空）。
             out["hint"] = SEMANTIC_CHAT_EMPTY_HINT
         elif not hits and far and max_distance is None:
-            out["hint"] = SEMANTIC_THRESHOLD_HINT.format(cutoff=cutoff, n=limit)
+            out["hint"] = SEMANTIC_THRESHOLD_HINT.format(cutoff=cutoff, n=page_size or limit)
         if len(hits) < need and stop:
             out["candidates_capped"] = True
             out["capped_hint"] = _capped_hint() if stop == "k_max" else _budget_hint()

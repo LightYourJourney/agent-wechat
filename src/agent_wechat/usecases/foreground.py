@@ -11,10 +11,10 @@ import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from .. import errors, export, store, tasks, vector
+from .. import errors, export, reader, store, tasks, vector
 from . import _core
 from ._core import Degradation, ExportPlan, to_accounts
-from .retrieve import ensure_indexed_account
+from .retrieve import ensure_indexed_account, settle_sync_state
 
 
 @dataclass(frozen=True)
@@ -29,12 +29,17 @@ def export_now(plan: ExportPlan, *, progress: Callable[[int], None],
     """同步跑一次导出。整个写盘期间占一条 `cli_export` 在飞记录（kind 与后台任务的 `export`
     不同，见 `tasks.claim`）：`purge` 的在飞闸门由此看得见它，有销毁在跑时这里拒绝入场。"""
     degraded: list[Degradation] = []
+    used: list[reader.MessageReader] = []
+
+    def note_reader(r: reader.MessageReader) -> None:
+        used.append(r)
+        degraded.extend(_core.collect_degradations(r))
     with tasks.claim("cli_export", account=plan.account, chat_id=plan.chat_id):
         n = export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
-                              progress=progress,
-                              on_reader=lambda r: degraded.extend(
-                                  _core.collect_degradations(r)),
+                              progress=progress, on_reader=note_reader,
                               on_skipped=on_skipped)
+        settle_sync_state(plan.account, chat_id=plan.chat_id,
+                          skipped_shards=_core.skipped_shards(used))
         with store.open() as con:
             try:
                 counts = store.counts(con)

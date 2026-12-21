@@ -90,7 +90,7 @@ def _b64(raw: bytes) -> str:
 
 
 BAD_CURSORS = [
-    "", "garbage", "m1.!!!", "m1.\ud83d", _b64(b"\xff\xfe"), _b64(b"not json"),
+    "garbage", "m1.!!!", "m1.\ud83d", _b64(b"\xff\xfe"), _b64(b"not json"),
     _b64(b"{}"), _b64(b'[1, "a", 3]'), _b64(b'["1", "a"]'), _b64(b'[true, "a"]'),
     _b64(b'[1, 2]'), _b64(json.dumps([1 << 63, "a"]).encode()),
     _b64(b'[1, "\\ud83d"]'),
@@ -103,6 +103,12 @@ def test_a_tampered_cursor_is_an_input_error(images):
             usecases.message_media("张三", account=ACCT, cursor=bad)
         res = _call("get_message_media", {**images, "cursor": bad})
         assert "cursor" in res.get("error", ""), (bad, res)
+
+
+def test_an_empty_cursor_is_no_cursor(images):
+    """空串当作没给（模型常把没用的参数填成 ""，终审 B；与检索类工具同口径）。"""
+    assert (usecases.message_media("张三", account=ACCT, cursor="")
+            == usecases.message_media("张三", account=ACCT))
 
 
 @pytest.mark.parametrize("legacy", [False, True])

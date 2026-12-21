@@ -5,7 +5,7 @@ import base64
 import functools
 import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,8 +46,11 @@ def encode_cursor(pos: Position) -> str:
 
 
 def decode_cursor(cursor: str, account: str) -> Position:
-    """游标 → 位置。不是 `encode_cursor` 编出来的形状、账号不符、类型或值域不对，一律报参数错误
-    （不抛裸异常，也不回显游标内容）。"""
+    """游标 → 位置。不是 `encode_cursor` 编出来的形状、账号不符、类型或值域不对、键不是键或与 `local_id`
+    对不上，一律报参数错误（不抛裸异常，也不回显游标内容）。
+
+    **不绑定** query / contact / 工具（游标里没有它们，格式也因此保持向后兼容）：把别处的游标用在别的查询上
+    不报错，只是从该位置起读——游标的作用域是调用方的责任（TOOLS.md「cursor」）。"""
     try:
         if not cursor.startswith(_CURSOR_TAG):
             raise ValueError
@@ -60,6 +63,9 @@ def decode_cursor(cursor: str, account: str) -> Position:
                 or not isinstance(msg_key, str) or msg_key.split("|", 1)[0] != account):
             raise ValueError
         msg_key.encode()                         # 孤立代理字符绑不进 SQLite
+        parts = messages.split_key(msg_key)      # 位置必须与它指的那条消息自洽：`local_id` 就是键里那一段
+        if parts is None or parts.local_id != local_id:
+            raise ValueError
     except (ValueError, TypeError, UnicodeError):    # 含 binascii.Error / JSONDecodeError
         raise errors.SearchInputError(
             "cursor 无效：请原样传上一页返回的 next_cursor（账号与其余参数都要和上一页一致）",
@@ -209,6 +215,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     限定会话时补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
     ctx = _core.ChatContext(account)
     pos = None
+    cursor = cursor or None          # 空串当作没给（模型常把没用的参数填成 ""）
     if cursor is not None:
         if not whole_second:
             raise errors.SearchInputError("cursor 只用于分页入口（MCP search_history）")
@@ -321,7 +328,7 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
     `before` 邻居；按 `at` 时从游标位置起取这一分钟剩下的目标（上限 `AT_MAX_ANCHORS`，还有则给顶层
     `next_anchor`）；按 `msg_key` 时游标指向这条消息正文已给出的字符数。结果顶层的 `offset` 是游标里的
     字符偏移（无游标不出现），入口据此从该条正文的那个位置继续给。"""
-    msg_key, at = msg_key or None, at or None       # 空串当作没给（模型常把没用的参数填成 ""）
+    msg_key, at, cursor = msg_key or None, at or None, cursor or None   # 空串当作没给（模型常把没用的参数填成 ""）
     if (msg_key is None) == (at is None):
         raise errors.SearchInputError(
             "msg_key 与 at 必须二选一" + ("（两个都给了）" if msg_key else "（两个都没给）"),
@@ -349,8 +356,9 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
                                           hint="at 只在一个会话里找：传 contact")
         res = retrieval.get_context_at(chat_id, at, account=ctx.account, before=before,
                                        after=after, resume=pos.key if pos else None)
-        if pos is not None:
-            res["offset"] = pos.offset
+        first = next((m for m in res["messages"] if m.get("target")), None)
+        if pos is not None and first is not None and first["msg_key"] == pos.msg_key:
+            res["offset"] = pos.offset        # 偏移只属于游标指的那条（同 search_history / recent_messages）
         return res
     assert msg_key is not None
     try:
@@ -398,7 +406,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     probe = 1 if offset + lim < SEMANTIC_WINDOW else 0
     res = vector.semantic_search(query, chat_id=chat_id, limit=lim + probe,
                                  account=ctx.account, offset=offset, exclude_chats=deny,
-                                 max_distance=max_distance)
+                                 max_distance=max_distance, page_size=lim)
     hits = res.get("hits", [])
     if len(hits) > lim:
         hits = res["hits"] = hits[:lim]
@@ -521,10 +529,31 @@ class IndexState:
                     "这次的 0 命中不代表没有这类消息")
         elif self.state == INCOMPLETE:
             hint = (f"{who}最近一次同步没有完整完成（{self.detail}）：索引可能缺少部分消息，"
-                    f"0 命中不一定代表没有；可重跑 {export} 补齐")
+                    f"0 命中不一定代表没有；运行 {export}（不限定 contact / 会话）补齐，"
+                    "成功后这条提示即消失（仍有读不了的消息库时会保留，见 doctor）")
         else:
             return {}
         return {"index_state": self.state, "hint": hint}
+
+
+def settle_sync_state(account: str, *, chat_id: str | None, skipped_shards: Sequence[Any] = ()) -> None:
+    """一次**成功**的导出收尾：该账号的同步终态若是「没干完」（`sync.INCOMPLETE_STATUSES`），清掉它。
+
+    `sync_state` 只由 `sync` 写，它的 `partial` / 失败终态没有别的消除途径——不清的话，手动导出补齐了、
+    `index_state` 仍答 `incomplete`，hint 叫人重跑导出也永远消不掉。只有**整账号**的导出才算数
+    （限定会话的导出没读别的会话）、且本轮没有消息库被跳过（`skipped_shards` 为空；被跳过的库仍缺消息）。
+    只删「没干完」的那一行：`ok` / `no_new` / `vector_*` 等终态原样保留；`sync` 自己的记账不受影响
+    （它在导出之后照常写自己的终态，覆盖这里）。清不掉（库忙 / 读写出错）不让导出失败——
+    最坏是提示多留一轮。"""
+    if chat_id is not None or skipped_shards:
+        return
+    from .. import sync      # 惰性：同 `index_state`
+    try:
+        with store.open() as con:
+            store.clear_sync_state(con, account, sync.INCOMPLETE_STATUSES)
+            con.commit()
+    except (sqlite3.Error, OSError, errors.AgentWeChatError):
+        pass
 
 
 def index_state(account: str | None = None) -> IndexState:
@@ -565,8 +594,6 @@ def index_state(account: str | None = None) -> IndexState:
             return IndexState(BUILDING, acct, task_id=t.get("id"))
     if not has:
         return IndexState(ACCOUNT_NOT_IMPORTED, acct, other_accounts=others)
-    # 最近一次同步没把活干完的终态：`partial` 跳过了分片，其余是中途失败
-    if sync_status in {sync.PARTIAL, sync.FAILED, sync.SOURCE_UNAVAILABLE,
-                       sync.INDEX_UNAVAILABLE, sync.DISK_LOW, sync.DISK_ERROR}:
+    if sync_status in sync.INCOMPLETE_STATUSES:
         return IndexState(INCOMPLETE, acct, detail=str(sync_status))
     return IndexState(IMPORTED, acct)

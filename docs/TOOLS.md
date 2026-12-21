@@ -28,7 +28,7 @@
   | `unavailable` | 索引库存在但读不出来（损坏 / 迁移失败 / 被占用），`hint` 带成因 | 不能：先修复索引库 |
   | `account_not_imported` | 索引可读，但**这个账号**一条记录都没有（别的账号可能有） | 不能：先 `export_full_history(account=…)` |
   | `building` | 该账号（或不限账号）的导出 / 同步正在进行，`hint` 给任务 id | 不能：用 `get_task_status` 等它完成再查 |
-  | `incomplete` | 最近一次同步没完整完成（`partial` 跳过了分片，或中途失败） | 不一定：索引可能缺部分消息，重跑导出补齐 |
+  | `incomplete` | 最近一次同步没完整完成（`partial` 跳过了分片，或中途失败） | 不一定：索引可能缺部分消息。运行**不限定会话**的导出（MCP `export_full_history` 省略 `contact`；CLI `export` 不带会话），成功且没有消息库被跳过时这个状态即清除（`sync` 自己的终态记账不受影响，它跑完照常写自己的）；限定会话的导出不清 |
 
   旧版只看整张 `messages` 表有没有数据：A、B 已导入、C 没导入时查 C 得到一个与「C 里确实没有匹配」逐字节相同的空结果。
   状态只在答案为空时才查（非空结果不多付一次查询）。CLI 的 `search` / `semantic` / `retrieve` 在 0 命中时按同一判定把说明打到 stderr（`提示：…`，命令名换成 `agent-wechat export` / `agent-wechat doctor`），stdout 不变。`get_recent_messages` / `list_contacts` 读的是微信库、不走索引，不带此字段。
@@ -284,7 +284,7 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 会漏掉本秒剩下的）。位置按 `(ts, local_id, msg_key)` 全序，游标语义是「下一个要给的位置（含）」，从该位置起继续**往更早**读，
 带「这条正文已给出的字符数」。最新一条正文自己就超预算时只给一段：该条带 `content_range: [起, 止, 总]`（Unicode 码点偏移，
 `止 == 总` 即末段），`next_cursor` 指向续读起点；各段首尾相接即原文。每页最终序列化都在预算内。
-`cursor` 必须与首次调用同一账号；不是本工具编的、账号不符、类型或值域不对一律报 `cursor 无效`。旧调用（只用 `before_ts` /
+`cursor` 必须与首次调用同一账号；不是本工具编的、账号不符、类型或值域不对、位置与它指的那条消息对不上（`local_id` 与键不符）一律报 `cursor 无效`；空串当作没给。旧调用（只用 `before_ts` /
 `next_before_ts`）在同秒不超预算时逐字节不变。
 **首页也按消息时间取**（此前首页按消息编号取、后续页按时间取：编号与时间顺序不一致的会话——补同步、
 历史迁移——会有一段翻不到）。代价是每次要扫该会话在最新分片里的整张表，大会话首读变慢（合成加密库
@@ -488,7 +488,7 @@ MCP 返回的命中比 CLI / 核心少几样（只改 MCP 形态）：没有 `ts
   位置按 `(ts, local_id, msg_key)` 全序，同秒内**按 `local_id` 降序**，顺序确定；游标语义是「下一个要给的位置（含）」，
   带「这条正文已给出的字符数」。单条正文自己就超预算时只给一段：该命中带 `content_range: [起, 止, 总]`（Unicode 码点偏移，
   `止 == 总` 即末段），`next_cursor` 指向续读起点；各段首尾相接即原文。每页最终序列化都在预算内（18000 估 token 且 ≤4 万字符）。
-  `cursor` 必须与首次调用同一账号与同一组其余参数；不是本工具编的、账号不符、位置不对一律报 `cursor 无效`。
+  `cursor` 必须与首次调用同一账号与同一组其余参数；不是本工具编的、账号不符、类型或值域不对、位置与它指的那条消息对不上（`local_id` 与键不符）一律报 `cursor 无效`；空串当作没给。游标**不绑定** query / contact（游标里不带它们，格式因此向后兼容）：换了参数仍用旧游标不报错，只是从该位置起读，作用域由调用方保证。
   `limit` 仍可被整秒超出（旧语义不变），所以只认 `next_before_ts` 的旧调用在同秒不超预算时逐字节不变。
 - **大小写**按查询长度分两种口径：≥3 字照 trigram 做 Unicode 简单折叠（`Ä`/`ä`、`Σ`/`σ`/词尾 `ς`、全角
   `Ａ`/`ａ` 互配；`ß` 不等于 `ss`，`İ` 不折叠），FTS 用不了时的逐行兜底（`mode=like`）按同一口径，命中与 FTS
@@ -635,6 +635,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
               "distance": 0.1842 } ] }
 ```
 
+- **整份响应**（含 `degraded` / `next_offset` / `hint` 等顶层字段）按最终序列化判定，恒在体积预算内：放不下时先少留命中；第一条自己的正文就超预算时只给开头一段，该条带 `content_range: [起, 止, 总]`（码点偏移），`hint` 指向 `get_message_context(msg_key=…)` 取全文。
 - `distance` 为 cosine 距离，越小越相近。命中里值为 null 的字段省略（文本消息没有 `media_hint`）。
 - 命中的形态与 `search_history` / `search_messages` 一致（Phase 05-B）：**没有 `ts`**（秒级时间在 `msg_key` 末段，`when` 到分钟）、
   **没有 `is_self`**（自己发的 `sender` 是「我」，对方恰好也叫「我」时带 `"is_self": false`）。**限定 `contact` 时**
@@ -1412,7 +1413,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 `{"error": "msg_key 不属于该联系人", "hint": "核对 contact 是否就是该 msg_key 所属的会话"}`。
 会话在 `AGENT_WECHAT_DENY` 里时拒绝（同样按 `chat_md5` 判，见「通用约定」；`at` 路径查询前就拒）。
 `truncated` 恒为布尔：结果超过篇幅预算（与 §3 / §6 / §8 同一个预算）时**目标先于邻居**、邻居从离目标最远的两头往里丢，
-置 `truncated: true` 并另带 `hint`（「结果过大，已截断：」+ 缩小 `before` / `after` 重试）；没截断时为 `false` 且不给截断 `hint`。CLI `context` 不截断。
+置 `truncated: true` 并另带 `hint`（「结果过大，已截断：」+ 缩小 `before` / `after` 重试；目标自身分页时续读页不再给前文，此时 `hint` 改为指向 `get_recent_messages(before_ts=目标时间)` 取前文）；没截断时为 `false` 且不给截断 `hint`。CLI `context` 不截断。
 **目标本身放不下时分页**（ADR-0005）：一分钟里的目标多到放不下（或多于 50 条）、或单条目标正文自己就超预算时，本页只给其中
 一部分，另带 `next_cursor`（预算所迫时再带 `over_budget: true`；多于 50 条的上限不带），`hint` 点明与同一个 `at` / `msg_key`
 一起传 `cursor` 续取。目标按时间正序，各页首尾相接、不重不漏；`before` 邻居只在第一页给，`after` 邻居只在目标取尽的那一页给
@@ -1425,7 +1426,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   精确到分钟，`at` = §3 组的 `date` + 空格 + 条目的 `when`），也可能是还没导出（先 `export_full_history`）。
 - 一分钟内目标超过 50 条时每页只取 50 条当目标，**如实**标 `truncated: true` 与 `next_cursor`（带同一个 `at` 续取，不再把后面的目标
   当作 `after` 邻居给出）。
-- `cursor` 无效、位置不在这个 `at` 里、或不属于这条 `msg_key` → 输入错误（hint：从第一页重来）。
+- `cursor` 无效、位置不在这个 `at` 里、或不属于这条 `msg_key` → 输入错误（hint：从第一页重来）。 游标里的字符偏移只对它指的那条消息生效（`at` 路径续读页的第一个目标不是它指的那条时偏移被忽略）；空串 `cursor` 当作没给。
 
 ## 附：本地工作台与工具的关系
 
@@ -1449,7 +1450,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `semantic_search` 返回 ``{"error": "向量索引为空", "hint": "请先构建向量语义索引（MCP：`build_vector_index`）"}`` | 向量索引未构建/为空（按当前账号算：别的账号有向量也算空） | 先 `export_full_history`，再 `build_vector_index` |
 | `semantic_search` 报「与当前模型不一致」 | 索引由其它模型构建 | `build_vector_index(rebuild=true)` 重建 |
 | `semantic_search` 命中却看着不相关 | 默认上限 0.45 之内的边缘命中（或传了更宽的 `max_distance`） | 按 `distance` 判断，必要时传更小的 `max_distance` 或收窄 `contact` |
-| `semantic_search` 返回 0 条并带「没有足够相近的结果」 | 候选全在默认距离上限 0.45 之外 | 换个说法再搜；确要看最近的几条传 `max_distance=2` |
+| `semantic_search` 返回 0 条并带「没有足够相近的结果」 | 候选全在默认距离上限 0.45 之外（`hint` 里的 N 就是你传的 `limit`） | 换个说法再搜；确要看最近的几条传 `max_distance=2` |
 
 ## 附：Server stdio 手动验证
 
