@@ -3,7 +3,8 @@
 本轮按「全面修复、重构与性能优化计划」从 PHASE 00 执行到 PHASE 10。各阶段的发现、证据与测试结果见同目录
 `quality-*.md`，逐条问题台账见 [quality-10-issue-ledger.md](quality-10-issue-ledger.md)。
 
-全程只用合成数据与隔离临时目录；本轮没有推送、没有创建 PR、没有合并到 `main`、没有打标签、没有发布。
+全程只用合成数据与隔离临时目录。执行 PHASE 00–10 期间没有推送、没有创建 PR、没有合并到 `main`、没有打标签、没有发布；
+全部完成后经用户明确授权，以 `--no-ff` 合并进 `main` 并推送 `origin/main`（`880df31`），未打标签、未发布到 PyPI。
 
 ## 1. 执行摘要
 
@@ -44,10 +45,10 @@
 | 已修复且原有实现已覆盖 | 50 | 1 | 1 |
 | 无法复现 | 0 | 0 | 0 |
 | 外部审查结论不成立 | 7 | 0 | 0 |
-| 延期处理 | 18 | 14 | 0 |
+| 延期处理 | 21 | 14 | 0 |
 | 需要真机验证 | 4 | 0 | 0 |
 
-表 B 合计 171 条，其中 7 条、表 C 中 3 条标「（待核）」：报告没有明说结论，按措辞做了最接近的归类。「延期处理」的每一项都在台账里写了理由，其中仍与使用相关的列在 §8。
+表 B 合计 174 条（含合并后两轴审查补记的 3 条延期，见 §2.4），其中 7 条、表 C 中 3 条标「（待核）」：报告没有明说结论，按措辞做了最接近的归类。「延期处理」的每一项都在台账里写了理由，其中仍与使用相关的列在 §8。
 
 ### 2.2 独立终审
 
@@ -57,6 +58,39 @@
 | B 检索正确性与 MCP 契约 | `fb34cbb..eb08936` | 7 条 + 2 条存疑，全部成立（1 条 P1） | `cbef956`，报告 [quality-10-review-b-fixes.md](quality-10-review-b-fixes.md) |
 | C 架构、性能与资源生命周期 | `4707fb2`（含 A / B 修复） | 无 P0 / P1；5 条 P2 + 1 处文档，全部成立 | `b837038`、`aa503ce`，报告 [quality-10-review-c-fixes.md](quality-10-review-c-fixes.md) |
 | D 测试、文档与发布一致性 | 0.7.0 发版提交 | 打包离线构建、文档交叉引用、升级顺序、测试未隔离微信目录 | `22277d4`、`305bef1` |
+
+### 2.4 合并后的两轴审查
+
+**起点**：`fb34cbb..880df31`（0.7.0 合并进 `main` 之后）。两轴：Standards（对照仓库成文规范与 Fowler 坏味道）、
+Spec（对照本轮计划原文）。
+
+**结论**
+
+- Standards 轴：成立 10 条（S1–S10），主要是 ADR-0004 §2 / ADR-0002 决定 1 / ARCHITECTURE §2 的规定被个别调用点绕开，
+  外加几处「两份声明」（任务种类、备份表标签、`derived_text.status`）和一个潜在 `KeyError`。
+- Spec 轴：4 条（P1–P4）——终报自相矛盾的一句话；`--out` 帮助仍写旧布局；`purge --media / --moments / --all`
+  的范围（全部账号，含旧布局）在帮助与预览里都没说；计划要求但没做到的 3 项没有记台账（见下）。
+
+**修复提交**（`main` 之上，按主题）：`a83a255`（产物路径统一经 `artifacts`，S1 / S8）、`62d8ff2`（分段裁剪归 `mcp_budget`
+与 `mcp_server` 去重，S2 / S5）、`f25c717`（任务种类 / 备份表标签 / `derived` 状态各一份声明，S6 / S10）、
+`0aca359`（`include_legacy` 改名 `cross_account`、`ChatPlan` 关键字构造、purge 帮助与预览说明范围、`--out` 帮助，S9 / P2 / P3）、
+`012cf9f`（回归测试）；本节与 CONTEXT.md（S4 / S7）、台账表 B 的三行延期（P4）、文首「没有推送 / 合并」一句的改正（P1）在随后的文档提交里。
+
+**补记的 3 条延期**（台账表 B「合并后两轴审查」一节，R-X#1…#3）：读库窗口无上界（04-B）、只读路径切号后最多 60 s 用旧账号（02-A）、
+`index_state` 的 `building` / `incomplete` 只在 0 命中时附带（02-C）。三条都是计划原文要求、0.7.0 没有做到，计划之外没有新增承诺。
+
+**未采纳项及理由**
+
+- S3（CLI `_SCOPE_ARGS` 与 WebUI `_opt` 改调 `usecases.norm_text`）：语义不能完全一致。`norm_text` 返回**去空白后的值**
+  且报错文案 / hint 与两个入口各自的不同（CLI 走 `p.error` 退出码 2 并带 `--name` 前缀，WebUI 的 400 体里 hint 是
+  `不需要时省略 {name}`，没有 `norm_text` 末尾的括号）；强行改调要么改入口文案 / 退出码，要么在入口外再包一层
+  try/except 把异常翻回原文案，比原来更绕。判定谓词只有 `not value.strip()` 一句，保留。
+- `usecases/memory.py` 的 `other_accounts` 复制进每个 dict（Data Clumps）：改返回类型牵动 CLI / purge / 测试，收益低。
+- `usecases/foreground.py` 与 purge 的 `_live_index_pages` / `_export_roots` 重复：两处失败语义不同（无索引分支），合并需另立变更。
+- `get_recent_messages` / `search_history` 的 `build` 同一判断链（Repeated Switches）：两处字段与续页语义有差异，抽象收益小于风险。
+- `legacy_degraded` 借用 `Degradation`（Refused Bequest）：影响低，改类型会动 MCP 信封契约。
+- `semantic_search` 改复用 `_fit_ordered`：后者含「页尾落在同一秒中间则退回秒边界」一步，语义命中没有时间序，
+  复用只能传假的 ts 序列；只共用了切取步骤（`mcp_budget.cut_first_body`）。
 
 ### 2.3 P0 / P1 状态
 
