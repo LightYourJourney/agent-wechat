@@ -1,0 +1,29 @@
+docs/audit/QUALITY_REVIEW_FINAL.md
+  s_b885f4d47f0229::t_bc63a7aeab9d83 1-14,21-154,187-278,281-313
+  s_b885f4d47f0229::t_c0f2ce78e6d16b 15,17-20,155-186
+  s_b885f4d47f0229::t_2087bc99445c42 16
+  s_b885f4d47f0229::t_b437f50aa59e3f 279-280
+docs/audit/quality-10-issue-ledger.md
+  s_b885f4d47f0229::t_d385eab7b62e85 1-133,135-372,374-446
+  s_b885f4d47f0229::t_b437f50aa59e3f 134,373
+docs/RELEASE_NOTES_0.7.0.md
+  s_b885f4d47f0229::t_b437f50aa59e3f 41
+tests/test_doc_links.py
+  s_b885f4d47f0229::t_c4bc58455b3b90 1-57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4a719e75e37ac87c8d22dd00592bf7016d1c6833",
+  "prompts": {},
+  "sessions": {
+    "s_b885f4d47f0229": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ef050d07-fa79-45f8-be3f-f0ba574895f9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yanjin Li <yanjinli502@gmail.com>"
+    }
+  }
+}
