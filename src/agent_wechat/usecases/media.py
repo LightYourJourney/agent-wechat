@@ -379,6 +379,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     """
     if _chat_id is None:                          # 批量调用方（chat_export）已解析过会话，不再校验 contact
         contact = _core.need_text("contact", contact)
+    cursor = cursor or None                      # 空串当作没给（同检索类工具）
     if cursor is not None:
         _decode_cursor(cursor, "")               # 形状先验（在解析会话之前叫停）
     validate_months(months)         # 与 media_export / moments_export 同一口径

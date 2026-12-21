@@ -528,7 +528,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
                     offset: int = 0, account: str | None = None,
                     max_distance: float | None = None) -> dict:
     """按意思找完整原文。精确词用 search_history，片段用 search_messages(mode=semantic)。
-    需 uv sync --extra semantic 和 build_vector_index。hits 含 display、ts、sender、content、distance（余弦距离，越小越近）。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
+    需 uv sync --extra semantic 和 build_vector_index。hits 含 when、sender、content、msg_key、distance（余弦距离，越小越近），限定 contact 时 chat_id、display 在顶层。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
     res = usecases.semantic_search(query, contact=contact, limit=limit, account=account,
                                    offset=offset, deny=retrieval.denied_chat_ids(),
                                    max_distance=max_distance)
@@ -541,20 +541,50 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     if one_chat:
         res["chat_id"], res["display"] = raw[0]["chat_id"], raw[0].get("display")
     hits = [mcp_budget.slim_hit(h, "sender", {"chat_id", "display"} if one_chat else ()) for h in raw]
-    keep = mcp_budget.fit_budget(hits, newest_first=True)        # 按相似度排序：留下最相近的
-    res["hits"], res["truncated"], res["untrusted"] = hits[:keep], keep < len(hits), True
-    res["total"] = keep
-    if keep == 0:
+    n = len(hits)
+    if n == 0:
         _with_index_note(res, account)
-    if keep < len(hits):
-        res["omitted"] = len(hits) - keep
-        # 下一页能不能取、提示说什么由用例答（窗口上限是业务规则）；这里只管截断与渲染
-        page = usecases.semantic_after_truncation(offset=offset, shown=keep, limit=limit)
-        res.pop("next_offset", None)         # 用例按整页给的；预算只留了前 keep 条，续读位置以 keep 为准
-        if page.next_offset is not None:
-            res["next_offset"] = page.next_offset
-        res["hint"] = page.hint
-    return res
+    res["untrusted"] = True
+    res_next, res_hint = res.pop("next_offset", None), res.get("hint")
+    first_len = len(hits[0]["content"]) if n and isinstance(hits[0].get("content"), str) else 0
+
+    def build(keep: int, seg_end: int | None = None) -> dict:
+        """留前 `keep` 条（最相近的；`keep=1` 时那条可只给 `[0, seg_end)` 一段）的完整响应：
+        顶层信封（degraded / chat_id / next_offset / hint …）都在账里。"""
+        out = dict(res)
+        shown = hits[:keep]
+        if seg_end is not None:
+            shown = [_clip_content(shown[0], 0, seg_end), *shown[1:]]
+        out["hits"], out["total"] = shown, keep
+        clipped = seg_end is not None
+        out["truncated"] = keep < n or clipped
+        if res_next is not None:
+            out["next_offset"] = res_next
+        if keep < n:
+            out["omitted"] = n - keep
+            # 下一页能不能取、提示说什么由用例答（窗口上限是业务规则）；这里只管截断与渲染。
+            # 预算只留了前 keep 条，续读位置以 keep 为准
+            page = usecases.semantic_after_truncation(offset=offset, shown=keep, limit=limit)
+            out.pop("next_offset", None)
+            if page.next_offset is not None:
+                out["next_offset"] = page.next_offset
+            out["hint"] = page.hint
+        if clipped:
+            out["hint"] = mcp_budget.truncation_hint(
+                "第一条正文自身超出预算，只给了开头一段（content_range=[起,止,总] 为码点范围）："
+                "用 get_message_context(contact, msg_key=该条) 取全文（它超长时带 cursor 续读）",
+                existing=out.get("hint") if keep < n else res_hint)
+        return out
+
+    # 整份响应按最终序列化判定（含 degraded / next_offset / hint 等顶层字段）：先取放得下的最长前缀；
+    # 第一条自己就放不下才切它的正文
+    (keep,) = mcp_budget.fit_axes((mcp_budget.Axis(n, 1, 1 if n else 0),), lambda c: build(*c))
+    seg_end = None
+    if n and not mcp_budget.within_budget(build(keep)) and first_len > 1:
+        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(first_len, 1, 1),),
+                                      lambda c: build(1, c[0]))
+        keep, seg_end = 1, take
+    return build(keep, seg_end)
 
 
 @server.tool(annotations=_DESTRUCTIVE_NET)
@@ -636,6 +666,7 @@ def get_message_context(contact: str, msg_key: str | None = None, before: int = 
     near = sorted([(len(pre) - i, 0, i) for i in range(len(pre))]
                   + [(j + 1, 1, j) for j in range(len(post))])
     first_len = len(anc[0]["content"]) if isinstance(anc[0].get("content"), str) else 0
+    ctx_ts = raw[first]["time"]                  # 第一个目标的时间（unix 秒）：「前文」从它之前往前读
 
     def build(a: int, n: int, seg_end: int | None = None) -> dict:
         """留 a 个目标（a=1 时第一个可只给 `[start, seg_end)` 一段）、最近的 n 个邻居的完整响应。
@@ -661,7 +692,12 @@ def get_message_context(contact: str, msg_key: str | None = None, before: int = 
         elif next_anchor is not None:
             out["next_cursor"] = _cursor_at(next_anchor[2], next_anchor[0])
             actions.append(f"目标多于 {retrieval.AT_MAX_ANCHORS} 条：传 cursor=next_cursor（与原 at 同传）续取")
-        if dropped:
+        if dropped and more_targets:
+            # 目标本身分页时，续读页不再给前文（`before=0`），缩小 before/after 重试也换不来：
+            # 前文改用 get_recent_messages 往前读（`before_ts` 不含上界，同一秒更早的消息不在内）
+            actions.append(f"丢掉了离目标最远的 {dropped} 条（目标自身占满预算，续读页不再给前文）："
+                           f"要前文用 get_recent_messages(before_ts={ctx_ts})")
+        elif dropped:
             actions.append(f"丢掉了离目标最远的 {dropped} 条：缩小 before/after 重试")
         out["truncated"] = bool(actions)
         if actions:

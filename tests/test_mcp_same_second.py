@@ -265,7 +265,9 @@ def test_cursor_argument_errors(dense):
     assert "cursor" in _call("search_history", {"query": "同秒大量", "cursor": other})["error"]
     # context：游标位置不在这一分钟里 / 不属于这条 msg_key
     ctx_first = _call("get_message_context", {"contact": "张三", "at": AT})
-    wrong_minute = usecases.encode_cursor(usecases.Position(BASE + 600, 1, dense[0]["msg_key"]))
+    # local_id 取键里那一段：位置与键对不上的游标现在在解码时就报 `cursor 无效`（终审 B），到不了「不属于」这一步
+    wrong_minute = usecases.encode_cursor(usecases.Position(
+        BASE + 600, messages.split_key(dense[0]["msg_key"]).local_id, dense[0]["msg_key"]))
     res = _call("get_message_context", {"contact": "张三", "at": AT, "cursor": wrong_minute})
     assert "不属于" in res["error"]
     res = _call("get_message_context", {"contact": "张三", "msg_key": dense[3]["msg_key"],
