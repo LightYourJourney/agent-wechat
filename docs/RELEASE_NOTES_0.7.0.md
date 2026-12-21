@@ -4,9 +4,10 @@
 各阶段的发现、证据与测试结果见 [docs/audit/quality-*.md](audit/)，总报告见 [QUALITY_REVIEW_FINAL.md](audit/QUALITY_REVIEW_FINAL.md)，
 逐条变更见 [CHANGELOG](CHANGELOG.md) 的 0.7.0 一节。
 
-## 升级前请先做
+## 升级时请先做
 
-1. **备份人工数据**（新命令）：`agent-wechat manual export <文件>`，再 `agent-wechat manual verify <文件>`。
+1. **备份人工数据**（本版新命令，0.6.1 里没有）：在 `git pull` / 重装之后、做任何 `purge` 之前运行
+   `agent-wechat manual export <文件>`，再 `agent-wechat manual verify <文件>`。升级本身不改 `index.db`，这个顺序是安全的。
    人工编辑的 OCR / ASR 文本、事实主张与证据、删除墓碑只存在于 `index.db`，重导消息恢复不了。
 2. 停掉正在运行的 MCP server / 导出 / 向量构建（重装全局工具后需要重连 MCP）。
 
@@ -18,7 +19,7 @@
 | `purge --chat` 默认单账号 | 以前会清掉所有账号里的该会话，现在只清当前 / `--account` 指定的账号 | 需要跨账号时显式加 `--all-accounts` |
 | 空参数报错 | `--chat ""`、`contact=""`、`months=[]` 等不再被当作「不限」 | 脚本里不要传空串表示「全部」，直接省略参数 |
 | 检索 `truncated` 语义收窄 | 片段截短不再置 `truncated`（看 `snippet_clipped`）；语义一路取满窗口不再置 `truncated`（看 `window_exhausted`） | 依赖旧语义的脚本改看新字段 |
-| 复合游标分页（ADR-0005） | 同一秒消息过多或单条超长时，返回 `next_cursor` 而不是一次给全 | Agent 按 `next_cursor` 续取（工具描述与截断提示已说明）；页尾在秒边界时 `next_before_ts` 照旧 |
+| 复合游标分页（ADR-0005） | 同一秒消息过多或单条超长时，返回 `next_cursor` 而不是一次给全 | Agent 按 `next_cursor` 续取（server instructions 与截断时的 `hint` 已说明）；页尾在秒边界时 `next_before_ts` 照旧 |
 | 0 命中说明 `index_state` | 替代「本地索引为空」提示 | 无 |
 | 任务注册表损坏时销毁类操作拒绝执行 | `tasks.json` 损坏后 `purge` 会拒绝，直到手工处理 | 按提示确认没有任务在跑后删除 `tasks.json` 再重试（TROUBLESHOOTING §2.7） |
 

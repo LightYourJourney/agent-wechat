@@ -1,7 +1,7 @@
 """打包与发布面的门禁（Phase 08）：版本一致性、`uv build`、包内容、隔离环境冒烟。
 
 本地与 CI 同一入口：`python scripts/check_package.py`。需要 `uv`（构建与隔离环境都用它）；
-联网只发生在「隔离环境里装 wheel 的运行时依赖」一步（本机有 uv 缓存时通常也不需要）。
+联网只发生在「隔离环境里装 wheel 的运行时依赖」一步与「离线构建失败（缓存缺构建后端）时的重试」（本机有 uv 缓存时通常都不需要）。
 **全程不碰 `~/.agent-wechat`、微信目录**：冒烟在临时目录里跑，`HOME` 与 `AGENT_WECHAT_HOME`
 都指向临时目录，不起 WeChat / tmutil / lldb，也不启动常驻的 MCP 服务（只让它在 stdin 关闭时退出）。
 
@@ -136,7 +136,12 @@ def build(out: pathlib.Path, rep: Report) -> None:
     uv = shutil.which("uv")
     if uv is None:
         raise StepError("找不到 uv")
-    r = subprocess.run([uv, "build", "--out-dir", str(out)], cwd=ROOT, capture_output=True, text=True)
+    # 先离线构建（构建后端 hatchling 通常已在 uv 缓存里）：门禁不该无谓地外联；缓存缺失时才联网重试并明示
+    cmd = [uv, "build", "--out-dir", str(out)]
+    r = subprocess.run([*cmd, "--offline"], cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        print("   离线构建失败（缓存里缺构建后端？），联网重试")
+        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     if r.returncode != 0:
         raise StepError("uv build 失败：\n" + (r.stdout + r.stderr)[-1500:])
     rep.ok("构建成功：" + "，".join(sorted(p.name for p in out.iterdir() if not p.name.startswith("."))))

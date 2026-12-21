@@ -307,7 +307,7 @@ agent-wechat doctor                             # 看 schema / 问题清单
 - **数据库会自动升级**：下一次**写**连接（`export` / `sync` 等）把 `index.db` 升到最新 schema，整次升级是一笔事务，失败整体回滚
   （[DATA_MODEL.md](DATA_MODEL.md) §10）；只读入口（MCP 检索、工作台）不升级，遇到旧库会提示先跑一次 `export` / `sync`；
   **库的版本比程序新时拒绝打开**（不要降级运行新库，见下）。
-- **升级前备份人工数据**（可选但便宜）：`agent-wechat manual export ~/Documents/aw-manual-$(date +%F).json`（§10.2）。
+- **升级前备份人工数据**（可选但便宜）：`agent-wechat manual export ~/Documents/aw-manual-$(date +%F).json`（§10.2）。该命令 0.7.0 起才有：从 0.6.x 升级时在 `git pull` / 重装之后、做任何 `purge` 之前执行（升级本身不改 `index.db`）。
 - 微信自己升级是另一回事：签名被还原、库结构可能变，见 [FAQ.md](FAQ.md) Q9。
 
 **降级 / 回滚**：新版本升过的 `index.db` 不能被旧版本打开。要回退代码，先 `agent-wechat manual export` 备份人工数据，
@@ -318,7 +318,7 @@ agent-wechat doctor                             # 看 schema / 问题清单
 
 > 下面按「从代码核实的事实」写：对照了 `fb34cbb`（0.6.1）到当前的 `src/agent_wechat/migrations.py`、`store.py`、`vector.py`、
 > `exclusions.py` 的改动，以及 [ADR-0004](adr/0004-account-scoped-artifacts.md)、[ADR-0005](adr/0005-same-second-pagination.md)
-> 与 `docs/audit/quality-*.md`。版本号与 CHANGELOG 条目由发布环节确定。
+> 与 `docs/audit/quality-*.md`。
 
 **① 需要重建索引吗？不需要。** 这一轮没有改任何 schema（`main` v14、`vector` v4、`exclusions` v1 不变），`migrations.py` 在
 这段区间没有改动：**不用重新 `export`、不用 `vector-build --rebuild`、不用重启向量构建**，`index.db` / `exclusions.db` /
