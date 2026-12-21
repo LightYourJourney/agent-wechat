@@ -262,7 +262,7 @@ def test_all_accounts_purge_also_removes_exports_of_accounts_no_longer_known(two
     single = purge.plan_chat(usecases.purge_chat_targets(FRIEND, account=A))
     assert gone not in purge._export_roots(single)
     targets = usecases.purge_chat_targets(FRIEND, account=A, all_accounts=True)
-    plan = purge.plan_chat(targets, include_legacy=True)
+    plan = purge.plan_chat(targets, cross_account=True)
     assert gone in purge._export_roots(plan)
     purge.execute_chat(plan)
     res = purge.verify_chat(plan)
@@ -277,7 +277,7 @@ def test_all_accounts_unknown_account_dir_still_there_is_reported_not_clean(two,
     (gone / "chat").mkdir(parents=True)
     (gone / "chat" / "index.html").write_text("x")
     targets = usecases.purge_chat_targets(FRIEND, account=A, all_accounts=True)
-    plan = purge.plan_chat(targets, include_legacy=True)
+    plan = purge.plan_chat(targets, cross_account=True)
     real = purge._remove_export_dir
     monkeypatch.setattr(purge, "_remove_export_dir", lambda d: False if d == gone else real(d))
     purge.execute_chat(plan)
@@ -403,7 +403,7 @@ def test_all_accounts_deletes_legacy_index_page_and_verify_has_no_untouched(two)
     page = out / "index.html"
     page.write_text(f"<a href='{FRIEND_MD5}/chat/'>x</a>")
     plan = purge.plan_chat(usecases.purge_chat_targets(FRIEND, account=A, all_accounts=True),
-                           include_legacy=True)
+                           cross_account=True)
     purge.execute_chat(plan)
     res = purge.verify_chat(plan)
     assert not page.exists() and res.legacy_untouched == () and not res.leftover

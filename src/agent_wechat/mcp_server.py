@@ -317,22 +317,10 @@ def list_contacts(query: str = "", limit: int = 20, offset: int = 0,
     return out
 
 
-def _clip_content(item: dict, start: int, end: int | None = None) -> dict:
-    """条目的 `content` 取 `[start:end]`（Unicode 码点），并在后面补 `content_range: [起, 止, 总]`；
-    整条原样给出（`start == 0` 且取到末尾）或没有字符串正文时返回原对象。各段首尾相接即原文。"""
-    text = item.get("content")
-    if not isinstance(text, str):
-        return item
-    start = min(start, len(text))
-    stop = len(text) if end is None else min(end, len(text))
-    if start == 0 and stop == len(text):
-        return item
-    out: dict[str, Any] = {}
-    for k, v in item.items():
-        out[k] = text[start:stop] if k == "content" else v
-        if k == "content":
-            out["content_range"] = [start, stop, len(text)]
-    return out
+def _clip_action(subject: str, next_step: str, part: str = "一段") -> str:
+    """「正文自身超出预算、只给了一段」的提示（四个工具共用一句话骨架）：`subject` 是哪条正文，
+    `next_step` 是怎么取后文，`part` 是「一段」还是「开头一段」。"""
+    return f"{subject}自身超出预算，只给了{part}（content_range=[起,止,总] 为码点范围）：{next_step}"
 
 
 def _fit_ordered(n: int, ts: Sequence[int], seg_len: int, start: int,
@@ -353,9 +341,7 @@ def _fit_ordered(n: int, ts: Sequence[int], seg_len: int, start: int,
             keep = edge
     seg_end = None
     if n and not mcp_budget.within_budget(build(keep)) and seg_len - start > 1:
-        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(seg_len - start, 1, 1),),
-                                      lambda c: build(1, start + c[0]))
-        keep, seg_end = 1, start + take
+        keep, seg_end = 1, mcp_budget.cut_first_body(seg_len, start, lambda end: build(1, end))
     return keep, seg_end
 
 
@@ -380,14 +366,14 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
         return _need_confirm(res)
     raw = list(reversed(res.messages))                     # 新 → 旧：翻页用的位置（瘦身前）
     msgs = [mcp_budget.slim_message(_msg_dict(m), drop_text_key=True) for m in res.messages]
-    if not res.chat_id.endswith("@chatroom") and res.display != "我":
+    if not messages.is_group_chat(res.chat_id) and res.display != "我":
         for m in msgs:                  # 私聊：对方的名字就是顶层 display，每条重复一遍只是多花上下文
             if m.get("sender") == res.display:
                 del m["sender"]
     n = len(msgs)
     ts = [m.ts for m in raw]
     start = res.offset                                     # 游标续读：最新一条正文已给出的字符数
-    newest_len = len(msgs[-1]["content"]) if n and isinstance(msgs[-1].get("content"), str) else 0
+    newest_len = mcp_budget.body_len(msgs[-1]) if n else 0
 
     def build(keep: int, seg_end: int | None = None) -> dict:
         """留最新的 keep 条（keep=1 时它可只给 `[start, seg_end)` 一段）的完整响应：按天分组的外壳、
@@ -395,7 +381,7 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
         一条正文中间时给复合游标 next_cursor 并标 over_budget（ADR-0005）。"""
         shown = msgs[n - keep:]
         if keep and (start or seg_end is not None):
-            shown = [*shown[:-1], _clip_content(shown[-1], start, seg_end)]
+            shown = [*shown[:-1], mcp_budget.clip_content(shown[-1], start, seg_end)]
         cut = seg_end is not None and seg_end < newest_len
         out: dict[str, Any] = {"chat_id": res.chat_id, "display": res.display,
                                "messages": mcp_budget.group_days(shown),   # 截断之后再按天分组
@@ -403,7 +389,7 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
         action = None
         if cut and seg_end is not None:
             out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[0].msg_key, ts[0], seg_end)
-            action = "这条消息正文自身超出预算，只给了一段（content_range=[起,止,总] 为码点范围）：传 cursor=next_cursor 续读后文"
+            action = _clip_action("这条消息正文", "传 cursor=next_cursor 续读后文")
         elif keep < n and ts[keep - 1] == ts[keep]:
             out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[keep].msg_key, ts[keep])
             action = "同一秒的消息超出预算：传 cursor=next_cursor 续取，不要改用 before_ts（会漏掉本秒剩下的）"
@@ -481,7 +467,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     hits = [mcp_budget.slim_hit(h, "sender_name", drop) for h in res["hits"]]
     more = res.pop("more", False)                   # 用例：还有更早的命中（边界那一秒已给全）
     n = len(hits)
-    first_len = len(hits[0]["content"]) if n and isinstance(hits[0].get("content"), str) else 0
+    first_len = mcp_budget.body_len(hits[0]) if n else 0
 
     def build(keep: int, seg_end: int | None = None) -> dict:
         """前 keep 条命中（keep=1 时第一条可只给 `[start, seg_end)` 一段）的完整响应。页尾在秒边界上
@@ -489,7 +475,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
         给复合游标 next_cursor 并标 over_budget（ADR-0005）。"""
         shown = hits[:keep]
         if keep and (start or seg_end is not None):
-            shown = [_clip_content(shown[0], start, seg_end), *shown[1:]]
+            shown = [mcp_budget.clip_content(shown[0], start, seg_end), *shown[1:]]
         out = dict(res)
         out["hits"], out["total"] = shown, keep
         out["truncated"] = keep < n or (seg_end is not None and seg_end < first_len)
@@ -498,7 +484,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
         action = None
         if seg_end is not None and seg_end < first_len:
             out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[0][1], raw[0][0], seg_end)
-            action = "第一条正文自身超出预算，只给了一段（content_range=[起,止,总] 为码点范围）：传 cursor=next_cursor 续读后文"
+            action = _clip_action("第一条正文", "传 cursor=next_cursor 续读后文")
         elif keep < n and ts[keep - 1] == ts[keep]:
             out["over_budget"], out["next_cursor"] = True, _cursor_at(raw[keep][1], raw[keep][0])
             action = "同一秒的命中超出预算：传 cursor=next_cursor 续取，不要改用 before_ts（会漏掉本秒剩下的）"
@@ -546,7 +532,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
         _with_index_note(res, account)
     res["untrusted"] = True
     res_next, res_hint = res.pop("next_offset", None), res.get("hint")
-    first_len = len(hits[0]["content"]) if n and isinstance(hits[0].get("content"), str) else 0
+    first_len = mcp_budget.body_len(hits[0]) if n else 0
 
     def build(keep: int, seg_end: int | None = None) -> dict:
         """留前 `keep` 条（最相近的；`keep=1` 时那条可只给 `[0, seg_end)` 一段）的完整响应：
@@ -554,7 +540,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
         out = dict(res)
         shown = hits[:keep]
         if seg_end is not None:
-            shown = [_clip_content(shown[0], 0, seg_end), *shown[1:]]
+            shown = [mcp_budget.clip_content(shown[0], 0, seg_end), *shown[1:]]
         out["hits"], out["total"] = shown, keep
         clipped = seg_end is not None
         out["truncated"] = keep < n or clipped
@@ -571,8 +557,9 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
             out["hint"] = page.hint
         if clipped:
             out["hint"] = mcp_budget.truncation_hint(
-                "第一条正文自身超出预算，只给了开头一段（content_range=[起,止,总] 为码点范围）："
-                "用 get_message_context(contact, msg_key=该条) 取全文（它超长时带 cursor 续读）",
+                _clip_action("第一条正文",
+                             "用 get_message_context(contact, msg_key=该条) 取全文（它超长时带 cursor 续读）",
+                             "开头一段"),
                 existing=out.get("hint") if keep < n else res_hint)
         return out
 
@@ -581,9 +568,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     (keep,) = mcp_budget.fit_axes((mcp_budget.Axis(n, 1, 1 if n else 0),), lambda c: build(*c))
     seg_end = None
     if n and not mcp_budget.within_budget(build(keep)) and first_len > 1:
-        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(first_len, 1, 1),),
-                                      lambda c: build(1, c[0]))
-        keep, seg_end = 1, take
+        keep, seg_end = 1, mcp_budget.cut_first_body(first_len, 0, lambda end: build(1, end))
     return build(keep, seg_end)
 
 
@@ -665,7 +650,7 @@ def get_message_context(contact: str, msg_key: str | None = None, before: int = 
     # 邻居按离目标的远近取（同距先前文）：预算只丢最远的，两侧大致对称
     near = sorted([(len(pre) - i, 0, i) for i in range(len(pre))]
                   + [(j + 1, 1, j) for j in range(len(post))])
-    first_len = len(anc[0]["content"]) if isinstance(anc[0].get("content"), str) else 0
+    first_len = mcp_budget.body_len(anc[0])
     ctx_ts = raw[first]["time"]                  # 第一个目标的时间（unix 秒）：「前文」从它之前往前读
 
     def build(a: int, n: int, seg_end: int | None = None) -> dict:
@@ -678,14 +663,14 @@ def get_message_context(contact: str, msg_key: str | None = None, before: int = 
         post_k = sorted(j for _, side, j in picked if side == 1) if not more_targets else []
         shown = anc[:a]
         if start or seg_end is not None:
-            shown = [_clip_content(shown[0], start, seg_end), *shown[1:]]
+            shown = [mcp_budget.clip_content(shown[0], start, seg_end), *shown[1:]]
         out = dict(res)
         out["messages"] = [pre[i] for i in pre_k] + shown + [post[j] for j in post_k]
         dropped = len(pre) + (0 if more_targets else len(post)) - len(pre_k) - len(post_k)
         actions: list[str] = []
         if cut and seg_end is not None:
             out["over_budget"], out["next_cursor"] = True, _cursor_at(anc_at[0][0], anc_at[0][1], seg_end)
-            actions.append("目标正文自身超出预算，只给了一段（content_range=[起,止,总] 为码点范围）：传 cursor=next_cursor（与原 msg_key/at 同传）续读后文")
+            actions.append(_clip_action("目标正文", "传 cursor=next_cursor（与原 msg_key/at 同传）续读后文"))
         elif a < len(anc):
             out["over_budget"], out["next_cursor"] = True, _cursor_at(*anc_at[a])
             actions.append("目标多到超出预算：传 cursor=next_cursor（与原 at 同传）续取剩下的目标")
@@ -710,9 +695,8 @@ def get_message_context(contact: str, msg_key: str | None = None, before: int = 
                                lambda c: build(*c))
     seg_end = None
     if not mcp_budget.within_budget(build(a, n)) and first_len - start > 1:
-        (take,) = mcp_budget.fit_axes((mcp_budget.Axis(first_len - start, 1, 1),),
-                                      lambda c: build(1, 0, start + c[0]))
-        a, n, seg_end = 1, 0, start + take
+        a, n, seg_end = 1, 0, mcp_budget.cut_first_body(first_len, start,
+                                                         lambda end: build(1, 0, end))
     return build(a, n, seg_end)
 
 

@@ -80,7 +80,10 @@ MCP 与 CLI 同源（`usecases.index_state(account).note(…)`，只把命令名
 MCP 与 CLI 两个入口共享的一层：参数归一化、账号/会话解析、结果形状只在此实现一次。
 `usecases/__init__.py` 是**对外重导出面**（`usecases.xxx`）；子模块之间互调经定义模块的属性
 （`_core.ChatContext` / `uc_media.message_media` 等），没有包级查名 seam，测试用合成数据走真实
-core + 用例而不从包上替换用例函数。出处：`usecases/__init__.py`、
+core + 用例而不从包上替换用例函数。
+参数归一化的例外是有意的：`cursor` / `msg_key` / `at` 的空串按「没给」处理（模型常把不用的参数填成 `""`），
+**不**适用 `norm_text`「空串是错误」的规则——那条只管 `contact` / `account` 这类会因空串而静默扩大范围的参数
+（出处：`usecases/retrieve.py` 的 `search_history` / `message_context`）。出处：`usecases/__init__.py`、
 [docs/adr/0003-usecases-module-seam.md](docs/adr/0003-usecases-module-seam.md)。
 
 ## 篇幅预算（response budget）
@@ -133,8 +136,12 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 `tasks.update(rows=)` 写进度（本轮已处理行数，单调递增；**尽力而为**——注册表写不进去只丢这一次上报，不中止 runner、不把已提交的任务记成失败），跑完由 runner 返回值覆盖为终值。`_harvest()`
 按 PID 存活（`pid_alive`）、进程启动时刻（防 PID 复用）与 24 小时心跳过期把死掉的 `running` 收割为
 `failed`（无 `interrupted` 枚举值），不会误杀另一进程正在跑的任务。注册表文件读不出来（损坏 / 权限）时 `status()` 抛 `HomeUnavailable`，不答「空 / 未知任务」（文件缺失才是空表）。收尾写盘失败时终态（runner 成功就是 `done` 并保留 `rows`）先记在本进程内存里，
-本进程下一次 `status()` / `running()`（`get_task_status` 走这里）、任何注册表写入或（常驻 MCP 进程）任何一次工具调用时补写落盘。**任务登记归 usecases / 运维编排**，
-core 管道只负责执行。同步执行的写盘工作（`media_export` / `chat_export` / `moments_export` / `chat_index` /
+本进程下一次 `status()` / `running()`（`get_task_status` 走这里）、任何注册表写入或（常驻 MCP 进程）任何一次工具调用时补写落盘。**登记分两处**：读取 / 导出类用例（`export` / `vector` / `media_export` / `chat_export` /
+`chat_index` / `moments_export` / `cli_export` / `cli_vector` / `rebuild`）由 usecases 登记（`tasks.start`、
+`tasks.claim`、`_core.in_flight`）；销毁与写库类（`purge` / `purge_chat`、`sync`、`derived_*`、`memory_*`、
+`manual_import`）在 core 内自登记（`tasks.claim`）——它们的登记必须与在飞闸门（purge 的互斥检查，与 `tasks.claim` 共用
+`tasks.json` 的锁）同锁，并先于数据目录与索引库的首次触碰（「先登记、再碰」），放到入口层会在两者之间留出窗口，且 CLI / MCP / WebUI 各入口
+都要各登记一遍。同步执行的写盘工作（`media_export` / `chat_export` / `moments_export` / `chat_index` /
 `cli_export` / `cli_vector` / `rebuild` / `sync` / `derived_ingest` / `derived_edit` / `derived_delete` /
 `memory_add` / `memory_status` / `memory_delete`）经 `tasks.claim` 登记在飞记录，每 10 分钟自刷心跳（退出时删记录失败，就把 `done` / `failed` 终态记进上面那份内存待补写，不让常驻进程名下的 `running` 残留挡住销毁类 24 小时）；销毁类（`purge` /
 `purge_chat`）与它们**双向互斥**——一方在跑时另一方拒绝开始。出处：`tasks.py`、`usecases/chat.py`、`usecases/retrieve.py`、`usecases/foreground.py`（`cli_export` / `cli_vector`）、`usecases/memory.py`（`rebuild`）、`usecases/moments.py`（`moments_export`）。

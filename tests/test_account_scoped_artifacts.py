@@ -199,7 +199,7 @@ def test_media_export_of_two_accounts_writes_separate_files(tmp_path, monkeypatc
     fb = next((artifacts.chat_dir(out, B, cm) / "image" / "2026-09").glob("beef.*"))
     assert ra.image.ok == 1 and rb.image.ok == 1, "B 的图被当成「A 已导出」跳过了"
     assert fa != fb and fa.read_bytes() == a_bytes != fb.read_bytes()
-    assert not (out / cm).exists(), "不应再写旧布局的共享目录"
+    assert not artifacts.legacy_chat_dir(out, cm).exists(), "不应再写旧布局的共享目录"
     assert media.exported_path(out, account=A, chat_md5=cm, kind="image", ts=1789046525,
                                file_key="beef") in (fa, None)
 
@@ -298,7 +298,7 @@ def test_single_account_purge_leaves_other_accounts_and_legacy_alone(two, tmp_pa
 def test_all_accounts_purge_covers_every_account_and_legacy(two, tmp_path):
     out = _purge_seed(two, tmp_path)
     targets = usecases.purge_chat_targets(FRIEND, account=A, all_accounts=True)
-    plan = purge.plan_chat(targets, include_legacy=True)
+    plan = purge.plan_chat(targets, cross_account=True)
     assert sorted(e.account for e in plan.entries) == sorted([A, B])
     purge.execute_chat(plan)
     res = purge.verify_chat(plan)

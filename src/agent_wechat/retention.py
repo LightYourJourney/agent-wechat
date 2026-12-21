@@ -73,10 +73,10 @@ CATALOG: tuple[DataClass, ...] = (
               ("SELECT count(*) FROM fact_evidence", ())),
     DataClass("derived_edited", "人工编辑过的 OCR/ASR 文本", ("derived_text",), NONE,
               "纠正后的文字；重新识别只会得到机器的原始结果",
-              ("SELECT count(*) FROM derived_text WHERE status='edited'", ())),
+              (f"SELECT count(*) FROM derived_text WHERE status='{derived.STATUS_EDITED}'", ())),
     DataClass("derived_deleted", "人工删除过的 OCR/ASR 记录", ("derived_text",), NONE,
               "正文已清空，只剩「用户删过」这个决定",
-              ("SELECT count(*) FROM derived_text WHERE status='deleted'", ())),
+              (f"SELECT count(*) FROM derived_text WHERE status='{derived.STATUS_DELETED}'", ())),
     DataClass("derived_tombstone", "OCR/ASR 删除墓碑", ("derived_tombstone",), NONE,
               "删掉它，重扫会把用户删过的识别结果重新识别出来（复活）",
               ("SELECT count(*) FROM derived_tombstone", ())),
@@ -87,7 +87,7 @@ CATALOG: tuple[DataClass, ...] = (
               needs_column=("messages", messages.SOURCE_GONE_COLUMN)),
     DataClass("derived_auto", "机器识别的 OCR/ASR 文本", ("derived_text",), PARTIAL,
               "可重算，但要 media/ 里的原文件与本机 OCR/ASR 引擎；原文件已清理的算不回来",
-              ("SELECT count(*) FROM derived_text WHERE status='auto'", ())),
+              (f"SELECT count(*) FROM derived_text WHERE status='{derived.STATUS_AUTO}'", ())),
     # ---- 可重建（不展示数量，只做分类；新表必须在这里登记，见 tests/test_retention.py）
     DataClass("messages", "消息与全文索引", (
         "messages", "messages_fts", "msg_short_fts", "short_backfill"), FULL,
@@ -294,6 +294,7 @@ class BackupTable:
     # 校验认它，所以通过 `load_backup` 的文件，`import_manual` 不会在类型上炸。其余列都是 str。
     ints: tuple[str, ...] = ()
     nums: tuple[str, ...] = ()
+    label: str = ""                    # 给人看的名字（`manual` 子命令的计数行）：新表必须填，别在入口另记一份
 
 
 BACKUP_TABLES: tuple[BackupTable, ...] = (
@@ -301,23 +302,24 @@ BACKUP_TABLES: tuple[BackupTable, ...] = (
                 ("claim_id", "account", "chat_id", "claim", "status", "conflicts_with", "note",
                  "created_at", "updated_at"),
                 ("claim_id",), ("claim_id", "account", "claim", "status", "created_at", "updated_at"),
-                ints=("created_at", "updated_at")),
+                ints=("created_at", "updated_at"), label="事实主张"),
     BackupTable("fact_evidence", ("claim_id", "msg_key", "role", "created_at"),
                 ("claim_id", "msg_key"), ("claim_id", "msg_key", "role", "created_at"),
-                ints=("created_at",)),
+                ints=("created_at",), label="事实证据"),
     BackupTable("derived_text",
                 ("derivation_id", "msg_key", "account", "chat_id", "kind", "text", "engine",
                  "engine_version", "source", "quality", "status", "created_at", "edited_at"),
                 ("derivation_id",),
                 ("derivation_id", "msg_key", "account", "chat_id", "kind", "text", "engine",
                  "status", "created_at"),
-                where="status IN ('edited', 'deleted')",
-                ints=("created_at", "edited_at"), nums=("quality",)),
+                where=f"status IN ('{derived.STATUS_EDITED}', '{derived.STATUS_DELETED}')",
+                ints=("created_at", "edited_at"), nums=("quality",),
+                label="人工编辑 / 删除过的 OCR/ASR 记录"),
     BackupTable("derived_tombstone", ("msg_key", "kind", "deleted_at"),
-                ("msg_key", "kind"), ("msg_key", "kind", "deleted_at"), ints=("deleted_at",)),
+                ("msg_key", "kind"), ("msg_key", "kind", "deleted_at"), ints=("deleted_at",),
+                label="OCR/ASR 删除墓碑"),
 )
 _BY_NAME = {t.name: t for t in BACKUP_TABLES}
-_DERIVED_STATUSES = ("auto", "edited", "deleted")
 
 
 @dataclass(frozen=True)
@@ -475,7 +477,7 @@ def load_backup(src: str | pathlib.Path) -> Backup:
                 raise errors.ManualBackupError(f"表 {name} 有必填列为空的记录")
             if name == "fact_claim" and row["status"] not in derived.CLAIM_STATUSES:
                 raise errors.ManualBackupError(f"表 {name} 有未知状态：{row['status']!r}")
-            if name == "derived_text" and row["status"] not in _DERIVED_STATUSES:
+            if name == "derived_text" and row["status"] not in derived.DERIVED_STATUSES:
                 raise errors.ManualBackupError(f"表 {name} 有未知状态：{row['status']!r}")
         clean[name] = rows
     sha = _digest(clean)
@@ -620,7 +622,7 @@ def import_manual(src: str | pathlib.Path, *,
                 con, _BY_NAME["fact_evidence"], back.tables["fact_evidence"], skip=evidence_skip)
             out["derived_text"] = _restore(
                 con, _BY_NAME["derived_text"], back.tables["derived_text"], skip=key_skip,
-                upgrade=lambda cur, new: cur["status"] == "auto")
+                upgrade=lambda cur, new: cur["status"] == derived.STATUS_AUTO)
             out["derived_tombstone"] = _restore(
                 con, _BY_NAME["derived_tombstone"], back.tables["derived_tombstone"], skip=key_skip)
     except sqlite3.IntegrityError as exc:
