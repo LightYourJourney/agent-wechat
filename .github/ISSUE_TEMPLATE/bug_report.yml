@@ -1,0 +1,98 @@
+name: Bug 报告
+description: 行为与文档不符、报错、数据读不出来 / 搜不到 / 导出缺失
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **issue 是公开的。** 请不要贴：聊天正文、联系人备注 / 昵称 / 群名、真实 wxid / 微信号、`@chatroom` 群 id、手机号、
+        数据库密钥（`passphrase.json`）、导出产物（`.db` / HTML / JSONL）、带用户名的本机路径。
+        怎么收集诊断信息并脱敏：[TROUBLESHOOTING.md §0](https://github.com/LightYourJourney/agent-wechat/blob/main/docs/TROUBLESHOOTING.md)。
+        复现请用合成数据（仓库测试里的 `wxid_testacct01`、`/Users/you` 那套）。
+
+        提交前先看一眼 [TROUBLESHOOTING](https://github.com/LightYourJourney/agent-wechat/blob/main/docs/TROUBLESHOOTING.md) 与 [FAQ](https://github.com/LightYourJourney/agent-wechat/blob/main/docs/FAQ.md)。
+        本仓库是作者的自用工具，**不接受 Pull Request**（见 CONTRIBUTING），issue 的处理没有时限承诺。
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 你做了什么、看到了什么（原样的报错文字最有用，先脱敏）。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望的行为
+      description: 你认为应该发生什么；如果和某份文档的说法不符，指出是哪一节。
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 最小的命令 / 工具调用序列。能用合成数据复现的请用合成数据。
+      render: shell
+    validations:
+      required: true
+  - type: dropdown
+    id: entry
+    attributes:
+      label: 入口
+      options:
+        - CLI（agent-wechat …）
+        - MCP 工具（Claude Code / Codex 等客户端调用）
+        - 本地工作台（agent-wechat ui）
+        - 一次性引导（bootstrap）
+        - 说不清 / 多个
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: 你实际运行的环境（INSTALL.md §2.2：项目虚拟环境与全局工具环境是两套）
+      options:
+        - 项目虚拟环境（uv sync / uv run / .venv/bin/…）
+        - 全局工具环境（uv tool install，~/.local/bin/…）
+        - MCP 配置里的 command 指向哪一个我不确定
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: 版本
+      description: |
+        每项一行：代码版本（`git -C <仓库> log --oneline -1`，或 `pyproject.toml` 的 version）、macOS 版本与芯片（`sw_vers -productVersion; uname -m`）、
+        微信版本（微信「关于微信」，或 `defaults read /Applications/WeChat.app/Contents/Info CFBundleShortVersionString`）、
+        Python（`uv run python -V`）、uv（`uv --version`）、是否装了 `[semantic]`。
+      render: text
+      placeholder: |
+        代码版本：
+        macOS / 芯片：
+        微信版本：
+        Python / uv：
+        [semantic]：是 / 否
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏后的诊断输出
+      description: |
+        `agent-wechat status` 与 `agent-wechat doctor` 的输出，**过 TROUBLESHOOTING §0 的 `redact` 过滤后再贴，并逐行通读一遍**
+        （「读取范围:」会回显你写的展示名，「导出产物:」等说明行可能带名字）。MCP 问题另附 `get_account_status` 的返回（同样脱敏）。
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我没有贴聊天正文、联系人 / 群名、真实 wxid / 微信号、密钥、导出产物或带用户名的路径
+          required: true
+        - label: 我看过 TROUBLESHOOTING 与 FAQ，没有找到同样的问题
+          required: true
+        - label: 我没有做过未经说明的改动（改过源码 / 手工删改过 index.db 或数据目录）；如果有，已在上面说明
+          required: false

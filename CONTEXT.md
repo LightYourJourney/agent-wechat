@@ -5,7 +5,19 @@
 便于按词索骥。
 
 ## 账号（account）
-一个已登录微信账号的目录名（形如 `wxid_xxx_abcd`）。出处：`private.py` / `account.py`。
+一个已登录微信账号的目录名，形如 `<微信号>_<hex4>`（默认微信号是 `wxid_xxx`，自己设过微信号的老账号是 `zhangsan_ab12` 这种；
+须字母开头，且目录下有 `db_storage/`）。出处：`private.py`（`ACCOUNT_RE`）/ `account.py`，issue #1。
+
+## 账号目录（artifact namespace）
+导出产物里的账号级目录名 `acct-<16 位 hex>`（账号名的哈希，稳定、不含 wxid 明文）：`media/<账号目录>/<会话md5>/…`、
+`moments/<账号目录>/…`。**与上面的「账号」（微信自己的数据目录名）不是一个东西。** 路径规则唯一来源 `artifacts.py`；
+ADR-0004 之前的 `media/<会话md5>/` 等布局叫**旧布局产物**——归属不明，只识别与提示，不读不改不删。
+出处：`artifacts.py`、[ADR-0004](docs/adr/0004-account-scoped-artifacts.md)。
+
+## 索引状态（index_state）
+检索类工具 / CLI 在 0 命中时按**账号**说明「为什么是 0」：`no_index`（索引还没建）、`account_not_imported`（该账号没导入，别的账号可能有）、
+`building`（导出 / 同步在跑）、`incomplete`（上次同步没完整完成）、`unavailable`（索引读不出来）；`imported` 表示真没有匹配，不附说明。
+MCP 与 CLI 同源（`usecases.index_state(account).note(…)`，只把命令名换成各自入口的）。出处：`usecases/retrieve.py`。
 
 ## 私有产物（private artifact）
 本工具在数据目录 / 导出目标里创建或持有的本地文件与目录：`index.db`、`exclusions.db`、

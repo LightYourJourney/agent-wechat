@@ -1,7 +1,49 @@
 # TROUBLESHOOTING — 故障排查
 
 > 本文档按"症状 → 原因 → 处置"组织。先跑 `agent-wechat status` 与
-> `get_account_status`（MCP）看链路卡在哪一层，再对照本文。
+> `get_account_status`（MCP）看链路卡在哪一层，再对照本文。要提 issue 先读 §0。
+
+## 0. 提 issue 前：收集脱敏诊断信息
+
+**issue 是公开的**：不要贴聊天正文、联系人备注 / 昵称 / 群名、真实 wxid / 微信号、`@chatroom` 群 id、手机号、数据库密钥、
+导出产物、带用户名的本机路径（同 [.github/SECURITY.md](../.github/SECURITY.md)）。下面这些命令的输出**默认就带**其中几样，贴之前必须过滤并**通读一遍**。
+
+**要收集的**（都是只读命令；`status` / `doctor` 不会改任何东西）：
+
+```bash
+command -v agent-wechat                                        # 用的是哪个环境：…/.local/bin = 全局工具；…/.venv/bin = 项目虚拟环境（INSTALL.md §2.2）
+sw_vers -productVersion; uname -m                              # macOS 版本、芯片
+defaults read /Applications/WeChat.app/Contents/Info CFBundleShortVersionString   # 微信版本（只读 Info.plist；也可在微信「关于微信」里看，完整版本号形如 4.1.13.63）
+git -C ~/agent-wechat log --oneline -1                         # 你跑的代码版本（或 `agent-wechat` 的 pyproject 版本）
+agent-wechat status                                            # 登录态 / 账号 / 密钥缓存（--verify-keys 另加 HMAC 校验，输出同样形状）
+agent-wechat doctor                                            # 只读健康诊断，JSON；先看 `problems` 数组
+```
+
+**脱敏过滤**（macOS 的 `sed -E`；把输出都过一遍再贴）：
+
+```bash
+redact() {
+  sed -E \
+    -e "s#$HOME#~#g" \
+    -e 's#(/Users|/private|/var|/Volumes|/tmp)/[^ ",)]*#<路径>#g' \
+    -e 's#[A-Za-z][A-Za-z0-9_-]*_[0-9a-f]{4}#<账号目录>#g' \
+    -e 's#acct-[0-9a-f]{16}#acct-<hash>#g' \
+    -e 's#[0-9a-f]{32}#<md5>#g' \
+    -e 's#[A-Za-z0-9_-]+@chatroom#<群>@chatroom#g'
+}
+{ agent-wechat status 2>&1; agent-wechat doctor 2>&1; } | redact
+```
+
+它把账号目录（`<微信号>_<hex4>`，含自定义微信号）、用户目录下的路径、32 位 hex（会话 md5 / 密钥形态）、群 id 都换成占位符。**它不是保证**：
+
+- 自定义微信号 / 备注 / 群名若出现在**别的行**（例如 `status` 的「读取范围:」会**原样回显** `AGENT_WECHAT_DENY` 里写的展示名，「导出产物:」「索引库:」说明行）
+  不一定被换掉——逐行读一遍，看到真名就手动涂掉；
+- `doctor` 的 `problems` 文案可能带你的表名 / 库名（如 `message/message_N.db`，这类是文件名、不敏感）和计数，不带正文；
+- 不要贴 `purge` 预览的完整输出（有路径与各类记录数量，必要时只贴报错那几行）；
+- **账号识别问题（`本机账号: （无）`）**：贴 `status` 的「本机账号」那几行即可——「未识别的子目录」本来就只给形状（字母→`a`、数字→`0`），不含微信号；
+- 日志 `~/.agent-wechat/sync.log` 只记计数不写正文，但仍先看一眼再贴。
+
+要最小复现：用仓库测试里的合成夹具（`wxid_testacct01`、`/Users/you` 那套），不要用真实数据。
 
 ## 1. 引导（bootstrap）相关
 
@@ -169,7 +211,8 @@ LIKE 全表扫描——看 `doctor` 的 `fts.short` 是否已补全；补建期�
 **症状**：bootstrap HMAC 全失败 / `inspect` 报错 / 导出内容异常。
 
 **背景**：本项目按微信 4.1.13.63 实测；微信升级后库结构、加密参数甚至密钥派生路径
-都可能变化——**属"因版本而异"范畴，不要假设兼容**。
+都可能变化——**属"因版本而异"范畴，不要假设兼容**。哪些版本 / 系统 / 芯片 / Python 有依据、哪些**未验证**，
+见 [INSTALL.md](INSTALL.md) §4.1 兼容性矩阵；你在新组合上跑通或没跑通，欢迎按 §0 脱敏后开 issue 补充。
 
 **处置**：
 
@@ -192,7 +235,11 @@ LIKE 全表扫描——看 `doctor` 的 `fts.short` 是否已补全；补建期�
 
 ### 5.3 MCP 工具在 Agent 中不可见
 
-- Claude Code：确认 `.mcp.json` 中 `command` 的路径（直调形态，见 `.mcp.json.example`）或 `--directory`（`uv run` 形态）指向实际仓库；重启会话
+- Claude Code：确认 `.mcp.json` 中 `command` 的路径（直调形态，见 `.mcp.json.example`）或 `--directory`（`uv run` 形态）指向实际仓库；重启会话。
+  全局形态的 `command` 要写 `agent-wechat-mcp` 的**绝对路径**（`~` 不展开）；仓库被挪走后 `--editable` 的全局命令会失效（INSTALL.md §2.2）
+- 工具在、但提示「未安装语义检索组件」：依赖装进了**另一个环境**（项目 `.venv` 与 `uv tool` 的全局环境各自独立），到 MCP 配置实际用的那个环境里装，
+  再重启客户端（INSTALL.md §2.2 / §6）
+- CLI 能搜到、MCP 搜不到：两边的 `AGENT_WECHAT_HOME` 不一致（MCP 配置的 `env` 与终端环境变量），或账号不同——对比 `get_account_status` 与 `agent-wechat status`
 - Codex：确认 `~/.codex/config.toml` 的 `[mcp_servers.agent-wechat]` 段无重复
 - 手动验证 Server 本身：见 TOOLS.md 底部的 stdio 测试方法
 
@@ -240,7 +287,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | 模型缓存缺失时构建报错 | 首次使用需要本地模型 | `vector-build` 首次会下载约 95MB；离线环境请先准备好缓存 |
 | 构建报「嵌入模型加载失败（模型缓存可能已损坏）」 | 模型文件损坏（下载中断、磁盘问题） | 删除 `~/.agent-wechat/models/` 后重跑 `vector-build` 重新下载 |
 | 构建报「向量索引正被另一条构建写入，本次未执行」 | MCP、CLI `vector-build` 与 `sync` 的向量阶段同一时刻只允许一个 | 等正在跑的那个结束再重试 |
-| `degraded` 里有 `semantic_ann`：「全局语义检索没用上近似索引（…）」 | 向量数 ≥ 5 万的账号做不限会话的检索，近似索引没装（usearch）/ 还没建 / 已过期（建好之后向量有增删）/ 校验不符或条数对不上（文件损坏）/ 读不了 | 结果不受影响，只是慢；没装就 `uv sync --extra semantic`，其余跑一次 `vector-build`（增量即可）刷新——变动不多时几秒就地增删，文件坏了自动整份重建 |
+| `degraded` 里有 `semantic_ann`：「全局语义检索没用上近似索引（…）」 | 向量数 ≥ 5 万的账号做不限会话的检索，近似索引没装（usearch）/ 还没建 / 已过期（建好之后向量有增删）/ 校验不符或条数对不上（文件损坏）/ 读不了 | 结果不受影响，只是慢；没装就在**该命令 / MCP 所用的环境**里装（项目 venv：`uv sync --extra semantic`；全局命令：`uv tool install --editable "<仓库>[semantic]"`，INSTALL.md §2.2），其余跑一次 `vector-build`（增量即可）刷新——变动不多时几秒就地增删，文件坏了自动整份重建 |
 | `degraded` 里有 `semantic_stale`：「向量索引落后于消息库：N 条较新的消息还没有向量…」 | 导出之后没再构建向量（水位线之后还有没扫过的消息），或有内容变更还在重嵌队列里；这些消息关键词搜得到、语义搜不到 | 跑一次 `vector-build`（增量即可）；同步（sync）的向量阶段也会补 |
 | `semantic_ann` 说明里有「近似索引上次构建失败：…」，或 `vector-status` 的 `ann.accounts.<账号>.error` | 上次构建末尾刷新近似索引失败（磁盘满、权限等），原因已脱敏记下 | 按原因修好（多半是数据目录的空间 / 权限）后再跑一次 `vector-build`；成功即清掉这条记录 |
 | `vector-status` 的 `ann.accounts.<账号>.state` | `present` 可用；`stale` 向量变过、等下一次构建；`missing` 还没建；`below_threshold` 向量不到 5 万（不建，也不提示）；`invalid` 元数据坏 / 别的模型或格式 / 大小或 sha256 不对 | `stale` / `missing` / `invalid` 跑一次 `vector-build` 即可；`below_threshold` 不用管 |
@@ -261,7 +308,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | `key_invalid` | 解密失败（sqlcipher/密钥） | 重新 bootstrap；确认微信升级过 |
 | `source_unavailable` | 微信数据目录/分片读不到（含快照复制失败；密钥校验通过但库页损坏也归这里） | 检查完整磁盘访问权限与容器路径；库页损坏时重试一次 |
 | `index_unavailable` | 索引库打不开 / 迁移失败 | 看 `doctor` 的 schema 段；必要时恢复备份 |
-| `vector_unavailable` | 消息已同步，向量阶段失败（含**没装**可选组件 `[semantic]` 的情形） | 没装语义检索组件时先装：`uv sync --extra semantic`（或 INSTALL.md §2.1 的安装方式）；否则准备本地模型缓存后重跑 `vector-build` |
+| `vector_unavailable` | 消息已同步，向量阶段失败（含**没装**可选组件 `[semantic]` 的情形） | 没装语义检索组件时先装（装进**这条命令所在的环境**：项目 venv `uv sync --extra semantic`；全局命令 `uv tool install --editable "<仓库>[semantic]"`，见 INSTALL.md §2.2）；否则准备本地模型缓存后重跑 `vector-build` |
 | `vector_busy` | 消息已同步；另一个向量构建（MCP `build_vector_index` / CLI `vector-build`）正持有构建锁，本轮跳过向量阶段。**算成功**（`ok: true`、退出码 0） | 不用处理，下一轮会补上；想立刻补就等那个构建结束后跑 `vector-build` |
 | `disk_low` | 可用空间 < 200 MB | 清理磁盘 |
 | `concurrent` | 另一个同步在跑（全局锁），或正在执行 `purge` | 等它结束；`doctor --account <账号>` 看 `sync_state`（本次不覆盖） |

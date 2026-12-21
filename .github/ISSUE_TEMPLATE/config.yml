@@ -1,0 +1,12 @@
+# 模板选择页的配置。安全问题不走公开 issue；其余先看文档再开。
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞（私密报告，不要开公开 issue）
+    url: https://github.com/LightYourJourney/agent-wechat/security/advisories/new
+    about: 可利用的细节、密钥 / 数据泄露路径请用 GitHub 私密漏洞报告。
+  - name: 故障排查（先看这个）
+    url: https://github.com/LightYourJourney/agent-wechat/blob/main/docs/TROUBLESHOOTING.md
+    about: 常见症状 → 原因 → 处置；提 issue 前的脱敏诊断信息收集方法在 §0。
+  - name: 常见问题
+    url: https://github.com/LightYourJourney/agent-wechat/blob/main/docs/FAQ.md
+    about: 数据去向、多账号、清理范围、支持的微信版本等。

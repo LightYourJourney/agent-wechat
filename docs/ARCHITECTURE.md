@@ -20,6 +20,7 @@
 ```
 src/agent_wechat/
 ├── private.py      私有产物：路径常量与账号目录解析 + 容器/位置写闸门 + 私有文件族/目录树加固（0600/0700）+ 原子写（安全/策略拒绝抛 `PrivateArtifactRefused`）
+├── artifacts.py    导出产物的账号级定位规则（`{out}/acct-<哈希>/{chat_md5}/…`，**唯一来源**，ADR-0004）；旧布局只识别、提示，不读不改不删
 ├── account.py      登录态检测：pgrep -x -u <当前用户> WeChat + lsof -n -P 判定当前账号
 ├── keys.py         passphrase 缓存、PBKDF2 派生、page1 HMAC 自验证
 ├── bootstrap.py    lldb 断点捕获 passphrase（唯一 sudo 环节）
@@ -267,7 +268,7 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
      + 精确主机 `wxapp.tc.qq.com`）→ WX-ISAAC64 解密
   → 正文媒体（含视频封面）：sns_media.resolve_post_media（探测上次产物 → 取件 → 魔数 / 完整性 → 落盘）
   → 评论表情 / 图片：sns_media.resolve_comment_media（表情走贴纸 CDN 的 media.fetch_cdn_bytes）
-  → moments_html.render → 单文件 HTML 落 $AGENT_WECHAT_HOME/moments/index.html（`--out` 可改）
+  → moments_html.render → 单文件 HTML 落 $AGENT_WECHAT_HOME/moments/<账号目录>/index.html（`--out` 可改；路径规则唯一来源 `artifacts.py`，ADR-0004）
 ```
 
 产物页首固定标注「这是微信本地缓存窗口，不是完整历史」——`createTime` 覆盖的只是

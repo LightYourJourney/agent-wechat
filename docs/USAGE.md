@@ -2,6 +2,11 @@
 
 > 本文档面向使用者，覆盖典型场景与工作流：读取近期记录、生成回复建议、全量导出、
 > 检索历史（关键词与语义）。工具参数与返回结构的完整说明见 [TOOLS.md](TOOLS.md)。
+>
+> **关于文中的「本机实测」数字**：它们是作者在**自己的机器**（Apple M3 8 核 / 16 GB / APFS，微信 4.1.13.63，见
+> [audit/phase-03-acceptance-report.md](audit/phase-03-acceptance-report.md) §1）上、**注明日期的那一次**测得的历史数据，
+> 没有在别的机型 / 微信版本上复测，也不随版本更新；对照版本用日期查 [CHANGELOG.md](CHANGELOG.md)
+> （0.1.0 = 2026-09-10，0.5.0 / 0.6.0 = 2026-12-18，0.6.1 = 2026-12-20）。**示例输出里的计数也是示例**，不是验收基线。
 
 ## 0. 两种使用方式
 
@@ -132,8 +137,10 @@ agent-wechat export --full
     test_rewrites_are_caught_by_the_audit_pass_but_not_by_forward_scan` 把这两半
     （前向看不见 / 回看能看见）都钉住了。
 
-**规模参考（本机实测）**：约 500MB 加密源库、84.1 万条消息 / 772 个会话，
-全量约 1.5-2 分钟；微信在线时的增量更新秒级完成。
+**规模参考（历史测量，不是承诺）**：约 500MB 加密源库、84.1 万条消息 / 772 个会话，首次全量约 1.5-2 分钟
+（**0.1.0，2026-09-10，作者本机**，当时的实现）。较新的一次：Phase 03 验收（2026-11-24，Apple M3 8 核 / 16 GB，77.7 万条，
+测试期间机器负载 load average 10–14）首次全量 **56 s**、增量 **2.6 s**、`--full` 重扫 12.5 s
+（[audit/phase-03-acceptance-report.md](audit/phase-03-acceptance-report.md) §2.4）；之后版本没有重测。微信在线时的增量更新秒级完成。
 
 ## 4. 场景四：语义检索（关键词记不全时）
 
@@ -247,7 +254,7 @@ agent-wechat moments export
 # 覆盖：2013-02 ~ 2026-09（微信本地缓存窗口，非完整历史）
 # 媒体：已下载 0 / 未下载 5304 / 失败 0
 # 评论表情/图片：已下载 0 / 未下载 440 / 失败 0
-# 产物：/Users/you/.agent-wechat/moments/index.html
+# 产物：/Users/you/.agent-wechat/moments/<账号目录>/index.html
 
 # 限定月份（逗号分隔 YYYY-MM）；--chat 按**作者**筛选（名字或 wxid），不是「会话」
 agent-wechat moments export --months 2026-01,2026-02 --chat 小李

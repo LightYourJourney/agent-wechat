@@ -559,10 +559,10 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 ```
 
 - 嵌入在本机 CPU 完成（fastembed + `BAAI/bge-small-zh-v1.5`），**聊天内容不外发**。
-- 语义检索是**可选安装项**（`uv sync --extra semantic`）。没装时 `semantic_search` 返回 `VectorError`「未安装语义检索组件」；本工具照常登记任务，错误体现在 `get_task_status` 的 `status: "failed"` / `error` 里；`search_messages` 的 `hybrid` 仍查关键词和已有的 OCR/ASR 派生文本，并在 `degraded` 里说明。
+- 语义检索是**可选安装项**（项目虚拟环境 `uv sync --extra semantic`；全局工具环境 `uv tool install --editable "<仓库>[semantic]"`——装进 MCP 配置实际使用的那个环境，见 INSTALL.md §2.2 / §6）。没装时 `semantic_search` 返回 `VectorError`「未安装语义检索组件」；本工具照常登记任务，错误体现在 `get_task_status` 的 `status: "failed"` / `error` 里；`search_messages` 的 `hybrid` 仍查关键词和已有的 OCR/ASR 派生文本，并在 `degraded` 里说明。
 - 模型仅首次下载（约 95MB，存于 `~/.agent-wechat/models`），之后一律从本地缓存加载：
   **运行期不发起任何网络请求**。若想让缓存缺失时直接报错而不是回退下载，可设 `HF_HUB_OFFLINE=1`。
-- 全量构建实测约 2.5–3 小时（84 万条消息 → 68 万向量；2026-09-11 真机，含多次中断续跑）——
+- 全量构建实测约 2.5–3 小时（84 万条消息 → 68 万向量；2026-09-11 作者本机真机，含多次中断续跑；Phase 03（2026-11-24，Apple M3 / 16 GB）只按抽样吞吐 86–94 条/s 估算全量约 2.1–2.9 小时、认为这个数仍是合理上限，没有重跑整套全量，见 audit/phase-03-acceptance-report.md §2.6）——
   插入成本随索引增大而上升，后期显著慢于前期。**中断/崩溃后重跑自动从水位线续传，随时可停
   ——这条对「不带 `rebuild` 的续跑」成立**：`rebuild: true` 会**重置进度**（见下），中断后
   重跑同一条 rebuild 命令要从头再来。

@@ -1,0 +1,54 @@
+name: 功能建议
+description: 想要的新能力或行为调整（本仓库是自用工具，采纳与否由维护者决定）
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先说明边界：本项目**只读本人已登录账号的本机数据**，不会考虑读取他人账号、联网上传聊天内容、绕过本地权限保护之类的功能；
+        也**不接受 Pull Request**（见 CONTRIBUTING），采纳的建议由维护者实现。
+        请不要贴聊天正文、联系人 / 群名、真实 wxid、密钥或带用户名的路径——用合成例子说明。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么问题
+      description: 先写场景和现在的做法（「我现在要……，只能……，很麻烦 / 做不到」），不要直接写方案。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你设想的做法
+      description: 命令 / MCP 工具 / 参数长什么样；输入输出的例子（合成数据）。
+    validations:
+      required: false
+  - type: textarea
+    id: privacy
+    attributes:
+      label: 数据与隐私影响
+      description: 它会新写哪些文件、返回哪些聊天内容进 Agent 会话、会不会发起网络请求？（现有的三条零网络例外见 docs/SECURITY.md §1。）
+    validations:
+      required: true
+  - type: dropdown
+    id: entry
+    attributes:
+      label: 希望出现在哪
+      multiple: true
+      options:
+        - CLI
+        - MCP 工具
+        - 本地工作台
+        - 文档
+        - 不确定
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我看过 README、USAGE、TOOLS 与 FAQ，现有功能做不到
+          required: true
+        - label: 我没有贴任何真实聊天内容 / 账号标识 / 密钥
+          required: true
