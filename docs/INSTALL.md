@@ -314,7 +314,7 @@ agent-wechat doctor                             # 看 schema / 问题清单
 `git checkout <旧版本>`，`purge --index`（预览会再次列出人工记录）后重跑 `export`，再 `manual import`（§10.3）。
 导出产物目录（`media/`、`moments/`）不受 schema 影响。
 
-### 8.2 0.6.x → 本轮质量改进（0.6.1 之后、尚未发版的改动）
+### 8.2 0.6.x → 0.7.0
 
 > 下面按「从代码核实的事实」写：对照了 `fb34cbb`（0.6.1）到当前的 `src/agent_wechat/migrations.py`、`store.py`、`vector.py`、
 > `exclusions.py` 的改动，以及 [ADR-0004](adr/0004-account-scoped-artifacts.md)、[ADR-0005](adr/0005-same-second-pagination.md)
