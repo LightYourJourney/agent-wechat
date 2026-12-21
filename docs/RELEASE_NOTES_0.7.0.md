@@ -21,7 +21,7 @@
 | 检索 `truncated` 语义收窄 | 片段截短不再置 `truncated`（看 `snippet_clipped`）；语义一路取满窗口不再置 `truncated`（看 `window_exhausted`） | 依赖旧语义的脚本改看新字段 |
 | 复合游标分页（ADR-0005） | 同一秒消息过多或单条超长时，返回 `next_cursor` 而不是一次给全 | Agent 按 `next_cursor` 续取（server instructions 与截断时的 `hint` 已说明）；页尾在秒边界时 `next_before_ts` 照旧 |
 | 0 命中说明 `index_state` | 替代「本地索引为空」提示 | 无 |
-| 任务注册表损坏时销毁类操作拒绝执行 | `tasks.json` 损坏后 `purge` 会拒绝，直到手工处理 | 按提示确认没有任务在跑后删除 `tasks.json` 再重试（TROUBLESHOOTING §2.7） |
+| 任务注册表损坏时销毁类操作拒绝执行 | `tasks.json` 损坏后 `purge` 会拒绝，直到手工处理 | 按提示确认没有任务在跑后删除 `tasks.json` 与留底 `tasks.json.unreadable`（非销毁操作遇到坏文件会把它改名留底、不再直接覆写；留底在时 `purge` 同样拒绝）再重试（TROUBLESHOOTING §2.7） |
 
 ## 索引与数据迁移
 

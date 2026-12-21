@@ -273,6 +273,10 @@ def diagnose(account: str | None = None) -> dict:
             "running": sum(1 for r in recs.values() if r.get("status") == "running"),
             "failed": sum(1 for r in recs.values() if r.get("status") == "failed"),
         }
+    if tasks.quarantine_file().exists():
+        out["problems"].append(
+            f"任务注册表曾损坏、已改名留底：{tasks.quarantine_file()}（确认没有任务在跑后删除它；"
+            "它在时 purge 拒绝执行）")
 
     if not store.DB_PATH.exists():
         return out

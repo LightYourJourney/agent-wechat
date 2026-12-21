@@ -15,6 +15,7 @@
 ├── exclusions.db-wal / -shm / -journal # 排除清单也是 WAL（`-wal` 里可能有还没 checkpoint 的墓碑，与基库同样不可重建）
 ├── tasks.json              # 导出长任务的状态与进度（已结束的最多留 200 条、30 天；purge --chat 删掉指名该会话的已结束记录）
 ├── tasks.json.lock         # tasks.json 的跨进程锁（空文件）
+├── tasks.json.unreadable   # 仅在 tasks.json 损坏时出现：坏文件的改名留底；它在时 purge 拒绝，确认无任务在跑后手工删除
 ├── sync.lock               # sync 的全局互斥锁（空文件）
 ├── derived.lock            # 本地 OCR/ASR 识别（derived ingest）的互斥锁（空文件）
 ├── vector_build.lock       # 向量构建的跨进程互斥锁（MCP build_vector_index / CLI vector-build / sync 向量阶段；空文件）

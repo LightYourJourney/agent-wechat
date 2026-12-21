@@ -31,6 +31,9 @@
   ANN 残留重跑可收敛；`--all-accounts` 按磁盘枚举 `media/acct-*/<会话>`；备份逐列类型校验、孤儿证据跳过计数；
   成功的整账号导出清掉 `index_state` 的 `incomplete`；`semantic_search` 整份响应按预算裁剪；目标分页时 hint 指向可执行的续读；
   游标篡改 / 偏移错位校验，`cursor=""` 视为未给；合成测试默认把微信账号目录根指向不存在的临时路径。
+- **终审 C**（[报告](audit/quality-10-review-c-fixes.md)）：非销毁登记遇到损坏的 `tasks.json` 先改名留底为 `tasks.json.unreadable` 再建新表，不再直接覆写
+  （别的进程的在飞记录不会被抹掉）；留底在时 `purge` 仍拒绝、`doctor` 报出；注册表读不出来时 `get_task_status` 只答本进程自己的任务；
+  进度上报写失败不再丢 `skipped` / `degraded` / `processed`；显式 `--account` 不再清账号缓存；旧布局识别只认 32 位 hex 目录。
 - **性能**：工具定义估算 token −4.9%；`bench_media_budget` 完整序列化 457 → 约 426 次、耗时约 −33%（门槛 600 未变）；`wechat-reply` 改渐进读取。
 - **架构**（[ADR-0006](adr/0006-module-boundaries-phase06.md)）：`cli.main` 拆为 `build_parser` / `_check_purge_args` / `main`；预算取舍 `_fit_ordered`、回填排除 guard、用例层异常翻译各收成一处。
 - **测试与 CI**：修复 4 处静默失效的断言；新增合成全流程 e2e、CLI / MCP / WebUI 一致性、固定种子性质测试；CI 新增 `package` 任务与
