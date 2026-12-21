@@ -3,6 +3,58 @@
 > 本仓库已公开，但**不接受外部 Pull Request**——它首先是作者的自用工具，流程按单人开发
 > 设计（合规背景见 [SECURITY.md](SECURITY.md) §5）。本文面向"未来的自己"与本地协作者。
 
+## 0. 先看这个：能做什么、怎么快速上手
+
+**欢迎的**：[Issue](https://github.com/LightYourJourney/agent-wechat/issues)——bug 报告、功能建议、兼容性报告（你在别的微信 / macOS / 芯片 / Python 组合上
+跑通或没跑通，补进 [INSTALL.md](INSTALL.md) §4.1 兼容性矩阵）。模板在 `.github/ISSUE_TEMPLATE/`；**附材料前先脱敏**（怎么收集、怎么过滤见
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md) §0），安全问题走私密漏洞报告（[.github/SECURITY.md](../.github/SECURITY.md)）。
+
+**不接受的**：外部 Pull Request。这不是对贡献者的态度问题，而是流程按单人开发设计（提交钩子、门禁基线、安全扫描都假设一个维护者），
+也避免外部代码进入一个读取聊天明文与密钥的工具。`.github/PULL_REQUEST_TEMPLATE.md` 写的是同一条政策与维护者自己的提交清单；
+需要改动的想法请开 Issue 讨论，由维护者实现。
+
+**读代码的顺序**（15 分钟定位模块）：
+
+| 你想知道 | 看哪里 |
+|---|---|
+| 这个词是什么意思（账号 / 会话 / 分片 / 水位线 / 用例…） | [CONTEXT.md](../CONTEXT.md) 领域词表 |
+| 整体怎么分层、数据怎么流 | [ARCHITECTURE.md](ARCHITECTURE.md) §1（原则）、§2（**模块逐个说明**）、§3（数据流） |
+| 为什么这么设计 | [docs/adr/](adr/)：0001 私有产物模块、0002 响应预算、0003 用例层接缝、0004 账号级产物目录、0005 同秒复合游标分页 |
+| 表结构、重建能力、人工数据 | [DATA_MODEL.md](DATA_MODEL.md)（§15 分类的唯一来源是 `retention.py`） |
+| 一个 MCP 工具的参数与返回 | [TOOLS.md](TOOLS.md)（`tests/test_tools_doc.py` 与 `mcp_server.py` 逐参数对账） |
+| 一个 CLI 子命令的参数 | `cli.py`（`tests/cli_defaults.json` 是默认值快照）；说明见 [USAGE.md](USAGE.md) |
+| 某次质量审计查了什么、留了什么风险 | [audit/](audit/)（`quality-*.md` 是 0.6.1 之后的一轮；`phase-0*.md` 是更早的审计与验收） |
+
+仓库顶层：
+
+```
+agent-wechat/
+├── README.md  CONTEXT.md  LICENSE  pyproject.toml  uv.lock
+├── .mcp.json.example  .codex/config.toml.example   MCP 配置模板（复制成 .mcp.json / config.toml 再改路径）
+├── src/agent_wechat/   核心包——模块职责见 ARCHITECTURE.md §2；入口只有 cli.py 与 mcp_server.py，业务在核心模块与 usecases/
+├── tests/              合成数据测试（不依赖真机、不联网）；真机层用 `slow` / `real` 标记，默认不跑
+├── scripts/            门禁与评测：check.sh（单一门禁入口）、check_package.py、check_bench.py、mcp_bench.py、bench_*.py …
+├── security/           提交前安全扫描（scan.py）、allowlist、git hooks
+├── .github/            ci.yml、SECURITY.md、ISSUE_TEMPLATE/、PULL_REQUEST_TEMPLATE.md
+├── skills/             随仓库分发的 Claude Code Skill（wechat-reply）
+├── spike/              开发期探索与基准留档（一次性，不进发行包）
+└── docs/               INSTALL / USAGE / TOOLS / ARCHITECTURE / DATA_MODEL / SECURITY / TROUBLESHOOTING / FAQ / MCP_EFFICIENCY /
+                        CONTRIBUTING / CHANGELOG / RELEASE_NOTES_* / schema-4.1.13.md / adr/ / audit/
+```
+
+**五分钟跑起来**（本地协作者）：
+
+```bash
+git clone https://github.com/LightYourJourney/agent-wechat.git ~/agent-wechat && cd ~/agent-wechat
+uv sync --all-extras                               # 含 [semantic]：门禁的类型检查要它；不带它跑测试也行（CI 的 `base-install` 任务就是基础安装跑全部用例，依赖 fastembed 的用例自动跳过）
+git config core.hooksPath security/hooks           # 装提交拦截（§4）
+uv run --frozen --no-sync pytest tests/ -q         # 默认全部是合成数据，无需微信
+bash scripts/check.sh --fast                       # 结构检查 0.07 s；全量门禁 `bash scripts/check.sh`
+```
+
+测试用 `AGENT_WECHAT_HOME` 指到临时目录，**绝不读写真实的 `~/.agent-wechat` 或微信容器**；手工试命令时也这样：
+`export AGENT_WECHAT_HOME=$(mktemp -d)`。
+
 ## 1. 开发环境
 
 ```bash
