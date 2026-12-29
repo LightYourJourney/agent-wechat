@@ -642,7 +642,7 @@ agent-wechat media locate --chat 小李 --months 2026-08,2026-09 --limit 500
 
 # 达到 --limit 时末尾提示「加 --cursor <游标> 续取」：同一组参数原样加上它就接着往下答
 # （从上一页最后一条之后接着答，两页之间新导入或删掉了消息也不重不漏）
-agent-wechat media locate --chat 小李 --cursor m1.WzE3ODkwNDUwMDAsIm1lc3NhZ2VfMC5kYnw4MTIzNHwxNzg5MDQ1MDAwIl0
+agent-wechat media locate --chat 小李 --cursor m2.WzE3ODkwNDUwMDAsIm1lc3NhZ2VfMC5kYnw4MTIzNHwxNzg5MDQ1MDAwIl0.9d377b7b
 ```
 
 > **`--keys` 的 msg_key 从哪来**：MCP 工具的返回信封（`search_history` /

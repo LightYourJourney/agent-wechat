@@ -7,10 +7,13 @@
 import asyncio
 import base64
 import json
+import string
+import zlib
 
 import pytest
 
 from agent_wechat import errors, export, mcp_server, messages, store, usecases
+from agent_wechat.usecases import media as uc_media
 from helpers import mk_row
 from test_msg_key_v10 import ACCT, FRIEND, T0, wx  # noqa: F401  （夹具）
 
@@ -86,14 +89,16 @@ def test_usecase_cursor_follows_the_budget_cut(images):
 
 
 def _b64(raw: bytes) -> str:
-    return "m1." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    """带对得上的校验和：下面每一条要因各自的内容被拒，而不是只因校验不符。"""
+    body = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    return f"m2.{body}.{zlib.crc32(raw):08x}"
 
 
 BAD_CURSORS = [
-    "garbage", "m1.!!!", "m1.\ud83d", _b64(b"\xff\xfe"), _b64(b"not json"),
+    "garbage", "m2.!!!", "m2.\ud83d", _b64(b"\xff\xfe"), _b64(b"not json"),
     _b64(b"{}"), _b64(b'[1, "a", 3]'), _b64(b'["1", "a"]'), _b64(b'[true, "a"]'),
     _b64(b'[1, 2]'), _b64(json.dumps([1 << 63, "a"]).encode()),
-    _b64(b'[1, "\\ud83d"]'),
+    _b64(b'[1, "\\ud83d"]'), _b64(b"[" * 100_000 + b"]" * 100_000),
 ]
 
 
@@ -103,6 +108,20 @@ def test_a_tampered_cursor_is_an_input_error(images):
             usecases.message_media("张三", account=ACCT, cursor=bad)
         res = _call("get_message_media", {**images, "cursor": bad})
         assert "cursor" in res.get("error", ""), (bad, res)
+
+
+def test_a_cursor_with_any_single_character_miscopied_is_rejected(images):
+    cur = usecases.message_media("张三", account=ACCT, limit=5).next_cursor
+    assert cur and usecases.message_media("张三", account=ACCT, cursor=cur)      # 原样的收下
+    accepted = []
+    for i, old in enumerate(cur):
+        for new in (string.ascii_letters + string.digits + "-_.").replace(old, ""):
+            try:
+                uc_media._decode_cursor(cur[:i] + new + cur[i + 1:], "")
+            except errors.SearchInputError:
+                continue
+            accepted.append((i, old, new))
+    assert accepted == []
 
 
 def test_an_empty_cursor_is_no_cursor(images):

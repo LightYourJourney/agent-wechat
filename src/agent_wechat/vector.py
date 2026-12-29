@@ -1919,22 +1919,23 @@ class AnnSet:
         self.delta = delta if delta is not None and len(delta) else None
         self.tombstones = frozenset(tombstones)
 
-    def candidates(self, query: Any, want: int) -> tuple[list[int], bool]:
-        """两边各取最多 `want` 个候选（主文件的去掉墓碑），返回 (rowid 列表, 加大 `want` 是否可能多出候选)。
+    def candidates(self, query: Any, want: int) -> list[tuple[list[int], bool]]:
+        """两个来源（主文件、增量）各取最多 `want` 个候选（主文件的去掉墓碑），**分开**返回，每个来源
+        一项 (rowid 列表, 这个来源是否还有没取的)。分开是因为各来源取到了多远互不相干（见
+        `_ann_candidates`），混成一批就说不清了。
 
         要的就是整个索引时改用暴力扫（`exact=True`）：图搜索不保证走到每个节点，而「取尽了」要据此
         成立。门槛之上 `want` ≤ 8192 远小于主文件条数，生产上主文件走不到这一支（增量小，常走到）。"""
-        keys: list[int] = []
-        more = False
+        out: list[tuple[list[int], bool]] = []
         for ix, drop in ((self.main, self.tombstones), (self.delta, frozenset())):
             if ix is None:
                 continue
             n = min(want, len(ix))
-            if n:
-                keys += [k for k in (int(x) for x in ix.search(query, n, exact=n >= len(ix)).keys)
-                         if k not in drop]
-            more = more or n < len(ix)
-        return keys, more
+            keys = [] if not n else [
+                k for k in (int(x) for x in ix.search(query, n, exact=n >= len(ix)).keys)
+                if k not in drop]
+            out.append((keys, n < len(ix)))
+        return out
 
 
 def _restore_view(p: pathlib.Path, info: Mapping) -> Any:
@@ -2000,10 +2001,21 @@ AnnCache = dict[int, "tuple[float, str, str, int] | None"]
 def _ann_candidates(con: sqlite3.Connection, ann: AnnSet, query_vec: Sequence[float], qvec: bytes,
                     k: int, *, account: str, scope: ReadScope,
                     cache: AnnCache | None = None) -> tuple[list[tuple[int, float]], bool]:
-    """ANN（主文件 + 增量，去掉墓碑，见 `AnnSet.candidates`）取 k × `ANN_OVERFETCH` 个 rowid，回
+    """ANN（主文件 + 增量，去掉墓碑，见 `AnnSet.candidates`）各取 k × `ANN_OVERFETCH` 个 rowid，回
     `vec_messages` 用 sqlite-vec 的 `vec_distance_cosine`（与 KNN 的 `distance` 同一个函数，实测逐位
-    相等）精确重算距离，按账号与读取范围过滤，按 (距离, rowid) 升序返回**全部**取到的候选。ANN 只决定
-    「看哪些行」，返回的距离与精确路径完全一致；ANN 里有、表里已经没有的行自然被丢掉。
+    相等）精确重算距离，按账号与读取范围过滤，按 (距离, rowid) 升序返回次序已经定得下来的那些。ANN
+    只决定「看哪些行」，返回的距离与精确路径完全一致；ANN 里有、表里已经没有的行自然被丢掉。
+
+    **不变式**：一个来源还有没取的时，它没取的行离查询都不比它这一轮取到的最远那个近（近似检索下是
+    近似成立）。所以只返回距离不超过 `edge`（各个未取尽来源取到的最远距离里最小的那个）的消息，更远的
+    可能排在某个还没取到的行后面，留到下一轮（k 翻倍）再给。取尽的来源不限制 `edge`，都取尽了就全部
+    返回。两个来源不能混着看最远距离：增量很小，它取到的最远一个几乎总是很远，拿它当「已经看到多远」
+    会让主文件里没取到的近处命中再也不被取。
+    - 「取到的最远距离」在账号 / 读取范围过滤**之前**算：被滤掉的行同样说明这个来源取到了多远。
+    - 表里已经没有的行说明不了距离。未取尽的来源这一轮一个现存行都没取到（全是墓碑或刚被删掉的）时，
+      说不出它取到了多远，`edge` 取负无穷：这一轮什么都不给，由调用方接着取。
+    - 恰好等于 `edge` 的直接给，不像精确路径那样留到下一轮：这条路径的 k 序列与 offset / limit 无关，
+      各页走同一串批次，等距的行分在两批里也不重不漏、距离不倒退。
 
     `cache`（ANN 键 → (距离, acct_chat, account, msg_rowid) 或 None）跨轮复用：补取时 k 翻倍，前一轮
     点查过的行不再查一遍（此前每轮从头查，窄时间窗的全局检索要查上万次、2–5 s）。
@@ -2014,26 +2026,36 @@ def _ann_candidates(con: sqlite3.Connection, ann: AnnSet, query_vec: Sequence[fl
     第二个返回值：加大 k 可能多出候选（ANN 还有没取的）。"""
     import numpy as np
     cache = {} if cache is None else cache
-    keys, more = ann.candidates(np.asarray(query_vec, dtype=np.float32), k * ANN_OVERFETCH)
+    sources = ann.candidates(np.asarray(query_vec, dtype=np.float32), k * ANN_OVERFETCH)
     denied = {messages.acct_chat(account, m) for m in scope.denied_md5}
     best: dict[int, float] = {}
-    for key in keys:
-        if key not in cache:
-            # 逐条按主键取，**不能**写成 `msg_rowid IN (...)`：sqlite-vec 0.1.9 对 IN 不下推，规划成
-            # 整表扫描（EXPLAIN：`INDEX 0:1`），50 万向量上取 60 行要 ~280 ms；`=` 是点查（`INDEX 1:2`），
-            # 每行 ~0.35 ms（scripts/ann_bench.py 实测）。
-            if key >= CHUNK_KEY_BASE:
-                r = con.execute("SELECT vec_distance_cosine(embedding, ?), acct_chat, account, msg_rowid "
-                                "FROM vec_chunks WHERE chunk_rowid = ?", (qvec, key)).fetchone()
-            else:
-                r = con.execute("SELECT vec_distance_cosine(embedding, ?), acct_chat, account, msg_rowid "
-                                "FROM vec_messages WHERE msg_rowid = ?", (qvec, key)).fetchone()
-            cache[key] = (r[0], r[1], r[2], r[3]) if r is not None else None
-        c = cache[key]
-        if c is not None and c[2] == account and c[1] not in denied and c[0] < best.get(c[3], math.inf):
-            best[c[3]] = c[0]
-    rows = sorted(best.items(), key=lambda r: (r[1], r[0]))
-    return rows, more
+    edge = math.inf
+    for keys, unfetched in sources:
+        reach = -math.inf                               # 这个来源这一轮取到的最远距离
+        for key in keys:
+            if key not in cache:
+                # 逐条按主键取，**不能**写成 `msg_rowid IN (...)`：sqlite-vec 0.1.9 对 IN 不下推，规划成
+                # 整表扫描（EXPLAIN：`INDEX 0:1`），50 万向量上取 60 行要 ~280 ms；`=` 是点查
+                # （`INDEX 1:2`），每行 ~0.35 ms（scripts/ann_bench.py 实测）。
+                if key >= CHUNK_KEY_BASE:
+                    r = con.execute(
+                        "SELECT vec_distance_cosine(embedding, ?), acct_chat, account, msg_rowid "
+                        "FROM vec_chunks WHERE chunk_rowid = ?", (qvec, key)).fetchone()
+                else:
+                    r = con.execute(
+                        "SELECT vec_distance_cosine(embedding, ?), acct_chat, account, msg_rowid "
+                        "FROM vec_messages WHERE msg_rowid = ?", (qvec, key)).fetchone()
+                cache[key] = (r[0], r[1], r[2], r[3]) if r is not None else None
+            c = cache[key]
+            if c is None:
+                continue
+            reach = max(reach, c[0])
+            if c[2] == account and c[1] not in denied and c[0] < best.get(c[3], math.inf):
+                best[c[3]] = c[0]
+        if unfetched:
+            edge = min(edge, reach)
+    rows = sorted(((m, d) for m, d in best.items() if d <= edge), key=lambda r: (r[1], r[0]))
+    return rows, any(unfetched for _, unfetched in sources)
 
 
 def _recount_vectors(con: sqlite3.Connection, accounts: Sequence[str], total: int) -> dict[str, int]:
@@ -2588,7 +2610,8 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     **前面的位置从不改动**——所以同一份索引上，不论 offset / limit 怎么取、补取了几轮，第 i 名
     恒是同一条；耗时预算只会让一页变短（并标 `candidates_capped`），不会让翻页重复或漏条。
     精确路径上这与整体按距离排序完全相同（与第 k 名等距的几条留到下一轮整批进，见循环里的注释）；
-    ANN 路径上后一批里偶尔有比前一批更近的（近似检索取多了才看到），它排在后面。
+    ANN 路径按主文件与增量各自取到的最远距离截取（见 `_ann_candidates`），后一批里只偶尔有比前一批
+    更近的（近似检索取多了才看到），它排在后面。
 
     **全局**查询（不限会话）且该账号向量数 ≥ `ANN_MIN_VECTORS` 时，候选改由 usearch 的 ANN
     给出、再回 sqlite-vec 精确重算距离（见 `_ann_candidates`），补取与上限规则相同；每轮候选数
@@ -2677,7 +2700,9 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         while True:
             rows, more = fetch(k)
             got_any = got_any or bool(rows)
-            # 候选按距离升序：最远的一个已经超过上限，再多取也只会更远——不是「候选不够」
+            # 两条路径给出的候选都不比还没取到的远（按各来源取到的最远距离截过，见
+            # `_exact_candidates` / `_ann_candidates`）：最远的一个已经超过上限，再多取也只会更远
+            # ——不是「候选不够」。这一轮一个都没给（全被滤掉、或还定不下次序）不算，接着取
             beyond = bool(rows) and rows[-1][1] > cutoff
             far = far or beyond
             band = [r for r in rows if r[0] not in seen]

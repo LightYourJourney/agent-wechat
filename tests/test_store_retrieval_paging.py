@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -253,7 +254,6 @@ def test_context_keeps_same_second_neighbours_in_other_shards(monkeypatch):
 
     # 分钟目标触顶（ADR-0005）：只给前 1 个目标、不给 after 邻居，`next_anchor` 是下一个目标的完整排序键；
     # 同秒同 local_id 的跨分片目标按完整 msg_key 排序，沿 resume 逐个续取，不重不漏。
-    import time
     monkeypatch.setattr(retrieval, "AT_MAX_ANCHORS", 1)
     at = time.strftime("%Y-%m-%d %H:%M", time.localtime(T0))
     seen, resume = [], None
@@ -274,3 +274,83 @@ def test_keyword_snippet_uses_match_even_without_fts_highlight(query):
     _seed([_row(1, "无关内容" * 80 + "周末爬山聚会")])
     hit = retrieval.search_messages(query, account=ACCT, mode="keyword")["hits"][0]
     assert query in hit["snippet"]
+
+
+# ---------------------------------------------------------------- 夏令时：按 at 定位
+
+# America/New_York 2025-11-02 的 01:00–01:59 走了两遍；下面是两遍的 01:30:00
+FIRST_0130, SECOND_0130 = 1762061400, 1762065000
+
+
+@pytest.fixture()
+def new_york():
+    with pytest.MonkeyPatch.context() as m:
+        m.setenv("TZ", "America/New_York")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def _at(at: str, **kw):
+    return retrieval.get_context_at(CHAT, at, account=ACCT, **kw)
+
+
+def _targets(res) -> list[str]:
+    return [m["content"] for m in res["messages"] if m.get("target")]
+
+
+def test_at_covers_both_passes_of_the_repeated_hour(new_york):
+    _seed([_row(1, "第一遍", ts=FIRST_0130 + 5), _row(2, "中间", ts=FIRST_0130 + 900),
+           _row(3, "第二遍", ts=SECOND_0130 + 5)])
+    res = _at("2025-11-02 01:30")
+    assert _targets(res) == ["第一遍", "第二遍"]
+    assert [m["content"] for m in res["messages"]] == ["第一遍", "第二遍"]     # 中间的没有列
+    assert "夏令时" in res["hint"] and "两次" in res["hint"]
+
+
+def test_at_finds_a_message_only_in_the_second_pass(new_york):
+    _seed([_row(1, "第二遍", ts=SECOND_0130 + 5)])
+    res = _at("2025-11-02 01:30")
+    assert _targets(res) == ["第二遍"] and "hint" not in res
+
+
+def test_at_on_an_ordinary_day_has_one_window_and_no_hint(new_york):
+    start = int(time.mktime(time.strptime("2025-11-03 01:30", "%Y-%m-%d %H:%M")))
+    _seed([_row(1, "当分钟", ts=start + 5), _row(2, "一小时后", ts=start + 3605)])
+    res = _at("2025-11-03 01:30")
+    assert _targets(res) == ["当分钟"] and "hint" not in res
+
+
+def test_at_resume_may_point_into_either_pass(new_york, monkeypatch):
+    rows = [_row(1, "第一遍", ts=FIRST_0130 + 5), _row(2, "第二遍", ts=SECOND_0130 + 5)]
+    _seed(rows)
+    monkeypatch.setattr(retrieval, "AT_MAX_ANCHORS", 1)
+    head = _at("2025-11-02 01:30")
+    assert _targets(head) == ["第一遍"] and "两次" in head["hint"]
+    rest = _at("2025-11-02 01:30", resume=tuple(head["next_anchor"]))
+    assert _targets(rest) == ["第二遍"] and "两次" in rest["hint"]
+    for outside in (FIRST_0130 + 900, SECOND_0130 + 60):
+        with pytest.raises(errors.SearchInputError, match="cursor 不属于这个 at"):
+            _at("2025-11-02 01:30", resume=(outside, 1, rows[0]["msg_key"]))
+
+
+@pytest.mark.parametrize("zone", ["Asia/Kathmandu", "Asia/Dubai", "UTC", "Asia/Shanghai"])
+def test_at_works_in_zones_that_never_had_daylight_saving(zone):
+    """时区资料里从没有过夏令时的地方，`mktime` 对「按夏令时算」直接抛错：不能因此答成格式不对。"""
+    with pytest.MonkeyPatch.context() as m:
+        m.setenv("TZ", zone)
+        time.tzset()
+        try:
+            start = int(time.mktime(time.strptime("2025-11-03 01:30", "%Y-%m-%d %H:%M")))
+            assert retrieval.parse_at("2025-11-03 01:30") == [start]
+        finally:
+            m.undo()
+            time.tzset()
+
+
+def test_at_in_the_skipped_spring_hour_reads_the_shifted_minute(new_york):
+    """2026-03-08 的 02:30 钟面不存在：按 `mktime` 归一化后的时刻（03:30）找，不报格式错。"""
+    shifted = int(time.mktime(time.strptime("2026-03-08 03:30", "%Y-%m-%d %H:%M")))
+    _seed([_row(1, "三点半", ts=shifted + 5)])
+    res = _at("2026-03-08 02:30")
+    assert _targets(res) == ["三点半"] and "hint" not in res

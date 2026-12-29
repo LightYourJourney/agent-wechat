@@ -272,7 +272,8 @@ def test_removed_vectors_leave_the_ann_incrementally(ann_env, full_builds):
     assert full_builds == []
     ann, note = vector._ann_for(con, ACCT, N_ANN)
     assert note is None and row["id"] in ann.tombstones
-    keys, _ = ann.candidates(__import__("numpy").ones(vector.DIM, dtype="float32"), 10 ** 6)
+    keys = [k for found, _ in ann.candidates(__import__("numpy").ones(vector.DIM, dtype="float32"),
+                                             10 ** 6) for k in found]
     assert row["id"] not in keys and len(keys) == N_ANN - 1
     assert vector._ann_status(con, ACCT).head["token"] == _state_token(con)
 

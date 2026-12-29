@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 import sqlite3
@@ -93,7 +94,10 @@ def custom_id_pattern(account: str) -> re.Pattern[str] | None:
     if not keep:
         return None
     alts = "|".join(map(re.escape, keep))
-    return re.compile(rf"(?<![A-Za-z0-9])(?:{alts})(?![A-Za-z0-9])", re.IGNORECASE)
+    # 前瞻只看首字符：不加它，正文的每个位置都要把全部备选试一遍（耗时 ≈ 号的个数 × 正文字数），中文正文
+    # 里绝大多数位置本来就不可能开头。`keep` 都过了 `_ID_TOKEN_RE`、首字符必是字母；前瞻与备选同在
+    # IGNORECASE 之下，备选能匹配到的非 ASCII 字母（ſ、开尔文符号等）它也放行，不会少遮。
+    return re.compile(rf"(?<![A-Za-z0-9])(?=[A-Za-z])(?:{alts})(?![A-Za-z0-9])", re.IGNORECASE)
 
 
 def mask_snippet(text: str | None, custom_ids: re.Pattern[str] | None) -> str:
@@ -279,6 +283,11 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
     search.check_text(query)                 # 孤立代理字符：semantic 模式不经关键词一路的闸
     search.check_ts("after_ts", after_ts)     # 语义一路也要绑定它，不能只靠关键词一路的闸
     search.check_ts("before_ts", before_ts)
+    if after_ts is not None and before_ts is not None and after_ts > before_ts:
+        # 写反的时间窗照查只会得 0 条，读起来是「确实没有匹配」
+        raise errors.SearchInputError(
+            f"时间窗写反了：after_ts（{after_ts}）大于 before_ts（{before_ts}）",
+            hint="after_ts 是起点（含）、before_ts 是终点（不含），都是 unix 秒；让 after_ts 小于 before_ts 后重试")
     if len(query) > MAX_QUERY_CHARS:
         raise errors.SearchInputError(
             f"检索串过长（{len(query)} > {MAX_QUERY_CHARS} 字符）",
@@ -526,13 +535,22 @@ AT_MAX_ANCHORS = 50
 _AT_FORMAT = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
 
 
-def parse_at(at: str) -> int:
-    """`YYYY-MM-DD HH:MM`（本机时间，与 MCP 的 `when` 同一格式）→ 该分钟起点的 unix 秒。"""
+def parse_at(at: str) -> list[int]:
+    """`YYYY-MM-DD HH:MM`（本机时间，与 MCP 的 `when` 同一格式）→ 这个钟面时间对应的每个分钟起点（unix 秒，
+    升序）。通常一个；夏令时回拨时重复的那一小时有两个——只取一个会让另一遍的消息定位不到。"""
     text = at.strip() if isinstance(at, str) else ""
     try:
         if not _AT_FORMAT.fullmatch(text):
             raise ValueError(text)
-        return int(time.mktime(time.strptime(text, "%Y-%m-%d %H:%M")))
+        wall = time.strptime(text, "%Y-%m-%d %H:%M")
+        starts = set()
+        for dst in (0, 1):
+            with contextlib.suppress(OverflowError):    # 从没有过夏令时的时区，按夏令时算不出来
+                t = int(time.mktime((*wall[:8], dst)))
+                if time.localtime(t)[:5] == wall[:5]:   # 这一遍真的走过这个钟面时间
+                    starts.add(t)
+        # 春天跳过的那一小时两遍都对不上：按 `mktime` 归一化后的时刻找，不当成格式错
+        return sorted(starts) or [int(time.mktime(wall))]
     except (ValueError, OverflowError, OSError):
         raise errors.SearchInputError(
             f"at 格式不对：{at!r}",
@@ -545,6 +563,8 @@ def get_context_at(chat_id: str, at: str, *, account: str,
                    resume: tuple[int, int, str] | None = None) -> dict:
     """按**分钟**定位的上下文：`at` 那一分钟 `[t0, t0+60)` 内该会话的**每一条**消息都是目标
     （带 `target: true`），前 `before` 条从第一条目标往前数、后 `after` 条从最后一条目标往后数。
+    夏令时回拨时这一分钟出现两次（`parse_at`），两个窗口里的都是目标；两边都有消息时，两次之间的消息
+    不在结果里，顶层 `hint` 说明这一点。
 
     与 `get_context` 同一套边界：账号隔离、`AGENT_WECHAT_DENY`（查询前就拒）、墓碑消息不返回、
     会话按真名 / 退化 id 两种形态并算。返回顶层没有 `msg_key`；没有目标抛 `DataNotFound`。
@@ -554,10 +574,10 @@ def get_context_at(chat_id: str, at: str, *, account: str,
     （ADR-0005）。`resume`（位置三元组，含）：从这个位置起取目标——续读页，不再给 `before` 邻居；
     位置不在 `at` 这一分钟里按参数错误拒。
     """
-    t0 = parse_at(at)
+    starts = parse_at(at)
     from_env().ensure(chat_id)
     before, after = _clamp_context(before, after)
-    if resume is not None and not t0 <= resume[0] < t0 + 60:
+    if resume is not None and not any(t0 <= resume[0] < t0 + 60 for t0 in starts):
         raise errors.SearchInputError(
             "cursor 不属于这个 at（位置不在那一分钟里）",
             hint="续取要带首次调用的同一个 at 和 contact，cursor 原样用上一页的 next_cursor")
@@ -568,10 +588,13 @@ def get_context_at(chat_id: str, at: str, *, account: str,
         base = f" WHERE {cond}"
         from_pos, from_args = (("", ()) if resume is None else
                                (" AND (m.ts, m.local_id, m.msg_key) >= (?, ?, ?)", resume))
+        window = "m.ts >= ? AND m.ts < ?"
+        in_minute = window if len(starts) == 1 else f"({window} OR {window})"
+        bounds = [edge for t0 in starts for edge in (t0, t0 + 60)]
         anchors = con.execute(
-            select + base + " AND m.ts >= ? AND m.ts < ?" + from_pos +
+            select + base + " AND " + in_minute + from_pos +
             " ORDER BY m.ts, m.local_id, m.msg_key LIMIT ?",
-            (*args, t0, t0 + 60, *from_args, AT_MAX_ANCHORS + 1)).fetchall()
+            (*args, *bounds, *from_args, AT_MAX_ANCHORS + 1)).fetchall()
         if not anchors:
             raise errors.DataNotFound(
                 f"该会话在 {at.strip()} 这一分钟没有消息",
@@ -583,6 +606,10 @@ def get_context_at(chat_id: str, at: str, *, account: str,
         prev_rows, next_rows = _neighbours(
             con, select + base, args, anchors[0], anchors[-1],
             0 if resume is not None else before, 0 if capped else after)
+        # 按两个窗口各自有没有消息判，不看本页取到了哪些：目标分页后，某一页可能只落在其中一遍里
+        twice = len(starts) == 2 and all(
+            con.execute(select + base + " AND " + window + " LIMIT 1",
+                        (*args, t0, t0 + 60)).fetchone() for t0 in starts)
 
     out: dict = {
         "chat_id": chat_id,
@@ -595,4 +622,7 @@ def get_context_at(chat_id: str, at: str, *, account: str,
     }
     if next_anchor is not None:
         out["next_anchor"] = [next_anchor["ts"], next_anchor["local_id"], next_anchor["msg_key"]]
+    if twice:
+        messages.append_hint(out, "这一分钟因夏令时回拨出现过两次：两次的消息都列为目标，"
+                                  "两次之间的消息没有列出")
     return out

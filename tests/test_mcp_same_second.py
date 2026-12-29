@@ -8,8 +8,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import random
+import string
+import zlib
 
 import pytest
 
@@ -257,7 +260,7 @@ def test_cursor_argument_errors(dense):
     # 游标已含位置：同时沿用首页的 before_ts 也无妨（以 cursor 为准），结果与只传 cursor 逐字相同
     both = _raw("search_history", {"query": "同秒大量", "limit": 1, "cursor": cur, "before_ts": BASE + 11})
     assert both[0] == _raw("search_history", {"query": "同秒大量", "limit": 1, "cursor": cur})[0]
-    for bad in ("x", "h1.", "h1.!!!", "m1.abc", "h1." + "A" * 9):
+    for bad in ("x", "h2.", "h2.!!!", "m2.abc", "h2." + "A" * 9):
         res = _call("search_history", {"query": "同秒大量", "cursor": bad})
         assert "cursor" in res["error"], bad
     # 别的账号编的游标
@@ -282,9 +285,35 @@ def test_cursor_codec_roundtrip_and_validation():
     assert usecases.retrieve.decode_cursor(usecases.encode_cursor(pos), ACCT) == pos
     with pytest.raises(errors.SearchInputError):
         usecases.retrieve.decode_cursor(usecases.encode_cursor(pos), "wxid_other")
-    for bad in ("", "h1.", "h1.e30", "h1.WzEsMiwzLDRd", "x" * 40):
+    # 后几个带着对得上的校验和：各自要因形状（不是对象、类型不对、嵌套过深）被拒
+    for bad in ("", "h2.", "x" * 40, _sealed(b"{}"), _sealed(b"[1,2,3,4]"),
+                _sealed(b"[" * 100_000 + b"]" * 100_000)):
         with pytest.raises(errors.SearchInputError):
             usecases.retrieve.decode_cursor(bad, ACCT)
+
+
+def _sealed(raw: bytes) -> str:
+    body = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    return f"h2.{body}.{zlib.crc32(raw):08x}"
+
+
+def test_a_cursor_with_any_single_character_miscopied_is_rejected():
+    """游标要经模型原样抄回来：抄错一位多半仍解得出合法内容，读起来却换了位置或丢一条。"""
+    alphabet = string.ascii_letters + string.digits + "-_."
+    for offset in (0, 1, 12):               # 末尾几位的编码情形随内容长度变
+        pos = usecases.Position(BASE, 7, f"{ACCT}|{md5(FRIEND)}|message_0.db|7|{BASE}", offset)
+        for p in (pos, usecases.Position(BASE, 7, pos.msg_key, offset + 100)):
+            cur = usecases.encode_cursor(p)
+            assert usecases.retrieve.decode_cursor(cur, ACCT) == p          # 原样的收下
+            accepted = []
+            for i, old in enumerate(cur):
+                for new in alphabet.replace(old, ""):
+                    try:
+                        usecases.retrieve.decode_cursor(cur[:i] + new + cur[i + 1:], ACCT)
+                    except errors.SearchInputError:
+                        continue
+                    accepted.append((i, old, new))
+            assert accepted == []
 
 
 def test_deny_list_still_applies_on_cursor_pages(dense, monkeypatch):

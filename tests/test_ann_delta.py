@@ -7,16 +7,22 @@ usearch + 假 embedder，全在 tmp）。
 """
 from __future__ import annotations
 
+import bisect
+import functools
 import hashlib
 import json
+import math
+import random
 import time
 
 import pytest
 
 from agent_wechat import messages, purge, store, vector
+from agent_wechat.scope import ReadScope
 
 from helpers import mk_row, requires_usearch
-from test_semantic_search_ann import (ACCT, CHAT_A, N_ANN, T1, _ann_meta, _ann_notes,  # noqa: F401
+from test_semantic_search_ann import (ACCT, CHAT_A, CHAT_B, N_ANN, T0, T1,  # noqa: F401
+                                    MapEmbedder, _ann_meta, _ann_notes, _exact, _seed,
                                     _state_token, ann_calls, ann_env, env)
 
 # 整个文件测的都是 usearch 近似索引的增量 / 墓碑 / 合并；numpy 随 [semantic] 才装，所以在用到的
@@ -127,7 +133,7 @@ def test_tombstoned_main_rows_never_come_back_from_the_candidates(ann_env, full_
     ann, note = vector._ann_for(con, ACCT, N_ANN)
     assert note is None
     q = np.asarray(ann_env.emb.embed_query(vector.query_text(gone["content"])), dtype=np.float32)
-    keys, _ = ann.candidates(q, 10 ** 6)
+    keys = [k for found, _ in ann.candidates(q, 10 ** 6) for k in found]
     assert gone["id"] not in keys
     assert keys.count(changed["id"]) == 1, "重嵌的那条只该从增量里出来一次"
     res = vector.semantic_search("重嵌之后的新正文", account=ACCT, embedder=ann_env.emb)
@@ -327,3 +333,182 @@ def test_full_rebuild_removes_an_old_delta(ann_env, full_builds, monkeypatch):
     _add(ann_env, 616, "再整份重建")
     assert full_builds == [ACCT]
     assert not any(p.exists() for p in vector.ann_delta_files(ACCT))
+
+
+# ================================================================ 6. 主文件与增量混排：各来源取到了多远
+#
+# 这一节要拿近似路径与精确路径逐条比对，向量得让 int8 量化不改变次序：取整数分量、模长略小于 127 的
+# 4 维点——usearch 归一化后乘 127 再截断，恰好还原出这些整数，近似检索算的距离与精确距离一致。
+# 图搜索本身的召回缺口（并行建图，每次不一样）也要排掉：查索引一律走暴力扫。这里钉的是两个来源怎么
+# 合并，不是召回率。
+
+_QUERY_POINT = (90, 82, 35, 3)
+
+
+def _vec_of(point) -> list[float]:
+    return [x / 127 for x in point] + [0.0] * (vector.DIM - len(point))
+
+
+@functools.cache
+def _points() -> tuple[list[float], list[tuple[int, ...]]]:
+    """按到查询点的 cosine 距离升序排好的一批点（距离两两不同）。"""
+    rng, r2, qn = random.Random(3), 127 * 127 - 20, math.hypot(*_QUERY_POINT)
+    found: dict[float, tuple[int, ...]] = {}
+    while len(found) < 20_000:
+        a, b, c = (rng.randint(-127, 127) for _ in range(3))
+        rest = r2 - a * a - b * b - c * c
+        if rest < 0 or rest - math.isqrt(rest) ** 2 > 40:
+            continue
+        p = (a, b, c, math.isqrt(rest))
+        dist = 1 - sum(x * y for x, y in zip(p, _QUERY_POINT)) / (math.hypot(*p) * qn)
+        found.setdefault(round(dist, 5), p)
+    dists = sorted(found)
+    return dists, [found[d] for d in dists]
+
+
+def _spread(lo: float, hi: float, n: int, taken: set) -> list[list[float]]:
+    """距离大致均匀铺在 [lo, hi] 上的 `n` 个向量，由近到远；`taken` 里记已用过的点。"""
+    dists, pts = _points()
+    out = []
+    for i in range(n):
+        j = bisect.bisect_left(dists, lo + (hi - lo) * i / max(1, n - 1))
+        while j in taken:
+            j += 1
+        taken.add(j)
+        out.append(_vec_of(pts[j]))
+    return out
+
+
+class _Mixed:
+    """主文件：`n_main` 条在默认距离上限之内的消息，「近{i}」是第 i 近的（ts 也按 i 递增，时间窗因此
+    能圈出任意一段名次）。`add` 之后的消息进增量。"""
+
+    def __init__(self, con, monkeypatch, n_main: int = 300, chats=None):
+        self.con, self.taken = con, set()
+        from usearch.index import Index
+        real = Index.search
+        monkeypatch.setattr(Index, "search",
+                            lambda ix, *a, **k: real(ix, *a, **{**k, "exact": True}))
+        monkeypatch.setattr(vector, "ANN_MIN_VECTORS", 40)
+        # 让几十条新增 / 删除走增量而不是就地合并
+        monkeypatch.setattr(vector, "ANN_DELTA_MAX_FRACTION", 1.0)
+        monkeypatch.setattr(vector, "ANN_INCREMENTAL_MAX_FRACTION", 1.0)
+        mapping = {"问": _vec_of(_QUERY_POINT)}
+        rows = []
+        for i, v in enumerate(_spread(0.02, 0.43, n_main, self.taken)):
+            mapping[f"近{i}"] = v
+            chat = chats(i) if chats else CHAT_A
+            rows.append((chat, i + 1, f"近{i}", T0 + i))
+        self.emb = _seed(con, rows, mapping)
+
+    def add(self, tag: str, n: int, lo: float, hi: float) -> None:
+        start = len(self.emb.mapping)
+        rows = []
+        for j, v in enumerate(_spread(lo, hi, n, self.taken)):
+            self.emb.mapping[f"{tag}{j}"] = v
+            rows.append(mk_row(ACCT, CHAT_A, 10_000 + start + j, f"{tag}{j}", ts=T1 + start + j))
+        store.upsert_batch(self.con, rows)
+        vector.build_index(embedder=self.emb)
+        assert vector.ann_delta_files(ACCT)[1].exists(), "夹具前提：这一批要落在增量里"
+
+    def search(self, **kw) -> dict:
+        return vector.semantic_search("问", account=ACCT, embedder=self.emb, **kw)
+
+    def pairs(self, **kw) -> list:
+        return [(h["content"], h["distance"]) for h in self.search(**kw)["hits"]]
+
+    def paged(self, size: int = 20, **kw) -> list:
+        out: list = []
+        while page := self.pairs(limit=size, offset=len(out), **kw):
+            out += page
+        return out
+
+
+def test_unrelated_delta_rows_do_not_cut_off_main_hits(env, monkeypatch, ann_calls):
+    m = _Mixed(env, monkeypatch)
+    whole = _exact(monkeypatch, lambda: m.pairs(limit=400))
+    assert [c for c, _ in whole] == [f"近{i}" for i in range(300)]
+    # 正对照：还没有增量时与精确检索逐条相同
+    assert m.pairs(limit=200) == whole[:200] and m.paged() == whole and ann_calls
+
+    m.add("远新", 20, 0.9, 1.0)
+    ann_calls.clear()
+    assert m.pairs(limit=200) == whole[:200]
+    assert m.paged() == whole, "翻到底要不重不漏、次序不倒"
+    assert ann_calls, "确实走的是近似索引"
+    # 名次在第一轮候选之外的 30 条
+    window = {"after_ts": T0 + 100, "before_ts": T0 + 130}
+    assert m.pairs(limit=20, **window) == whole[100:120]
+    res = m.search(limit=20, **window)
+    assert "degraded" not in res and "candidates_capped" not in res and "hint" not in res
+
+
+def test_distances_never_go_backwards_across_batches(env, monkeypatch, ann_calls):
+    m = _Mixed(env, monkeypatch)
+    m.add("远新", 20, 0.9, 1.0)
+    exact = _exact(monkeypatch, lambda: m.pairs(limit=400, max_distance=2))
+    got = m.pairs(limit=100, max_distance=2)
+    dists = [d for _, d in got]
+    assert ann_calls and dists == sorted(dists) and got == exact[:100]
+    assert m.paged(max_distance=2) == exact and len(exact) == 320
+
+
+def test_near_delta_rows_are_merged_in_distance_order(env, monkeypatch, ann_calls):
+    m = _Mixed(env, monkeypatch)
+    m.add("近新", 20, 0.03, 0.42)
+    exact = _exact(monkeypatch, lambda: m.pairs(limit=400))
+    assert len(exact) == 320 and any(c.startswith("近新") for c, _ in exact[100:200]), "夹具前提：交错"
+    assert m.pairs(limit=200) == exact[:200] and m.paged() == exact and ann_calls
+
+
+def test_a_partly_fetched_delta_bounds_the_batch_too(env, monkeypatch, ann_calls):
+    """增量比一轮要取的还多、又整体比主文件近：增量里还没取到的那些，要排在主文件的远处命中前面。"""
+    m = _Mixed(env, monkeypatch)
+    m.add("近新", 100, 0.02, 0.08)
+    exact = _exact(monkeypatch, lambda: m.pairs(limit=500))
+    names = [c for c, _ in exact]
+    assert len(exact) == 400 and names.index("近新60") < names.index("近59"), (
+        "夹具前提：增量第一轮取不到的行，比主文件第一轮取到的最远那个还近")
+    assert m.pairs(limit=100) == exact[:100] and m.paged() == exact and ann_calls
+
+
+@pytest.mark.parametrize("how", ["墓碑", "只从表里删"])
+def test_a_source_whose_fetched_rows_are_all_gone_does_not_end_the_search(env, monkeypatch,
+                                                                         ann_calls, how):
+    """主文件这一轮取到的全是已删的行时，说不出它取到了多远：增量里更远的那些还不能给，要接着取。"""
+    m = _Mixed(env, monkeypatch)
+    m.add("远新", 20, 0.9, 1.0)
+    marks = ",".join("?" * 70)
+    nearest = env.execute(f"SELECT id, account FROM messages WHERE content IN ({marks})",
+                          [f"近{i}" for i in range(70)]).fetchall()
+    if how == "墓碑":
+        for row in nearest:
+            vector._delete_vec(env, row)
+        env.commit()
+        vector.build_index(embedder=m.emb)
+        assert len(_delta_meta()["tombstones"]) == 90
+    else:
+        # 查询拿到索引之后行才被删的情形：索引还认为自己是新鲜的
+        env.executemany("DELETE FROM vec_messages WHERE msg_rowid=?", [(r["id"],) for r in nearest])
+        env.commit()
+    exact = _exact(monkeypatch, lambda: m.pairs(limit=400, max_distance=2))
+    assert [c for c, _ in exact[:2]] == ["近70", "近71"]
+    ann_calls.clear()
+    assert m.pairs(limit=20, max_distance=2) == exact[:20]
+    assert len(ann_calls) > 1
+    assert m.paged(max_distance=2) == exact
+
+
+def test_rows_filtered_out_still_say_how_far_their_source_reached(env, monkeypatch):
+    """被拒读滤掉的行一样说明主文件取到了多远：增量里比它近的当轮就给，比它远的留着。"""
+    m = _Mixed(env, monkeypatch, chats=lambda i: CHAT_B if i < 60 else CHAT_A)
+    m.add("近新", 3, 0.03, 0.05)
+    m.add("远新", 20, 0.9, 1.0)
+    ann, note = vector._ann_for(env, ACCT, 323)
+    assert note is None
+    qvec = vector._sqlite_vec().serialize_float32(_vec_of(_QUERY_POINT))
+    rows, more = vector._ann_candidates(env, ann, _vec_of(_QUERY_POINT), qvec, 30, account=ACCT,
+                                        scope=ReadScope((CHAT_B,)))
+    names = [env.execute("SELECT content FROM messages WHERE id=?", (r,)).fetchone()[0]
+             for r, _ in rows]
+    assert names == ["近新0", "近新1", "近新2"] and more is True

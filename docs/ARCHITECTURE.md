@@ -232,6 +232,8 @@ vector.semantic_search(query, chat_id, limit, account, offset, max_distance)
         与增量各取 k×2 个 rowid、丢掉主文件里的墓碑行（ef=256；k 从 30 起翻倍，与 offset / limit 无关）
         → 按主键逐条 `vec_distance_cosine` 回表精确重算距离
         （`IN (...)` 在 vec0 上是整表扫描；点查结果跨轮缓存）、按账号与拒读会话过滤、按距离排序
+        → 只给距离不超过「各个还没取尽的来源这一轮取到的最远距离里最小的那个」的，更远的留到下一轮：增量很小，
+          它取到的最远一个几乎总是很远，混着看会以为主文件也已经看到那么远、把没取到的近处命中丢掉
         （ANN 缺失 / 过期 / 校验不符 / 读不了 → 精确 KNN + degraded 说明）
   → 本轮**新出现**的候选按 msg_rowid 回查 messages 取正文，剔墓碑、时间窗、超过 max_distance 的，接在已有结果
     之后（前面的位置不动 ⇒ 翻页一致；精确 KNN 与第 k 名等距的几条留到下一轮整批进）

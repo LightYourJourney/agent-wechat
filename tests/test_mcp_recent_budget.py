@@ -130,7 +130,7 @@ def test_cursor_is_only_for_the_paging_entry(wx):
     wx([(1, T0, "甲")])
     from agent_wechat import errors
     with pytest.raises(errors.SearchInputError):
-        usecases.recent_messages("张三", account=ACCT, cursor="h1.x")
+        usecases.recent_messages("张三", account=ACCT, cursor="h2.x")
 
 
 def test_envelope_overhead_of_day_groups_is_charged(wx, monkeypatch):

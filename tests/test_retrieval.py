@@ -6,6 +6,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
+import re
+import string
+import time
 
 import pytest
 
@@ -179,6 +183,22 @@ def test_time_window_filters_both_paths(tmp_path, monkeypatch):
     assert _key(CHAT_A, 2) in {h["msg_key"] for h in inside["hits"]}
 
 
+@pytest.mark.parametrize("mode", ["keyword", "semantic", "hybrid"])
+def test_a_reversed_time_window_is_an_input_error_not_an_empty_result(tmp_path, monkeypatch, mode):
+    """写反了答「0 条」读起来是「确实没有匹配」。两端相等是合法的空窗。"""
+    _env(tmp_path, monkeypatch)
+    with pytest.raises(errors.SearchInputError) as ei:
+        retrieval.search_messages("爬山", account=ACCT, mode=mode, after_ts=T0 + 9, before_ts=T0 + 2)
+    assert f"after_ts（{T0 + 9}）大于 before_ts（{T0 + 2}）" in str(ei.value)
+    assert "小于" in ei.value.hint
+
+    def total(**kw):
+        return retrieval.search_messages("爬山", account=ACCT, mode=mode, **kw)["total"]
+
+    assert total(after_ts=T0 + 2, before_ts=T0 + 2) == 0
+    assert total(after_ts=T0, before_ts=T0 + 9) > 0
+
+
 # ---------------------------------------------------------------- 预算 / 遮盖
 
 def test_snippet_ignores_brackets_in_message_body_when_locating_hit():
@@ -226,6 +246,55 @@ def test_custom_id_masking_ignores_case_and_underscore_dash_neighbours(tmp_path,
     hit = retrieval.search_messages("遮盖检查", account=ACCT, mode="keyword")["hits"][0]
     m = retrieval.MASK
     assert hit["snippet"] == f"遮盖检查 {m} {m}_备注 weixin filehelper"
+
+
+def _custom_patterns(tmp_path, monkeypatch, ids: list[str]):
+    """(实际用的正则, 逐个位置试全部备选的朴素写法)。后者是遮盖范围的基准。"""
+    _env(tmp_path, monkeypatch, with_vector=False)
+    with store.open() as con:
+        con.executemany("INSERT INTO display_names VALUES (?,?,?,?)",
+                        [(ACCT, CHAT_A, i, "某") for i in ids])
+    alts = "|".join(map(re.escape, sorted(ids, key=len, reverse=True)))
+    plain = re.compile(rf"(?<![A-Za-z0-9])(?:{alts})(?![A-Za-z0-9])", re.IGNORECASE)
+    return retrieval.custom_id_pattern(ACCT), plain
+
+
+def test_custom_id_pattern_masks_exactly_what_the_plain_alternation_does(tmp_path, monkeypatch):
+    ids = ["custom-id_99", "custom-id_99_old", "sunny_2024", "Kite-Home", "item_box", "zed_zed_zed"]
+    fast, plain = _custom_patterns(tmp_path, monkeypatch, ids)
+
+    def same(text):
+        assert retrieval.mask_snippet(text, fast) == retrieval.mask_snippet(text, plain), repr(text)
+        return retrieval.mask_snippet(text, fast)
+
+    m = retrieval.MASK
+    assert same("custom-id_99 在开头，结尾是 sunny_2024") == f"{m} 在开头，结尾是 {m}"
+    assert same("前custom-id_99后") == f"前{m}后"
+    assert same("_custom-id_99- -KITE-home_") == f"_{m}- -{m}_"
+    # 不分大小写的匹配还认这几个非 ASCII 字母（ſ、开尔文符号、带点的大写 I）
+    assert same("ſunny_2024 \u212aite-home İtem_box") == f"{m} {m} {m}"
+    assert same("xcustom-id_99 custom-id_990") == "xcustom-id_99 custom-id_990"
+    pieces = [*ids, *(i.upper() for i in ids), *(i[:-1] for i in ids), *(i[1:] for i in ids),
+              "中", "文", " ", "_", "-", "7", "a", "ſ", "\u212a", "İ", "ı", "。"]
+    rng = random.Random(5)
+    for _ in range(3000):
+        same("".join(rng.choice(pieces) for _ in range(rng.randint(1, 8))))
+
+
+def test_custom_id_masking_does_not_try_every_id_at_every_character(tmp_path, monkeypatch):
+    """名册里的号多、正文长时，耗时不能是两者之积。只和朴素写法比快慢，不设绝对时限。"""
+    rng = random.Random(1)
+    # 各号不同前缀：同一前缀的话 `re` 会把它提出来，朴素写法本来就快，量不出区别
+    ids = ["".join(rng.choice(string.ascii_lowercase) for _ in range(8)) for _ in range(2000)]
+    fast, plain = _custom_patterns(tmp_path, monkeypatch, ids)
+    text = ("今天下午三点在老地方开会，记得带上 meeting 纪要和那份表。" * 600)[:20_000]
+
+    def cost(pattern):
+        start = time.process_time()                 # CPU 时间：机器忙时不把等调度算进来
+        pattern.sub(retrieval.MASK, text)
+        return time.process_time() - start
+
+    assert min(cost(fast) for _ in range(3)) < cost(plain) / 2
 
 
 def test_long_history_is_truncated_within_budget(tmp_path, monkeypatch):

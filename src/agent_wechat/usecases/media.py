@@ -1,10 +1,8 @@
 """媒体用例：导出、按消息查媒体状态、appmsg 部件解码。"""
 from __future__ import annotations
 
-import base64
 import contextlib
 import dataclasses
-import json
 import pathlib
 import sqlite3
 import zlib
@@ -129,33 +127,28 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
 
 LIMIT_MEDIA = (1, 500)
 
-# 翻页游标：`m1.` + base64url(JSON `[ts, msg_key 去掉会话前缀的部分]`)。编码的是本页**最后一条**
+# 翻页游标：`_core.seal_cursor` 封装的 `[ts, msg_key 去掉会话前缀的部分]`。编码的是本页**最后一条**
 # 的排序键，与 SQL 的 `ORDER BY ts DESC, msg_key DESC` 同一个全序（同一会话里前缀恒同，比后缀
 # 与比整键等价）；续取只要排在它后面的，两页之间增删了消息也不重不漏（offset 做不到）。
-# 前缀 `m1.` 是版本号，也让游标不以 `-` 开头（CLI 的 `--cursor` 不会被当成选项）。
-_CURSOR_TAG = "m1."
+# 前缀 `m2.` 是版本号，也让游标不以 `-` 开头（CLI 的 `--cursor` 不会被当成选项）。
+_CURSOR_TAG = "m2."
 _INT64 = (-(1 << 63), (1 << 63) - 1)
 
 
 def _encode_cursor(state: MediaRefState) -> str:
     suffix = state.msg_key.split("|", 2)[2]     # 去掉 `account|chat_md5|`：不必把账号放进游标
-    raw = json.dumps([state.ts, suffix], ensure_ascii=False, separators=(",", ":"))
-    return _CURSOR_TAG + base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+    return _core.seal_cursor(_CURSOR_TAG, [state.ts, suffix])
 
 
 def _decode_cursor(cursor: str, prefix: str) -> tuple[int, str]:
     """→ `(ts, 完整 msg_key)`。不是本函数编出来的形状一律报参数错误（不抛裸异常）。"""
     try:
-        if not cursor.startswith(_CURSOR_TAG):
-            raise ValueError
-        body = cursor[len(_CURSOR_TAG):]
-        raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
-        ts, suffix = json.loads(raw.decode())
+        ts, suffix = _core.open_cursor(_CURSOR_TAG, cursor)
         if (type(ts) is not int or not _INT64[0] <= ts <= _INT64[1]
                 or not isinstance(suffix, str) or not suffix):
             raise ValueError
         suffix.encode()                          # 孤立代理字符绑不进 SQLite
-    except (ValueError, TypeError):              # 含 binascii.Error / UnicodeError / JSONDecodeError
+    except (ValueError, TypeError, RecursionError):  # 含 binascii.Error / UnicodeError / JSONDecodeError
         raise errors.SearchInputError(
             "cursor 无效：请原样传上一页返回的 next_cursor",
             hint="从第一页重新翻：不传 cursor 即可") from None

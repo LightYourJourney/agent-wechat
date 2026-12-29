@@ -6,13 +6,16 @@
 """
 from __future__ import annotations
 
+import base64
 import functools
+import json
 import pathlib
 import re
 import sqlite3
+import zlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar
 
 from .. import account as acc_mod
 from .. import artifacts, errors, reader, store, tasks
@@ -35,6 +38,34 @@ def in_flight(kind: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
                 return fn(*args, **kwargs)
         return inner
     return deco
+
+
+# ---------- 翻页游标的封装 ----------
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def seal_cursor(tag: str, payload: object) -> str:
+    """游标 = 版本标签 + base64url(JSON) + `.` + 这段 JSON 字节的 crc32。
+
+    游标要经模型原样抄回来，抄错一个字符多半仍能解出合法的内容，只是换了位置或丢一条；校验和让它
+    当场报错。它只防抄错，不是签名。"""
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    return f"{tag}{_b64(raw)}.{zlib.crc32(raw):08x}"
+
+
+def open_cursor(tag: str, cursor: str) -> Any:
+    """`seal_cursor` 的逆。标签不符、编码不是原样、校验不符都是 `ValueError`；嵌套过深是
+    `RecursionError`。"""
+    if not cursor.startswith(tag):
+        raise ValueError("标签不符")
+    body, _, check = cursor[len(tag):].rpartition(".")
+    raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+    # 再编一遍比对：base64 末位的填充比特改了也解出同样的字节，解码器还会跳过字母表外的字符
+    if _b64(raw) != body or f"{zlib.crc32(raw):08x}" != check:
+        raise ValueError("校验不符")
+    return json.loads(raw.decode())
 
 
 # ---------- 参数归一化 ----------

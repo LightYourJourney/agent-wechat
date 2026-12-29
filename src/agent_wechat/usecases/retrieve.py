@@ -1,9 +1,7 @@
 """检索与长任务用例：关键词/统一检索、上下文、向量构建与任务查询。"""
 from __future__ import annotations
 
-import base64
 import functools
-import json
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -21,7 +19,7 @@ from ._core import (DEGRADE_EFFECT, LIMIT_SEMANTIC, NeedConfirm,
 LIMIT_HISTORY = (1, 1000)
 
 # ---- 复合游标（ADR-0005）：同一秒 / 一整分钟超出体积预算时，在秒中间切页并续读 ----
-_CURSOR_TAG = "h1."
+_CURSOR_TAG = "h2."
 _INT64 = (-(1 << 63), (1 << 63) - 1)
 _MAX_OFFSET = 1 << 31
 
@@ -41,23 +39,18 @@ class Position:
 
 
 def encode_cursor(pos: Position) -> str:
-    raw = json.dumps([pos.ts, pos.local_id, pos.msg_key, pos.offset],
-                     ensure_ascii=False, separators=(",", ":"))
-    return _CURSOR_TAG + base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+    return _core.seal_cursor(_CURSOR_TAG, [pos.ts, pos.local_id, pos.msg_key, pos.offset])
 
 
 def decode_cursor(cursor: str, account: str) -> Position:
-    """游标 → 位置。不是 `encode_cursor` 编出来的形状、账号不符、类型或值域不对、键不是键或与 `local_id`
-    对不上，一律报参数错误（不抛裸异常，也不回显游标内容）。
+    """游标 → 位置。校验和不符（抄错了、或是别的格式版本）、账号不符、类型或值域不对、键不是键或与
+    `local_id` 对不上，一律报参数错误（不抛裸异常，也不回显游标内容）。游标只在一次翻页里有效，换格式时
+    旧标签直接按无效处理。
 
-    **不绑定** query / contact / 工具（游标里没有它们，格式也因此保持向后兼容）：把别处的游标用在别的查询上
-    不报错，只是从该位置起读——游标的作用域是调用方的责任（TOOLS.md「cursor」）。"""
+    **不绑定** query / contact / 工具（游标里没有它们）：把别处的游标用在别的查询上不报错，只是从该位置
+    起读——游标的作用域是调用方的责任（TOOLS.md「cursor」）。"""
     try:
-        if not cursor.startswith(_CURSOR_TAG):
-            raise ValueError
-        body = cursor[len(_CURSOR_TAG):]
-        ts, local_id, msg_key, offset = json.loads(
-            base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode())
+        ts, local_id, msg_key, offset = _core.open_cursor(_CURSOR_TAG, cursor)
         if (type(ts) is not int or not _INT64[0] <= ts < _INT64[1]
                 or type(local_id) is not int or not 0 <= local_id <= _INT64[1]
                 or type(offset) is not int or not 0 <= offset < _MAX_OFFSET
@@ -67,7 +60,7 @@ def decode_cursor(cursor: str, account: str) -> Position:
         parts = messages.split_key(msg_key)      # 位置必须与它指的那条消息自洽：`local_id` 就是键里那一段
         if parts is None or parts.local_id != local_id:
             raise ValueError
-    except (ValueError, TypeError, UnicodeError):    # 含 binascii.Error / JSONDecodeError
+    except (ValueError, TypeError, RecursionError):   # 含 binascii.Error / UnicodeError / JSONDecodeError
         raise errors.SearchInputError(
             "cursor 无效：请原样传上一页返回的 next_cursor（账号与其余参数都要和上一页一致）",
             hint="从第一页重新翻：不传 cursor 即可") from None
