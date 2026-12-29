@@ -128,6 +128,11 @@ def test_bench_script_does_not_touch_real_default_dir(script, args, tmp_path):
     out = tmp_path / "probe.json"
     env = {k: v for k, v in os.environ.items() if k != "AGENT_WECHAT_HOME"}
     env["HOME"] = str(fake_home)
+    stub = tmp_path / "bin" / "tmutil"       # conftest 的闸管不到子进程：别让脚本真去改备份排除
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\nexit 1\n")
+    stub.chmod(0o755)
+    env["PATH"] = f"{stub.parent}:{env['PATH']}"
     env["PYTHONPATH"] = str(ROOT / "src")
     r = subprocess.run([sys.executable, "-c", _PROBE, str(ROOT / "scripts" / script), str(out), *args],
                        capture_output=True, text=True, cwd=str(ROOT), env=env, timeout=300)

@@ -52,12 +52,17 @@ teardown 还原值、子进程的默认值全部落在里面。`IMPORT_TIME_PATH
 而 `private.CONTAINER` 刻意不指到临时目录（写闸门的拒绝判据要对着真实容器路径算）。结果是凡导出图片、又没自己
 搭容器目录的用例，都会去列用户真实微信容器里的 `kvcomm`（全量跑一遍实测到 4 条）。现在 `CONTAINER` 还是真实值时一律答
 「一个都没有」；自己把 `CONTAINER` 指到临时目录的用例走原函数。
+
+**第九个闸（2026-12-29 补）**：当前账号靠 `account._run` 跑 `pgrep` / `lsof` 判（`status`、`doctor`、省略 `account` 的入口、
+0 命中时的索引状态都会走到），没桩的用例就在查用户机器上真开着的微信，结果还随它开没开而变。现在默认答「微信没在跑」；
+要测识别本身的用例自己桩 `account._run`。
 """
 import atexit
 import os
 import pathlib
 import shutil
 import tempfile
+import types
 
 # 必须早于下面任何 `agent_wechat` import：`private.HOME_DIR` 等模块常量在 import 期按它定值。
 # 不用 setdefault：外面带着真实数据目录的 AGENT_WECHAT_HOME 跑测试，同样不许写进去。
@@ -67,7 +72,8 @@ atexit.register(shutil.rmtree, _SESSION_HOME, ignore_errors=True)
 
 import pytest  # noqa: E402
 
-from agent_wechat import exclusions, keys, media, private, purge, store, tasks, vector  # noqa: E402
+from agent_wechat import (account, exclusions, keys, media, private, purge, store, tasks,  # noqa: E402
+                          vector)
 
 IMPORT_TIME_PATHS = {
     "private.HOME_DIR": private.HOME_DIR, "store.DB_PATH": store.DB_PATH,
@@ -107,7 +113,7 @@ def _forbid_real_external_commands(monkeypatch):
 def _reset_process_caches(monkeypatch):
     """进程级缓存（当前账号判定、contact.db 的联系人/名册、分片里「没有更早消息」的记录）
     别让一条用例的结果漏给下一条。"""
-    from agent_wechat import account, reader, shard_hints
+    from agent_wechat import reader, shard_hints
     monkeypatch.setattr(account, "_pid_cache", None)
     monkeypatch.setattr(account, "_account_cache", None)
     monkeypatch.setattr(reader, "_contact_cache", {"sig": None, "items": {}})
@@ -136,6 +142,8 @@ def _isolate_index_db(tmp_path, monkeypatch, request):
         # 出现在任何测试输出里）。要账号目录的用例照旧自己 `monkeypatch.setattr(private, "XWECHAT_FILES", …)`。
         # `private.CONTAINER` 不动：写闸门的拒绝判据就是要对着真实容器路径算。
         monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "xwechat_files_isolated")
+        # 第九个闸：`pgrep` 没找到就是退 1、没有输出
+        monkeypatch.setattr(account, "_run", lambda *a, **k: types.SimpleNamespace(returncode=1, stdout=""))
         # 第八个闸
         real, codes = private.CONTAINER, media._kvcomm_codes
         monkeypatch.setattr(media, "_kvcomm_codes",
