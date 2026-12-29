@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
-from . import appmsg, errors, exclusions, messages, migrations, private, readable
+from . import appmsg, chat_copies, errors, exclusions, messages, migrations, private, readable
 from .scope import UNRESTRICTED, ReadScope, or_env
 
 DB_PATH = private.HOME_DIR / "index.db"
@@ -1460,6 +1460,7 @@ def _heal_degraded_chat_ids(con: sqlite3.Connection, rows: list[messages.Message
     方向只有「退化 → 真名」，与 `_INSERT_SQL` 的「只许修好、不许写坏」同一立场。
     `derived_text` 与 `fact_claim` 的 `chat_id` 都抄自 messages（`derived.add_claim` 未显式给
     会话时取证据行的），同批修正——否则那些行停在退化 id 上，按会话筛照样不可见。
+    改哪几张表看 `chat_copies` 的 `follows_chat_id`。
     """
     pairs: set[tuple[str, str, str]] = set()
     named: set[tuple[str, str]] = set()
@@ -1484,9 +1485,9 @@ def _heal_degraded_chat_ids(con: sqlite3.Connection, rows: list[messages.Message
             pairs.add((hit[0], acct, messages.degraded_chat_id(md5)))
     if not pairs:
         return
-    con.executemany("UPDATE messages SET chat_id=? WHERE account=? AND chat_id=?", pairs)
-    con.executemany("UPDATE derived_text SET chat_id=? WHERE account=? AND chat_id=?", pairs)
-    con.executemany("UPDATE fact_claim SET chat_id=? WHERE account=? AND chat_id=?", pairs)
+    for c in chat_copies.COPIES:
+        if c.follows_chat_id:
+            con.executemany(f"UPDATE {c.table} SET chat_id=? WHERE account=? AND chat_id=?", pairs)
 
 
 def upsert_batch(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> int:
@@ -1599,139 +1600,62 @@ def _vec_exec(con: sqlite3.Connection, sql: str, args: tuple = ()) -> sqlite3.Cu
 
 def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
                     *, only_excluded: bool = False) -> dict[str, int]:
-    """该会话在各张表里的存活条数。核查与测试共用，避免各处各写一套判据。
+    """该会话在各张表里的存活条数（外加几个全局孤儿计数）；键与顺序即 `chat_copies.LABELS`。
+    核查与测试共用，避免各处各写一套判据。
 
     `only_excluded=True`（给 `purge.verify_chat` 用）：只统计「已被立碑但仍未删掉」的残留，
-    删除事务提交之后并发写入的新消息（不在墓碑里）不算残留；无 `msg_key` 的表（`display_names`、
-    `fact_claim`）仅在会话没有新到达的非排除消息时计为残留，`vec_messages` 统计对应消息在墓碑里
+    删除事务提交之后并发写入的新消息（不在墓碑里）不算残留；`rebuilt_when_fresh` 的表（认不到
+    单条消息）仅在会话没有新到达的非排除消息时计为残留，向量表统计对应消息在墓碑里
     或已无对应 `messages` 行的孤儿向量。
 
-    **`msg_parts` / `media_refs` 必须按 `msg_key` 前缀数，不能经 `messages` 子查询数。**
+    **各表按自己的列认行，不经 `messages` 子查询数。**
     子查询那版有个致命的盲区（Task 3 的实现者用变异证明了）：`messages` 一删，子查询立刻为空，
-    于是**这两张表里的孤儿行恒不被计数**——把 `DELETE FROM messages` 提到前面，四条测试全绿，
+    于是**旁表里的孤儿行恒不被计数**——把 `DELETE FROM messages` 提到前面，四条测试全绿，
     而两张表各留一行孤儿（`msg_parts.raw_xml` 里是完整的 appmsg 载荷）。**核查也会继承这个盲区**：
     一门自称「删干净了」的命令对着留了正文的孤儿行报 ✅。孤儿不是臆想：`appmsg rebuild` /
     `media rebuild-refs` 只写 parts/refs、不写 messages，生产上就会留下它们。
 
-    前缀里的 `chat_md5` **在这里就地派生**（`messages.chat_md5(chat_id)`，退化形态安全；
+    `chat_md5` **在这里就地派生**（`ChatIdentity.of` → `messages.chat_md5`，退化形态安全；
     用 `md5_of` 会对 `md5:<hex>` 再哈希一次、得到错的 md5）。就地派生而不是加一个参数，
-    是为了不动这个方法已有的全部调用点。**不能用 `LIKE`**：`account` 里含 `_` 与 `%`。
+    调用方就没法让它与删除端不一致。
     """
     def n(sql: str, args: tuple) -> int:
         return con.execute(sql, args).fetchone()[0]
+    chat_copies.register(con)
     ident = messages.ChatIdentity.of(account, chat_id)
-    md5 = ident.md5
-    acct_chat = messages.acct_chat(account, md5)
-    p = messages.msg_key_prefix(account, md5)
-    if not only_excluded:
-        return {
-            "messages": n(f"SELECT count(*) FROM messages WHERE account=? AND {ident.messages_where}",
-                          ident.messages_args),
-            # 主向量与长转发的分段向量（vector scope v4）合计：两者都是这个会话正文的嵌入
-            "vectors": sum(_vec_exec(con, f"SELECT count(*) FROM {t} WHERE acct_chat=?",
-                                     (acct_chat,)).fetchone()[0]
-                           for t in _VEC_TABLES if has_table(con, t)),
-            "parts": n("SELECT count(*) FROM msg_parts WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
-            # v13：引用原文 / 转发子消息正文的检索投影（随 msg_parts 的触发器连带删，这里照样单数）
-            "aux": n(f"SELECT count(*) FROM {AUX_TABLE} WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
-            "refs": n("SELECT count(*) FROM media_refs WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
-            "extras": n("SELECT count(*) FROM msg_extras WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
-            "display_names": n(
-                f"SELECT count(*) FROM display_names WHERE account=? AND {ident.chat_id_where}",
-                ident.chat_id_args),
-            # Phase 06：派生文本与事实记忆同属「删了就要核实真的没了」的那类数据。
-            "derived": n("SELECT count(*) FROM derived_text WHERE substr(msg_key, 1, ?) = ?",
-                         (len(p), p)),
-            "claims": n(
-                f"SELECT count(*) FROM fact_claim WHERE account=? AND {ident.chat_id_where}",
-                ident.chat_id_args),
-            "evidence": n("SELECT count(*) FROM fact_evidence WHERE substr(msg_key, 1, ?) = ?",
-                          (len(p), p)),
-            "derived_tombstones": n(
-                "SELECT count(*) FROM derived_tombstone WHERE substr(msg_key, 1, ?) = ?",
-                (len(p), p)),
-            # 全局不变量：FTS 行没有对应的 derived_text 行 = 触发器失效、正文可能已删而索引还在。
-            # 它不是「本会话」的计数（FTS 没有 msg_key 列），但 purge 的核查要求它恒为 0。
-            "derived_fts_orphans": n(
-                "SELECT count(*) FROM derived_fts_content c"
-                " LEFT JOIN derived_text d ON d.rowid = c.id WHERE d.rowid IS NULL", ()),
-            # 同一类全局不变量：辅助 FTS 行没有对应的辅助文本行 = 触发器失效、引用原文可能还在索引里
-            "aux_fts_orphans": n(_AUX_FTS_ORPHANS, ()),
-            # 同上（v14）：短词索引里有、消息表里没有的行 = 删除没跟上，被删正文的单字 / 双字还在
-            "short_fts_orphans": n(_SHORT_FTS_ORPHANS, ()),
-            # 进度元数据也按会话 md5 存：purge --chat 删它们，核查要看还有没有。
-            "watermark": n("SELECT count(*) FROM watermark WHERE account=? AND chat_md5=?",
-                           (account, md5)),
-            "audit_cursor": n("SELECT count(*) FROM audit_cursor WHERE account=? AND chat_md5=?",
-                              (account, md5)),
-        }
     ex_pred_msg = ("EXISTS (SELECT 1 FROM exclusions.excluded x WHERE x.msg_key IN "
                    f"(t.msg_key, {messages.LEGACY_KEY_SQL.format(p='t.')}))")
     # 旁路表只有 msg_key 列：精确命中 5 段新墓碑，或按 `旧4段|` 前缀命中 v10 前旧墓碑
     ex_pred_key = ("EXISTS (SELECT 1 FROM exclusions.excluded x WHERE x.msg_key = t.msg_key "
                    "OR substr(t.msg_key, 1, length(x.msg_key) + 1) = x.msg_key || '|')")
-    has_fresh = n(
+    has_fresh = only_excluded and n(
         f"SELECT count(*) FROM messages t WHERE t.account=? AND {ident.messages_where} "
         f"AND NOT {ex_pred_msg}", ident.messages_args) > 0
-    # 两张向量表都有 `msg_rowid` 列（分段的指回消息）：消息在墓碑里或已不在的都算残留
-    vec_cnt = sum(_vec_exec(
-        con,
-        f"SELECT count(*) FROM {t} v LEFT JOIN messages t ON t.id = v.msg_rowid "
-        f"WHERE v.acct_chat=? AND (t.id IS NULL OR {ex_pred_msg})",
-        (acct_chat,)).fetchone()[0] for t in _VEC_TABLES if has_table(con, t))
-    return {
-        "messages": n(
-            f"SELECT count(*) FROM messages t WHERE t.account=? AND {ident.messages_where} "
-            f"AND {ex_pred_msg}", ident.messages_args),
-        "vectors": vec_cnt,
-        "parts": n(f"SELECT count(*) FROM msg_parts t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                   (len(p), p)),
-        "aux": n(f"SELECT count(*) FROM {AUX_TABLE} t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                 (len(p), p)),
-        "refs": n(f"SELECT count(*) FROM media_refs t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                  (len(p), p)),
-        "extras": n(f"SELECT count(*) FROM msg_extras t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                    (len(p), p)),
-        "display_names": (0 if has_fresh else n(
-            f"SELECT count(*) FROM display_names WHERE account=? AND {ident.chat_id_where}",
-            ident.chat_id_args)),
-        "derived": n(f"SELECT count(*) FROM derived_text t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                     (len(p), p)),
-        "claims": (0 if has_fresh else n(
-            f"SELECT count(*) FROM fact_claim WHERE account=? AND {ident.chat_id_where}",
-            ident.chat_id_args)),
-        "evidence": n(f"SELECT count(*) FROM fact_evidence t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                      (len(p), p)),
-        "derived_tombstones": n(
-            f"SELECT count(*) FROM derived_tombstone t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-            (len(p), p)),
-        "derived_fts_orphans": n(
-            "SELECT count(*) FROM derived_fts_content c"
-            " LEFT JOIN derived_text d ON d.rowid = c.id WHERE d.rowid IS NULL", ()),
-        "aux_fts_orphans": n(_AUX_FTS_ORPHANS, ()),
-        "short_fts_orphans": n(_SHORT_FTS_ORPHANS, ()),
-        # 会话有删除后新到的消息时同步会合法地重建进度元数据，不算残留（同 display_names）。
-        "watermark": (0 if has_fresh else n(
-            "SELECT count(*) FROM watermark WHERE account=? AND chat_md5=?", (account, md5))),
-        "audit_cursor": (0 if has_fresh else n(
-            "SELECT count(*) FROM audit_cursor WHERE account=? AND chat_md5=?", (account, md5))),
-    }
-
-
-# 按 `acct_chat` 分区、存会话正文嵌入的两张 vec0 表：主向量与长转发的分段（vector scope v4）
-_VEC_TABLES = ("vec_messages", "vec_chunks")
-
-_AUX_FTS_ORPHANS = (f"SELECT count(*) FROM msg_aux_fts_content c"
-                    f" LEFT JOIN {AUX_TABLE} a ON a.id = c.id WHERE a.id IS NULL")
-# 无内容表没有 `_content`，「索引里有哪些行」看 `_docsize`（每行恰好一条，正文为空也有）
-_SHORT_FTS_ORPHANS = (f"SELECT count(*) FROM {SHORT_FTS}_docsize d"
-                      " LEFT JOIN messages m ON m.id = d.id WHERE m.id IS NULL")
-
-
-# 按 `msg_key` 存会话副本的表（`account|chat_md5|…` 前缀）。`messages` 不在其列：它有 account /
-# chat_md5 两列，走 `ChatIdentity.messages_where`。
-_MSG_KEY_TABLES = ("msg_parts", AUX_TABLE, "media_refs", "msg_extras", "derived_text",
-                   "derived_tombstone", "fact_evidence", "pending_reembed", "reembed_failures")
+    counts = dict.fromkeys(chat_copies.LABELS, 0)
+    for c in chat_copies.COPIES:
+        where, args = c.where(ident)
+        if c.by == "acct_chat":
+            if not has_table(con, c.table):        # 轻装安装上没有向量表
+                continue
+            sql = f"SELECT count(*) FROM {c.table} AS t WHERE {where}"
+            if only_excluded:
+                # 两张向量表都有 `msg_rowid` 列（分段的指回消息）：消息在墓碑里或已不在的都算残留
+                sql = (f"SELECT count(*) FROM {c.table} v LEFT JOIN messages t ON t.id = v.msg_rowid "
+                       f"WHERE v.acct_chat=? AND (t.id IS NULL OR {ex_pred_msg})")
+            counts[c.key] += _vec_exec(con, sql, args).fetchone()[0]
+            continue
+        if only_excluded:
+            # 有删除后新到的消息时，同步与名册刷新会合法地重建这些行，不算残留
+            if c.rebuilt_when_fresh and has_fresh:
+                continue
+            if c.by == "messages":
+                where += f" AND {ex_pred_msg}"
+            elif c.by == "msg_key":
+                where += f" AND {ex_pred_key}"
+        counts[c.key] += n(f"SELECT count(*) FROM {c.table} AS t WHERE {where}", args)
+    for key, _, _, sql in chat_copies.INVARIANTS:
+        counts[key] = n(sql, ())
+    return counts
 
 
 def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
@@ -1742,39 +1666,26 @@ def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
     `msg_parts`（完整 appmsg 载荷）、`media_refs`、`display_names` 里有这个会话。只按消息找账号，
     这些行一行都不删，核查（它也只看给定账号）还报 ✅。
 
-    账号取 `msg_key` 的第一段（账号不含 `|`，见 `count_media_refs`）；第二段逐字比 `chat_md5`，
-    不用 LIKE（账号里的 `_` / `%` 是通配符）。全表扫——`purge --chat` 是罕见的人工操作。
+    逐表问 `chat_copies.COPIES`。全表扫——`purge --chat` 是罕见的人工操作。
     """
+    chat_copies.register(con)
     ident = messages.ChatIdentity.of("", chat_id)
-    key_md5 = ident.md5 + "|"
-    parts = [f"SELECT account FROM messages WHERE {ident.messages_where}"]
-    args: list[object] = [ident.md5, ident.chat_id, ident.degraded_id]
-    for t in _MSG_KEY_TABLES:
-        parts.append(f"SELECT substr(msg_key, 1, instr(msg_key, '|') - 1) FROM {t}"
-                     " WHERE substr(msg_key, instr(msg_key, '|') + 1, ?) = ?")
-        args += [len(key_md5), key_md5]
-    for t in ("display_names", "fact_claim"):
-        parts.append(f"SELECT account FROM {t} WHERE {ident.chat_id_where}")
-        args += [ident.chat_id, ident.degraded_id]
-    for t in ("watermark", "audit_cursor"):
-        parts.append(f"SELECT account FROM {t} WHERE chat_md5=?")
-        args.append(ident.md5)
-    for vt in _VEC_TABLES:
-        if not has_table(con, vt):
-            continue
-        # 孤儿向量也可能只留在向量表里（仅当连接加载了 sqlite-vec 时可读）。调用方
-        # （purge --chat / --undo 解析目标）用不加载扩展的 `store.open()`：`_vec_exec` 此时抛
-        # `PurgeRefused`，接不到扩展就跳过这一支，别的来源照常。
-        with contextlib.suppress(sqlite3.Error, errors.IndexUnavailable, errors.PurgeRefused):
-            suffix = "|" + ident.md5
-            for (acct,) in _vec_exec(
-                    con,
-                    "SELECT DISTINCT substr(acct_chat, 1, length(acct_chat) - ?) "
-                    f"FROM {vt} WHERE substr(acct_chat, -?) = ?",
-                    (len(suffix), len(suffix), suffix)):
-                if acct:
-                    parts.append("SELECT ?")
-                    args.append(acct)
+    parts: list[str] = []
+    args: list[object] = []
+    for c in chat_copies.COPIES:
+        sql, sql_args = c.holders(ident)
+        if c.by != "acct_chat":
+            parts.append(sql)
+            args += sql_args
+        elif has_table(con, c.table):
+            # 孤儿向量也可能只留在向量表里（仅当连接加载了 sqlite-vec 时可读）。调用方
+            # （purge --chat / --undo 解析目标）用不加载扩展的 `store.open()`：`_vec_exec` 此时抛
+            # `PurgeRefused`，接不到扩展就跳过这一支，别的来源照常。
+            with contextlib.suppress(sqlite3.Error, errors.IndexUnavailable, errors.PurgeRefused):
+                for (acct,) in _vec_exec(con, sql, sql_args):
+                    if acct:
+                        parts.append("SELECT ?")
+                        args.append(acct)
     return [r[0] for r in con.execute(" UNION ".join(parts) + " ORDER BY 1", args)]
 
 
@@ -1819,7 +1730,8 @@ def drop_aux_vectors(con: sqlite3.Connection) -> list[str]:
 
 
 def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[str, int]:
-    """删掉一个会话在本工具里的全部副本。**十三张表，一张不漏**（spec §5.1；v13 加了 `msg_aux_text`；另有四张 FTS（v14 加了短词索引）由触发器跟随、两张向量元数据表就地改写。EA-041 补的 `msg_extras` 与 `msg_parts` / `media_refs` 同属按 `msg_key` 前缀删的宽谓词那一类，孤儿行照样盖得住）。
+    """删掉一个会话在本工具里的全部副本：`chat_copies.COPIES` 登记的每一张表，一张不漏（spec §5.1）；
+    FTS 由触发器跟随、两张向量元数据表就地改写。
 
     **调用方负责**：① 事务边界（自己 `BEGIN IMMEDIATE` / `commit`）；
     ② `PRAGMA secure_delete=ON`——实测默认设置下被删消息的正文仍留在 index.db 的 freelist
@@ -1834,9 +1746,7 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     - **墓碑必须先落**（由调用方在本函数之前写，同一事务）：先删后挡的话，崩在中间就是
       「删了但没挡」，那批东西会复活；先挡后删最坏只是「挡住了但没删掉」，核查看得见、重跑能收口。
 
-    另**十**处**按宽谓词删**（`vec_messages` 与长转发的分段 `vec_chunks`（vector scope v4）用 `acct_chat`
-    分区键，其余九张用 `msg_key` 前缀：
-    见 `_MSG_KEY_TABLES`），不是经 `messages` 子查询删——所以它们与 `messages` 的先后不再有约束，
+    各表**按自己的列认行**，不是经 `messages` 子查询删——所以它们与 `messages` 的先后没有约束，
     而且消息行早就不在了的**孤儿行照样盖得住**（子查询版会漏掉孤儿，见 `chat_row_counts`）。
     """
     before = chat_row_counts(con, account, chat_id)
@@ -1850,45 +1760,44 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
 def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
                       before: dict[str, int]) -> None:
     """`delete_chat` 的删除段（顺序与谓词的约束见那里）。"""
-    # `ident` 是全部派生值的唯一来源：`md5` 不再单独算一遍（此前这里算两次）。
+    chat_copies.register(con)
+    # `ident` 是全部派生值的唯一来源。
     ident = messages.ChatIdentity.of(account, chat_id)
-    md5 = ident.md5
-    acct_chat = messages.acct_chat(account, md5)
-    p = messages.msg_key_prefix(account, md5)
     # 空账号是 `purge_chat_targets` 为「索引与清单里都没有活行、只剩导出物」造的目标：
     # 没有任何账号级向量状态可改，跳过全部向量表的写操作，避免写出 account='' 的幽灵行。
-    if account and has_table(con, "vec_messages"):     # 轻装安装上不存在——见 has_table
+    vectors = [c for c in chat_copies.COPIES if c.by == "acct_chat" and has_table(con, c.table)]
+    if account and vectors:                           # 轻装安装上不存在——见 has_table
         # 按 **`acct_chat` 分区键**删，而不是按 `msg_rowid IN (SELECT id FROM messages …)`：
         # 后者会漏掉孤儿向量（消息行已经不在了的那些），而孤儿正是隐私删除最该清的东西。
         # 实测（sqlite-vec 0.1.9，两个分区各 100 行）：`DELETE … WHERE acct_chat=?` 成立，
         # 200→100、被删分区残留 0、另一分区完整；`SELECT count(*) … WHERE acct_chat=?` 同样成立。
-        _vec_exec(con, "DELETE FROM vec_messages WHERE acct_chat=?", (acct_chat,))
-        if has_table(con, "vec_chunks"):              # 长转发的分段向量（vector scope v4）同一分区键
-            _vec_exec(con, "DELETE FROM vec_chunks WHERE acct_chat=?", (acct_chat,))
+        for c in vectors:
+            where, args = c.where(ident)
+            _vec_exec(con, f"DELETE FROM {c.table} AS t WHERE {where}", args)
         # 同一事务里让该账号的 ANN 失效（ANN 文件本身由 purge 删除并核查）、向量数扣掉删的这些；
         # 变更日志整段作废而不是逐条记删：ANN 文件反正要删（int8 向量是被删内容的派生物，增量
         # remove 只是打删除标记、数据还在文件里），下一次构建整份重建。
         bump_vector_state(con, account, -before["vectors"])
         reset_vector_changes(con, account)
-    # `msg_parts` / `media_refs` 按 **`msg_key` 前缀**删，同样为了盖住孤儿行（见 chat_row_counts）。
-    # 不能用 LIKE：account 里含 `_` 与 `%`，两个都是通配符。
-    con.execute("DELETE FROM msg_parts WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    # 辅助文本已由 msg_parts 的触发器连带删掉；再按前缀删一遍，盖住触发器之外留下的孤儿
-    # （手工改库、旧版本留下的行）。辅助 FTS 由它自己的触发器跟随，secure-delete 由 `connect()` 核过（`_ensure_fts_secure_delete`）。
-    con.execute(f"DELETE FROM {AUX_TABLE} WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    con.execute("DELETE FROM media_refs WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    con.execute("DELETE FROM msg_extras WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    # Phase 06：派生文本、它的删除墓碑、以及事实记忆的证据/主张。派生 FTS 由触发器跟随。
-    con.execute("DELETE FROM derived_text WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    con.execute("DELETE FROM derived_tombstone WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
     # 本会话主张的**全部证据**都要删：证据可能挂在别的会话的消息上（跨会话引用），
     # 只按 msg_key 前缀删会留下孤儿证据，而主张一删就再也没人能定位它们。
+    claims = next(c for c in chat_copies.COPIES if c.table == "fact_claim")
+    where, args = claims.where(ident)
     con.execute("DELETE FROM fact_evidence WHERE claim_id IN"
-                f" (SELECT claim_id FROM fact_claim WHERE account=? AND {ident.chat_id_where})",
-                ident.chat_id_args)
-    con.execute("DELETE FROM fact_evidence WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    con.execute(f"DELETE FROM fact_claim WHERE account=? AND {ident.chat_id_where}",
-                ident.chat_id_args)
+                f" (SELECT t.claim_id FROM fact_claim AS t WHERE {where})", args)
+    # 其余各表按登记的判据删（FTS 与短词索引由触发器跟随；secure-delete 见 `_ensure_fts_secure_delete`）。
+    # - 辅助文本已由 msg_parts 的触发器连带删掉，这里按前缀再删一遍，盖住触发器之外留下的孤儿
+    #   （手工改库、旧版本留下的行）。
+    # - 进度元数据（水位线 / 回看游标）删掉后，下次同步从 0 重扫该会话（旧行由墓碑挡住，新的照常
+    #   进）。若随后 --undo 且期间没有新同步重建水位线，普通 export 会因水位线缺失从 0 重扫并带回
+    #   旧消息；若水位线已被重建，则需历史回看或 export --full。全局的 aux_backfill 游标不属于
+    #   单个会话，不动。
+    # - 重嵌队列与失败账本是**工作清单**：留着会让消费者对着已销毁的 msg_key 空转（消费侧也有排除
+    #   判据兜底）。
+    for c in chat_copies.COPIES:
+        if c.by != "acct_chat":
+            where, args = c.where(ident)
+            con.execute(f"DELETE FROM {c.table} AS t WHERE {where}", args)
     # 证据被销毁后，**没有证据的主张不得继续成立**：标记为 retracted（保留审计痕迹）。
     con.execute(
         f"UPDATE fact_claim SET status='{CLAIM_RETRACTED}',"
@@ -1896,20 +1805,6 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
         " updated_at=CAST(strftime('%s','now') AS INTEGER)"
         " WHERE account=? AND status!='retracted'"
         " AND claim_id NOT IN (SELECT claim_id FROM fact_evidence)", (account,))
-    con.execute(f"DELETE FROM messages WHERE account=? AND {ident.messages_where}",
-                ident.messages_args)  # FTS 与短词索引跟随（触发器；secure-delete 见 `_ensure_fts_secure_delete`）
-    con.execute(f"DELETE FROM display_names WHERE account=? AND {ident.chat_id_where}",
-                ident.chat_id_args)
-    # 进度元数据（水位线 / 回看游标）带该会话的 md5，一并删；下次同步从 0 重扫该会话
-    # （旧行由墓碑挡住，新的照常进）。若随后 --undo 且期间没有新同步重建水位线，普通
-    # export 会因水位线缺失从 0 重扫并带回旧消息；若水位线已被重建，则需历史回看或
-    # export --full。全局的 aux_backfill 游标不属于单个会话，不动。
-    con.execute("DELETE FROM watermark WHERE account=? AND chat_md5=?", (account, md5))
-    con.execute("DELETE FROM audit_cursor WHERE account=? AND chat_md5=?", (account, md5))
-    # 重嵌队列与失败账本：它们是**工作清单**，不是用户数据。删掉与删除同一事务——
-    # 留着会让 Phase 03 的消费者对着已销毁的 msg_key 空转（消费侧也有排除判据兜底）。
-    con.execute("DELETE FROM pending_reembed WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    con.execute("DELETE FROM reembed_failures WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
     # 向量水位线：min 而非 max。**不要复用 vector._set_vector_watermark**——它的 upsert 写的是
     # max(...)（单调不减），这一行 min 会被它当场吃掉、静默无效（spec §5.2 第 1 条）。
     # 取**该账号自己的** max 即可（与那条 WHERE account=? 天然配对）。

@@ -1666,18 +1666,17 @@ def test_purge_chat_without_a_value_exits_2(tmp_path, monkeypatch, capsys):
 
 
 def test_chat_table_keys_match_store_chat_row_counts(tmp_path, monkeypatch):
-    """`cli._CHAT_TABLES` 与 `store.chat_row_counts` 的键集是**两处手抄**的。
+    """渲染表与计数共用 `chat_copies.LABELS`：计数的键与顺序必须就是它。
 
-    读回那一侧是静默的 `e.counts.get(key, 0)`：键集一旦漂移（改了一处、漏了另一处），
-    渲染会对着 12,345 行印 **0 条**——一门专门用来回答「删掉了什么」的命令，印出来的
-    是最坏的那种假象。不引入新类型（那是判断题），把两处钉在一起就够。
+    读回那一侧是静默的 `e.counts.get(key, 0)`：键集一旦对不上，渲染会对着 12,345 行印
+    **0 条**——一门专门用来回答「删掉了什么」的命令，印出来的是最坏的那种假象。
     """
     _isolate(tmp_path, monkeypatch)
+    from agent_wechat import chat_copies
     with store.open() as con:
-        counts = store.chat_row_counts(con, "a", "victim")
-    assert {k for k, _, _ in cli._CHAT_TABLES} == set(counts), (
-        f"键集漂移：渲染表 {sorted(k for k, _, _ in cli._CHAT_TABLES)} "
-        f"vs store {sorted(counts)}")
+        for only_excluded in (False, True):
+            counts = store.chat_row_counts(con, "a", "victim", only_excluded=only_excluded)
+            assert list(counts) == list(chat_copies.LABELS)
 
 
 def test_purge_undo_needs_the_chat_flag(tmp_path, monkeypatch, capsys):

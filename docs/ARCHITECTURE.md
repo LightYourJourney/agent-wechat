@@ -60,6 +60,7 @@ src/agent_wechat/
 ├── purge.py        数据销毁：清单 → 计划 → 执行 → 核查（只做 CLI，不进 MCP）
 ├── retention.py    `index.db` 数据分类与重建能力（单一来源）、销毁前的人工记录盘点、
 │                   人工数据的导出 / 校验 / 恢复（`manual`，CLI）
+├── chat_copies.py  会话副本登记表：一个会话在 `index.db` 的哪些表里有行、按哪一列认它（计数、删除、核查、立碑、名字修补共用）
 ├── exclusions.py   被销毁会话的排除清单（`exclusions.db` 的墓碑；**不可重建的独立文件**，
 │                   由 `store.connect()` ATTACH 进来，写入端的拦截判据与写入同事务）
 ├── webui.py       本地只读工作台（Phase 07）：stdlib HTTP + loopback/Host/访问令牌头/CSP；

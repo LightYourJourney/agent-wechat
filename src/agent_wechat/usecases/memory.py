@@ -6,8 +6,8 @@ import sqlite3
 
 from typing import TYPE_CHECKING
 
-from .. import (appmsg, artifacts, errors, exclusions, media, messages, migrations, private, store,
-                vector)
+from .. import (appmsg, artifacts, chat_copies, errors, exclusions, media, messages, migrations,
+                private, store, vector)
 from ..scope import UNRESTRICTED
 from . import _core
 from ._core import NeedConfirm, in_flight
@@ -104,7 +104,8 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
                         hint="先运行 `agent-wechat export --full`（或 `agent-wechat sync`）"
                              "升级索引 schema，再重试本命令")
                 if not vector.load(con) and any(
-                        store.has_table(con, t) for t in ("vec_messages", "vec_chunks")):
+                        store.has_table(con, c.table) for c in chat_copies.COPIES
+                        if c.by == "acct_chat"):
                     # 向量表在、扩展加载失败：`store.accounts_holding_chat` 对
                     # `_vec_exec` 的 PurgeRefused 是 suppress 的，静默跳过会让只在向量表里
                     # 有副本的账号漏出目标解析（计划 0 条、核查 ✅）。这里响亮拒绝。

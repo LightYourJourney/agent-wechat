@@ -387,6 +387,10 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
   载荷原样写回来。读出端是那五条复活路径上的拦截判据（模块职责见 ARCHITECTURE.md 的
   模块清单）与 `purge --excluded`。
 
+**一个会话在哪些表里**：唯一来源是 `chat_copies.COPIES`——每张表一行，写明按哪一列认这个会话（`msg_key` 前缀 /
+`chat_md5` / `chat_id` / 向量分区键）、`purge --chat` 的计划里叫什么、删完之后会不会被新消息合法重建。计数、删除、核查、
+给孤儿行立碑、把退化 id 改回真名都遍历它；`tests/test_chat_copies.py` 对着真实 schema 逐表核对，漏登记就红。
+
 ## 4. 去重主键与增量策略
 
 ### msg_key
@@ -687,7 +691,7 @@ CREATE TABLE IF NOT EXISTS reembed_failures (
 （比正文而非秒级 `changed_at`，同一秒内的第二次改写也会重嵌）。
 `prefix` 还有第三个来源：前向扫描遇到**乱序入库**的行（比本会话已见的消息更早、却后入库）时，它自己的上文
 按时间回查（与重嵌同口径），并把它在时间上**已嵌入**的后继以 `prefix` 投进队列。
-`purge --chat` 会在删除事务里连这两张表一起清（它们是工作清单，不是用户数据）。
+`purge --chat` 会在删除事务里连这两张表一起清（它们是工作清单，不是用户数据），计划与报告里各占一行（「重嵌队列」「重嵌失败记录」）。
 `vector.build_index` 按批（每批 64 条）消费：手动构建消费到队列清空，`sync` 里限时 60 s（至少一批），`rebuild=True` 清空队列（指定账号时只清该账号的向量、水位线与队列行；指定的账号覆盖向量侧出现的全部账号时
 按整库重建处理）。`vector_meta.embedded` 在按账号清除的同一事务里按实际行数重算；`skipped` 是自上次整库重建以来的
 累计值，按账号重建时先扣掉该账号原先的估计跳过数，免得重扫时再算一遍。

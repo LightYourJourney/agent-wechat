@@ -49,17 +49,8 @@ class ChatIdentity:
         return (self.account, self.md5, self.chat_id, self.degraded_id)
 
     @property
-    def chat_id_args(self) -> tuple:
-        return (self.account, self.chat_id, self.degraded_id)
-
-    @property
     def messages_where(self) -> str:
         return "(chat_md5=? OR chat_id IN (?, ?))"
-
-    @property
-    def chat_id_where(self) -> str:
-        """**只有 `chat_id` 列**的表（`display_names` / `fact_claim`）的 WHERE 尾段。"""
-        return "chat_id IN (?, ?)"
 
 
 # ---------- 列清单 ----------

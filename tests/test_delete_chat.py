@@ -160,12 +160,14 @@ def test_delete_chat_removes_every_place(_temp_index):
     assert got == {"messages": 2, "vectors": 0, "parts": 2, "extras": 2, "refs": 2,
                    "display_names": 1, "derived": 1, "claims": 1, "evidence": 1,
                    "derived_tombstones": 0, "derived_fts_orphans": 0, "aux": 0, "aux_fts_orphans": 0,
-                   "short_fts_orphans": 0, "watermark": 1, "audit_cursor": 1}
+                   "short_fts_orphans": 0, "watermark": 1, "audit_cursor": 1,
+                   "reembed_queue": 0, "reembed_failures": 0}
     assert store.chat_row_counts(con, "a", VICTIM) == {
         "messages": 0, "vectors": 0, "parts": 0, "extras": 0, "refs": 0,
         "display_names": 0, "derived": 0, "claims": 0, "evidence": 0,
         "derived_tombstones": 0, "derived_fts_orphans": 0, "aux": 0, "aux_fts_orphans": 0,
-        "short_fts_orphans": 0, "watermark": 0, "audit_cursor": 0}
+        "short_fts_orphans": 0, "watermark": 0, "audit_cursor": 0,
+        "reembed_queue": 0, "reembed_failures": 0}
     # 这两条是**宽谓词的回归**（也是上面那两条断言的补丁）：子查询版删不到孤儿，两张表各留一行
     # （`msg_parts.raw_xml` 就是 purge 要销毁的那份载荷），而上面照样全绿。
     # 判据在测试里**独立写一遍**（不借 chat_row_counts，也不用全表计数——keeper 在这两张表里
@@ -229,7 +231,8 @@ def test_delete_chat_leaves_the_other_chat_untouched(_temp_index):
         "messages": 1, "vectors": 0, "parts": 1, "extras": 1, "refs": 1,
         "display_names": 1, "derived": 1, "claims": 0, "evidence": 0,
         "derived_tombstones": 0, "derived_fts_orphans": 0, "aux": 0, "aux_fts_orphans": 0,
-        "short_fts_orphans": 0, "watermark": 1, "audit_cursor": 1}
+        "short_fts_orphans": 0, "watermark": 1, "audit_cursor": 1,
+        "reembed_queue": 0, "reembed_failures": 0}
     assert con.execute("SELECT count(*) FROM watermark WHERE chat_md5=?", (VICTIM_MD5,)
                        ).fetchone()[0] == 0
     assert con.execute("SELECT count(*) FROM audit_cursor WHERE chat_md5=?", (VICTIM_MD5,)
@@ -525,8 +528,7 @@ def test_tombstone_covers_the_same_rows_that_get_deleted(_temp_index):
 def test_only_chat_id_tables_cover_the_degraded_form(_temp_index):
     """`display_names` / `fact_claim` 只有 `chat_id` 列，也必须覆盖退化形态。
 
-    这两张表此前**没有任何断言**：把 `chat_identity().chat_id_args` 换成只认真名
-    （或把参数顺序对调），全域测试仍绿——退化那批行会被静默漏删。
+    这两张表此前**没有任何断言**：把判据换成只认字面的真名，全域测试仍绿——退化那批行会被静默漏删。
     """
     con = _temp_index
     real = "wxid_testacct01_ab12"

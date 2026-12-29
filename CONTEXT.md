@@ -57,6 +57,13 @@ _不要与排除清单混用_：读取范围只管返回什么，数据还在；
 会话名无法从 md5 反查时的占位 chat_id；其 hex 部分**就是** `Msg_<md5>` 的 md5，
 故解析时不得再 md5 一次。出处：`messages.degraded_chat_id` / `messages.chat_md5`。
 
+## 会话副本（chat copy）
+一个会话留在 `index.db` 里的全部行：消息、向量、部件、派生文本、事实主张、水位线……每种副本在登记表里占一行，写明在哪张表、按哪一列认它、
+计划里叫什么、删完之后会不会被合法重建。`purge --chat` 的计划、删除、核查与立碑都照它走；加了一张带会话标识的表却没登记，
+`tests/test_chat_copies.py` 会红。导出目录、任务记录、翻页提示也指名会话，但不在 `index.db` 里，不算在内。
+_不要与数据分类混用_：`retention.CATALOG` 回答「丢了能不能重建」，这里回答「这个会话在哪些表里」。
+出处：`chat_copies.py`。
+
 ## 分片（shard）
 微信侧的 `message/message_N.db`——同一会话的消息按时间分区散落在多个分片里，
 每个分片的 `local_id` 独立从 1 计数。出处：`private.message_shards`、

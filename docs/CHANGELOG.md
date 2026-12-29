@@ -11,12 +11,17 @@
   - `sync` 的向量阶段读索引出错时记 `vector_unavailable`（消息已同步完、向量没成），不再把整轮记成 `failed`。
   - `chat export` 取「最近 N 条」时，两个分片里同一秒、同 `local_id` 的消息谁先谁后固定按 `msg_key` 定（ADR-0005 的全序），
     不再随入库顺序变。
+  - `purge --chat md5:<hex>`（按退化 id 销毁）连同按真名存的群成员显示名与事实主张一起删。此前这两类行留在库里，
+    主张的正文还在，核查却报干净。
+  - `purge --chat` 的计划、报告与核查多两行：「重嵌队列」「重嵌失败记录」。这两张工作清单一直随会话删除，只是没有数出来。
 - **架构**：
   - 读取范围（`AGENT_WECHAT_DENY`）收成一个值 `scope.ReadScope`，读取接口没传就按环境变量限制，只有显式传
     `UNRESTRICTED` 才不限（[ADR-0007](adr/0007-read-scope-defaults-to-restricted.md)）。删除 `retrieval.denied_chat_ids` /
     `ensure_allowed` 与 `deny=` / `exclude_chats=` 参数。命令行与 MCP 的行为、错误文案不变。
   - 「可读消息」的过滤条件（账号、会话两种 id、时间窗、读取范围、消息墓碑）只在 `readable.py` 拼一次，检索、时间线、上下文、
     派生文本与会话导出都从它取；删除 `search.chat_filter` / `not_tombstoned` / `tombstone_filter`。
+  - 「一个会话在 `index.db` 的哪些表里」只在 `chat_copies.py` 登记一次，计数、删除、核查、给孤儿行立碑、退化 id 改回真名都遍历它；
+    `tests/test_chat_copies.py` 对着真实 schema 逐表核对，加了表没登记就红。此前这份清单在 6 处各写一遍。
 - **测试**：6 条用例不再依赖本机时区。
 
 ### 0.7.0：全面质量提升（2026-12-21）

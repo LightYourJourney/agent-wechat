@@ -1213,27 +1213,6 @@ def _render_degradations(degraded: Iterable[usecases.Degradation | dict | str]) 
 
 # ---------- `purge --chat` / `--undo` / `--excluded` ----------
 
-# 计划表与执行报告共用的五张表。顺序固定（不按字典序）：两次运行的输出可以直接 diff。
-_CHAT_TABLES = (
-    ("messages", "消息", "含 FTS 与短词索引（由触发器跟随）"),
-    ("vectors", "向量", ""),
-    ("parts", "appmsg 部件", ""),
-    ("aux", "引用原文 / 转发记录检索文本", "含辅助 FTS（触发器跟随）"),
-    ("extras", "位置 / 名片载荷", ""),
-    ("refs", "媒体引用", ""),
-    ("display_names", "群成员显示名", ""),
-    ("derived", "OCR/ASR 派生文本", "含派生 FTS（触发器跟随）"),
-    ("claims", "事实主张", ""),
-    ("evidence", "事实证据", ""),
-    ("derived_tombstones", "派生删除墓碑", ""),
-    ("derived_fts_orphans", "派生 FTS 孤儿行", "全局不变量，正常恒为 0"),
-    ("aux_fts_orphans", "辅助 FTS 孤儿行", "全局不变量，正常恒为 0"),
-    ("short_fts_orphans", "短词索引孤儿行", "全局不变量，正常恒为 0"),
-    ("watermark", "导出水位线", "仅本会话；删后下次同步重扫该会话"),
-    ("audit_cursor", "回看游标", "仅本会话"),
-)
-
-
 def _chat_export_dirs(plan: purge.ChatPlan) -> dict:
     """导出物目录 → (体积, 计划时是否存在)，**按目录去重**。
 
@@ -1259,6 +1238,7 @@ def _render_account_scope(accounts: list[str], other: tuple[str, ...], all_accou
 
 
 def _render_chat_plan(plan: purge.ChatPlan, query: str, *, all_accounts: bool = False) -> None:
+    from . import chat_copies
     # 第一行印**解析真身**：这个项目栽过一次（61% 的会话按真名解析会静默落到裸 id），而销毁
     # 不可逆——用户必须当场看见删的是谁，且一个会话名可能对应多个账号的同一份副本。
     print(f"将删除（会话：{query} → {plan.entries[0].chat_id}）：")
@@ -1269,7 +1249,7 @@ def _render_chat_plan(plan: purge.ChatPlan, query: str, *, all_accounts: bool = 
         # ——它只取决于 chat_md5、与账号无关，而它恰恰是这一趟唯一要删的东西。
         if e.account:
             print(f"  账号 {e.account}")
-            for key, label, note in _CHAT_TABLES:
+            for key, (label, note) in chat_copies.LABELS.items():
                 n = e.counts.get(key, 0)
                 print(f"    {label:<12} {n:>7,} 条"
                       f"{'    ' + note if note and n else ''}")
@@ -1316,11 +1296,12 @@ def _render_chat_plan(plan: purge.ChatPlan, query: str, *, all_accounts: bool = 
 
 def _render_chat_reports(reports: tuple[purge.ChatReport, ...]) -> None:
     """执行结果**逐条**打出来：哪个账号删掉了哪些行、墓碑新写了多少、导出物删没删掉。"""
+    from . import chat_copies
     print("\n已执行：")
     for r in reports:
         if r.account:      # 空串 = 索引侧无事可做（同 _render_chat_plan），不印空的账号块
             print(f"  账号 {r.account}")
-            for key, label, _ in _CHAT_TABLES:
+            for key, (label, _) in chat_copies.LABELS.items():
                 print(f"    {label:<12} {r.deleted.get(key, 0):>7,} 行已删除")
         # tombstone 是**本次真正新写进去的**条数（重跑同一个会话时为 0，幂等，spec §5.7）：
         # 「该会话当前被挡住多少条」是核查那一侧的事，这里混着说会让重跑看起来像又挡了一批。
