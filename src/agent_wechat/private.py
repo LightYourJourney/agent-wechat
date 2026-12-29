@@ -635,6 +635,19 @@ def message_shards(account: str) -> list[pathlib.Path]:
     return [p for _, p in sorted(shards)]
 
 
+def file_sig(db: pathlib.Path) -> tuple:
+    """一个库「变没变过」的签名：库文件与 `-wal` 的 (inode, 大小, mtime_ns)，不在的记 None。
+    微信一写库签名就变，按它缓存的结果随之作废。"""
+    out: list[object] = [str(db)]
+    for p in (db, db.with_name(db.name + "-wal")):
+        try:
+            st = p.stat()
+            out.append((st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
 def key_info_dat(account: str) -> pathlib.Path:
     """app_data/login/<裸wxid>/key_info.dat（每次登录重写的那份）。
 

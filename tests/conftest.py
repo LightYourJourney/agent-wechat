@@ -102,13 +102,11 @@ def _forbid_real_external_commands(monkeypatch):
 def _reset_process_caches(monkeypatch):
     """进程级缓存（当前账号判定、contact.db 的联系人/名册、分片里「没有更早消息」的记录）
     别让一条用例的结果漏给下一条。"""
-    from agent_wechat import account, reader
+    from agent_wechat import account, reader, shard_hints
     monkeypatch.setattr(account, "_pid_cache", None)
     monkeypatch.setattr(account, "_account_cache", None)
     monkeypatch.setattr(reader, "_contact_cache", {"sig": None, "items": {}})
-    monkeypatch.setattr(reader, "_empty_before", {})
-    monkeypatch.setattr(reader, "_hints_loaded", False)
-    monkeypatch.setattr(reader, "_hints_saved_at", None)
+    monkeypatch.setattr(shard_hints, "SHARED", shard_hints.ShardHints())
 
 
 @pytest.fixture(autouse=True)

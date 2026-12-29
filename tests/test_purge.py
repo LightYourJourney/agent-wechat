@@ -123,10 +123,10 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 10 → 11：F-A（T7 复验）给 tasks 加了跨进程锁文件，已按本用例的红线要求逐条核对
     # （它是 tasks.lock_file()，跟随被 patch 的 TASKS_FILE，落点仍在 tmp 内）。
     # 11 → 14（第三轮审查）：密钥缓存的留底副本与锁文件（`keys.corrupt_copy()` / `keys.lock_file()`，
-    # 跟随被 patch 的 CACHE_FILE）、翻页提示缓存（`reader.hints_path()`，跟随被 patch 的 HOME_DIR）。
+    # 跟随被 patch 的 CACHE_FILE）、翻页提示缓存（`shard_hints.path()`，跟随被 patch 的 HOME_DIR）。
     # 三条都逐个核对过落点在 tmp 内（下面的循环也会再查一遍）。
     # 14 → 15（第七轮审查）：向量构建互斥锁 `vector.lock_file()`，跟随被 patch 的 HOME_DIR。
-    # 15 → 16（第八轮审查）：翻页提示缓存的读-改-写锁 `reader.hints_lock_file()`，跟随被 patch
+    # 15 → 16（第八轮审查）：翻页提示缓存的读-改-写锁 `shard_hints.lock_path()`，跟随被 patch
     # 的 HOME_DIR，落点在 tmp 内。
     # 16 → 17（第十轮审查）：`--parts`（index.db 里的 msg_parts 表），路径即被 patch 的
     # `store.DB_PATH`，落点在 tmp 内。

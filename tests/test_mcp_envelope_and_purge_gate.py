@@ -10,7 +10,7 @@ import types
 
 import pytest
 
-from agent_wechat import (appmsg, bootstrap, cli, errors, keys, private, purge, reader, store,
+from agent_wechat import (appmsg, bootstrap, cli, errors, keys, private, purge, shard_hints, store,
                           sync, tasks, vector, webui)
 
 
@@ -128,39 +128,42 @@ def test_status_has_no_csrf_field(monkeypatch):
 
 # ---------- 翻页提示：计数不归零 ----------
 
-_SIG = ("/x/message_0.db", 1, 2, 3)
+_SHARD = pathlib.Path("/x/message_0.db")      # 不存在的分片：签名稳定，读盘时不会被读回来
+
+
+def _learn(hints, md5: str, below: float) -> None:
+    """记一条提示而不读盘（`before=inf` 不读）。"""
+    hints.learn(hints.look(_SHARD, md5, float("inf")), below)
 
 
 def test_forget_on_a_missing_file_writes_a_fresh_epoch():
     """文件不在时也落一个新计数：否则「不在」= 0，与常驻进程记着的初始 0 相等。"""
     private.HOME_DIR.mkdir(parents=True)
-    reader.forget_hints(["a" * 32])
-    data = json.loads(reader.hints_path().read_text())
+    shard_hints.ShardHints().forget(["a" * 32])
+    data = json.loads(shard_hints.path().read_text())
     assert data["entries"] == [] and data["epoch"] > 10**15
 
 
 def test_unsaved_entries_of_a_purged_chat_are_not_written_back_when_no_file_existed():
     private.HOME_DIR.mkdir(parents=True)
     victim = "b" * 32
-    reader._empty_before[(_SIG, victim)] = 5          # 常驻进程学到、还没存盘（记着计数 0）
-    # 另一个进程 purge --chat：模拟为只动文件、不动本进程内存
-    saved = dict(reader._empty_before)
-    reader.forget_hints([victim])
-    reader._empty_before.update(saved)
-    reader._hints_epoch = None                        # 本进程从没见过文件：记的是 0
-    reader._save_hints()
-    assert victim not in reader.hints_path().read_text()
-    assert (_SIG, victim) not in reader._empty_before
+    resident = shard_hints.ShardHints()
+    _learn(resident, victim, 5)          # 常驻进程学到、还没存盘（从没见过文件：记的计数是 0）
+    shard_hints.ShardHints().forget([victim])         # 另一个进程 purge --chat
+    resident.flush()
+    assert victim not in shard_hints.path().read_text()
+    assert not resident.look(_SHARD, victim, 0).empty
 
 
 def test_save_hints_on_a_malformed_file_drops_unsaved_and_resets():
     private.HOME_DIR.mkdir(parents=True)
-    reader.hints_path().write_text("{ broken")
-    reader._empty_before[(_SIG, "c" * 32)] = 5
-    reader._save_hints()
-    data = json.loads(reader.hints_path().read_text())
+    shard_hints.path().write_text("{ broken")
+    hints = shard_hints.ShardHints()
+    _learn(hints, "c" * 32, 5)
+    hints.flush()
+    data = json.loads(shard_hints.path().read_text())
     assert data["entries"] == [] and data["epoch"] > 10**15
-    assert not reader._empty_before
+    assert not hints.look(_SHARD, "c" * 32, 0).empty
 
 
 # ---------- purge --all：先改名再删；遗留目录 ----------
@@ -343,10 +346,11 @@ def test_frontend_takes_the_token_on_hashchange_and_tolerates_storage_errors():
 def test_hints_are_not_written_into_the_wechat_container(monkeypatch):
     private.HOME_DIR.mkdir(parents=True)
     monkeypatch.setattr(private, "_write_gate_refuses", lambda _p: True)
-    reader._empty_before[(_SIG, "d" * 32)] = 5
-    reader._save_hints()
-    reader.forget_hints(["d" * 32])
-    assert not reader.hints_path().exists() and not reader.hints_lock_file().exists()
+    hints = shard_hints.ShardHints()
+    _learn(hints, "d" * 32, 5)
+    hints.flush()
+    hints.forget(["d" * 32])
+    assert not shard_hints.path().exists() and not shard_hints.lock_path().exists()
 
 
 def test_flush_unsaved_does_not_recreate_a_purged_home(tmp_path, monkeypatch):

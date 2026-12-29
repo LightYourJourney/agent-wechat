@@ -11,8 +11,8 @@ import threading
 
 import pytest
 
-from agent_wechat import (cli, derived, errors, keys, private, purge, reader, store, sync, tasks,
-                          vector)
+from agent_wechat import (cli, derived, errors, keys, private, purge, shard_hints, store, sync,
+                          tasks, vector)
 
 from test_cli import _isolate
 
@@ -316,7 +316,7 @@ def test_an_unopenable_lock_says_what_it_always_said(home, name, lock, exc_type,
 
 @pytest.mark.parametrize("name, lock", [
     ("passphrase.json.lock", lambda: keys._cache_lock(keys.lock_file())),
-    ("shard_hints.json.lock", lambda: reader._hints_file_lock()),
+    ("shard_hints.json.lock", lambda: shard_hints._file_lock()),
 ])
 def test_cache_locks_let_the_os_error_through(home, name, lock):
     (home / name).mkdir()
@@ -343,7 +343,7 @@ def test_a_held_job_lock_is_reported_not_waited_for(home, name, lock, exc_type, 
 @pytest.mark.parametrize("name, lock", [
     ("passphrase.json.lock", lambda: keys._cache_lock(keys.lock_file())),
     ("tasks.json.lock", lambda: tasks._file_lock()),
-    ("shard_hints.json.lock", lambda: reader._hints_file_lock()),
+    ("shard_hints.json.lock", lambda: shard_hints._file_lock()),
 ])
 def test_read_modify_write_locks_wait_their_turn(home, name, lock):
     entered = threading.Event()

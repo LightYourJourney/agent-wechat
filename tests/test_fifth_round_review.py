@@ -3,7 +3,6 @@ DENY 展示名、日志与锁的权限/不跟随链接、回填分批提交、�
 空账号向量、只读查询优化）。全部合成数据。"""
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import os
 import pathlib
@@ -13,7 +12,7 @@ import pytest
 import sqlite_vec
 
 from agent_wechat import (derived, errors, exclusions, keys, media, messages, private, purge,
-                          search, store, sync, tasks, usecases, vector)
+                          search, shard_hints, store, sync, tasks, usecases, vector)
 from agent_wechat.usecases import _core
 from agent_wechat.scope import ReadScope
 from test_reader_export_pipeline import PW, build_shard, enc_db
@@ -221,7 +220,7 @@ def test_lock_files_refuse_non_container_symlinks(tmp_path, monkeypatch):
         ("tasks.json.lock", tasks._file_lock, errors.PrivateArtifactRefused),
         ("derived.lock", derived._lock, errors.PrivateArtifactRefused),
         ("vector_build.lock", vector._build_lock, errors.PrivateArtifactRefused),
-        ("shard_hints.json.lock", _hints_lock_cm, errors.PrivateArtifactRefused),
+        ("shard_hints.json.lock", shard_hints._file_lock, errors.PrivateArtifactRefused),
     ]
     for name, cm, exc in cases:
         link = home / name
@@ -233,13 +232,6 @@ def test_lock_files_refuse_non_container_symlinks(tmp_path, monkeypatch):
             assert target.read_text() == "keep", name
         finally:
             link.unlink(missing_ok=True)
-
-
-@contextlib.contextmanager
-def _hints_lock_cm():
-    from agent_wechat import reader
-    with reader._hints_file_lock():
-        yield
 
 
 # ================================================================ 6. media_rebuild_refs 分批提交

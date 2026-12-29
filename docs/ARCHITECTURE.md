@@ -32,6 +32,7 @@ src/agent_wechat/
 ├── roster.py       显示名规则：ext_buffer 的 protobuf 解析 + 群昵称/备注/昵称优先级（纯逻辑，不碰 IO）
 ├── schema.py       微信库结构声明：能力 × 必需表/列 + 探测（纯数据，不碰 IO）
 ├── reader.py       消息读取：表发现、内容解码、流式产出（按语义**解码消息内容**的唯一模块——`inspect` 也会读库，但它只 dump 结构与样例行；结构与探测声明在 schema.py）
+├── shard_hints.py  翻页提示：某个分片里某个会话没有早于 X 的消息，往前翻页时不必再解密那一片（跨进程的小缓存；`purge --chat` 剔掉该会话的条目）
 ├── media.py        媒体导出：图片 dat 解密（密钥纯磁盘推导 + 样本验证）、语音 SILK→WAV、视频定位、**贴纸 CDN 取件（本项目唯一为贴纸联网的路径，默认关）**（唯一接触媒体容器与媒体密钥的模块；reader import 它抽 `media_refs`、并借 `extract_sticker_ref` 解析贴纸 XML 的**三个安全字段**，不反向**顶层** import；唯一的反向是 `media` 在贴纸回源一处**函数内惰性** import `reader` 现取原始 XML——为避开模块级环，见 `media.py` 模块头）
 ├── moments.py      朋友圈解析：sns.db 的 `TimelineObject` XML → 结构化动态（纯读取，不联网）
 ├── sns_media.py    朋友圈远程媒体：URL 构造 → 下载 → WX-ISAAC64 解密，及导出时正文媒体与评论表情 / 图片的取件落盘（朋友圈远程媒体：HTTPS、默认关；本项目三条零网络例外之一，均为入站下载、不上传任何内容——另两条是 `media.py` 的贴纸 CDN 取件（明文 HTTP）与首次建索引时的模型下载，见 SECURITY.md §1。隔离带）

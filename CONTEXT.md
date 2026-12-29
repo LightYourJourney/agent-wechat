@@ -69,6 +69,12 @@ _不要与数据分类混用_：`retention.CATALOG` 回答「丢了能不能重�
 每个分片的 `local_id` 独立从 1 计数。出处：`private.message_shards`、
 [docs/schema-4.1.13.md](docs/schema-4.1.13.md)。
 
+## 翻页提示（shard hint）
+「这个分片里，这个会话没有早于 X 的消息」：往前翻页时据此跳过不必解密的分片。记在分片的签名上，微信一写那个分片就作废；
+存在 `shard_hints.json`，只是缓存，丢了只会慢。它含会话 md5，所以 `purge --chat` 会剔掉该会话的条目。
+_不要与水位线混用_：水位线说「处理到哪里」，丢了要重扫；翻页提示说「那里没有」，丢了结果不变。
+出处：`shard_hints.py`（`ShardHints`，一个实例 = 一个进程的记忆）。
+
 ## msg_key
 一行 messages 的去重主键（schema v10 起为五段）：`"<account>|<chat_md5>|<shard>|<local_id>|<create_time>"`
 （追加 `create_time` 防微信删表重建撞键，兼容 v10 前的 4 段旧键与旧墓碑）。MCP 对外输出返回短键

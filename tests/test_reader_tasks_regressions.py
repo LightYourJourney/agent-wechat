@@ -7,12 +7,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import pathlib
 import plistlib
 
 import pytest
 
 from agent_wechat import (decrypt, errors, export, keys, mcp_server, private, purge, reader,
-                          store, sync, tasks, usecases)
+                          shard_hints, store, sync, tasks, usecases)
 from helpers import acct_root, patch_atomic_failure
 from test_chat_export import ACCT as EXPORT_ACCT
 from test_msg_key_v10 import ACCT, T0, wx  # noqa: F401  （夹具）
@@ -75,22 +76,26 @@ def test_a_null_create_time_is_exported_as_zero(wx):
 def test_a_malformed_hints_file_is_ignored(body):
     """修前 `{"entries": null}`、路径里带 NUL 的条目会从 `recent(before_ts=…)` 裸抛出去。"""
     private.HOME_DIR.mkdir(parents=True, exist_ok=True)
-    reader.hints_path().write_text(body, encoding="utf-8")
-    reader._load_hints()                       # 不抛
-    assert reader._empty_before == {}
+    shard_hints.path().write_text(body, encoding="utf-8")
+    hints = shard_hints.ShardHints()
+    hints.look(pathlib.Path("/x"), "m", 1)     # 不抛
+    assert hints._below == {}
 
 
 def test_forget_hints_drops_only_that_chat(tmp_path):
-    private.HOME_DIR.mkdir(parents=True, exist_ok=True)   # 数据目录不在时 `_save_hints` 不存（不建目录）
+    private.HOME_DIR.mkdir(parents=True, exist_ok=True)   # 数据目录不在时 `flush` 不存（不建目录）
     shard = tmp_path / "message_0.db"
     shard.write_bytes(b"x")
-    sig = reader._file_sig(shard)
-    reader._empty_before[(sig, "a" * 32)] = 100
-    reader._empty_before[(sig, "b" * 32)] = 200
-    reader._save_hints()
-    reader.forget_hints(["a" * 32])
-    assert list(reader._empty_before) == [(sig, "b" * 32)]
-    kept = json.loads(reader.hints_path().read_text())["entries"]
+    hints = shard_hints.ShardHints()
+    # 此刻还没有文件：读盘这一下先做掉，后面问到的就只是内存里的
+    hints.look(shard, "a" * 32, 1)
+    hints.learn(hints.look(shard, "a" * 32, 100), 100)
+    hints.learn(hints.look(shard, "b" * 32, 200), 200)
+    hints.flush()
+    hints.forget(["a" * 32])
+    assert not hints.look(shard, "a" * 32, 0).empty
+    assert hints.look(shard, "b" * 32, 200).empty
+    kept = json.loads(shard_hints.path().read_text())["entries"]
     assert [e[1] for e in kept] == ["b" * 32]
 
 
@@ -98,9 +103,9 @@ def test_forget_hints_rewrites_an_unreadable_file_empty_with_a_fresh_epoch():
     """第九轮：读不出来时不再删文件（删掉 = 计数归 0，记着 0 的常驻进程会把被删会话的
     未存盘条目写回来），改写成空表 + 谁都没见过的计数。"""
     private.HOME_DIR.mkdir(parents=True, exist_ok=True)
-    reader.hints_path().write_text("{ not json " + "a" * 32, encoding="utf-8")
-    reader.forget_hints(["a" * 32])
-    data = json.loads(reader.hints_path().read_text())
+    shard_hints.path().write_text("{ not json " + "a" * 32, encoding="utf-8")
+    shard_hints.ShardHints().forget(["a" * 32])
+    data = json.loads(shard_hints.path().read_text())
     assert data["entries"] == [] and data["epoch"] > 10**15
 
 
@@ -108,12 +113,13 @@ def test_purge_chat_drops_the_chats_hint_entries(wx):
     wx([(1, T0 + 1, "x")])
     export.run_export(ACCT)
     shard = private.message_shards(ACCT)[0]
-    reader._empty_before[(reader._file_sig(shard), md5(FRIEND))] = 5
-    reader._save_hints()
-    assert md5(FRIEND) in reader.hints_path().read_text()
+    other = shard_hints.ShardHints()
+    other.learn(other.look(shard, md5(FRIEND), float("inf")), 5)
+    other.flush()
+    assert md5(FRIEND) in shard_hints.path().read_text()
     plan = purge.plan_chat([{"account": ACCT, "chat_id": FRIEND}])
     purge.execute_chat(plan)
-    assert md5(FRIEND) not in reader.hints_path().read_text()
+    assert md5(FRIEND) not in shard_hints.path().read_text()
 
 
 # ---------- 4. 互斥的另一半：有销毁在跑时，写入方不入场 ----------

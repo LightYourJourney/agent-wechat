@@ -26,7 +26,7 @@ from dataclasses import dataclass, replace
 
 from . import artifacts as layout
 from . import (bootstrap, decrypt, errors, exclusions, keys, media, messages, migrations, moments,
-               private, reader, retention, store, tasks, vector)
+               private, retention, shard_hints, store, tasks, vector)
 
 _run = subprocess.run          # 模块级替换点（同 account._run）：测试注入桩
 
@@ -143,10 +143,10 @@ def known_artifacts() -> tuple[Artifact, ...]:
         # 向量构建的跨进程互斥锁（0 字节）
         Artifact(None, vector.lock_file(), "file", False, "无"),
         # 翻页提示缓存：存着分片路径与会话 md5（与 `media/<md5>/` 的目录名同级敏感）。
-        # `purge --chat` 只剔该会话的条目（`reader.forget_hints`），整个文件随 `--all` 删。
-        Artifact(None, reader.hints_path(), "file", True, "无"),
+        # `purge --chat` 只剔该会话的条目（`ShardHints.forget`），整个文件随 `--all` 删。
+        Artifact(None, shard_hints.path(), "file", True, "无"),
         # 翻页提示缓存读-改-写的跨进程锁（0 字节），同 tasks.lock_file 那条
-        Artifact(None, reader.hints_lock_file(), "file", False, "无"),
+        Artifact(None, shard_hints.lock_path(), "file", False, "无"),
     ]
     # 删了就不可重建的独立文件：它没了，被删的内容下次导出就全回来了（spec §4.1③）。
     # `index.db` 里另有不可重建的人工记录，那一笔由 `retention.inventory` 数、计划表单独列。
@@ -1843,7 +1843,7 @@ def forget_chat_traces(chat_ids: Iterable[str], accounts: Iterable[str] | None =
     走 tasks 自己的锁与合并式落盘，只删已结束的——在飞的任务由 purge 的闸门挡掉。
     失败不抛（同总目录页）：核查会把还在的记录列进 leftover。
     翻页提示缓存里也有该会话的 md5（与 `media/<md5>/` 的目录名同级敏感）：剔掉它的条目。
-    `forget_hints` 自己不抛（读不出来时写一张空表，写不回去时整个文件删掉）。
+    `ShardHints.forget` 自己不抛（读不出来时写一张空表，写不回去时整个文件删掉）。
 
     `accounts`（01-C）：只剔这些账号的任务记录——单账号清理不动别的账号的导出记录；
     记录里没有账号字段的照旧剔。`None` = 不分账号。翻页提示缓存是纯缓存、不分账号，照剔。
@@ -1852,7 +1852,7 @@ def forget_chat_traces(chat_ids: Iterable[str], accounts: Iterable[str] | None =
     scope = None if accounts is None else frozenset(accounts)
     with contextlib.suppress(OSError, errors.AgentWeChatError):
         tasks.forget(lambda rec: _task_names_chat(rec, md5s, scope))
-    reader.forget_hints(md5s)
+    shard_hints.SHARED.forget(md5s)
 
 
 def chat_trace_residue(chat_ids: Iterable[str],
@@ -1871,11 +1871,11 @@ def chat_trace_residue(chat_ids: Iterable[str],
         n = sum(1 for rec in registry.values() if _task_names_chat(rec, md5s, scope))
         if n:
             out.append(f"任务注册表 {tasks.TASKS_FILE}：{n} 条记录")
-    hinted = reader.hinted_chats()
+    hinted = shard_hints.SHARED.chats()
     if hinted is None:
-        out.append(f"翻页提示缓存 {reader.hints_path()}（读不出来，无法核查）")
+        out.append(f"翻页提示缓存 {shard_hints.path()}（读不出来，无法核查）")
     elif hinted & md5s:
-        out.append(f"翻页提示缓存 {reader.hints_path()}：{len(hinted & md5s)} 个会话的条目")
+        out.append(f"翻页提示缓存 {shard_hints.path()}：{len(hinted & md5s)} 个会话的条目")
     return out
 
 

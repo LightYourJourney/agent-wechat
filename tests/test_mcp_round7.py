@@ -196,7 +196,7 @@ def test_name_blobs_are_shared_across_readers_until_the_signature_changes(monkey
             "user_a", "user_b"]
     assert built == [len(ROWS)]                       # 只建一次
     # contact.db 签名变了：缓存整份作废，下一个 reader 重建
-    monkeypatch.setattr(reader, "_file_sig", lambda db: ("changed",))
+    monkeypatch.setattr(private, "file_sig", lambda db: ("changed",))
     _reader_with(monkeypatch, ROWS).resolve_chat("老李")
     assert built == [len(ROWS)] * 2
 
@@ -217,7 +217,7 @@ def test_name_index_never_pairs_rows_read_under_an_older_signature(monkeypatch):
 
     version = {"rows": [row("u_a", "甲"), row("u_b", "乙"), row("u_c", "丙")]}
     sig = {"v": ("s1",)}
-    monkeypatch.setattr(reader, "_file_sig", lambda db: sig["v"])
+    monkeypatch.setattr(private, "file_sig", lambda db: sig["v"])
 
     def make():
         r = reader.MessageReader(ACCT)
