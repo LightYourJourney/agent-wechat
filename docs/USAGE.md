@@ -811,8 +811,7 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 
 #### 按会话销毁（`purge --chat`）
 
-销毁的**第二个轴**，与具名范围/`--all` **互斥**（后者问「删哪一类文件」，它问「删哪个会话」；
-）：
+销毁的**第二个轴**，与具名范围/`--all` **互斥**（后者问「删哪一类文件」，它问「删哪个会话」）：
 
 ```bash
 agent-wechat purge --chat 小李             # 预览：将删哪些行、哪份导出物（**只**清当前登录账号）
@@ -840,7 +839,7 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
 - **重跑收敛**：删行已提交而近似索引（`vector_ann/`）没删掉（权限 / 进程被杀）时，重跑同一条命令会按核查同一判据
   （该账号有与当前向量状态对不上的 ANN 文件）补删，核查随之转 ✅。
 - 删的是**本工具的副本**——该会话在 `messages` / 向量 / `msg_parts` / `msg_extras` /
-  `media_refs` / `display_names` / `derived_text`（OCR/ASR 派生文本）/ `derived_tombstone` 里的行、该会话的事实主张
+  `media_refs` / `display_names` / `derived_text`（OCR/ASR 派生文本）/ `derived_tombstone` / 重嵌队列与失败记录里的行、该会话的事实主张
   `fact_claim` 与证据 `fact_evidence`（证据被销毁后不再有证据的其它主张转 `retracted`）、`media/<账号目录>/<会话md5>/` 整份导出物（及该账号的总目录页，若它列着该会话），以及任务注册表 `tasks.json` 里指名该
   会话的**已结束**任务记录（会话导出把会话 id 写进记录，最长留 30 天；核查会把还在的记录列为残留），以及翻页提示缓存
   `shard_hints.json` 里该会话的条目（其余条目保留；文件不在或读不出来时写一个空表并换一个新的

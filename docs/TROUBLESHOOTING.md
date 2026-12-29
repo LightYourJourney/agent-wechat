@@ -335,7 +335,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 
 | 现象 | 原因 | 处置 |
 |---|---|---|
-| `ocr.available=false` | 没有 `tesseract` | 本机安装 tesseract（需要 sudo，必须由人执行） |
+| `ocr.available=false` | 没有 `tesseract` | 本机安装 tesseract（如 `brew install tesseract`，不需要 sudo；本工具不替你装） |
 | 中文识别为空/乱码 | 只装了 `eng` 语言包 | 自行安装 `chi_sim.traineddata`；程序不会下载 |
 | `asr.available=false` | 没有 `whisper-cli` 或没有模型 | 安装 whisper.cpp，并用 `AGENT_WECHAT_WHISPER_MODEL` 指向本地 `ggml-*.bin` |
 | `skipped.media_not_exported` 很多 | 媒体还没导出 | 先 `agent-wechat media export` |
