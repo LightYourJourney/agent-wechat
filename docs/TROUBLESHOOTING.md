@@ -229,6 +229,12 @@ CLI 的 `search` / `semantic` / `retrieve` 同样判定：0 命中且不是「�
 - `file is not a database`、`malformed`：库文件坏了。**先别删**：`agent-wechat manual export <文件>` 备份人工数据
   （事实记忆、纠正过的 OCR/ASR 文本，重导恢复不了），再 `purge --index` → `export` → `manual import <文件>`。
 
+0.3.0 到 0.7.0 有一个会弄坏索引的缺陷：导出、同步或向量构建正在写时，另一个进程（MCP 检索、任何一条命令）打开又关掉索引，可能丢掉已提交的行，
+或者写坏库文件，而写的那一方照样报成功。0.8.0 修好了，但坏在库里的不会自己好。从旧版本升级、又常常边写边查的，查一次：
+
+- `sqlite3 ~/.agent-wechat/index.db 'PRAGMA integrity_check;'`（macOS 自带的命令）只印 `ok` 就是库文件没坏，否则按上面「库文件坏了」那条重建；
+- 库文件没坏也可能少了消息：`agent-wechat export --full` 全量重扫一遍补齐，已有的不重复写。
+
 「本地索引还不存在」「本地索引还没有建好」是另一回事：还没导出过，跑一次 `agent-wechat export`。
 
 **`排除清单不可用：…`** 说的是旁边的 `exclusions.db`，不是索引库：删 `index.db` 没有用，索引与只剩索引里还有的消息白丢。

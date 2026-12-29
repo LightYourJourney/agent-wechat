@@ -726,17 +726,36 @@ def test_harden_file_family_owner_mismatch_raises_private_refused(tmp_path, monk
         private.harden_file_family(base, label="索引库")
 
 
-def test_harden_file_family_fchmod_failure_raises_private_refused(tmp_path, monkeypatch):
+def test_harden_file_family_chmod_failure_raises_private_refused(tmp_path, monkeypatch):
     base = tmp_path / "index.db"
     base.write_bytes(b"x")
 
-    def boom(_fd, _mode):
+    def boom(_path, _mode, *, follow_symlinks):
         raise OSError(1, "Operation not permitted")
 
-    monkeypatch.setattr(private.os, "fchmod", boom)
+    monkeypatch.setattr(private.os, "chmod", boom)
     with pytest.raises(errors.PrivateArtifactRefused, match="收紧到 0600") as ei:
         private.harden_file_family(base, label="排除清单")
     assert ei.value.hint
+
+
+def test_harden_file_family_skips_a_wal_that_vanishes_after_the_check(tmp_path, monkeypatch):
+    """看完属主、还没改权限时，别的连接关库把 `-wal` 删了：没有东西可暴露，照常往下收紧其余的。"""
+    base = tmp_path / "index.db"
+    wal, shm = pathlib.Path(f"{base}-wal"), pathlib.Path(f"{base}-shm")
+    for f in (base, wal, shm):
+        f.write_bytes(b"x")
+        f.chmod(0o644)
+    real = os.chmod
+
+    def chmod(path, mode, **kw):
+        if path == wal:
+            wal.unlink()
+        real(path, mode, **kw)
+
+    monkeypatch.setattr(private.os, "chmod", chmod)
+    private.harden_file_family(base, label="索引库")
+    assert not wal.exists() and [_mode(base), _mode(shm)] == [0o600, 0o600]
 
 
 def test_open_append_private_owner_mismatch_raises_private_refused(tmp_path, monkeypatch):

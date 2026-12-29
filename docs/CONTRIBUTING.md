@@ -81,6 +81,9 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
 - **自验证门不可绕过**：任何密钥候选必须过 `keys.page1_hmac_ok`；禁止"看起来像就采用"
 - **路径注入**：模块不硬编码 `Path.home()`，通过 `private.HOME_DIR`（可被环境变量覆盖）
   引用，保证可测试性
+- **数据库文件只经 SQLite 打开**：`index.db` / `exclusions.db` 及其 `-wal` / `-shm` 不许 `open()`、不许复制，看大小、改权限按路径来。
+  POSIX 锁按进程计，关掉任何一个指向库文件的描述符，本进程的 SQLite 锁就全没了，别的进程随后会删掉正在用的 `-wal`
+  （`tests/test_index_locks.py`）
 
 ## 3. 测试策略
 

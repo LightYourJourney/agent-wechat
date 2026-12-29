@@ -825,7 +825,7 @@ def open_append_private(p: str | pathlib.Path, *, create: bool = True) -> TextIO
         raise
     try:
         st = os.fstat(fd)
-        _tighten_owned_fd(fd, st, what="私有文件", target=pathlib.Path(p).name, mode=0o600)
+        _tighten_owned(fd, st, what="私有文件", target=pathlib.Path(p).name, mode=0o600)
         return os.fdopen(fd, "a", encoding="utf-8")
     except BaseException:
         try:
@@ -874,48 +874,37 @@ def file_lock(path: pathlib.Path, *, what: str, create: bool = True, mkdir: bool
 def harden_file_family(base: pathlib.Path, *, label: str) -> None:
     """把 `base` 及其 `-wal` / `-shm` / `-journal` 文件族收紧到 0600（fail-closed）。
 
-    索引库与排除清单共用这一份实现（此前 store / exclusions 各写一份近乎同构的副本）：
-    缺文件（`ENOENT`）跳过；`O_NOFOLLOW` 打开后 `fstat` 校验属主、再 `fchmod(0600)`。
-    符号链接（`ELOOP`）不跟随也不改目标，直接抛 `PrivateArtifactRefused`；其余打开 / `fstat`
-    失败、属主不是当前 euid、`fchmod` 失败一律抛 `PrivateArtifactRefused`——静默跳过或继续
-    会让明文页暴露给同机其他用户。`label` 用于报错文案（如「索引库」「排除清单」）。"""
+    **不打开这些文件**，只按路径 `lstat` / `chmod`，两步都不跟随符号链接。POSIX 记录锁按进程计：
+    本进程关掉任何一个指向库文件的描述符，SQLite 在它上面的锁就全没了，别的进程从此看不见这条
+    活连接——关库时删掉正在用的 `-wal`，或同时拿到写锁，索引丢数据、损坏（`tests/test_index_locks.py`）。
+
+    缺文件（`ENOENT`）跳过。是符号链接、查不了、属主不是当前 euid、改不了权限一律抛
+    `PrivateArtifactRefused`——静默跳过或继续会让明文页暴露给同机其他用户。`label` 用于报错文案
+    （如「索引库」「排除清单」）。"""
     for f in (base, pathlib.Path(f"{base}-wal"), pathlib.Path(f"{base}-shm"),
               pathlib.Path(f"{base}-journal")):
-        fd = -1
         try:
-            fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+            st = os.lstat(f)
         except FileNotFoundError:
             continue
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise PrivateArtifactRefused(
-                    f"{label}路径是符号链接，拒绝使用：{f}",
-                    hint="把该符号链接换回普通文件或删掉；数据目录下的数据库文件不能是符号链接"
-                ) from exc
             raise PrivateArtifactRefused(
                 f"无法检查{label}文件权限：{redact(str(exc))}",
                 hint=f"确认数据目录下的{label}文件族可读且属于当前用户；修复权限或属主后重试"
             ) from exc
-        try:
-            try:
-                st = os.fstat(fd)
-            except OSError as exc:
-                raise PrivateArtifactRefused(
-                    f"无法读取{label}文件状态：{redact(str(exc))}",
-                    hint=f"确认数据目录与{label}文件可用；修复权限后重试") from exc
-            _tighten_owned_fd(fd, st, what=f"{label}文件", target=f.name, mode=0o600)
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        if stat.S_ISLNK(st.st_mode):
+            raise PrivateArtifactRefused(
+                f"{label}路径是符号链接，拒绝使用：{f}",
+                hint="把该符号链接换回普通文件或删掉；数据目录下的数据库文件不能是符号链接")
+        _tighten_owned(f, st, what=f"{label}文件", target=f.name, mode=0o600)
 
 
-def _tighten_owned_fd(fd: int, st: os.stat_result, *, what: str, target: str,
-                      mode: int) -> None:
-    """校验已打开的私有产物 fd 属主是当前用户，并收紧到 `mode`（fail-closed）。
+def _tighten_owned(ref: int | pathlib.Path, st: os.stat_result, *, what: str, target: str,
+                   mode: int) -> None:
+    """校验私有产物属主是当前用户，并收紧到 `mode`（fail-closed）。`ref` 是已打开的 fd；不许打开的
+    文件（`harden_file_family`）才给路径，此时不跟随符号链接。
 
-    属主不符 / `fchmod` 失败是安全拒绝 → `PrivateArtifactRefused`。`fstat` 的 I/O 异常由
+    属主不符 / 改不了权限是安全拒绝 → `PrivateArtifactRefused`。取 `st` 时的 I/O 异常由
     调用方各自处理（`harden_file_family` 翻成拒绝、`_tighten_dir_fd` 翻成 `MediaOutputError`、
     `open_append_private` 保持 `OSError` 交给调用方）。`what` / `target` 用于报错文案。"""
     if not _owned_by_self_or_sudo_caller(st.st_uid):
@@ -923,7 +912,12 @@ def _tighten_owned_fd(fd: int, st: os.stat_result, *, what: str, target: str,
             f"{what}不归当前用户（sudo 下为发起者）所有：{target}",
             hint=f"{what}必须属于当前用户（sudo 下为发起者）；修复属主后重试")
     try:
-        os.fchmod(fd, mode)
+        if isinstance(ref, int):
+            os.fchmod(ref, mode)
+        else:
+            os.chmod(ref, mode, follow_symlinks=False)
+    except FileNotFoundError:
+        return        # 按路径时才会有：看完之后 `-wal` / `-shm` 被别的连接关库时删掉了，没有东西可暴露
     except OSError as exc:
         raise PrivateArtifactRefused(
             f"无法把{what}权限收紧到 {mode:04o}：{target}：{redact(str(exc))}",
@@ -939,7 +933,7 @@ def _tighten_dir_fd(fd: int, path: pathlib.Path) -> None:
         raise MediaOutputError(
             f"输出目录不可用：{path}",
             hint=f"{exc}；请检查该路径的权限与磁盘空间") from exc
-    _tighten_owned_fd(fd, st, what="输出目录", target=str(path), mode=0o700)
+    _tighten_owned(fd, st, what="输出目录", target=str(path), mode=0o700)
 
 
 def safe_part(part: str) -> str:

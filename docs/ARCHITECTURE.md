@@ -307,6 +307,10 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
 「索引还不存在」这一句由 `store.require_index()` 说（只看文件在不在，不打开）；它排在账号、联系人的错误之前。
 `store.shared_connection()` 期间按「库路径 + 是否只读作用域」共用连接，只读的那条不会被当成迁移过的可写连接用。
 
+**库文件只经 SQLite 打开。** 可写连接末尾要把文件族收紧到 0600，`private.harden_file_family` 只按路径 `lstat` / `chmod`：
+POSIX 记录锁按进程计，本进程 `open` 再 `close` 一次库文件，SQLite 在它上面的锁就全没了，别的进程关库时会把正在用的 `-wal` 删掉。
+`tests/test_index_locks.py` 从另一个进程验锁还在，并把日常流程走一遍看有没有谁直接打开库文件。
+
 版本表 `schema_version(scope, version, applied_at)`，scope = `main` / `vector` /
 `exclusions`。整次升级 = 一笔 `BEGIN IMMEDIATE … COMMIT`（DDL 与版本行同事务）：失败整次
 回滚、版本停在升级前、下次连接重做；已是最新时只读版本行、不拿写锁；库的版本**高于**
