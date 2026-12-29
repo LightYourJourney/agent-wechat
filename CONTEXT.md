@@ -11,7 +11,7 @@
 ## 账号目录（artifact namespace）
 导出产物里的账号级目录名 `acct-<16 位 hex>`（账号名的哈希，稳定、不含 wxid 明文）：`media/<账号目录>/<会话md5>/…`、
 `moments/<账号目录>/…`。**与上面的「账号」（微信自己的数据目录名）不是一个东西。** 路径规则唯一来源 `artifacts.py`；
-ADR-0004 之前的 `media/<会话md5>/` 等布局叫**旧布局产物**——归属不明，只识别与提示，不读不改不删。
+ADR-0004 之前的 `media/<会话md5>/` 等布局叫**旧布局产物**——归属不明，导出与定位只识别与提示、不读不改；只有 `purge --media` / `--all` / `--all-accounts` 会删。
 出处：`artifacts.py`、[ADR-0004](docs/adr/0004-account-scoped-artifacts.md)。
 
 ## 索引状态（index_state）
@@ -24,7 +24,7 @@ MCP 与 CLI 同源（`usecases.index_state(account).note(…)`，只把命令名
 调用方没说就按环境变量限制；命令行里不受限制的命令显式声明不限。**点名**读取被禁的会话会被拒，**由名字解析到**的按
 「找不到联系人」答，不确认它存在。它是本地配置，不是安全边界。
 _不要与排除清单混用_：读取范围只管返回什么，数据还在；排除清单记的是已经销毁、不许再进索引的消息。
-（schema 迁移里的 `scope` 是另一回事：那是 `core` / `vector` 两组各自编号的迁移。）
+（schema 迁移里的 `scope` 是另一回事：那是 `main` / `vector` / `exclusions` 三组各自编号的迁移。）
 出处：`scope.py`、[ADR-0007](docs/adr/0007-read-scope-defaults-to-restricted.md)。
 
 ## 墓碑（tombstone）

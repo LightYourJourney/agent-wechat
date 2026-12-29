@@ -43,14 +43,22 @@ CREATE TABLE MessageGroupTimeInfo(...);   -- 群时间线（按需）
 
 **内容编码**：
 - CT=0：明文 UTF-8
-- CT=4：zstd 压缩（`zstandard.decompress`）
-- 群聊：content = `<sender_wxid>:\n<正文>`（前缀即发送者）
+- CT=4：zstd 压缩（用 `decompressobj()` 解并要求走到帧尾：`zstandard.decompress` 遇到头部不带内容长度的合法帧会抛错）
+- 群聊：别人发的文本 content = `<sender_wxid>:\n<正文>`，前缀与 `real_sender_id` 解出的发送者相同；自己发的不带前缀
 - 私聊：content = 纯正文；发送者由 real_sender_id 判定
-- local_type：1=文本 3=图片 34=语音 43=视频 47=表情 48=位置 49=appmsg(引用/文件/链接,
-  正文为 XML) 10000=系统。高位含标志位，需掩码。
+- local_type：1=文本 3=图片 34=语音 42=名片 43=视频 47=表情 48=位置 49=appmsg(引用/文件/链接,
+  正文为 XML) 10000=系统 10002=撤回。高位含标志位，需掩码。
 
 **md5 表名 ↔ 会话名解析**：`md5(username)` 需要用户名池（session.db 全部 username +
-contact.db name2id + 各分片 Name2Id 并集）；未命中的表以 `md5:<hash>` 作为会话 id 仍可导出。
+contact.db name2id + 各分片 Name2Id 并集，再固定加上本人与 `filehelper`）；未命中的表以 `md5:<hash>` 作为会话 id 仍可导出。
+
+## 代码还读的两个库
+
+没有实测存档，这里只列代码读到的列：
+
+- `message/media_*.db`（语音）：`VoiceInfo(chat_name_id, create_time, local_id, voice_data)`，`chat_name_id` 是同库
+  `Name2Id(user_name)` 的 rowid；`voice_data` 是明文 SILK。
+- `sns/sns.db`（朋友圈）：`SnsTimeLine(tid, content)`，`content` 是 `TimelineObject` XML。
 
 ## session.db
 
