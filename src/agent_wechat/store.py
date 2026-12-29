@@ -1583,7 +1583,7 @@ def _drop_side_rows(con: sqlite3.Connection, keys: Sequence[str]) -> None:
             con.execute(f"DELETE FROM {table} WHERE msg_key IN ({revoked})", chunk)
 
 
-def _not_revoked(table: str) -> str:
+def not_revoked(table: str) -> str:
     """旁表的读取条件：`messages` 里这一行已是系统 / 撤回的当作没有（存量自愈之前就不再给出）；
     `messages` 里没有这一行的照给（只跑过回填命令的索引就是这样）。"""
     return (f" AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.msg_key = {table}.msg_key "
@@ -2203,7 +2203,7 @@ def extras_by_keys(con: sqlite3.Connection,
     for i in range(0, len(keys), KEYS_BATCH):
         chunk = keys[i:i + KEYS_BATCH]
         sql = ("SELECT msg_key, msg_type, payload FROM msg_extras WHERE msg_key IN ("
-               + ",".join("?" * len(chunk)) + ")" + _not_revoked("msg_extras"))
+               + ",".join("?" * len(chunk)) + ")" + not_revoked("msg_extras"))
         out.update({k: (t, p_) for k, t, p_ in con.execute(sql, chunk)})
     return out
 
@@ -2487,7 +2487,7 @@ def msg_parts_by_keys(con: sqlite3.Connection, keys: Sequence[str]
     for i in range(0, len(uniq), batch):
         chunk = uniq[i:i + batch]
         sql = ("SELECT msg_key, appmsg_type, ref_svrid, ref_msg_key, raw_xml FROM msg_parts "
-               f"WHERE msg_key IN ({','.join('?' * len(chunk))})" + _not_revoked("msg_parts"))
+               f"WHERE msg_key IN ({','.join('?' * len(chunk))})" + not_revoked("msg_parts"))
         for k, kind, svrid, ref, blob in con.execute(sql, chunk):
             out[k] = (kind, svrid, ref, blob)
     return out

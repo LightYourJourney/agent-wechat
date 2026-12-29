@@ -13,7 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import derived, errors, exclusions, media, messages, private, retrieval, store
+from agent_wechat import (derived, errors, exclusions, media, messages, private, retention,
+                          retrieval, store)
 from agent_wechat.scope import ReadScope
 from helpers import acct_root
 
@@ -626,3 +627,32 @@ def test_derived_listing_reports_the_real_total_under_every_filter(tmp_path, mon
     assert listed(chat=CHAT, kind="ocr", status="auto") == (5, 2, True)
     assert listed(kind="asr") == (1, 1, False)
     assert "truncated" not in derived.list_derived(ACCT, scope=ReadScope((denied,)), kind="asr")
+
+
+# ---------------------------------------------------------------- 撤回之后：搜不到，数据留着
+
+@pytest.mark.parametrize("recalled_as", messages.SYSTEM_TYPES)
+def test_text_recognised_from_a_recalled_message_is_hidden_but_kept(tmp_path, monkeypatch,
+                                                                    recalled_as):
+    """微信把撤回的那一行就地改成系统消息：此前识别出的文字检索与清单都不再给，按编号仍取得到、照样进备份。"""
+    _env(tmp_path, monkeypatch)
+    derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr(), now=1000)
+    img, voice = _keys()
+    derived.edit_derived(f"{img}|ocr", "人工纠正过的字样")
+
+    def visible():
+        return (derived.search_derived("人工纠正过", account=ACCT)["total"],
+                derived.search_derived("字样", account=ACCT)["total"],           # 1–2 字走逐行扫描
+                len(retrieval.search_messages("人工纠正过", account=ACCT)["hits"]),
+                [i["msg_key"] for i in derived.list_derived(ACCT)["items"]],
+                derived.list_derived(ACCT)["total"], derived.list_derived(ACCT, kind="ocr")["total"])
+
+    before = visible()
+    assert before[:3] == (1, 1, 1) and set(before[3]) == {img, voice} and before[4:] == (2, 1)
+    with store.open() as con:
+        store.upsert_batch(con, [_row(1, recalled_as, "对方撤回了一条消息")])
+        con.commit()
+    assert visible() == (0, 0, 0, [voice], 1, 0)
+    assert derived.get_derived(f"{img}|ocr")["text"] == "人工纠正过的字样"
+    rep = retention.export_manual(tmp_path / "backup.json")
+    assert rep.counts["derived_text"] == 1

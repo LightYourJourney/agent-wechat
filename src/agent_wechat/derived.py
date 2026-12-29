@@ -528,7 +528,7 @@ def list_derived(account: str, *, chat: str | None = None, kind: str | None = No
         con.create_function("aw_legacy_key", 1, messages.legacy_key, deterministic=True)
         where.append("NOT EXISTS (SELECT 1 FROM exclusions.excluded x"
                      " WHERE x.msg_key IN (d.msg_key, aw_legacy_key(d.msg_key)))")
-        cond = f" FROM derived_text d WHERE {' AND '.join(where)}"
+        cond = f" FROM derived_text d WHERE {' AND '.join(where)}" + store.not_revoked("d")
         total = con.execute("SELECT count(*)" + cond, args).fetchone()[0]
         rows = con.execute(
             "SELECT derivation_id, msg_key, chat_id, kind, text, engine,"
@@ -650,7 +650,9 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
         cond, args = readable.where(
             con, account, scope=or_env(scope), chat_id=chat_id or None,
             after_ts=after_ts, before_ts=before_ts, account_col="d.account")
-        filt = f"{cond} AND d.status != '{STATUS_DELETED}'"
+        # 撤回的图片 / 语音（那一行已被微信改成系统消息）识别出的文字不再搜得到，数据本身留着
+        filt = (f"{cond} AND d.status != '{STATUS_DELETED}'"
+                f" AND m.msg_type NOT IN ({messages.SYSTEM_TYPES_SQL})")
         base = cols + " FROM derived_text d" + joins + " WHERE " + filt
         rows: list[sqlite3.Row] = []
         fts_failed = False

@@ -1081,6 +1081,7 @@ agent-wechat memory confirm <claim_id>
 - `derived list` 可按 `--status auto|edited|deleted` 筛，`memory list` 可按 `--status candidate|confirmed|retracted|disputed` 筛；
   `--limit` 限条数：`total` 是符合条件的总数，没列全时带 `"truncated": true`。`memory add` / `confirm` / `retract` / `dispute` 都能用 `--note` 写备注。
 - `derived delete` 留墓碑，重扫不会复活；`purge --chat` 会连同派生与证据一起销毁。
+- 图片 / 语音被撤回之后，此前识别出的文字不再搜得到、也不在 `derived list` 里；数据留着，`derived show <编号>` 仍取得到。
 - `memory add` 永远是**候选**；只有 `memory confirm` 才是用户确认。
 - `memory delete <claim_id>` 是硬删除；id 不存在时报「找不到主张」、退出码 1（不会静默回成功）。
 - `memory add` 的证据必须是本账号索引里有、且没被 `purge --chat` 销毁的 `msg_key`，否则报错；没有证据的
