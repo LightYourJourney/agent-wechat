@@ -48,6 +48,20 @@ def scrub_controls(v: str | None) -> str:
     return _CTRL.sub("\ufffd", _BIDI.sub("", v or ""))
 
 
+_TERMINAL_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def one_line(v: str | None) -> str:
+    """给终端看的一条记录只许占一行：换行（`str.splitlines` 认的那些）与制表符变空格，
+    其余控制字符（C0、DEL、C1）换成 U+FFFD，双向控制符去掉。
+
+    对方发来的正文与昵称里若带换行，能在输出里伪造出一整行「我」说的话；带转义序列能清屏、
+    改标题、写剪贴板。比 `scrub_controls` 严：产物文件要保留换行，逐行输出的终端不能。
+    """
+    text = " ".join(_BIDI.sub("", v or "").splitlines()).replace("\t", " ")
+    return _TERMINAL_CTRL.sub("\ufffd", text)
+
+
 def whatwg_ipv4(host: str) -> bool:
     """这个 host 会被 WHATWG 当 IPv4 解析吗（而页面上的徽章会把它原样显示出来）。
 

@@ -387,6 +387,26 @@ def refuse_container_out(p: str | pathlib.Path) -> None:
                  f"见 {MCP_OUT_ROOTS_ENV}）")
 
 
+def refuse_home_entry_out(p: pathlib.Path) -> None:
+    """`p` 是数据目录里登记的产物、或落在登记目录里面 → `PrivateArtifactRefused`。
+
+    给「往用户起的文件名上写」的入口用（`decrypt --out`）：撞上索引库、排除清单这类名字会把
+    它整份换掉，里面的人工记录重导不回来。名字不分大小写（APFS 默认大小写不敏感）。
+    """
+    names = {n.casefold() for n in _HOME_NAMES}
+    home = HOME_DIR.resolve()
+    # 登记项本身可能是指到数据目录外面的链接（例如 media 挪到了外置盘）
+    real = [(HOME_DIR / n).resolve() for n in _HOME_NAMES]
+    # 两个落点都比：写入替换的是这个名字本身（链接不写穿），链接指向的文件也不许是产物
+    for spot in (p.parent.resolve() / p.name, p.resolve()):
+        for c in (spot, *spot.parents):
+            if ((c.name.casefold() in names and _same_dir_identity(c.parent, home))
+                    or any(_same_dir_identity(c, r) for r in real)):
+                raise PrivateArtifactRefused(
+                    f"拒绝覆盖本工具自己的文件或目录：{p}",
+                    hint="换一个文件名（例如 session-plain.db），或写到数据目录之外")
+
+
 # MCP 入口的导出放行范围（`:` 分隔的绝对路径）。数据目录本身恒在范围内。
 MCP_OUT_ROOTS_ENV = "AGENT_WECHAT_MCP_OUT_ROOTS"
 

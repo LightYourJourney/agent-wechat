@@ -94,7 +94,8 @@ schema v14：单字 + 相邻双字，命中集合与逐行 LIKE 完全相同—�
 （`ä` 搜不到 `Ä`、`ａ` 搜不到 `Ａ`——要跨大小写搜这类字母请多给一个字凑够 3 字）。派生文本检索（`derived search`）同此口径。
 关键词匹配消息**正文**（不匹配会话 id），也匹配**回复里被引用的原话**与**合并转发里的子消息**（第十轮；
 只在那里命中时行尾带「（命中引用原文：…）」/「（命中转发记录：…）」，MCP 里是 `matched_in`，见 TOOLS.md §6）；
-`search -n` 的上限是 **1000**（与 MCP `search_history` 的 `limit` 同，超出按 1000 处理）。
+`search -n` 的上限是 **1000**（与 MCP `search_history` 的 `limit` 同，超出按 1000 处理）。`total=` 是印出来的条数，
+没给全时 stderr 提示「后面还有」（`semantic` 同；`search` 到了 1000 这个上限探不了，只说「可能还有」）。
 
 **Agent 方式**：「我和 XXX 聊过 XX 吗」→ Agent 调 `search_history(query, contact=...)`。
 
@@ -347,9 +348,9 @@ Agent 侧对应 MCP 工具 `export_moments`——参数与返回结构见 TOOLS.
 agent-wechat status                 # 登录态/账号/密钥缓存一览
 agent-wechat status --verify-keys   # + 对每个库做 HMAC 校验（较慢）
 agent-wechat contacts [词]          # 联系人模糊搜索（备注/昵称/微信号）；最多列 200 个，更多时提示换更具体的词
-agent-wechat inspect session/session.db    # 解密并 dump 库结构（排障/适配用；--sample N 每表样本行数，≥0）
-agent-wechat decrypt message/message_0.db               # 不带 --out：只做完整性检查（quick_check），不落明文
-agent-wechat decrypt message/message_0.db --out m0.db   # 导出明文库（调试）
+agent-wechat inspect session/session.db    # 解密并 dump 库结构（排障/适配用；--sample N 每表样本行数，≥0）；读不了的表标「读不出来」，其余照印
+agent-wechat decrypt message/message_0.db               # 不带 --out：只做完整性检查（quick_check），不落明文；有问题逐行印出、退 1
+agent-wechat decrypt message/message_0.db --out m0.db   # 导出明文库（调试）；不能覆盖 index.db 等本工具自己的文件与目录
 # ⚠️ --out 产物是持久明文库（~/.agent-wechat/m0.db），用后手动删除
 ```
 
@@ -866,6 +867,7 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
   该会话也算导出物还在），提示先重跑 `export` 把索引建回来再 `purge --chat`，
   或手工删除那个目录。不带 `--yes` 时同样只有 stderr 的这句说明，没有计划表。索引库与导出物都不在时 `--yes` 仍会清掉任务注册表
   与翻页提示缓存里该会话的条目，清完再核查一遍：都清干净退 0，提示缓存读不出或还有指名该会话的记录则印出残留并退 1；
+  这个会话以前有没有建立过永久排除，同一行里说明；
   有任务在跑、或任务注册表读不出来时整条拒绝（退 1），什么都不清。
 - **朋友圈不在范围内**（spec §3.1 / §9）：`moments/<账号目录>/` 是一份 HTML 装该账号所有人，不按会话分目录，
   那个人的动态与互动**仍可能留在其中**——计划表会把这句原样印出来。
@@ -885,7 +887,8 @@ agent-wechat purge --excluded              # 列出排除清单的规模（按�
 - **会话一条消息都没有时照样走完整流程**（spec §5.7）：计划表照印（各项 0 条、不写墓碑），
   但**导出物那一行是真的**——`media/<账号目录>/<会话md5>/` 里解密出的图/语音/HTML 与索引里有没有行
   无关（典型是 `purge --index` 之后索引被逐会话重建、这个会话还没被重新导出）。`--yes`
-  会把它删掉。
+  会把它删掉。**这时不会建立永久排除**——没有消息可登记，下次导出照常把它导进来；预览与核查都会说明。
+  要永久排除一个还没导出过的会话，先 `export --contact` 它，再 `purge --chat`。
 - 计划表第一行印**解析结果的真身**（`将删除（会话：小李 → wxid_testacct01_ab12）：`）——
   删除不可逆，必须让你当场看见删的是谁；跨账号时逐账号列出。
 - **保证的边界要说准**：这条命令保证的是「**索引里没有存活行 + 它们的 `msg_key` 进了排除
@@ -996,6 +999,11 @@ agent-wechat manual import ~/Documents/aw-manual.json   # 恢复进索引（索�
   提示先 `manual export` 备份、确认后再销毁、之后 `manual import` 恢复（全文 `errors.INDEX_REPAIR_HINT`）；
   只是索引结构不全时，重跑一次 `export` 会自动补齐，不必 purge
 - 时间一律为 unix 秒；`is_self` 为布尔值（CLI 文本中本人消息显示为「我」）
+- `recent` / `search` / `semantic` / `contacts` 给人看的文本里**一条记录只占一行**：正文与名字里的换行、制表符变成空格，
+  其余控制字符显示为替换符（U+FFFD），双向控制符去掉——否则对方发来的一段话能在终端里伪造出另一条消息，或清屏、改剪贴板。
+  对方的名字读起来像「我」时紧跟着标「（不是本人）」。JSON 输出保持原文（候选列表除外，同样清洗，只是不加标注）
+- 输出接到 `head` 之类先走一步的命令上时安静结束、退出码 141；按 Ctrl-C 印一句「已中断」、退出码 130。
+  长任务（`export` / `vector-build` / 各种 `rebuild`）不会因为没人看进度而中断
 
 
 ## 10. 同步与定时（Phase 04）
@@ -1014,7 +1022,7 @@ agent-wechat logs clean --yes       # 清理 sync.log 与 launchd out/err（默�
   有消息分片读不了被跳过（其余照常同步）时记为 `partial`：算成功、退出码 0，但 `detail` / `skipped_shards` /
   `sync.log`（以及带 `--account <账号>` 时的 `doctor` `sync_state` / `problems`）都点名是哪个库（第十轮审查；
   此前记成 `ok` / `no_new`，只在那一次的 JSON 里提一句）。
-  `exported` 是本轮**新插入**的消息行数，重扫或改写已有行不计。
+  `exported` 是本轮**新插入**的消息行数，重扫或改写已有行不计。不带 `--json` 时，被永久排除挡下的行数与降级说明印在 stderr。
 - 调度写 `~/Library/LaunchAgents/com.agent-wechat.sync.plist`，并在数据目录里预建两个 0600 的日志文件
   （`sync.launchd.out.log` / `sync.launchd.err.log`）；启用/停用命令打印给你自己执行。
   数据目录不是默认的 `~/.agent-wechat`（设了 `AGENT_WECHAT_HOME`）时，生成的 plist 会带

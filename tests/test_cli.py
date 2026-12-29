@@ -82,7 +82,7 @@ def test_search_clamps_non_positive_limit(env, monkeypatch):
         pass
     for n in (-1, 0):
         cli.cmd_search(SimpleNamespace(account=None, contact=None, query="会议", n=n))
-        assert seen["limit"] == 1, f"-n {n} 未被夹到 1"
+        assert seen["limit"] == 2, f"-n {n} 未被夹到 1（外加一条探「后面还有没有」）"
 
 
 def test_search_renders_self_as_me(env, capsys):
@@ -2006,7 +2006,7 @@ def test_purge_chat_without_an_index_does_not_rebuild_it(tmp_path, monkeypatch, 
     from agent_wechat import exclusions, messages
     md5 = messages.md5_of("victim")
     with store.open() as con:
-        exclusions.add(con, [(f"a|{md5}|message_0.db|1", "a", md5)])
+        exclusions.add(con, [(f"{ACCT}|{md5}|message_0.db|1", ACCT, md5)])
     (home / "index.db").unlink()                   # 模拟 purge --index
     _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
