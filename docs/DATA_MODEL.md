@@ -578,7 +578,7 @@ SELECT md5_, caption_ FROM kStoreEmoticonCaptionsTable WHERE language_ = 'defaul
 两种取用方式：
 
 **MCP/CLI 即取即用**：`get_recent_messages`（近期上下文）、`search_history`
-（按时间从新到旧召回；3 字及以上的查询带 snippet 高亮，1–2 字没有）。`shard`/`local_id` 是索引库里的上下文定位列；
+（按时间从新到旧召回；3 字及以上的查询带 snippet 高亮，1–2 字只有命中引用原文 / 转发记录时才有）。`shard`/`local_id` 是索引库里的上下文定位列；
 MCP 返回短键 `msg_key`、去掉 `id`/`shard`/`local_id`（见 TOOLS.md「通用约定」与 §6）。
 
 **批量转 JSONL**（按对话分块喂给 LLM）：
@@ -658,7 +658,7 @@ CREATE TABLE IF NOT EXISTS audit_cursor (
 ```
 
 它与导出水位线 `watermark` **分表分键、互不推进**：水位线问「新消息扫到哪」，游标问
-「旧消息回看到哪」。每轮导出在每个会话上回看 `store.audit_rows()`（默认 100，环境变量 `AGENT_WECHAT_AUDIT_ROWS` 可调，只收 1–10000 的整数，写错时导出 / 同步报错）行，
+「旧消息回看到哪」。每轮导出在每个会话上回看 `store.audit_rows()`（默认 100，环境变量 `AGENT_WECHAT_AUDIT_ROWS` 可调，只收 1–10000 的整数，写错时增量导出 / 同步报错，`--full` 不读它）行，
 `--full` 已把整段读完，不回看并把游标清零；游标
 走到表尾绕回 0——`ceil(行数 / 100)` 轮覆盖整段历史。游标**只在数据提交之后**才落盘
 （先游标后数据会丢历史；反过来最坏只是重看一遍，upsert 幂等）。`purge --chat` 按

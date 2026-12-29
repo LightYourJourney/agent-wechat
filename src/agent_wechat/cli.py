@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 def _need_confirm(contact: str, nc: usecases.NeedConfirm) -> int:
     """消歧输出（recent/search/export/semantic 四处一致，策略见 usecases）：
 
-    候选列表（含 kind，与 MCP 的 need_confirm 里每个候选同形）打到 stdout，一行说明打到
+    候选列表（每个都带 kind；MCP 的 need_confirm 省略空值与私聊的 kind）打到 stdout，一行说明打到
     stderr，退出码 1。stdout 保持可被脚本直接 json 解析。
     """
     rows = [{**c.to_dict(), "username": chat_text.one_line(c.username),
@@ -1428,7 +1428,7 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
         return _cmd_purge_chat_undo(targets, yes=args.yes, all_accounts=args.all_accounts)
     if not store.index_exists():
         # 索引库不在（`purge --index` 之后）+ 有墓碑 → targets 是「只剩墓碑」的那些账号。
-        # 删除这条路会让 `plan_chat` 的 `store.open()` 把刚删掉的索引连 schema 建回来；
+        # 删除这条路会让 `execute_chat` 的 `store.open()` 把刚删掉的索引连 schema 建回来；
         # 而活消息一条都没有，本来就没有东西可删——说清楚，别默默重建。判定、清痕迹与核查
         # 在用例（`purge_chat_without_index`），这里只渲染与给退出码。
         excluded = _any_excluded((t["account"], messages.chat_md5(t["chat_id"])) for t in targets)

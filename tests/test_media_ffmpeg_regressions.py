@@ -278,6 +278,48 @@ def test_a_half_stored_wxgf_container_is_rewritten_once_the_dat_is_newer(tmp_pat
     assert len((images / "c0de.wxgf").read_bytes()) > len(half)
 
 
+@pytest.mark.parametrize("ext", ["jpg", "wxgf"])
+def test_a_dat_completed_while_it_was_being_exported_is_redone_next_round(tmp_path, monkeypatch, ext):
+    """读完 dat 之后、写出产物之前微信把它下完：产物里是半截的内容，时间却比 dat 新，
+    修前以后每一轮都当成已导出跳过。"""
+    export, images, complete = _wxgf_tree(tmp_path, monkeypatch)
+    dat = next(private.XWECHAT_FILES.rglob("c0de.dat"))
+    past = time.time_ns() - 60 * 10**9
+    os.utime(dat, ns=(past, past))
+    raced = []
+
+    def finish_download() -> None:
+        if not raced:
+            raced.append(dat.stat().st_size)
+            complete(dat)
+            os.utime(dat, ns=(past + 10**9, past + 10**9))   # 比读之前晚，仍早于随后写出的产物
+
+    if ext == "jpg":
+        _truncation_tolerant_ffmpeg(monkeypatch)
+        convert = media.subprocess.run
+        monkeypatch.setattr(media.subprocess, "run",
+                            lambda argv, **kw: (finish_download(), convert(argv, **kw))[1])
+    else:
+        save = media.save_artifact
+
+        def racing_save(out_root, rel_dir, kind, mon, stem, ext, data):
+            if stem == "c0de":
+                finish_download()
+            return save(out_root, rel_dir, kind, mon, stem, ext, data)
+        monkeypatch.setattr(media, "save_artifact", racing_save)
+
+    assert export().ok == 2
+    assert raced and dat.stat().st_size > raced[0]           # 夹具自证：dat 确实在半途变长了
+    assert dat.stat().st_mtime_ns == past + 10**9            # 改的是产物的时间，微信的文件一个字节都不动
+    half = (images / f"c0de.{ext}").read_bytes()
+
+    rep = export()
+    assert (rep.ok, rep.skipped) == (1, 1), rep
+    assert (images / f"c0de.{ext}").read_bytes() != half
+    rep = export()
+    assert (rep.ok, rep.skipped) == (0, 2), rep              # 换成完整的之后不再重导
+
+
 # ---------------------------------------------------------------- 探测进行中，别的线程不许读到「没有」
 
 def test_a_second_thread_never_sees_ffmpeg_missing_while_it_is_being_probed(monkeypatch):

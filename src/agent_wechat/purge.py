@@ -1056,8 +1056,8 @@ def chat_export_dir(account: str, chat_id: str) -> pathlib.Path:
     """该账号下该会话的导出物目录：`media.export_root() / <账号目录> / md5(chat_id)`。
 
     **公开**：入口层也要走它。`purge --chat` 有一条**索引库不在**的路（`purge --index`
-    之后），那条路上不能调 `plan_chat`——它开 `store.open()`，会把刚删掉的索引连 schema
-    当场建回来；于是 CLI 此前自己拼了一遍同样的路径，`ChatEntry.export_dir` 成了同一件事
+    之后），那条路上走不了 `plan_chat` / `execute_chat`——前者要读索引，后者以写方式打开它，会把刚删掉的
+    索引连 schema 当场建回来；于是 CLI 此前自己拼了一遍同样的路径，`ChatEntry.export_dir` 成了同一件事
     的第二个说法。导出根的拥有者仍是 `media.export_root()`、账号目录与会话目录的拼法归
     `artifacts`、会话 md5 的拥有者仍是 `messages.chat_md5`，本函数只是把这些**既有的**单一
     来源合成一处。

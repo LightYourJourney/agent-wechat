@@ -380,7 +380,7 @@ def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> di
                     f"重嵌队列有 {out['dirty']['pending']} 条积压（跑一次 vector-build 或 sync）")
             if (out["dirty"].get("failed") or 0) > 0:
                 out["problems"].append(
-                    f"{out['dirty']['failed']} 条重嵌失败（见 attempts / last_error）")
+                    f"{out['dirty']['failed']} 条重嵌失败（跑一次 vector-build，报错里有原因）")
             if has("vector_meta"):
                 row = con.execute(
                     "SELECT embedded FROM vector_meta WHERE model_id=?",

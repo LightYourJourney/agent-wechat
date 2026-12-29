@@ -25,6 +25,8 @@
 
 ## 2. 安装步骤
 
+> zsh 默认把命令后面的 `# 说明` 也当参数：整段粘贴前先跑一次 `setopt interactivecomments`，或只抄 `#` 之前的部分（下文的命令块都这样）。
+
 ```bash
 # 1) 获取代码（认准官方仓库，勿用来路不明的副本）
 git clone https://github.com/LightYourJourney/agent-wechat.git ~/agent-wechat
@@ -432,12 +434,12 @@ agent-wechat doctor                             # 看 schema / 问题清单
 
 ### 10.3 恢复
 
-- **索引坏了 / 误删**：先看 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §2（读取 / 导出）与 §7（schema 迁移）。重建路径：`agent-wechat manual export` 能导出就先导出 →
+- **索引坏了 / 误删**：先看 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §3.4（索引读不了，怎么查、怎么救）与 §7（schema 迁移）。重建路径：`agent-wechat manual export` 能导出就先导出 →
   `purge --index`（销毁；预览核对数量）→ `agent-wechat export`（重建消息与全文索引）→ `agent-wechat manual import <文件>`（恢复人工记录）→
   要语义检索再 `vector-build`。
 - **`manual import`**：先完整校验（格式 / 版本 / 表与列 / 值类型 / 计数 / sha256），不符**一行不写**；一个事务，失败整体回滚；幂等（重复导入只是 `identical`）；
   不覆盖现有人工记录（只把机器识别的 `auto` 升级成人工版本）；**尊重排除清单**——被 `purge --chat` 销毁的会话不会被备份带回。
-  与 `purge` / 在跑的任务互斥。
+  与 `purge` 互斥。
 - **换电脑 / 重装系统**：不需要搬 `passphrase.json`——新机器上重新 bootstrap（密钥由当前账号的微信数据库派生）、重新 `export`；
   再 `manual import` 人工记录（和 `exclusions.db`，如果你备份了且需要）。
 - **密钥缓存丢了 / 修改过微信密码**：重新 bootstrap（[TROUBLESHOOTING.md](TROUBLESHOOTING.md) §2.1 / FAQ Q10）。

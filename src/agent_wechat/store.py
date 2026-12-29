@@ -821,7 +821,7 @@ def record_vector_changes(con: sqlite3.Connection, account: str, op: str,
 
 def reset_vector_changes(con: sqlite3.Connection, account: str | None = None) -> None:
     """该账号（None = 全部）的变更日志整段作废：删日志、把 ANN 的「代」置空，下一次刷新只能
-    整份重建。用在一次删掉大批向量、不值得逐条记的地方（purge、按账号 / 整表重建）。
+    整份重建。用在一次删掉大批向量、不值得逐条记的地方（purge、按账号重建）；整表重建在自己的脚本里清。
     调用方负责事务；表不在就跳过。"""
     where, args = ("", ()) if account is None else (" WHERE account=?", (account,))
     if has_table(con, "vector_changes"):
@@ -2231,8 +2231,8 @@ def upsert_msg_parts(con: sqlite3.Connection,
 
     `aux`（v13）：`{msg_key: (kind, text) 或 None}`——辅助检索文本，**与载荷同一事务**替换
     （None = 这条没有可索引的文字，旧的删掉）；被排除的 key 两样都不写。不给（None）时不碰
-    辅助文本（只有测试夹具这样调）。引用原文真的变了（第一次写进来也算）就投递重嵌（不看向量水位线：在飞的构建可能已读过旧文本，
-    与正文触发器同口径；`doc_text` 含引用原文，见 `vector.doc_text`）。
+    辅助文本（只有测试夹具这样调）。引用原文或转发记录真的变了（第一次写进来也算）就投递重嵌（不看向量水位线：在飞的构建可能已读过旧文本，
+    与正文触发器同口径；`doc_text` 含这两样，见 `vector.doc_text`）。
     """
     return _upsert_unexcluded(
         con, rows,

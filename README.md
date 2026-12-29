@@ -58,9 +58,11 @@
 | 内容 | 位置 | 敏感度 |
 |---|---|---|
 | 数据库密钥（passphrase 缓存） | `passphrase.json`（0600） | 极高 |
-| 聊天索引（**消息明文**、向量、人工记录） | `index.db`、`exclusions.db`、`vector_ann/` | 极高 |
+| 聊天索引（**消息明文**、向量、人工记录） | `index.db`、`vector_ann/` | 极高 |
 | 导出的媒体 / 会话 HTML·MD / 朋友圈 | `media/<账号目录>/…`、`moments/<账号目录>/…`（按账号分目录） | 极高 |
-| 向量模型缓存、临时文件、任务进度 | `models/`、`tmp/`、`tasks.json` | 低 / 中 |
+| 临时文件（库快照；语音转码时短暂有明文，用后即焚） | `tmp/` | 极高 |
+| 排除清单、任务进度（会话标识与计数，不含正文） | `exclusions.db`、`tasks.json` | 中 |
+| 向量模型缓存 | `models/` | 低 |
 | 你用 `--out DIR` 指定的导出位置 | **数据目录之外**，`purge` 与 Time Machine 排除都管不到，用后自己删 | 极高 |
 
 **什么会离开本机**：
@@ -80,6 +82,7 @@
 ## 快速开始
 
 前置条件（macOS + 微信 4.1.x，完整说明见 [INSTALL.md](docs/INSTALL.md)）：[uv](https://docs.astral.sh/uv/)、Xcode Command Line Tools（lldb）。
+zsh 默认把命令后面的 `# 说明` 也当参数：整段粘贴前先跑一次 `setopt interactivecomments`，或只抄 `#` 之前的部分。
 
 ```bash
 # 1. 安装——两条命令装的是两套独立的环境（INSTALL.md §2.2）

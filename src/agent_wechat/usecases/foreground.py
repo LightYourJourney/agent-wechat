@@ -54,7 +54,7 @@ def build_vectors_now(account: str | None, rebuild: bool, *,
 class IndexlessChatPurge:
     """`purge --chat` 在索引库不在时（`purge --index` 之后）的判定与结果。
 
-    活消息一条都没有，删除路线（`plan_chat` / `execute_chat`）又要开索引、会把刚删的 index.db
+    活消息一条都没有，删除路线（`execute_chat`）又要以写方式开索引、会把刚删的 index.db
     连 schema 建回来，所以这一支**不删导出物**，只说清楚还剩什么、清能清的痕迹。"""
     left: tuple[pathlib.Path, ...]     # 仍在盘上的导出物（各账号的会话导出目录 / 总目录页；跨账号授权时含旧布局）
     unknown: tuple[str, ...]           # 判不出还在不在的（附原因）

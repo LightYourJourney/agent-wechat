@@ -679,7 +679,8 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool | None:
     .wxgf 原容器。**ffmpeg 报了解码错误**（退出码非 0，或 `-loglevel error` 下 stderr 有输出）→ None：
     调用方计 failed、不落盘、下次重试——流可能是半截的，产出的首帧不可信（第八轮用户选定照此处理）。
     半截的流**不一定**报错（真 ffmpeg 对截断的首帧可以返回 0、stderr 为空），那时残图照样落盘、
-    计成功；靠 `_ExportState.already` 兜住：微信下完后 dat 比产物新，下一轮重导。
+    计成功；靠 `_ExportState.already` 兜住：微信下完后 dat 比产物新，下一轮重导（正好在读与写
+    之间下完的，见 `_age_if_rewritten`）。
     第八轮实测的「约 1 成带 `missing picture in access unit`」来自从头部的假起始码起读，
     改从 VPS 起读后真机 317 张全部无报错（第十轮）。
     """
@@ -1093,6 +1094,17 @@ def _written_after(source: pathlib.Path, artifact: pathlib.Path) -> bool:
         return False
 
 
+def _age_if_rewritten(source: pathlib.Path, read_at: int, artifact: pathlib.Path) -> None:
+    """读源文件（读之前它的修改时间是 `read_at`，ns）到写出产物之间，源又被写过：产物里是旧内容，
+    时间却比源新，`_written_after` 看不出来。把产物的时间改到源之前，下一轮就会重导。"""
+    try:
+        now = source.stat().st_mtime_ns
+        if now != read_at:
+            os.utime(artifact, ns=(now - 1, now - 1))
+    except OSError:
+        pass
+
+
 class _ExportState:
     """`export_media` 四条分支共用的状态与判据（拆那个 64 复杂度的函数时抽出来的）。
 
@@ -1287,6 +1299,7 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                         st.report.image.remaining += 1
                         continue
                     try:
+                        read_at = dat.stat().st_mtime_ns
                         dat_bytes = dat.read_bytes()
                         buf = decrypt_dat(dat_bytes, mk)
                     except (errors.DecryptError, OSError):
@@ -1305,17 +1318,17 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                         # `decrypt_dat` 不报错**（末 xorSize 字节被当成尾巴解出乱码），故同样要验。
                         st.report.image.failed += 1
                         continue
+                    saved = None
                     if ext == "wxgf":
                         # 转码成功时 jpeg 已原子落到 out_root 下的终路径（ffmpeg 出 stdout →
                         # `atomic_write`，见 `_wxgf_to_jpeg`）
-                        converted = _wxgf_to_jpeg(
-                            buf, _dest(st.out_root, cm, "image", mon, dat.stem, "jpg"))
-                    else:
-                        converted = False
-                    if converted is None:
-                        st.report.image.failed += 1     # ffmpeg 报了解码错误：不落盘、下次重试
-                        continue
-                    if not converted:
+                        jpg = _dest(st.out_root, cm, "image", mon, dat.stem, "jpg")
+                        converted = _wxgf_to_jpeg(buf, jpg)
+                        if converted is None:
+                            st.report.image.failed += 1     # ffmpeg 报了解码错误：不落盘、下次重试
+                            continue
+                        saved = jpg if converted else None
+                    if saved is None:
                         if ext == "wxgf" and not wxgf_warned:
                             st.report.degraded.append(
                                 "wxgf 图未转 JPEG（无 ffmpeg 或转码失败），存原容器")
@@ -1329,9 +1342,11 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                             # 存下的那份可能是半截的。
                             st.report.image.skipped += 1
                             continue
-                        if save_artifact(st.out_root, cm, "image", mon, dat.stem, ext, buf) is None:
+                        saved = save_artifact(st.out_root, cm, "image", mon, dat.stem, ext, buf)
+                        if saved is None:
                             st.report.image.failed += 1     # 落盘失败（Ruling 20）
                             continue
+                    _age_if_rewritten(dat, read_at, saved)
                     st.report.image.ok += 1
                     st.bump()
 
