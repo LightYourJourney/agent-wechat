@@ -749,7 +749,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 ```json
 {
   "chat_id": "wxid_abc123def456",
-  "out_dir": "/Users/you/.agent-wechat/media",
+  "out_dir": "/Users/you/.agent-wechat/media/acct-3f9a0c1d2e4b5a67",
   "counts": {
     "image": { "ok": 12, "failed": 1, "missing": 0, "skipped": 0, "remaining": 0 },
     "voice": { "ok": 8, "failed": 0, "raw_only": 2, "decode_failed": 0, "skipped": 0, "remaining": 0 },
@@ -762,7 +762,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 ```
 
 **说明**：
-- 产物按 `out_dir/<会话md5>/<类型>/<月份>/` 落盘，目录 0700、文件 0600。信封**不回传
+- 返回的 `out_dir` 是**账号目录**（输出根下的 `acct-<16 位 hex>`，由账号名算出）；产物按
+  `out_dir/<会话md5>/<类型>/<月份>/` 落盘，目录 0700、文件 0600。信封**不回传
   文件清单**（大结果膨胀上下文），明细用文件系统工具在 `out_dir` 下自行查看。
 - **导出数量远小于会话里的媒体消息数是常态**：微信按需下载并定期清理本地媒体，
   历史图片/视频大概率已不在磁盘上——能导出的只有磁盘还保留的部分，`missing` 大
@@ -775,8 +776,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   只有 V1 时报「没有可用的样本 dat」），kvcomm 下没有可用密钥码时单独报
   「没有可用的 kvcomm 密钥码」（记入 `degraded`）；`voice.raw_only` = pilk 缺失时
   导出的原始 `.slk` 数；`voice.decode_failed` = pilk 在、但解码失败而存成 `.slk` 的数量
-  （下次导出会重试转 WAV，不算「已导出」）；`video.thumb` = 本体不在、回退缩略图的数量；
-  **`video.missing` 现在还会数「有视频消息、但本机既没有本体也没有缩略图」**（此外仍是
+  （导出侧不当它做完了，下次重试转 WAV；§11 照答 `exported`，文件确实在）；`video.thumb` = 本体不在、回退缩略图的数量；
+  **`video.missing` 还会数「有视频引用、但本机既没有本体也没有缩略图」**（此外仍是
   文件在磁盘上却读不了/写不出来的那些）——微信只为**近期**消息保留本体，本机实测
   4,626 条视频消息只剩 30 个文件，所以**几千的 `video.missing` 是如实回答，不是故障**；
   判断是不是故障，看 `video.ok` / `video.thumb` 是否意外为 0。`image.missing` 与视频同口径
@@ -792,11 +793,13 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   且要 `with_cdn=true`。背景：本机那份（`business/emoticon/`）是微信自己的加密格式、
   解密方案未破（两轮 spike，spec 附录 C/E.4），而且实测是**缩略档**——所以唯一的字节来源是
   CDN，那条路已实测可用（`cdnurl` 返回明文图片，2023 年的老贴纸也仍然有效）。
-  只给 `sticker` 不给 `with_cdn` 时：**一次网络请求都不发**，贴纸全部计入
-  `counts.sticker.missing`，并在 `degraded` 里说明原因。
+  只给 `sticker` 不给 `with_cdn` 时：**一次网络请求都不发**，每个贴纸计一次
+  `counts.sticker.missing`（同一个贴纸再次出现计 `skipped`），并在 `degraded` 里说明原因。
+- **在 `media_refs` 里没有可用引用（拿不到文件名）的视频 / 贴纸消息不计入任何一桶**：这两类按引用逐条导出，
+  没有引用就看不见它们。
 - `counts.sticker` 的口径：`ok` = 落盘成功；`failed` = 联网了但没取到（404、超时、
   `md5` 校验不过）；`missing` = **没有可用的字节来源，或根本没能去查**（未开 `with_cdn`、
-  该消息在 `media_refs` 里没有可用引用、XML 里查不到 `cdnurl` 凭据、`msg_key` 形状不对而
+  XML 里查不到 `cdnurl` 凭据、`msg_key` 形状不对而
   定位不了那一行、承载它的**消息分片读不出来**，或 CDN 主机**不在白名单内 / URL 畸形**）——
   这几类**一次请求都没发**，与「联网了但没取到」的用户动作完全不同，故不进 `failed`
   （EA-022）；`skipped` 同其余三类。单件 CDN 响应超过 **200 MB**（`media.CDN_MAX_BYTES`）时整件作废、
@@ -811,7 +814,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - **`.wxgf` 原容器会重试转码**：没装 ffmpeg 时 wxgf 图片 / 贴纸存成 `.wxgf` 原容器（浏览器打不开）并算已导出；
   装了 ffmpeg 之后重跑，已有的 `.wxgf` 不算完成、会重新转成 JPEG；这次仍没转成的不重写、记入 `skipped`、不占 `limit`。
 - **视频与贴纸是仅有的两个依赖索引的类型**（它们的归属都按 `media_refs` 判定），
-  **视频**因此多出四种降级说明（措辞已指明该做什么，别混成一件事）：
+  因此各多出四种降级说明（下面以视频为例，贴纸同理；措辞已指明该做什么，别混成一件事）：
   1. 该账号一条视频引用都没有 → 索引建立在 `media_refs` 之前（或建索引时本机没有视频消息）
      → 跑 `media rebuild-refs` 补齐引用；
   2. 请求的会话在索引里没有视频引用（该账号其它会话有，说明索引可用）→ **无需修复**。注意
@@ -822,15 +825,15 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
      不写消息**，对这种索引永远修不好）；
   4. 索引库打不开或读不了（如损坏）→ **本次不导视频与贴纸**（两者归属都靠 `media_refs`），图片 / 语音照常——**不会**退回旧的
      账号级枚举：那会把账号视频树里的**全部**文件写进本次请求的会话目录（错归属比缺归属更坏）。
-- `counts[*].skipped` 是本次因产物**已存在**、或**本轮内重复**（同一个贴纸 md5 被发多次，
-  只取一次件）而跳过的**文件**数（**按文件**计，不是消息条数）；同一个 md5 出现在别的月份 / 会话时
-  也不再联网，从本轮已取到的那份复制到对应目录（计 `ok`；没取到的照第一次的结局计数）；
+- `counts[*].skipped` 是本次因产物**已存在**、或**本轮内重复**（同一个视频 / 贴纸被发多次，
+  只取一次件）而跳过的数：图片、语音**按文件**计，视频、贴纸**按消息引用**计（同一个贴纸发过 5 次就是 5）。
+  同一个贴纸 md5 出现在别的月份 / 会话时也不再联网，从本轮已取到的那份复制到对应目录（计 `ok`；没取到的照第一次的结局计数）；
   它不吃 `limit` 预算。`counts[*].remaining` 是撞上 `limit` 时还有多少个**未导出**（CLI 印的是
   四类之和）。
 - `truncated=true` 表示触及 `limit` 提前收手，结果不完整——`remaining` 含续跑时**仍会失败**的
   那些条目（dat 读不出、本体不存在），故它不等于「续跑一定多出这么多文件」。已存在的产物会被
-  跳过，**重跑同一条命令即可继续**；要全部重做用 `force=true`——它**不**补缩略图：本体已在产物
-  里的视频不会再生成 `{K}_thumb.jpg`。
+  跳过，**重跑同一条命令即可继续**；要全部重做用 `force=true`。它按微信目录的现状重新取件：本体已被微信清理、
+  只剩缩略图的视频会在旧产物旁边多写一份 `{K}_thumb.jpg`（旧的 mp4 不动）。
 - 存量历史回填（`media rebuild-refs`）是一次性运维动作，仅提供 CLI（见 USAGE.md），
   MCP 侧无对应工具。
 
@@ -858,14 +861,14 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 
 ```json
 {
-  "out_dir": "/Users/you/.agent-wechat/moments",
+  "out_dir": "/Users/you/.agent-wechat/moments/acct-3f9a0c1d2e4b5a67",
   "counts": {
     "posts": 500, "comments": 312, "likes": 288, "remaining": 1423, "failed": 0,
     "media_downloaded": 0, "media_not_downloaded": 1204, "media_failed": 0,
     "comment_media_downloaded": 0, "comment_media_not_downloaded": 96,
     "comment_media_failed": 0
   },
-  "window": { "earliest": 1360159626, "latest": 1789046525 },
+  "window": { "earliest": 1717200000, "latest": 1789046525 },
   "degraded": [],
   "truncated": true
 }
@@ -883,8 +886,9 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   不限作者时，被拒作者的动态被跳过（不进产物，也不计入 `posts` / `remaining`）；留下的动态里，被拒者的
   评论、点赞（连同其表情 / 图片评论，不去下载）一并去掉，不计入 `comments` / `likes`；「A 回复 X」里
   X 被拒时回复留下、只省掉「回复 X」那段（显示成「A：…」）。CLI `moments export` 不受约束。
-- **`window` 是微信本地缓存的窗口，不是完整历史**——更早的动态不在本机。本机实测
-  1,923 条覆盖 2013-02~2026-09，且密度极不均。产物页首也会如实标注这一点。
+- **`window` 是写进产物的这些动态的起止时间**，不是缓存的窗口：撞上 `limit`、带 `contact` / `months` 时，
+  更早的动态可能就在本机，只是没进来（看 `counts.remaining`，或放宽筛选重导）。微信本地本来就只缓存一部分朋友圈，
+  **不是完整历史**（本机实测 1,923 条覆盖 2013-02~2026-09，且密度极不均），产物页首也写明这一点。
 - **`with_media=false` 时不下载任何图片**：朋友圈媒体只有远程 URL，本机微信的缓存图
   与动态对不上（文件名四种哈希变体全部 0 命中），因此不参与渲染。要新下图必须开 `with_media`；
   但 `out_dir` 里**上次带 `with_media` 已下好的产物**（正文媒体、视频封面、评论表情 / 图片）照样引用、
@@ -913,7 +917,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   `posts: 0` 当成「这个账号没有朋友圈」，`degraded` 里必有一条说明，产物页首也写着
   「解析失败 N 条」。
 - `degraded` 键**恒存在**（与 §3 同一惯例：降级不是错误），此处每项是**中文字符串**，
-  且**同类问题只写一项**（带条数）。目前三个来源：动态解析失败、下载成功但解密后不是
+  且**同类问题只写一项**（带条数）。目前四个来源：发现旧布局产物的提示、动态解析失败、下载成功但解密后不是
   已知图片格式、评论表情/图片下载后不是已知图片格式（各自一项，评论那项同时计 `comment_media_failed`）。
 - 评论里的回复（「A 回复 B」）显示的是 **B 的昵称**：XML 里只有 B 的 wxid
   （`ref_username`），昵称按 `username` 在**同一条动态**的互动里反查；查不到时省略
@@ -922,8 +926,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   的动态没进来（留下的是最新的那些）。
 - `media_not_downloaded` 涵盖**四种**「不去取」的情形：「未开启 `with_media`」、
   「**宿主不在 CDN 白名单**」、「**该媒体没有 `url`**」、以及「**媒体类型不在可下载集合内**」
-  （`kind` 不是图片 / 视频，即 `type` 为 3 / 4 / 0 那类）。四者共用 `build_url` 的 `None`
-  出口，故都落这一桶而**不计 `media_failed`**——别把成因全归给白名单。
+  （`kind` 不是图片 / 视频，即 `type` 为 3 / 4 / 0 那类）。四者都**不计 `media_failed`**
+  ——别把成因全归给白名单。
   **不是**「该媒体没有 `token`」：本期之后无 `token` 只意味着它不需要拼接签名
   （`AUTH_READY`），照样可下载。
 - **评论里的表情与图片**（`comment_media_*` 三桶，按**件**计，口径同正文媒体）：同受
@@ -968,7 +972,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 ```json
 {
   "chat_id": "wxid_abc123def456",
-  "out_dir": "/Users/you/.agent-wechat/media",
+  "out_dir": "/Users/you/.agent-wechat/media/acct-3f9a0c1d2e4b5a67",
   "counts": { "none": 0, "exported": 1, "exportable": 19, "gone": 34 },
   "by_kind": { "voice": { "exportable": 19 }, "image": { "exported": 1, "gone": 22 },
                "video": { "gone": 8 }, "sticker": { "gone": 4 } },
@@ -995,7 +999,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
     四种消息，而四者的 `kind` 都解得出来，所以 `counts.none` **恒为 0**（用 `keys` 指名
     一条文本或 appmsg 消息才会看到 `none`）——判定只看 `msg_type`，与那条消息是不是媒体
     无关
-  - `exported` —— 产物已在 `out_dir` 下，`path` 是产物**绝对路径**
+  - `exported` —— 产物已在 `out_dir` 下，`path` 是产物**绝对路径**。视频只导出过缩略图（`{K}_thumb.jpg`）时不算，
+    照常判 `exportable` / `gone`
   - `exportable` —— 有媒体且**本体还在微信里**，但还没导出到 `out_dir`。**贴纸永远不产出
     这个状态**：它没有产物可拿，判成 `exportable` 会让用户以为有东西能导
   - `gone` —— 有媒体，但本机找不到（视频本体顶层 box 链不完整、又没有缩略图时也是它：按「还没下完」处理）。**贴纸的 `gone` 是另一回事，它说的是「取不出来」**：
@@ -1023,8 +1028,9 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - **`exportable` 不保证本体可用**：视频只定位到缩略图时也算 `exportable`（本机只有一张
   jpg，`mp4` 本体不在）。
 - `counts` 四键**恒存在**（含 0）；`degraded` 键**恒存在**（每项是 `{capability, effect}`，
-  形状见 §3 的约定）。当前来源是语音库读不到（`message/media_*.db` 漂移）——此时**尚未导出**
-  的语音一律按 `gone` 呈现（已导出的语音仍照实报 `exported`），不会假装成 `exportable`。
+  形状见 §3 的约定）。来源有三种：语音库 `message/media_*.db` 读不到（密钥缺失 / 失效、打不开或结构漂移）——此时**尚未导出**
+  的语音一律按 `gone` 呈现（已导出的语音仍照实报 `exported`），不会假装成 `exportable`；导出根下发现旧布局产物；
+  联系人库降级。
 - `truncated` 恒为布尔：`true` 表示本页没答完——触及 `limit`，或结果超过篇幅预算（与 §3 / §6 / §8 同一个预算，
   固定信封字段与 `unanswered` 也计入，此时另带 `hint`）——`counts` / `by_kind` 只是**本页给出的这些**，
   不是全量。还有没答的时返回 `next_cursor`（指向本页实际给出的最后一条），同一组参数加
@@ -1038,7 +1044,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   磁盘写入只有两类短暂临时快照：**语音本体判定**要解密 `media_*.db`，**按展示名解析联系人**要读
   `contact.db`；默认（进程内解密后端）只有**密文**快照在 `~/.agent-wechat/tmp/`（0700）短暂存在，
   回退到 CLI 后端时才是明文，都用后即焚（与解密管道是同一个机制，见 SECURITY.md §4「临时文件」）。
-  会话里一条语音都没有、或 `contact` 直接是 `username` 时，对应那一步不发生。
+  会话里一条语音都没有时不解密 `media_*.db`；`contact` 是 `wxid_*` / `gh_*` / `filehelper` / `*@chatroom` 时不读
+  `contact.db`，展示名与自定义微信号要读。
 - 会话在 `AGENT_WECHAT_DENY` 里时返回 error（见「通用约定」）。
 
 ---
@@ -1046,7 +1053,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 ## 12. export_chat
 
 **用途**：把某会话导出成可读的时间线（HTML / Markdown），返回产物路径与计数。产物里 appmsg
-（引用 / 链接 / 文件 / 转账…）渲染成结构化块，媒体以相对路径引用**同级**的既有媒体树。
+（引用 / 链接 / 文件 / 转账…）渲染成结构化块，位置与名片也是（前提是跑过 CLI `agent-wechat extras rebuild`；
+没跑过时只显示 `[location]` 一类占位，没有降级说明），媒体以相对路径引用**同级**的既有媒体树。
 与 §9 的分工：`export_chat_media` 只搬媒体文件，本工具产出的是**可读的会话正文**。
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
@@ -1082,7 +1090,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   `{"error": "产物没写成：index.html, index.md", "hint": …}`（点名没写成的文件）；**只写成一部分**时照常返回
   成功信封，另带 `missing`（没写成的格式名数组，如 `["md"]`）与 `hint`（文案点名 `index.md`）。CLI `chat export` 行为不变：
   在 stderr 点名没写成的文件并退出码 1。
-- `out_dir` 是**本会话的媒体树根**（`{--out}/{会话md5}`），产物在它的 `chat/` 子目录里
+- `out_dir` 是**本会话的媒体树根**（`{--out}/{账号目录}/{会话md5}`），产物在它的 `chat/` 子目录里
   （`index.html` / `index.md`）。刻意不回传输出**根**：那需要重算一次会话 md5，而「两套路径
   推导」的分歧就是产物里所有媒体引用的静默 404。
 - `counts` 是 `kind` → 条数：`text` / `image` / `voice` / `video` / `sticker` / `location` /
@@ -1090,22 +1098,24 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   它按**消息**计数，与「这类媒体能不能导出」**无关**——`sticker` 会在这里出现；
   贴纸**可导出但需显式开关**（`kinds` 含 `sticker` + `with_cdn=true`，见 §9 与 §11）
 - `unparsed` 与 `rejected` 都是 appmsg 且**分开计数**：前者「解不开」，后者「主动拒绝」
-  （含 DTD / 实体声明的载荷，防 billion laughs）。两者非零时部分 appmsg 会回落成
-  `[appmsg: 标题]`，明细印在**产物顶部**。
+  （含 DTD / 实体声明的载荷，防 billion laughs）。两者只数**已入库**的载荷后来坏了的（索引被改过、半拷贝的 WAL）；
+  导出与回填当时就解不开或被拒的不落库，算在 `degraded` 的第 1 种里。无论哪种，那条 appmsg 都显示成
+  `[appmsg: 标题]`，条数印在**产物顶部**。
 - 微信里已经删掉（索引里还留着）的消息照常导出，在该条上标「微信里已删除」（HTML 的元信息行、Markdown 的
   小标题行尾；判据见「通用约定」）。信封里不另计数。
 - `truncated=true` 表示范围内的消息**多于** `limit`（确有更早的没导进来，只导了最近的这些；
   范围内恰好 `limit` 条时为 `false`）——它同时印在**产物顶部**，
   不只回终端：产物会离开这次会话，只回终端的话读产物的人看不到。
 - 范围内每条消息的媒体状态都会查到（按 500 条一批查全），`limit` 大于 500 也不会有消息缺媒体块。
-- `degraded` 键**恒存在**（形状同 §3 的 `{capability, effect}`），当前三个来源：
+- `degraded` 键**恒存在**（形状同 §3 的 `{capability, effect}`），当前四个来源：
   1. 范围里有 appmsg 在 `msg_parts` 里没有行（`effect` 给条数）→ 它们显示成 `[appmsg: 标题]`，跑 CLI
      `agent-wechat appmsg rebuild` 补齐（本机实测 37.5–38.7 s、幂等）。第十轮起 `export` 就写
-     `msg_parts`，缺的只剩「导出写它之前就进了索引的历史」与载荷为空的 appmsg（重跑后仍缺的就是后者）；
+     `msg_parts`，缺的只剩「导出写它之前就进了索引的历史」与载荷为空、解不开或被拒的 appmsg（重跑后仍缺的就是后者）；
      判据按**这一批行**，不再按账号级的「回填过没有」；
   2. 显示名降级（`roster`，如 `contact.db` 漂移）→ 标题与发送者回落成原始标识；
-  3. 媒体状态那一路（§9 `get_message_media` 同一份）的降级，如语音库读不到 → 尚未导出的语音按「本体不在
-     本机」呈现（第十轮起转述进来；分批查媒体时同一条只出一次）。
+  3. 媒体状态那一路（§11 `get_message_media` 同一份）的降级，如语音库读不到 → 尚未导出的语音按「本体不在
+     本机」呈现（第十轮起转述进来；分批查媒体时同一条只出一次）；
+  4. 导出根下发现旧布局产物的提示（不读、不改、不删）。
 - 合并转发（19）渲染出子消息列表（每条「发送人 · 时间：正文」，非文本子项是类型占位），超出上限时
   印一句「另有 N 条子消息超过上限未列出」；字段与 §13 的 `children` 同一份（白名单四项）。
 - 贴纸导出过（§9）时，产物里按**图片**显示（HTML 内嵌、Markdown 图片引用），与图片同一渲染。
@@ -1138,13 +1148,14 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
    载荷为空或解不开的 appmsg。
 
 `unanswered` 里混有第 2、3 种时，那条提示只给条数、不点名是哪几条：照 hint 跑一次回填，之后
-还没答的就都是第 2 种（或载荷为空的 appmsg）。不属于该会话、还没导出到索引、或已被 `purge --chat` 销毁的 key 同样只列在
-`unanswered`，不触发第 3 种的提示（已销毁消息的类型不会借这条提示泄露出来）。
+还没答的就都是第 2 种（或载荷为空、解不开的 appmsg）。不属于该会话、或已被 `purge --chat` 销毁的 key 同样只列在
+`unanswered`，不触发第 3 种的提示（已销毁消息的类型不会借这条提示泄露出来）；还没导出到索引的也是，除非跑过
+`appmsg rebuild` / `extras rebuild`——它们直接扫微信库，写进来的内容照样答得上。
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `contact` | string | **是** | — | username（`wxid_*` / 自定义微信号 / `*@chatroom` / `filehelper`）或展示名（歧义返回 `need_confirm`，形状见 §3；未命中返回 `{"error": "找不到联系人「XXX」，请用 list_contacts 查询"}`）。**`keys` 只答属于该会话的**：别的会话的 key 列进 `unanswered` |
-| `keys` | string | **是** | — | 逗号分隔的 `msg_key`（取自 §3 / §6 / §8 返回的 `msg_key` 字段），去重后**最多 50 个**（多了返回 error，请分批）。msg_parts 里没有的 key（导出写它之前入库的历史、不是 appmsg）与别的会话的 key 一起原样列在 `unanswered`——其中是 appmsg 的那些另由 `degraded` + `hint` 点出（见上「三种成因」）。**载荷解不开 / 被主动拒绝的不在此列**：它们进下面的 `unparsed` / `rejected` 计数。空串返回 error（「通用约定」） |
+| `keys` | string | **是** | — | 逗号分隔的 `msg_key`（取自 §3 / §6 / §8 返回的 `msg_key` 字段），去重后**最多 50 个**（多了返回 error，请分批）。msg_parts 里没有的 key（导出写它之前入库的历史、不是 appmsg）与别的会话的 key 一起原样列在 `unanswered`——其中是 appmsg 的那些另由 `degraded` + `hint` 点出（见上「三种成因」；载荷解不开 / 被主动拒绝的 appmsg 导出与回填都不落库，也在其中）。空串返回 error（「通用约定」） |
 | `account` | string | 否 | null | 同通用约定 |
 
 **成功返回**：
@@ -1182,6 +1193,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   "dropped_blobs": 0,
   "unanswered": [],
   "degraded": [],
+  "truncated": false,
   "untrusted": true
 }
 ```
@@ -1204,7 +1216,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   密钥（`cdndataurl` / `cdndatakey` / `fullmd5`）、本地文件路径、链接 URL 一律不出**——只建模这四项。
   `sender` / `time` 同样对手可控：带凭据参数（`?token=` / `&aeskey=` 一类）或像 XML 时数值为 `null`（仍保留四键），
   各 ≤64 字。上限：最多 200 条（多出的条数在 `children_omitted`）、每条正文 ≤500 字（正文 / 发送人 / 时间
-  任一被截断的条数在 `children_clipped`，截断处以 `…` 收尾），两个计数为 0 时不出现；内层 XML 超过 1 MB 不解析。
+  任一被截断的条数在 `children_clipped`，截断处以 `…` 收尾），两个计数为 0 时不出现；内层 XML 超过 100 万字符不解析。
   嵌套的聊天记录不递归展开（只给 `[聊天记录] 标题`）。内层与外层走同一个安全解析（规范化 + DTD / 实体
   守卫）：内层解不开或被拒时没有 `children`，外层的标题与字段表照常。
 - **`extras` 是位置（48）/ 名片（42）的载荷**，与 `parts` **平行的一个键**（不是并进它）：
@@ -1223,8 +1235,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   合并转发 19 / 小程序 33 / 视频号 51 / 接龙 53 / 表情 8）。**含义未经确认的类型回落成
   `appmsg:<type>`——不猜**（如 4 / 62 / 87 / 36 / 2001）。
 - 四个具名块 **`quote` / `link` / `file` / `transfer` 按 `kind` 择一非空**，其余为 `null`：
-  57 → `quote`，5 → `link`，6 → `file`，2000 → `transfer`，其它类型四者全 `null`（内容在
-  `fields` 里）。
+  57 → `quote`，5 → `link`（`url` / `title` / `des`），6 → `file`（`title` / `fileext` / `totallen` / `md5`），
+  2000 → `transfer`，其它类型四者全 `null`（内容在 `fields` 里）。
 - `fields` 是未具名建模的叶子字段，`[[点分路径, 值], …]`，文档序（如 `[["sources.source",
   "weibo"]]`）。**密钥 / 凭据已剔除**，两道规则——**名字**（路径逐段命中
   `aeskey|passphrase|token|key|ticket|signature(s)|sig|session_?id|password|passwd|pwd|secret|_sign|cookie|authorization|credential(s)`，
@@ -1268,19 +1280,19 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   `transfer_id`、三个时间戳与 `is_red_envelope`。`payer` 为空是常态（实测 61%），不是异常。
   **这些内容会离开本机**（信封进 agent / LLM 上下文）——与 `search_history` 已在信封返回消息
   正文一致，不为转账单开例外，见 SECURITY.md §1「MCP 信封里的消息正文」。
-- `ref_msg_key` 是引用（`kind=57`）的目标，**取的是回填那一刻的快照**：目标消息若后来才导出进
-  索引，重跑 `appmsg rebuild`（幂等）即刷新。**导出写入的行不解回指**（要一张账号级的
-  `server_id → msg_key` 表，只有回填那趟全量扫描建得出来）：新到的引用在跑过回填之前是 `null`；导出
+- `ref_msg_key` 是引用（`kind=57`）的目标，由回填那趟对**微信库**的全量扫描建出的 `server_id → msg_key` 表解出，
+  与目标导没导进本地索引无关：它非空**不代表**索引里已有那条消息。**导出写入的行不解回指**（只有那趟扫描建得出
+  这张表）：新到的引用在跑过 `appmsg rebuild`（幂等）之前是 `null`，上次回填时打不开的分片也靠重跑补上；导出
   重写一行时不会抹掉回填已经解出的回指。解不到时是 `null`（**不是空串**）——「解不到」与
   「没有引用」在渲染上同义，被引用的原文一直在 `quote.content` 里。
 - `quote.content` 只在被引用的是**文本**（以及撤回提示这类系统消息）时是原文；被引用的是图片 / 语音 /
   链接 / 文件等非文本消息时，原始内容是一整段带 `aeskey`、CDN 地址与上传凭据的内层 XML，**不原样给**，
   换成占位：appmsg 取内层标题（`[链接] 标题`、`[文件] 报告.pdf`，解析不了时 `[appmsg]`；内层标题同样是
   发送方可控文字，命中凭据参数 / XML 形态时只留类型占位，超长截到 500 字），媒体类给
-  与正文同款的 `[image]` / `[voice]` / `[sticker]`，未知类型 `[type<N>]`。会话导出页同此。
+  与正文同款的 `[image]` / `[voice]` / `[sticker]`，未知类型 `[type<N>]`，没写类型的 `[unknown]`。会话导出页同此。
 - `unanswered` 恒存在：给了却**没有任何答案**的 key（原样、去重保序）——别的会话的、不是 appmsg /
   位置 / 名片的、缺内容的 appmsg（见上「三种成因」第 3 种）、已被 `purge --chat` 立碑的（删除进行中或删行失败时行还在，也不返回）。
-  进了 `unparsed` / `rejected` 的不算没答。
+  进了 `unparsed` / `rejected` 的不算没答（那是已入库的载荷后来坏了，少见）。
 - `unparsed` / `rejected` / `dropped_blobs` **三个都恒存在**。前两个口径与 §12 `export_chat`
   逐字同源（同一份解码）：`unparsed` 是「解压失败（半拷贝的 WAL / 手工改过的索引库）或 XML
   解不开」，`rejected` 是「命中危险载荷守卫被主动拒绝（DTD / 实体声明）」。两者**分开计**
@@ -1294,7 +1306,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 - `msg_parts` 一行都没有时信封给**两条**、且**分工不复读**：`degraded` 给结构化记录
   （`capability: "msg_parts"`，`effect` 说清少了什么：「msg_parts 还是空的（没回填过、导出也还没写进任何
   appmsg）：引用 / 链接 / 文件 / 转账一律取不到内容」），`hint` 只给**可操作的那一句**「请先运行 CLI：
-  `agent-wechat appmsg rebuild`」——但回答里已有位置/名片的 `extras` 时 `hint` 为 `None`（已有答案，
+  `agent-wechat appmsg rebuild`」——但回答里已有位置/名片的 `extras` 时不带 `hint`（已有答案，
   不叫用户白跑回填；`degraded` 仍在）。空答案必须自证是哪一种空（与 §11 的 `index_state` 空答案
   同一约定：该账号还没导入时先说这个，`hint` 排在「请先 appmsg rebuild」之前）。表里有行、但 `unanswered` 里有缺内容的 appmsg，同样两条：`degraded`
   一条 `msg_parts`（「unanswered 里有 N 条 appmsg 没有内容（导出写 msg_parts 之前入库的历史，或载荷为空 /
@@ -1304,8 +1316,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   "hint": "索引库可能损坏、数据目录不可写或正被另一个进程写锁住；确认磁盘空间与目录权限、且没有其它导出在跑。仍失败时：先别删索引：…`agent-wechat purge --index` 是数据销毁而不是修复…先用 CLI 的 `agent-wechat manual export <文件>` 备份人工数据…"}`（后半句全文见 `errors.INDEX_REPAIR_HINT`；被锁住时 `hint` 只说稍后重试）（只有「索引还不存在」才追加 MCP 命令名后缀），**不是**一个空
   `parts`——空答案会把「库坏了」谎报成「没有可读内容」。
 - 会话在 `AGENT_WECHAT_DENY` 里时返回 error（见「通用约定」）。
-- **不联网、不写微信目录、不写任何产物**：只读本地检索库；`contact` 的解析要读一次
-  `contact.db`（只读，同其它 contact 类工具）。
+- **不联网、不写微信目录、不写任何产物**：只读本地检索库；`contact` 是展示名或自定义微信号时要读一次
+  `contact.db`（只读，同其它 contact 类工具；`wxid_*` 等形态不读，见 §11）。
 
 ---
 
@@ -1347,7 +1359,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 **OCR / ASR 命中**（派生文本一路）恒带 `matched_in: "ocr"` / `"asr"`，`snippet` 以「[OCR] 」/「[语音转写] 」开头：
 这是识别引擎读出的文字，**不是聊天原文**，别当对方说过的话引用；用户在本地校正过的（`derived edit`）另带
 `corrected: true`，前缀变成「[OCR·已人工校正] 」。同一条消息正文已命中关键词时片段取正文（`sources` 里有 `derived`，
-不带 `matched_in`）；语义命中而正文只有 `[图片]` 这类占位、同时 OCR/ASR 命中时，片段取识别文本。普通文本命中不多任何字段。**没有 `content`**——完整正文用 §15。顶层 `untrusted: true` 标明整份结果是不可信数据
+不带 `matched_in`）；语义命中、正文没命中关键词、同时 OCR/ASR 命中时，片段取识别文本。普通文本命中不多任何字段。**没有 `content`**——完整正文用 §15。顶层 `untrusted: true` 标明整份结果是不可信数据
 （CLI `retrieve` 每条 hit 上也各有一个，MCP 省掉了这份重复）。
 
 - 片段取自命中处（命中前约 40 字起），**先遮盖整条正文再截取**，截断边界不会切出漏网的半截号码；
@@ -1372,8 +1384,10 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   是取回候选后再过滤，被拒会话的向量会占候选位（极端时可能报 `candidates_capped`，或因 0.5 秒补取预算返回更短一页）。
 - 命中不带 `sender_id`（原始发送者 id 多半是 wxid，会绕过下面的遮盖）；同名群成员要分辨时用 §15 取上下文。
 - 片段里的 `wxid_*` / `*@chatroom` / 11 位以上数字被替换成 `<已遮盖>`；不以 `wxid_` 开头的自定义微信号认不出形状，只遮**本账号名册里有的**那些（按整词比对，名册里没有的照常显示）。
-- `hybrid` 还会融合 Phase 06 的本地 OCR/ASR 派生文本（`sources` 里出现 `derived`，命中恒带 `matched_in`）。
-  已被用户删除的派生文本不参与检索；同一秒的命中按 `id` 定序，`limit` 变小时结果是大 `limit` 结果的前缀。
+- `hybrid` 还会融合 Phase 06 的本地 OCR/ASR 派生文本（`sources` 里出现 `derived`，何时带 `matched_in` 见上）。
+  已被用户删除的派生文本不参与检索。
+- `keyword` 模式下同一秒的命中按 `id` 定序，`limit` 变小时结果是大 `limit` 结果的前缀；`hybrid` 不保证
+  （候选窗口随 `limit` 变，融合名次跟着变）。
 - **没有向量索引时**：`hybrid` 仍查关键词和已有的 OCR/ASR 派生文本，并在 `degraded` 说明；`semantic` 返回空结果 +
   `degraded`，不报错。
 - 语义一路与 §8 同一套取数：时间窗滤掉的候选会补取（到 4096 或耗时预算为止）；不限会话且向量数 ≥ 5 万时走
@@ -1405,9 +1419,10 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 `msg_key` 与 `at` 必须**恰好给一个**：两个都给或都不给返回输入错误（带 hint；`msg_key` / `at` 空串当作没给）。
 `msg_key` 保持第二个位置参数，旧调用不受影响。
 
-**返回**：`chat_id / msg_key? / messages[{msg_key?,when,sender,type?,content,target?,source_deleted?}] / untrusted`
+**返回**：`chat_id / msg_key? / messages[{msg_key?,when,sender,sender_id?,type?,content,target?,source_deleted?}] / untrusted`
 （CLI `context` 另有一段 `notice` 文字；MCP 不给，顶层 `untrusted: true` 与 server instructions 已说明）。
-`source_deleted: true` 只出现在微信里已删除（索引里还留着）的那几条上（见「通用约定」）。
+`source_deleted: true` 只出现在微信里已删除（索引里还留着）的那几条上（见「通用约定」）；`sender_id` 只在群消息上给，
+用来分辨同名成员。
 - **目标消息**（`msg_key` 路径是那一条，`at` 路径是那一分钟里的每一条）带 `msg_key` 与 `"target": true`；
   顶层 `msg_key` 只在 `msg_key` 路径给，`at` 路径没有（目标可能有多条）。
 - **邻居消息**的形态同 §3：非文本带 `msg_key` 与 `type`（取值口径同 §3），**文本两者都省略**；自己发的 `sender` 是「我」；
@@ -1434,12 +1449,13 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   精确到分钟，`at` = §3 组的 `date` + 空格 + 条目的 `when`），也可能是还没导出（先 `export_full_history`）。
 - 一分钟内目标超过 50 条时每页只取 50 条当目标，**如实**标 `truncated: true` 与 `next_cursor`（带同一个 `at` 续取，不再把后面的目标
   当作 `after` 邻居给出）。
-- `cursor` 无效、位置不在这个 `at` 里、或不属于这条 `msg_key` → 输入错误（hint：从第一页重来）。 游标里的字符偏移只对它指的那条消息生效（`at` 路径续读页的第一个目标不是它指的那条时偏移被忽略）；空串 `cursor` 当作没给。
+- `cursor` 无效 → 输入错误（hint：不传 `cursor`、从第一页重新翻）；位置不在这个 `at` 里、或不属于这条 `msg_key` →
+  输入错误（hint：带首次调用的同一个 `at` 和 `contact` / 同一个 `msg_key`，`cursor` 原样用上一页的）。游标里的字符偏移只对它指的那条消息生效（`at` 路径续读页的第一个目标不是它指的那条时偏移被忽略）；空串 `cursor` 当作没给。
 
 ## 附：本地工作台与工具的关系
 
-`agent-wechat ui` 的 HTTP 接口**不是** MCP 工具：它只复用 core（检索/证据/派生）与
-`usecases`（会话/时间线），工具数仍是 15，MCP 契约不变。工作台默认关闭、仅 loopback。
+`agent-wechat ui` 的 HTTP 接口**不是** MCP 工具：它只复用 core（检索 / 派生 / 自检 `sync.diagnose`）与
+`usecases`（会话 / 时间线 / 证据 / 媒体状态），工具数仍是 15，MCP 契约不变。工作台默认关闭、仅 loopback。
 
 ## 错误汇总
 
@@ -1451,11 +1467,11 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `{"error": "本地检索库不可用：…", "hint": …}` | 索引库文件在，但打不开或读不了（被锁、损坏、权限、磁盘）；所有读索引的工具同一句 | 照 `hint`：被锁就稍后重试，其余见 TROUBLESHOOTING §3.4 |
 | `{"error": "正在销毁数据（purge…），本次操作没有开始", "hint": …}` | 有 `purge`（任一形态）在跑，导出 / 同步 / 向量构建 / 媒体与会话导出等拒绝开始（见 §5） | 等销毁结束后重试 |
 | `export_chat` 返回 `{"error": "产物没写成：index.html, index.md", "hint": …}` | 请求的格式一个都没写成（磁盘满 / 权限 / 只读挂载）；只写成一部分时照常返回并多带 `missing`（见 §12） | 检查输出目录的磁盘空间与权限后重试 |
-| `{"error": "内部错误: …"}` | 未预期的第三方异常（fastembed/sqlite3 等） | 多为环境问题；查看服务端日志 |
+| `{"error": "内部错误: …"}` | 未预期的第三方异常（fastembed/sqlite3 等） | 多为环境问题；本工具不写服务端日志，`error` 里的异常类型与说明就是线索 |
 | `current_account: null` | `wechat_running=false`：微信未运行；为 `true`：未登录、启动中，或没认出账号目录（`accounts` 为空时看 `data_dir`） | 打开微信并登录后重试；仍为 null 见 TROUBLESHOOTING §1.1b |
 | `{"error": "找不到联系人…"}` | 名字未命中 | 用 `list_contacts` 查准确名 |
 | `{"need_confirm": [...]}` | 名字命中多个联系人 | 让用户选择后用 username 重调 |
-| `search_history` 无 hint 但 0 命中 | 该词从未出现 | 换词 / 放宽 contact 过滤 |
+| `search_history` 无 hint 但 0 命中 | 账号已导入，按当前条件（`contact` / `before_ts` / `AGENT_WECHAT_DENY`）没有命中 | 换词 / 放宽条件 |
 | `semantic_search` 返回 ``{"error": "向量索引为空", "hint": "请先构建向量语义索引（MCP：`build_vector_index`）"}`` | 向量索引未构建/为空（按当前账号算：别的账号有向量也算空） | 先 `export_full_history`，再 `build_vector_index` |
 | `semantic_search` 报「与当前模型不一致」 | 索引由其它模型构建 | `build_vector_index(rebuild=true)` 重建 |
 | `semantic_search` 命中却看着不相关 | 默认上限 0.45 之内的边缘命中（或传了更宽的 `max_distance`） | 按 `distance` 判断，必要时传更小的 `max_distance` 或收窄 `contact` |

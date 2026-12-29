@@ -328,8 +328,8 @@ agent-wechat moments export --limit 5 --with-media
   （细节与代价见 [SECURITY.md](SECURITY.md)「零网络例外」第 2 条）。只有需解密地址的表情不猜解法、计失败。
 - 回复（「A 回复 B」）里的 B 是**昵称**：微信的 XML 只带 B 的 wxid，昵称按 `username`
   在同一条动态的互动里反查；反查不到就只写「A：…」，不拿 wxid 顶替。
-- **`window` 是微信本地缓存窗口，不是完整历史**：更早的动态不在本机。CLI 输出与产物
-  页首都会如实标注。
+- **「覆盖」的起止时间是写进产物的这些动态的**，不是缓存的窗口：撞上 `--limit`、带 `--chat` / `--months` 时，更早的动态可能就在本机，
+  只是没进来。微信本地本来就只缓存一部分朋友圈，**不是完整历史**；CLI 输出与产物页首都写明这一点。
 - 生产环境里这一步**只读微信目录**：产物全部落在 `--out`；联网时只连微信 CDN：正文媒体与图片评论限后缀
   `*.qpic.cn` / `*.video.qq.com` 加精确主机 `wxapp.tc.qq.com`（**不含子域**）；评论表情走贴纸那份白名单
   （`*.tc.qq.com` / `*.qpic.cn` / `*.wechat.com`，明文 HTTP、带 `filekey`）。都直连不走代理、只携带微信自己签发的 token，不含本机任何聊天 / 索引内容
@@ -488,8 +488,8 @@ agent-wechat appmsg rebuild
   影响**。
 - 那一条输出里的两组计数**分母不同**，别并排当同一个读：`本轮写入` 是本轮扫描落库的条数；
   `回指解析 / 未解析` 是跑完后**该账号整张 `msg_parts` 表**里回指解出 / 没解出的条数。
-- MCP 侧**没有**对应工具——回填是显式的一次性运维动作；范围里有缺内容的 appmsg 时 `export_chat` /
-  `get_message_parts` 的信封会带 `degraded` 与 `hint` 指出这件事（TOOLS.md §12 / §13）。
+- MCP 侧**没有**对应工具——回填是显式的一次性运维动作；范围里有缺内容的 appmsg 时 `export_chat` 的信封会带
+  `degraded`、`get_message_parts` 的会带 `degraded` 与 `hint` 指出这件事（TOOLS.md §12 / §13）。
 
 `chat export` 里的**位置（48）/ 名片（42）**结构化块、以及 MCP `get_message_parts` 信封的
 `extras` 键，读的是**另一张**旁路表 `msg_extras`，由这条命令回填（同样幂等、同样只写它
@@ -655,7 +655,7 @@ agent-wechat media locate --chat 小李 --cursor m1.WzE3ODkwNDUwMDAsIm1lc3NhZ2Vf
   进本索引，能对上的极少。实测（2026-09-16）对索引内已有的消息：图片本体兑现率约
   **0.005%**、视频 **0**；语音相反——本体存在 `media_*.db` 里、微信不清理，**7,390 条
   100% 有**。所以 **`exportable` 在本机实质上是语音专属状态**，图片与视频几乎一律 `gone`。
-  **贴纸不在这句话的范围里**：它全归 `gone`，但那不是因为微信清理过什么。
+  **贴纸不在这句话的范围里**：用 `--with-cdn` 导过的是 `exported`，其余全归 `gone`，但那不是因为微信清理过什么。
 - **`exportable` 不保证视频本体可用**：视频只定位到缩略图时也算 `exportable`——本机只有
   一张 jpg，`mp4` 本体不在。逐条明细**不区分这一点**（缩略图标志不外露）。
 - **「按类型」那几行要连着「汇总」一起看**：各类的本机可得率相差几个数量级，池化的

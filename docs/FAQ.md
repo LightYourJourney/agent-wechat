@@ -155,7 +155,7 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
    索引库的 `msg_parts` 表里。第十轮起 `export` 在写 `messages` 的同一事务里一并写入它（新到的 appmsg
    导出即有）；第十轮之前导出的那些要靠 CLI `agent-wechat appmsg rebuild` 回填一次（本机实测 37.5–38.7 s，
    幂等）。没回填时，`chat export` 的产物里那些 appmsg 只显示 `[appmsg: 标题]`，MCP 的
-   `get_message_parts` 答不出对应的 key——两者的信封都会带 `degraded` + `hint` 指出这件事。
+   `get_message_parts` 答不出对应的 key——两者都会带 `degraded` 指出这件事，后者另带 `hint`。
    （位置 / 名片的 `msg_extras` 仍不由 `export` 写，见 DATA_MODEL.md。）
 2. **解不开（`unparsed`）**：载荷解压失败（半拷贝的 WAL / 手工改过的索引库），或三步规范化后
    仍不是合法 XML。**设计期那次全量普查**里，规范化把 appmsg 的可解析率从 32.8% 提到
@@ -168,13 +168,14 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 2 与 3 **分开计数**（合成一个数会让人以为数据坏了）：**真机实测两者都是 0**。最近一次全量
 重扫（2026-09-17，只读）的 **66,669** 条 appmsg **全部解析成功**（`unparsed=0`、`rejected=0`），
 回填落库 **66,663** 行（差值是重扫之后新到微信的那些——回填扫的是微信库，得重跑）。
-明细印在 `chat export` 产物顶部，MCP 信封装 `unparsed` / `rejected`。**还有第三个计数
+这两种导出与回填都**不落库**：条数由 `appmsg rebuild` 打印，`chat export` 与 `get_message_parts` 把它们算进「没有内容」的
+`degraded`；信封里的 `unparsed` / `rejected`（`chat export` 另印在产物顶部）只数已入库、后来又坏掉的载荷。**还有第三个计数
 `dropped_blobs`**（只在 `get_message_parts` 的信封里）：它数的是**解析成功**的消息里被
 形状规则剔掉的**长 Base64 块**（`emojiinfo` / `cdnthumburl` 这类凭据载体，对模型是纯噪声）
 ——那是「按规则剔掉了」，**不是「读不出来」**，所以它与上面两个不许并成一个数。
 
-另有一条**陈旧规则**：引用的**跳转目标**（`ref_msg_key`）只反映回填那一刻的索引状态——目标
-后来才导出进索引时，重跑回填才能跳转（**被引用的原文不受影响**，它一直带在 appmsg 里，见
+另有一条**陈旧规则**：引用的**跳转目标**（`ref_msg_key`）只由回填解出，反映的是那一刻**微信库**里的情况，与目标有没有
+导进索引无关——此后新导出的引用、当时读不了的分片，要重跑回填才能跳转（**被引用的原文不受影响**，它一直带在 appmsg 里，见
 DATA_MODEL.md §3）。
 
 **空答案有三种成因，信封分得开**（判据与文案见 TOOLS.md §13，这里只说要点）：**表里一行都没有**
