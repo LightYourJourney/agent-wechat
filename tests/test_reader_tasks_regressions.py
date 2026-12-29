@@ -166,9 +166,10 @@ def test_launchd_plist_carries_a_custom_home(monkeypatch, tmp_path):
     assert d["StandardOutPath"].startswith(str(tmp_path / "custom-home"))
 
 
-def test_launchd_plist_for_the_default_home_is_unchanged(monkeypatch):
-    import pathlib
-    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path.home() / ".agent-wechat")
+def test_launchd_plist_for_the_default_home_is_unchanged(monkeypatch, tmp_path):
+    # 家目录换成临时的：生成 plist 前要过位置闸门，它会列数据目录——不许列到用户真实的那个
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / ".agent-wechat")
     assert "EnvironmentVariables" not in plistlib.loads(sync.launchd_plist().encode())
 
 

@@ -23,7 +23,7 @@ import sys
 import pytest
 
 import conftest
-from agent_wechat import keys, private, store, tasks, vector
+from agent_wechat import keys, media, private, store, tasks, vector
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REAL_DEFAULT = pathlib.Path.home() / ".agent-wechat"
@@ -55,6 +55,16 @@ def test_live_constants_in_test_process_are_not_the_real_default_dir():
                         "tasks.TASKS_FILE": tasks.TASKS_FILE, "keys.CACHE_FILE": keys.CACHE_FILE,
                         "vector.MODEL_CACHE_DIR": vector.MODEL_CACHE_DIR}.items():
         assert not _under(value, REAL_DEFAULT), f"{name} 指向真实默认目录：{value}"
+
+
+def test_image_key_codes_never_list_the_real_container(monkeypatch, tmp_path):
+    """没搭容器目录的用例导出图片时，不许去列用户真实微信容器里的 `kvcomm`（conftest 第八个闸）。"""
+    looked: list = []
+    monkeypatch.setattr(media.os.path, "isdir", lambda p: bool(looked.append(p)))
+    assert media._kvcomm_codes() == [] and looked == []
+    # 正对照：自己把容器指到临时目录的用例照常去找
+    monkeypatch.setattr(private, "CONTAINER", tmp_path / "Documents")
+    assert media._kvcomm_codes() == [] and looked
 
 
 def test_child_process_defaults_are_not_the_real_default_dir():
