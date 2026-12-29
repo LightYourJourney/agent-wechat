@@ -138,8 +138,11 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 20 → 22（全项目审查）：排除清单也是 WAL，`store.exclusions_db_paths()` 补上 `-wal` / `-shm`，
     # 跟随 `exclusions.path()`（调用时取被 patch 的 HOME_DIR），落点在 tmp 内。
     # 22 → 24（第五轮审查）：两个库的文件族都补上 `-journal`（回滚日志同样可能含明文页）。
-    assert len(arts) == 24, \
-        f"红线：清单条目数由 24 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
+    # 24 → 30：清单（`private.HOME_ENTRIES`）里没有专门一行的自家文件也进产物表
+    # （`tasks.json.unreadable`、派生锁、同步锁与日志、launchd 两个日志），路径跟随被 patch 的
+    # HOME_DIR，落点在 tmp 内。
+    assert len(arts) == 30, \
+        f"红线：清单条目数由 30 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
     for a in arts:
         assert a.path != REAL_HOME and REAL_HOME not in a.path.parents, \
             f"红线：{a.path} 指向真实数据目录"
@@ -2030,12 +2033,9 @@ def test_known_artifacts_keeps_the_sensitivity_and_rebuild_flags():
     assert {a.path.name: a.sensitive for a in purge.known_artifacts() if a.scope == "keys"} == {
         "passphrase.json": True, "passphrase.json.corrupt": True, "passphrase.json.lock": False}
     loose = {a.path.name: a for a in purge.known_artifacts() if a.scope is None}
-    # models/ 与 tasks.json(+lock) 是可重建的派生品，不算敏感；
-    # exclusions.db 反之——它是唯一的「删了就回不来」。
-    assert loose and all(loose[n].sensitive is False
-                         for n in ("tasks.json", "tasks.json.lock")), \
-        [(n, a.sensitive) for n, a in loose.items()]
-    assert loose["exclusions.db"].sensitive is True
+    # 锁文件是空的；tasks.json 记着导出过的会话 id，exclusions.db 记着销毁过的消息
+    assert {n: loose[n].sensitive for n in ("tasks.json.lock", "tasks.json", "exclusions.db")} == {
+        "tasks.json.lock": False, "tasks.json": True, "exclusions.db": True}
     ex = [a for a in purge.known_artifacts() if a.unrebuildable]
     assert len(ex) == 1 and ex[0].path == exclusions.path()
     assert dc.is_dataclass(rows["keys"])

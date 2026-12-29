@@ -242,8 +242,8 @@ def test_ensure_home_dirs_raises_project_error_on_symlink_loop(tmp_path, monkeyp
 
 
 def test_every_home_dir_path_owner_goes_through_the_gate():
-    """EA-003 的收口项（T16 之后补）：**模块级的 `HOME_DIR` 派生常量**——那条路径的 owner
-    ——必须自己调用 `private.ensure_home_dirs()`。
+    """EA-003 的收口项（T16 之后补）：**模块级的 `HOME_DIR` 派生常量**（`private.home_path(…)`）
+    ——那条路径的 owner——必须自己调用 `private.ensure_home_dirs()`。
 
     判据是「谁拥有这条路径，谁负责过闸」：owner 是唯一知道该往哪写的人。此前 `vector`
     （`HOME_DIR/models` 的 owner）不调它，只靠 `store.open()` **间接**过关——相对
@@ -253,7 +253,7 @@ def test_every_home_dir_path_owner_goes_through_the_gate():
     **豁免只有一个**：`private.py` 自己（闸门的实现与 `HOME_DIR` 的定义处）。零豁免表是刻意的
     ——名单一旦要维护，「新 owner 忘了登记」就重新变成可能，而这条护栏要防的正是那个。
 
-    **它覆盖不到的面**（写清楚，免得被读成全覆盖）：就地拼 `private.HOME_DIR / "x"` 而**不**建
+    **它覆盖不到的面**（写清楚，免得被读成全覆盖）：就地调 `private.home_path("x")` 而**不**建
     模块常量的新写者。判据只认「模块级常量」这个形态——它是本仓四种 owner 的**共同**形态，
     而按行为驱动每个写入口成本高得多。
     """
@@ -278,7 +278,7 @@ def test_every_home_dir_path_owner_goes_through_the_gate():
     root = pathlib.Path(private.__file__).parent
     owners = {}
     for f in sorted(root.glob("*.py")):
-        m = re.search(r"^[A-Z_]+ = private\.HOME_DIR", f.read_text(), re.M)
+        m = re.search(r"^[A-Z_]+ = private\.(HOME_DIR\b|home_path\()", f.read_text(), re.M)
         if m:
             owners[f.name] = f
     # `private.py` 不在里面是对的：它**定义** `HOME_DIR`（`pathlib.Path(...)`），不是从它派生。

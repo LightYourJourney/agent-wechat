@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from . import appmsg, chat_copies, errors, exclusions, messages, migrations, private, readable
 from .scope import UNRESTRICTED, ReadScope, or_env
 
-DB_PATH = private.HOME_DIR / "index.db"
+DB_PATH = private.home_path("index.db")
 
 
 def db_paths() -> tuple[pathlib.Path, ...]:

@@ -807,7 +807,7 @@ def test_purge_all_scopeless_artifacts_are_full_rows(tmp_path, monkeypatch, caps
              for name in ("models", "tasks.json", "leaked.db")}
     assert "重新下载" in lines["models"], "models 行必须带重建代价——loose 行时代这一列是空的"
     assert "否" in lines["models"], "models 是公开模型资产，敏感度列应为「否」"
-    assert "否" in lines["tasks.json"], "tasks.json 不敏感，敏感度列应为「否」"
+    assert "敏感" in lines["tasks.json"], "任务记录里有导出过的会话 id，不能标成「否」"
     # 反断言：它们不得再作为「不属于任何已知产物」的散落行出现——那读起来是「没人认识的野
     # 文件」，而 models/ 恰恰是向量模型的落点（删了要重新下载）。
     assert "不属于任何已知产物" not in lines["models"]

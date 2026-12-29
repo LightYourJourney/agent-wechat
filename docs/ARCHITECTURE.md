@@ -19,7 +19,7 @@
 
 ```
 src/agent_wechat/
-├── private.py      私有产物：路径常量与账号目录解析 + 容器/位置写闸门 + 私有文件族/目录树加固（0600/0700）+ 原子写（安全/策略拒绝抛 `PrivateArtifactRefused`）
+├── private.py      私有产物：数据目录产物的唯一清单（`HOME_ENTRIES` / `home_path`）与账号目录解析 + 容器/位置写闸门 + 私有文件族/目录树加固（0600/0700）+ 原子写 + 文件锁（`file_lock`）（安全/策略拒绝抛 `PrivateArtifactRefused`）
 ├── artifacts.py    导出产物的账号级定位规则（`{out}/acct-<哈希>/{chat_md5}/…`，**唯一来源**，ADR-0004）；旧布局只识别、提示，不读不改不删
 ├── account.py      登录态检测：pgrep -x -u <当前用户> WeChat + lsof -n -P 判定当前账号
 ├── keys.py         passphrase 缓存、PBKDF2 派生、page1 HMAC 自验证

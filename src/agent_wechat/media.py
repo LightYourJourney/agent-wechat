@@ -722,7 +722,7 @@ def export_root() -> pathlib.Path:
     存在的第二个理由：路径的唯一来源必须在拥有它的模块里。`purge.py` 与用例层
     各拼一遍 `HOME_DIR / "media"` 就是第二份来源——拥有者演进时它不会跟着演进。
     """
-    return private.HOME_DIR / "media"
+    return private.home_path("media")
 
 
 def _safe_iter(d: pathlib.Path, pattern: str | None = None) -> list[pathlib.Path]:

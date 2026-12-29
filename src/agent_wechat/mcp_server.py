@@ -510,7 +510,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
                     offset: int = 0, account: str | None = None,
                     max_distance: float | None = None) -> dict:
     """按意思找完整原文。精确词用 search_history，片段用 search_messages(mode=semantic)。
-    需 uv sync --extra semantic 和 build_vector_index。hits 含 when、sender、content、msg_key、distance（余弦距离，越小越近），群消息带 sender_id。限定 contact 且有命中时 chat_id、display 在顶层。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
+    需 uv sync --extra semantic 和 build_vector_index。hits 含 when、sender、content、msg_key、distance（余弦距离，越小越近），群消息带 sender_id；限定 contact 且有命中时 chat_id、display 在顶层。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
     res = usecases.semantic_search(query, contact=contact, limit=limit, account=account,
                                    offset=offset,
                                    max_distance=max_distance)

@@ -61,7 +61,7 @@ _STALE_TMP_RE = re.compile(r"^(?:awdec|awvoice)-(\d+)-")
 
 def tmp_dir() -> pathlib.Path:
     """解密临时目录（0700）。调用方负责确保存在（见 ensure_home_dirs）。"""
-    return private.HOME_DIR / "tmp"
+    return private.home_path("tmp")
 
 
 _swept_stale = False          # 每进程只扫一次（EA-019）

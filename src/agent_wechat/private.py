@@ -1,8 +1,9 @@
 """私有产物：路径解析（纯函数 + 常量）与文件系统安全原语。
 
 本模块是「私有产物」规则的唯一拥有者——路径常量与推导（`HOME_DIR`、`CONTAINER_DATA`、
-`XWECHAT_FILES`、`account_dirs` 等）、微信容器/数据目录位置写闸门、私有文件族与目录树的
-0600/0700 加固（`harden_file_family` / `ensure_tree`）、私有追加（`open_append_private`）、
+`XWECHAT_FILES`、`account_dirs` 等）、数据目录顶层的产物清单（`HOME_ENTRIES` / `home_path`）、
+微信容器/数据目录位置写闸门、私有文件族与目录树的 0600/0700 加固（`harden_file_family` /
+`ensure_tree`）、私有追加与文件锁（`open_append_private` / `file_lock`）、
 以及原子写（`atomic_write` / `atomic_copy` / `sweep_stale_tmp`）。安全/策略拒绝一律抛
 `errors.PrivateArtifactRefused`；真写不动的 I/O 失败由调用方按语境翻成各自的项目异常。
 
@@ -15,7 +16,9 @@
 """
 from __future__ import annotations
 
+import contextlib
 import errno
+import fcntl
 import os
 import pathlib
 import re
@@ -25,8 +28,9 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable
-from typing import BinaryIO, TextIO
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import BinaryIO, Literal, TextIO
 
 from .errors import HomeUnavailable, MediaOutputError, PrivateArtifactRefused, redact
 
@@ -60,17 +64,58 @@ HOME_DIR = pathlib.Path(
 _tm_exclusion_checked = False
 _tm_seen: str | None = None    # 本进程 `ensure_home_dirs` 查到的 `[Excluded]`（见 `time_machine_state`）
 
-# 数据目录顶层可识别的本工具**文件型**产物（第四轮收紧）：已有目录里只有出现其中任一项，
-# 才视为「本工具的数据目录」并允许写入/收紧权限。`media` / `tmp` / `models` 这类通用目录名
-# 不再单独作为凭据——任意项目的 `tmp/` 都可能命中，随后 `purge --all` 会把它当成本工具目录。
-_HOME_MARKER_NAMES = frozenset({
-    "passphrase.json", "passphrase.json.lock", "passphrase.json.corrupt",
-    "index.db", "index.db-wal", "index.db-shm", "index.db-journal",
-    "exclusions.db", "exclusions.db-wal", "exclusions.db-shm", "exclusions.db-journal",
-    "tasks.json", "tasks.json.lock", "vector_build.lock", "derived.lock", "shard_hints.json",
-    "shard_hints.json.lock", "sync.log", "sync.lock",
-    "sync.launchd.out.log", "sync.launchd.err.log",
-})
+
+@dataclass(frozen=True)
+class HomeEntry:
+    name: str
+    kind: Literal["file", "dir"]
+    sensitive: bool     # 装着密钥 / 正文 / 会话标识；锁文件与只记计数的日志不算
+
+
+# 数据目录顶层全部产物的唯一清单：新增一个产物先在这里登记，`home_path` 才给得出它的路径。
+HOME_ENTRIES: tuple[HomeEntry, ...] = (
+    HomeEntry("passphrase.json", "file", True),
+    HomeEntry("passphrase.json.lock", "file", False),
+    HomeEntry("passphrase.json.corrupt", "file", True),
+    HomeEntry("index.db", "file", True),
+    HomeEntry("index.db-wal", "file", True),
+    HomeEntry("index.db-shm", "file", True),
+    HomeEntry("index.db-journal", "file", True),
+    HomeEntry("exclusions.db", "file", True),
+    HomeEntry("exclusions.db-wal", "file", True),
+    HomeEntry("exclusions.db-shm", "file", True),
+    HomeEntry("exclusions.db-journal", "file", True),
+    HomeEntry("tasks.json", "file", True),             # 任务记录带着导出过的会话 id
+    HomeEntry("tasks.json.lock", "file", False),
+    HomeEntry("tasks.json.unreadable", "file", True),
+    HomeEntry("vector_build.lock", "file", False),
+    HomeEntry("derived.lock", "file", False),
+    HomeEntry("shard_hints.json", "file", True),
+    HomeEntry("shard_hints.json.lock", "file", False),
+    HomeEntry("sync.log", "file", False),
+    HomeEntry("sync.lock", "file", False),
+    HomeEntry("sync.launchd.out.log", "file", False),
+    HomeEntry("sync.launchd.err.log", "file", False),
+    HomeEntry("tmp", "dir", True),
+    HomeEntry("media", "dir", True),
+    HomeEntry("moments", "dir", True),
+    HomeEntry("models", "dir", False),
+    HomeEntry("vector_ann", "dir", True),
+)
+_HOME_NAMES = frozenset(e.name for e in HOME_ENTRIES)
+
+
+def home_path(name: str) -> pathlib.Path:
+    """数据目录顶层产物的路径。没登记的名字 → KeyError。**调用时求值**（测试会重定向 HOME_DIR）。"""
+    if name not in _HOME_NAMES:
+        raise KeyError(name)
+    return HOME_DIR / name
+
+
+# 已有目录里只有出现任一本工具**文件型**产物，才视为「本工具的数据目录」并允许写入/收紧权限。
+# `media` / `tmp` / `models` 这类通用目录名不单独作为凭据——任意项目的 `tmp/` 都可能命中，
+# 随后 `purge --all` 会把它当成本工具目录。
+_HOME_MARKER_NAMES = frozenset(e.name for e in HOME_ENTRIES if e.kind == "file")
 
 
 def _is_home_marker_name(name: str) -> bool:
@@ -422,7 +467,7 @@ def refuse_mcp_out(out_dir: str | None, default_root: pathlib.Path | None = None
             continue
     raise PrivateArtifactRefused(
         f"MCP 只允许把产物写到数据目录之下或显式放行的目录：{out_dir}",
-        hint=f"省略 out_dir 用默认根（{default_root or HOME_DIR / 'media'}）；确需写到别处，"
+        hint=f"省略 out_dir 用默认根（{default_root or home_path('media')}）；确需写到别处，"
              f"把该目录加进环境变量 {MCP_OUT_ROOTS_ENV}（`{os.pathsep}` 分隔的绝对路径），"
              "或改用 CLI 的 --out")
 
@@ -737,6 +782,42 @@ def open_append_private(p: str | pathlib.Path, *, create: bool = True) -> TextIO
         except OSError:
             pass
         raise
+
+
+@contextlib.contextmanager
+def file_lock(path: pathlib.Path, *, what: str, create: bool = True, mkdir: bool = False,
+              unavailable: Callable[[OSError], Exception] | None = None,
+              busy: Callable[[], Exception] | None = None) -> Iterator[None]:
+    """排他文件锁（`flock`）：写闸门 → `mkdir` 时建父目录（0700）→ 开锁文件 → 取锁 → 退出时解锁。
+
+    `path` 要给独立的锁文件，不能是受保护的文件本身：后者每次被 `os.replace` 换 inode，打在
+    旧 inode 上的锁保护不了新文件。flock 按打开的文件描述归属，同一进程里的两个线程各开各的
+    fd，照样互斥。
+
+    `create=False`：锁文件不在就失败，不新建。`unavailable`：建目录 / 开锁文件的 `OSError`
+    翻成什么，省略 = 原样抛。`busy`：给了就非阻塞、拿不到抛它，省略 = 阻塞等。
+    """
+    # 闸门只求值这一次（ADR-0006 §4：有故障桩按第 N 次命中注入）
+    refuse_container_write(path, what=what)
+    try:
+        if mkdir:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        f = open_append_private(path, create=create)
+    except OSError as exc:
+        if unavailable is None:
+            raise
+        raise unavailable(exc) from exc
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX if busy is None else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:           # 非阻塞时的 BlockingIOError：别人持锁
+            if busy is None:
+                raise
+            raise busy() from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)   # 关文件也会释放，显式解锁不依赖这一点
 
 
 def harden_file_family(base: pathlib.Path, *, label: str) -> None:

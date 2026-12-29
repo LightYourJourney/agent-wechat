@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
 import hashlib
 import html
 import json
@@ -210,26 +209,21 @@ _hints_epoch: tuple[str, int] | None = None
 def hints_path() -> pathlib.Path:
     """提示缓存文件。调用时求值：测试把 HOME_DIR 指到临时目录后要跟着走；`purge` 的产物清单
     也从这里取路径。"""
-    return private.HOME_DIR / _HINTS_NAME
+    return private.home_path(_HINTS_NAME)
 
 
 def hints_lock_file() -> pathlib.Path:
     """`forget_hints` 与 `_save_hints` 读-改-写互斥的锁文件（0 字节）。调用时求值，`purge` 的产物
-    清单也从这里取路径。锁打在独立文件上而不是提示文件本身：`atomic_write` 每次都换 inode。"""
-    return private.HOME_DIR / (_HINTS_NAME + ".lock")
+    清单也从这里取路径。"""
+    return private.home_path(_HINTS_NAME + ".lock")
 
 
 @contextlib.contextmanager
 def _hints_file_lock() -> Iterator[None]:
-    """跨进程互斥（写法同 `tasks._file_lock`）。**不建目录**：数据目录不在时 `open` 抛
+    """提示缓存读-改-写的跨进程互斥。**不建目录**：数据目录不在时 `open` 抛
     FileNotFoundError，由调用方当作「不存」处理——purge --all 之后不许把数据目录建回来。"""
-    private.refuse_container_write(hints_lock_file(), what="提示缓存锁")
-    with private.open_append_private(hints_lock_file()) as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+    with private.file_lock(hints_lock_file(), what="提示缓存锁"):
+        yield
 
 
 def _file_epoch(data: object) -> int:

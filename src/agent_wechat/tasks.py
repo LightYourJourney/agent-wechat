@@ -21,7 +21,6 @@ MCP server 指向同一个 HOME 是文档推荐的部署，长驻进程必须看
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import pathlib
@@ -52,7 +51,7 @@ KEEP_FINISHED_SECONDS = 30 * 24 * 3600
 # 会得出**错误**的结论（「李四导出了」而实际没跑）。新增区分字段时把它加进这个元组。
 _IDENTITY_KEYS = ("account", "chat_id", "full", "rebuild")
 
-TASKS_FILE = private.HOME_DIR / "tasks.json"
+TASKS_FILE = private.home_path("tasks.json")
 # 本进程（约略的）启动时刻：本模块载入时取一次。任务都由载入了本模块的进程登记，所以
 # 「pid 是本进程、却开始于此刻之前」的 running 记录只能是上一个用了同一 pid 的进程留下的孤儿。
 _PROCESS_STARTED_AT = int(time.time())
@@ -155,31 +154,20 @@ def _file_lock(create: bool = True) -> Iterator[None]:
     5 轮里 4 轮），而「id 不在重读结果里就跳过」的守卫会把这个**瞬时**丢失变成
     **永久**丢失（受害进程再也认领不回自己的记录，连自己起的任务都答「未知任务」）。
 
-    锁打在**独立锁文件**上而不是 TASKS_FILE 本身：`os.replace` 每次都换 inode，
-    打在旧 inode 上的 flock 保护不了新文件。读路径（status）不取它：`os.replace`
-    的读者要么看到旧全量、要么看到新全量，加锁只会让查询等在写者后面。
+    读路径（status）不取它：`os.replace` 的读者要么看到旧全量、要么看到新全量，加锁只会让
+    查询等在写者后面。
     """
     lock = lock_file()
-    try:
-        private.refuse_container_write(lock, what="任务锁")
-        if create:      # `create=False`：目录不在就失败（补写不许把 purge 掉的数据目录建回来）
-            lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # `create=False` 时锁文件已不在也不新建：purge --all 删掉 tasks.json.lock 之后，
-        # 锁外那次 exists() 与这里之间被删完的窗口里不许把锁文件重新建回数据目录。
-        f = private.open_append_private(lock, create=create)
-    except OSError as exc:
-        # A 矩阵：建锁目录 / 开锁文件此前裸穿（R2-A-002/003 的同类；ENOSPC / EACCES / EINTR
-        # 都实测到）。任务注册表与锁都在数据目录里——不可用就是 HomeUnavailable。
-        raise errors.HomeUnavailable(
-            f"任务锁不可用：{lock}",
-            hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写、磁盘是否有空间"
-        ) from exc
-    with f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+    # `create=False`：目录不在就失败（补写不许把 purge 掉的数据目录建回来）；锁文件已不在
+    # 也不新建——purge --all 删掉 tasks.json.lock 之后，锁外那次 exists() 与这里之间被删完的
+    # 窗口里不许把锁文件重新建回数据目录。
+    with private.file_lock(
+            lock, what="任务锁", create=create, mkdir=create,
+            # 任务注册表与锁都在数据目录里：建目录 / 开锁文件失败就是数据目录不可用
+            unavailable=lambda exc: errors.HomeUnavailable(
+                f"任务锁不可用：{lock}",
+                hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写、磁盘是否有空间")):
+        yield
 
 
 def _sweep_stale_tmp() -> None:

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import contextlib
-import fcntl
 import hmac as hmac_mod
 import json
 import os
@@ -38,7 +37,7 @@ SALT_SZ = 16
 RESERVE = 80          # IV(16) + HMAC-SHA512(64)
 HMAC_SZ = 64
 
-CACHE_FILE = private.HOME_DIR / "passphrase.json"
+CACHE_FILE = private.home_path("passphrase.json")
 
 
 # ---------- 缓存 ----------
@@ -112,15 +111,9 @@ def leftover_tmp_files() -> list[pathlib.Path]:
 
 @contextlib.contextmanager
 def _cache_lock(lock_path: pathlib.Path) -> Iterator[None]:
-    """缓存读-改-写的跨进程互斥：`flock` 打在单独的锁文件上（缓存本身每次被 `os.replace`
-    换掉 inode，锁在它上面没有意义）。同进程的两个线程各开各的 fd，flock 照样互斥。"""
-    private.refuse_container_write(lock_path, what="密钥缓存锁")
-    with private.open_append_private(lock_path) as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)   # 关文件即释放；显式解锁与其它锁同一写法
+    """缓存读-改-写的跨进程互斥。"""
+    with private.file_lock(lock_path, what="密钥缓存锁"):
+        yield
 
 
 def _corrupt_raw() -> bytes | None:

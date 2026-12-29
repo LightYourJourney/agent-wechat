@@ -38,7 +38,7 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
 
 def path() -> pathlib.Path:
     """排除清单文件。**调用时求值**，理由见模块 docstring。"""
-    return private.HOME_DIR / "exclusions.db"
+    return private.home_path("exclusions.db")
 
 
 def path_for(db_path: pathlib.Path) -> pathlib.Path:

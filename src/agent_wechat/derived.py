@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import os
 from typing import Iterator
 import pathlib
@@ -148,7 +147,7 @@ def _default_whisper_model() -> pathlib.Path | None:
     env = os.environ.get("AGENT_WECHAT_WHISPER_MODEL")
     if env:
         return pathlib.Path(env)
-    for cand in ((private.HOME_DIR / "models" / "ggml-base.bin",)
+    for cand in ((private.home_path("models") / "ggml-base.bin",)
                  + private.whisper_model_candidates()):
         if cand.exists():
             return cand
@@ -166,25 +165,12 @@ def default_asr() -> WhisperCliAsr:
 @contextlib.contextmanager
 def _lock() -> Iterator[None]:
     private.ensure_home_dirs()
-    lock = private.HOME_DIR / LOCK_NAME
-    private.refuse_container_write(lock, what="派生锁")
-    try:
-        f = private.open_append_private(lock)
-    except OSError as exc:
-        raise errors.HomeUnavailable(
-            f"无法建立派生锁：{exc}", hint="检查 AGENT_WECHAT_HOME 的权限") from exc
-    try:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise errors.DerivedBusy(
-                "另一个派生任务正在运行", hint="等它结束再试") from exc
+    with private.file_lock(
+            private.home_path(LOCK_NAME), what="派生锁",
+            unavailable=lambda exc: errors.HomeUnavailable(
+                f"无法建立派生锁：{exc}", hint="检查 AGENT_WECHAT_HOME 的权限"),
+            busy=lambda: errors.DerivedBusy("另一个派生任务正在运行", hint="等它结束再试")):
         yield
-    finally:
-        try:
-            fcntl.flock(f, fcntl.LOCK_UN)
-        finally:
-            f.close()
 
 
 def _free_bytes() -> int:

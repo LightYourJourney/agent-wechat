@@ -1,9 +1,9 @@
 """数据销毁：清单 → 计划 → 执行 → 核查。只做 CLI，不进 MCP。
 
 两条不可违反的约定：
-- 路径的唯一来源是**拥有它的模块**（keys.CACHE_FILE / store.db_paths() /
-  decrypt.tmp_dir() / vector.MODEL_CACHE_DIR / tasks.TASKS_FILE / store.exclusions_db_paths() /
-  media.export_root() / private.HOME_DIR）。
+- 数据目录里有哪些产物、叫什么名字，唯一来源是 `private.HOME_ENTRIES`（ADR-0001）；会被测试
+  重定向的路径从**拥有它的模块**的常量取（keys.CACHE_FILE / store.db_paths() / decrypt.tmp_dir() /
+  vector.MODEL_CACHE_DIR / tasks.TASKS_FILE / store.exclusions_db_paths() / media.export_root()）。
   本模块**不得**自己拼 "passphrase.json" 这类字面量——那是不随拥有者演进的第二份来源。
 - 引用其它模块的常量一律走 `from . import keys` + `keys.CACHE_FILE`，
   绝不 `from .keys import CACHE_FILE`：后者在导入时绑定值，测试 monkeypatch 会失效。
@@ -93,10 +93,9 @@ def known_artifacts() -> tuple[Artifact, ...]:
     与 artifacts() 的分工是「有没有 CLI 开关」：这里含 scope=None 的那几条，它们只随
     `--all` 一起删，但计划表照样要印出敏感度与重建代价。
 
-    **为什么合成一张表**：此前「有哪些产物」写在两处——artifacts() 三个具名范围，
-    known_artifact_label() 补上 models/ 与 tasks.json。而本模块开篇那条约定恰恰禁止第二份
-    来源：拥有者演进时，没被改到的那张表不会跟着演进（media/ 与 moments/ 就是这么漏掉的
-    ——它们的拥有者 09-15/09-16 才落地，而这两张表都停在 09-13）。
+    数据目录里有什么由 `private.HOME_ENTRIES` 说了算；这里只给要单独交代的项（有开关、有重建
+    代价、路径会被测试重定向）写一行，其余按清单补在末尾、随 `--all` 删——漏写一行不会让
+    自家文件变成计划表里「来历不明」的条目。
     """
     out = [Artifact("keys", keys.CACHE_FILE, "file", True,
                     "重建需 sudo + 在微信内退出登录再重新登录"),
@@ -137,12 +136,11 @@ def known_artifacts() -> tuple[Artifact, ...]:
                  "从本机重新导出（默认离线，--with-media 才联网）"),
         Artifact("tmp", decrypt.tmp_dir(), "dir", True, "无"),
         Artifact(None, vector.MODEL_CACHE_DIR, "dir", False, "重新下载"),
-        Artifact(None, tasks.TASKS_FILE, "file", False, "无"),
-        # F-A（T7 复验）新增的跨进程锁文件：0 字节、无可重建代价，但同样是 tasks 的产物
-        # ——不列进来 `--all` 会把它当 loose 行渲染（本模块开篇那条「产物清单归 owner
-        # 模块、这里必须跟着演进」的约定就是这么要求 media/moments 的）。
+        # 任务记录带着导出过的会话 id（`purge --chat` 会剔掉指名该会话的那些）
+        Artifact(None, tasks.TASKS_FILE, "file", True, "无"),
+        # 跨进程锁文件（0 字节）：路径跟着 `tasks.TASKS_FILE` 走
         Artifact(None, tasks.lock_file(), "file", False, "无"),
-        # 向量构建的跨进程互斥锁（0 字节），同理列进来，免得 `--all` 当 loose 行渲染
+        # 向量构建的跨进程互斥锁（0 字节）
         Artifact(None, vector.lock_file(), "file", False, "无"),
         # 翻页提示缓存：存着分片路径与会话 md5（与 `media/<md5>/` 的目录名同级敏感）。
         # `purge --chat` 只剔该会话的条目（`reader.forget_hints`），整个文件随 `--all` 删。
@@ -160,6 +158,11 @@ def known_artifacts() -> tuple[Artifact, ...]:
                      "不可重建：它没了，被删内容下次导出会回来", unrebuildable=True)]
     out += [Artifact(None, p, "file", True, "排除清单的 WAL 伴生文件，随它一起删")
             for p in ex_side]
+    # 表产物与库文件同路径，不算「这个文件有一行」
+    listed = {a.path for a in out if a.kind != "table"}
+    out += [Artifact(None, p, e.kind, e.sensitive, "无")
+            for e in private.HOME_ENTRIES
+            if (p := private.home_path(e.name)) not in listed]
     return tuple(out)
 
 

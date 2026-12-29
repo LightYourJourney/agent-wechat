@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
 import json
 import os
 import pathlib
@@ -129,27 +128,15 @@ class _Abort(Exception):
 def _sync_lock() -> Iterator[None]:
     """**全局**非阻塞排他锁。被占用时抛 `SyncBusy`（不是故障，是并发）。"""
     private.ensure_home_dirs()
-    lock = private.HOME_DIR / LOCK_NAME
-    private.refuse_container_write(lock, what="同步锁")
-    try:
-        f = private.open_append_private(lock)
-    except OSError as exc:
-        raise errors.HomeUnavailable(
-            f"无法建立同步锁：{exc}",
-            hint="检查 AGENT_WECHAT_HOME 的权限与磁盘空间") from exc
-    try:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise errors.SyncBusy(
+    with private.file_lock(
+            private.home_path(LOCK_NAME), what="同步锁",
+            unavailable=lambda exc: errors.HomeUnavailable(
+                f"无法建立同步锁：{exc}",
+                hint="检查 AGENT_WECHAT_HOME 的权限与磁盘空间"),
+            busy=lambda: errors.SyncBusy(
                 "另一个同步正在运行",
-                hint="等它结束后重试；终态可用 `agent-wechat doctor --account <账号>` 查看") from exc
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
-    finally:
-        f.close()
+                hint="等它结束后重试；终态可用 `agent-wechat doctor --account <账号>` 查看")):
+        yield
 
 
 def _free_bytes() -> int:
@@ -182,7 +169,7 @@ def _model_cache_ready() -> bool:
 
 def _append_log(rec: dict) -> None:
     """JSONL 一行，只含计数与状态。文件 0600（含账号标识，不含内容）。"""
-    path = private.HOME_DIR / LOG_NAME
+    path = private.home_path(LOG_NAME)
     try:
         # `sync.log` 若被换成指向容器的符号链接，追加会写进只读的微信目录——写前拒绝，当作写不进去。
         private.refuse_container_write(path, what="同步日志")
@@ -610,7 +597,7 @@ def run_sync(account: str | None = None, *, full: bool = False,
 # ---------- 日志清理 ----------
 
 def log_path() -> pathlib.Path:
-    return private.HOME_DIR / LOG_NAME
+    return private.home_path(LOG_NAME)
 
 
 def clean_logs(*, yes: bool) -> dict:
@@ -620,7 +607,7 @@ def clean_logs(*, yes: bool) -> dict:
     与 `ensure_home_dirs` 共用数据目录位置闸门（相对路径 / 容器 / 系统或共享目录 / 非本工具目录拒绝）。
     """
     private.refuse_unsafe_home_location()
-    paths_ = [log_path(), *(private.HOME_DIR / n for n in LAUNCHD_LOGS)]
+    paths_ = [log_path(), *(private.home_path(n) for n in LAUNCHD_LOGS)]
     try:
         existing = [p for p in paths_ if p.exists()]
         size = sum(p.stat().st_size for p in existing)
@@ -658,7 +645,7 @@ def launchd_plist(*, account: str | None = None,
     # 侧任何写闸门——HOME 在容器 / 系统目录 / 相对路径时必须在生成 plist 之前拒绝。
     private.refuse_unsafe_home_location()
     for name in LAUNCHD_LOGS:
-        private.refuse_container_write(private.HOME_DIR / name, what="launchd 日志")
+        private.refuse_container_write(private.home_path(name), what="launchd 日志")
     args = [_program(), "sync", "--json"]
     if account:
         args += ["--account", account]
@@ -670,8 +657,8 @@ def launchd_plist(*, account: str | None = None,
         # launchd 在 Python 之外创建 StandardOutPath / StandardErrorPath；不写 Umask 时按默认
         # 0644 落盘，日志里的账号/错误信封会对同机其他用户可读。
         "Umask": 0o077,
-        "StandardOutPath": str(private.HOME_DIR / LAUNCHD_LOGS[0]),
-        "StandardErrorPath": str(private.HOME_DIR / LAUNCHD_LOGS[1]),
+        "StandardOutPath": str(private.home_path(LAUNCHD_LOGS[0])),
+        "StandardErrorPath": str(private.home_path(LAUNCHD_LOGS[1])),
     }
     # 自定义数据目录要带进定时任务：launchd 起的进程没有当前 shell 的环境变量，不写的话它会
     # 同步进默认的 `~/.agent-wechat`，而上面两个日志路径却指着自定义目录——安装时看着一切正常，
@@ -693,7 +680,7 @@ def schedule_install(*, account: str | None = None,
     # 否则会按自身默认（0644）创建。放在建目录/写 plist 之前，准备失败不留半截安装。
     # 容器写闸已由上面的 launchd_plist() 对这两个日志路径做过；这里只预建/收紧 0600。
     for name in LAUNCHD_LOGS:
-        log = private.HOME_DIR / name
+        log = private.home_path(name)
         try:
             with private.open_append_private(log):
                 pass

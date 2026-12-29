@@ -6,7 +6,6 @@ pre-v1，存在已知崩溃/内存泄漏 bug），便于回归测试与将来整
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -35,7 +34,7 @@ MODEL_NAME = "BAAI/bge-small-zh-v1.5"
 DIM = store.VECTOR_DIM                      # 单一真值在 store；本模块只做短别名
 MODEL_ID = f"fastembed:{MODEL_NAME}:{DIM}"
 QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："   # BGE 官方 s2p 指令，仅查询侧加
-MODEL_CACHE_DIR = private.HOME_DIR / "models"   # 固定目录：不用 $TMPDIR（重启即清）
+MODEL_CACHE_DIR = private.home_path("models")   # 固定目录：不用 $TMPDIR（重启即清）
 BATCH = 256                                  # 一次 flush（分页 + 排序窗口）的行数
 # 送进 fastembed 的**推理**批大小，与 BATCH 分开（Phase 02）。此前整组 256 条作一个推理批：
 # 组内按长度排了序，却仍被 padding 到组里最长的那条，注意力张量随之膨胀——真实数据均匀抽样
@@ -435,7 +434,7 @@ class FastEmbedEmbedder:
                 raise VectorError(
                     f"嵌入模型不可用：{exc}",
                     hint=f"模型缓存缺失或损坏；联网环境可先跑一次 vector-build 下载模型，"
-                         f"离线环境请准备 {private.HOME_DIR / 'models'}") from exc
+                         f"离线环境请准备 {private.home_path('models')}") from exc
         return self._model
 
     def warm_up(self) -> None:
@@ -832,7 +831,7 @@ def build_index(accounts: Sequence[str] | None = None, rebuild: bool = False,
 
 def lock_file() -> pathlib.Path:
     """向量构建的跨进程互斥锁文件。**调用时求值**（测试会重定向 HOME_DIR）。"""
-    return private.HOME_DIR / "vector_build.lock"
+    return private.home_path("vector_build.lock")
 
 
 @contextlib.contextmanager
@@ -845,29 +844,20 @@ def _build_lock() -> Iterator[None]:
     增量与 rebuild 并发时，rebuild 清表后增量把水位线推高（`_set_vector_watermark` 取 max），
     rebuild 撞键回滚——低段行永久缺向量，重跑也补不上。
 
-    `flock` 打在独立锁文件上（同 `tasks._file_lock` 的理由），非阻塞：构建一跑几小时，排队等
-    不如当场说清楚。flock 按打开的文件描述归属，同一进程里的两个线程也互斥。
+    非阻塞：构建一跑几小时，排队等不如当场说清楚。
     """
     private.ensure_home_dirs()             # 闸门先于 mkdir（同 `_ensure` 对模型目录的做法）
     lock = lock_file()
-    private.refuse_container_write(lock, what="向量构建锁")
-    try:
-        f = private.open_append_private(lock)
-    except OSError as exc:
-        raise VectorError(f"向量构建锁不可用：{lock}",
-                          hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写") from exc
-    with f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:           # BlockingIOError：别人持锁
-            raise errors.VectorBusy(
+    with private.file_lock(
+            lock, what="向量构建锁",
+            unavailable=lambda exc: VectorError(
+                f"向量构建锁不可用：{lock}",
+                hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写"),
+            busy=lambda: errors.VectorBusy(
                 "向量索引正被另一条构建写入，本次未执行",
                 hint="另一个向量构建正在进行（MCP build_vector_index / CLI vector-build / sync 的"
-                     "向量阶段）：等它结束后再跑（不带 rebuild 会从水位线续跑）") from exc
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+                     "向量阶段）：等它结束后再跑（不带 rebuild 会从水位线续跑）")):
+        yield
 
 
 def _drop_all(con: sqlite3.Connection) -> None:
@@ -1694,7 +1684,7 @@ def usearch_installed() -> bool:
 
 def ann_dir() -> pathlib.Path:
     """ANN 文件目录，与 index.db 同在数据目录下。**调用时求值**（测试会重定向 HOME_DIR）。"""
-    return private.HOME_DIR / "vector_ann"
+    return private.home_path("vector_ann")
 
 
 def ann_files(account: str) -> tuple[pathlib.Path, pathlib.Path]:

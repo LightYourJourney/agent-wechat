@@ -34,7 +34,7 @@ def export_root() -> pathlib.Path:
     **调用时求值**，理由见 `media.export_root()`：purge 的红线 fixture 靠 monkeypatch
     `private.HOME_DIR` 保护测试不碰真实数据，import 时绑定值的常量会绕过它。
     """
-    return private.HOME_DIR / "moments"
+    return private.home_path("moments")
 
 
 def split_url(url: str | None) -> urllib.parse.SplitResult | None:
