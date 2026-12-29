@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import html
+import re
 from typing import Iterable
 
 from . import artifacts, chat_text, moments
@@ -159,6 +160,17 @@ def _notice(report: moments.MomentsReport, n: int) -> str:
     return '<div class="notice">' + "<br>".join(rows) + "</div>"
 
 
+# 每条动态的外层标签带它在微信库里的主键。正文等一律转义过，写不出这一串，仿冒不了
+_POST = '<div class="post"'
+_POST_ID = re.compile(_POST + r' data-tid="([^"]*)">')
+
+
+def post_ids(page: str) -> set[str] | None:
+    """一页里全部动态的主键。None：有动态却没带主键（旧版本写的页面），没法和别的页面比。"""
+    ids = set(_POST_ID.findall(page))
+    return None if not ids and _POST + ">" in page else ids
+
+
 def render(posts: Iterable[moments.SnsPost], report: moments.MomentsReport) -> str:
     items = sorted(posts, key=lambda p: p.create_time, reverse=True)
     body = []
@@ -168,7 +180,8 @@ def render(posts: Iterable[moments.SnsPost], report: moments.MomentsReport) -> s
         link = _link_block(p.link) if p.link else ""
         finder = _finder_block(p.finder) if p.finder else ""
         body.append(
-            f'<div class="post"><div><span class="who">{_esc(p.nickname or p.username)}</span>'
+            f'{_POST} data-tid="{_esc(p.tid)}"><div>'
+            f'<span class="who">{_esc(p.nickname or p.username)}</span>'
             f'<span class="when">{_when(p.create_time)}</span></div>'
             f"{text}{media}{link}{finder}{_comments_block(p.comments)}</div>")
     if not items:

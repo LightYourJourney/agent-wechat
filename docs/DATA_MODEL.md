@@ -20,7 +20,7 @@
 ├── derived.lock            # 本地 OCR/ASR 识别（derived ingest）的互斥锁（空文件）
 ├── vector_build.lock       # 向量构建的跨进程互斥锁（MCP build_vector_index / CLI vector-build / sync 向量阶段；空文件）
 ├── media/                  # 媒体导出产物（图片/语音 WAV/视频 + 会话 HTML/MD，0700，明文）。**按账号分目录**：`media/<账号目录>/<会话md5>/…`，`<账号目录>` = `acct-` + sha256("agent-wechat/artifact-account/v1\0" + 账号) 的前 16 位 hex（ADR-0004，唯一来源 `artifacts.py`）；旧版 `media/<会话md5>/` 归属不明，导出与定位只提示、不读不改，会删它的只有 `purge --media` / `--all` / `--chat … --all-accounts`
-├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）：`moments/<账号目录>/index.html` + `media/…`
+├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）：`moments/<账号目录>/index.html` + `media/…`；新页缺旧页的动态时，旧页留作 `index-<旧页写成的时间>.html`
 ├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）；语音识别默认也在这里找 whisper 模型 `ggml-base.bin`（自己放进来的，`purge --all` 一起删）
 ├── vector_ann/             # 全局语义检索的近似近邻索引（usearch，int8；0700）。每账号一份**主文件** `<md5(账号)>.usearch` / `.json`（元数据：格式 2、模型、维度、写成时的向量状态 token、向量数、文件字节数、sha256、gen / seq（增量的底子）、写入方式 full / consolidated 与时间——这个时间也是「上次合并」）与可选的**增量** `<md5>.delta.usearch` / `.delta.json`（增量格式 1：`base_gen` = 建在哪一份主文件上、墓碑 `tombstones` = 主文件写成之后变过的全部 rowid、其余字段同主文件）。主文件只在合并 / 整份重建时重写，平时只读 mmap；增量每次刷新从头建、只含墓碑里现存行的当前向量。向量数 ≥ 5 万的账号才有，由向量构建在末尾建 / 刷新；最近写的那一份的 token 对不上 `vector_state` 即过期不用，sha256 或条数对不上、增量的 `base_gen` 对不上主文件即作废；写到一半被杀留下的 `<…>.usearch.<pid>.tmp` 由下一次构建清掉（只清死 pid 的）；`purge --chat` 删该账号的（含增量）、`purge --parts` 删受辅助文本影响账号的、`purge --index` / `--all` 整个删
 ├── shard_hints.json.lock   # 翻页缓存读-改-写的跨进程锁（空文件；数据目录存在时才建）

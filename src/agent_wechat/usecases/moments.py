@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import pathlib
+import time
 from typing import TYPE_CHECKING
 
 from .. import artifacts, errors, private
@@ -102,6 +105,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     doc = moments_html.render(kept, report)
     index = artifacts.index_page_in(out_root)
     try:
+        kept_note = _keep_old_page(index, {p.tid for p in kept})
         private.atomic_write(index, doc.encode("utf-8"))   # 并发/中断不留半截页
     except OSError as exc:
         raise errors.MediaOutputError(f"写产物失败：{index}") from exc
@@ -111,7 +115,45 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         index.chmod(0o600)
     except OSError:
         pass
+    if kept_note:                   # 渲染之后才记：这句是说给这一次运行的，不进页面
+        report.degraded.append(kept_note)
     return MomentsExportResult(out_dir=str(out_root), report=report)
+
+
+def _keep_old_page(index: pathlib.Path, new_ids: set[str]) -> str | None:
+    """新页缺旧页的动态时，先把旧页改名成 `index-<旧页写成的时间>.html` 留下，返回要告诉用户的一句话。
+
+    页面每次整页重写，而微信本地只缓存一段朋友圈：换个筛选条件重导，上一页里的旧动态可能再也
+    导不回来。已经在别的留下的页里的不算缺，不然窗口每滚动一次就多一页。旧页读不了、或是没带
+    动态主键的旧版本页面，比不出缺了什么，也留下。
+    """
+    if not index.exists():
+        return None
+    old_ids = _post_ids(index)
+    lost: set[str] = set()
+    if old_ids is not None:
+        lost = old_ids - new_ids
+        for page in index.parent.glob(f"{index.stem}-*{index.suffix}") if lost else ():
+            lost -= _post_ids(page) or set()
+        if not lost:
+            return None
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(index.stat().st_mtime))
+    target = index.with_stem(f"{index.stem}-{stamp}")
+    n = 1
+    while os.path.lexists(target):
+        n += 1
+        target = index.with_stem(f"{index.stem}-{stamp}-{n}")
+    index.rename(target)
+    what = f"有 {len(lost)} 条动态这次没有" if lost else "比不出这次少了哪些动态"
+    return f"上一次的页面{what}，已改名留在同一目录：{target.name}"
+
+
+def _post_ids(page: pathlib.Path) -> set[str] | None:
+    from .. import moments_html
+    try:
+        return moments_html.post_ids(page.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def _drop_denied_comments(p: "moments.SnsPost", scope: ReadScope) -> "moments.SnsPost":

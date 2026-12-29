@@ -1,6 +1,7 @@
 """编排层：合成 sns.db + 注入假 fetch，全程离线。"""
 import contextlib
 import json
+import os
 import pathlib
 import re
 import sqlite3
@@ -692,3 +693,64 @@ def test_a_page_that_cannot_be_identified_is_overwritten(env, tmp_path, mode):
     _fake_chat_dir(out)
     usecases.chat_index(out_dir=str(out), account=ACCT)
     assert "会话导出索引" in _page(out).read_text(encoding="utf-8")
+
+
+# ---------- 新页缺旧页的动态：旧页改名留下 ----------
+
+def _pages(res) -> dict[str, str]:
+    """账号目录里的页面：{文件名: 内容}。"""
+    return {p.name: p.read_text("utf-8") for p in pathlib.Path(res.out_dir).glob("*.html")}
+
+
+def test_export_keeps_the_previous_page_when_the_new_one_lacks_posts(env):
+    """换了筛选条件再导，上一页的动态不能跟着消失——微信清掉缓存之后就导不回来了。"""
+    _add_post(SECOND_XML)
+    usecases.moments_export(account=ACCT)
+    res = usecases.moments_export(account=ACCT, limit=1)
+
+    pages = _pages(res)
+    [kept] = [n for n in pages if n != "index.html"]
+    assert re.fullmatch(r"index-\d{8}-\d{6}\.html", kept)
+    assert ">正文<" in pages[kept] and ">第二条<" in pages[kept]
+    assert ">第二条<" in pages["index.html"] and ">正文<" not in pages["index.html"]
+    assert (pathlib.Path(res.out_dir) / kept).stat().st_mode & 0o777 == 0o600
+    assert [d for d in res.report.degraded if kept in d and "1 条" in d]
+    assert kept not in pages["index.html"], "这句是说给这一次运行的，不进页面"
+
+
+def test_export_does_not_keep_a_page_that_lost_nothing(env):
+    usecases.moments_export(account=ACCT, months=["2000-01"])   # 空页
+    usecases.moments_export(account=ACCT)
+    _add_post(SECOND_XML)
+    res = usecases.moments_export(account=ACCT)                 # 新页包含旧页的全部动态
+    assert list(_pages(res)) == ["index.html"]
+    assert res.report.degraded == []
+
+
+def test_export_does_not_pile_up_pages_when_the_window_rolls(env):
+    """被挤出去的动态已经在留下的某一页里，就不再多留一页。"""
+    _add_post(SECOND_XML)
+    usecases.moments_export(account=ACCT)
+    usecases.moments_export(account=ACCT, limit=1)
+    res = usecases.moments_export(account=ACCT, months=["2000-01"])
+    assert len(_pages(res)) == 2
+
+
+def test_export_keeps_a_page_without_post_ids(env):
+    """旧版本写的页面没带动态主键，比不出这次少了什么：留着。"""
+    index = pathlib.Path(usecases.moments_export(account=ACCT).out_dir) / "index.html"
+    index.write_text(re.sub(' data-tid="[^"]*"', "", index.read_text("utf-8")), "utf-8")
+    res = usecases.moments_export(account=ACCT)
+    assert len(_pages(res)) == 2
+    assert len(_pages(usecases.moments_export(account=ACCT))) == 2      # 只留一次
+
+
+def test_kept_pages_never_overwrite_each_other(env):
+    """同一秒里留下两页：名字不能撞上。"""
+    _add_post(SECOND_XML)
+    for limit in (2, 1):
+        index = pathlib.Path(usecases.moments_export(account=ACCT, limit=limit).out_dir) / "index.html"
+        index.write_text(re.sub(' data-tid="[^"]*"', "", index.read_text("utf-8")), "utf-8")
+        os.utime(index, (1735776000, 1735776000))
+    res = usecases.moments_export(account=ACCT, limit=1)
+    assert len(_pages(res)) == 3
