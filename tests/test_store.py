@@ -239,6 +239,24 @@ def test_upsert_keeps_chat_row_counts_consistent_after_the_fix(con):
     assert counts["messages"] == counts["parts"] == 2, counts
 
 
+def test_counts_treats_both_id_forms_as_one_chat(con):
+    """同一会话在索引里可以同时有真名与 `md5:<hex>` 两种 `chat_id`（自愈是尽力而为）。规模统计
+    按会话数，不按名字数——此前这样一个会话报成 2 个。另一个会话作对照。"""
+    from agent_wechat import messages
+
+    real = "wxid_abc123def456"
+    md5v = messages.chat_md5(real)
+    con.executemany(
+        "INSERT INTO messages(msg_key, account, chat_md5, chat_id, shard, local_id, ts, msg_type,"
+        " is_self, content, exported_at) VALUES (?,?,?,?,?,?,?,?,?,?,0)",
+        [(messages.row_key("acct", m, "message_0.db", i, 100 + i), "acct", m, cid,
+          "message_0.db", i, 100 + i, 1, 0, "正文")
+         for i, (m, cid) in enumerate([
+             (md5v, real), (md5v, messages.degraded_chat_id(md5v)),
+             (messages.chat_md5("wxid_testacct01"), "wxid_testacct01")], 1)])
+    assert store.counts(con) == {"messages": 3, "chats": 2, "last_ts": 103}
+
+
 def test_schema_drift_notes_detect_a_stale_trigger_body(tmp_path, monkeypatch):
     """EA-077：`CREATE TRIGGER IF NOT EXISTS` 只挡创建、不挡演进——老库留着旧触发器体，
     代码改了 DDL 也不会生效（FTS 镜像与 EA-012 的修正集全靠它）。自检必须**报出来**。

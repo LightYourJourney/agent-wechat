@@ -2919,9 +2919,10 @@ def clear_audit_cursors(con: sqlite3.Connection, account: str) -> None:
 
 
 def counts(con: sqlite3.Connection) -> dict:
-    """索引规模。三项一次扫描取回（同步结束与 status 都会调，大库上比三次全表扫省）。"""
+    """索引规模。三项一次扫描取回（同步结束与 status 都会调，大库上比三次全表扫省）。
+    会话按 `chat_md5` 数：同一会话的真名与退化 id 是一个。"""
     n, chats, last = con.execute(
-        "SELECT count(*), count(DISTINCT chat_id), max(ts) FROM messages").fetchone()
+        "SELECT count(*), count(DISTINCT chat_md5), max(ts) FROM messages").fetchone()
     return {"messages": n, "chats": chats, "last_ts": last}
 
 

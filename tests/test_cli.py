@@ -2581,6 +2581,21 @@ def test_status_does_not_create_exclusions_db_either(tmp_path, monkeypatch):
         "只读诊断不许补建排除清单（store.open 的第二处建文件副作用）"
 
 
+def test_status_still_counts_when_the_exclusion_list_is_missing(tmp_path, monkeypatch):
+    """排除清单被手工删掉、索引还在：此前 `status` 把有数据的索引报成 0 条。只读连接只开
+    index.db，照样数得出来，也不会把清单补建出来；清单没了这件事另用一条说明讲。"""
+    from agent_wechat import exclusions, usecases
+    with store.open() as con:
+        store.upsert_batch(con, [_chat_row(1), _chat_row(2)])
+    ex_path = exclusions.path_for(store.DB_PATH)
+    ex_path.unlink()
+
+    index, notes = usecases.index_snapshot()
+    assert index["messages"] == 2 and index["chats"] == 1, index
+    assert len(notes) == 1 and "排除清单不在" in notes[0], notes
+    assert not ex_path.exists(), "只读诊断不许补建排除清单"
+
+
 def test_status_says_when_the_index_cannot_be_read(tmp_path, monkeypatch):
     """F10（T7 复审）：读不出来的索引库不许被折叠成「空索引」——把「库坏了」说成
     「还没导出过」正是本仓到处在消灭的形态（`message_media` 等处同立场）。

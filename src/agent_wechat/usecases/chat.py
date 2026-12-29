@@ -26,21 +26,15 @@ def index_snapshot() -> tuple[dict, list[str]]:
     schema_notes: list[str] = []
     # EA-025：**只读诊断不许建库**。`store.open()` 会 executescript(SCHEMA)——HOME 空的
     # 机器上跑一次 `status` 就凭空建出 index.db 与 exclusions.db（实测）。与
-    # `purge_chat_targets` 用同一配方：库不在 ≡ 零计数。F9（T7 复审）：`open()` 的建文件
-    # 副作用有**两处**（connect 建 index.db、ATTACH 建 exclusions.db），闸必须覆盖两个
-    # 文件——只闸 index.db 时，「index 在而排除清单缺」的手工态仍会被补建一个空清单。
-    # 排除清单的位置跟着 `path_for(DB_PATH)` 走：那正是 `store.connect` ATTACH 的目标
-    # （生产上等于 `exclusions.path()`，测试里两者会分叉——闸必须与 connect 用同一个推导）。
-    if store.DB_PATH.exists() and not exclusions.path_for(store.DB_PATH).exists():
-        # 索引在、排除清单不在（手工删过它）：闸门覆盖**两个**文件（F9），所以这里不能
-        # `store.open()`——那会把空清单建回来。但**全零计数 + 空 schema_notes 读起来就是
-        # 「还没导出过」**——正是 EA-025 要消灭的那个假象（review-code 的 Spec 轴 #4）。
-        # 不建库的前提不变，这一句必须带上。
-        schema_notes = [
-            f"排除清单不在（{exclusions.path_for(store.DB_PATH)}）而索引库在——"
-            "index 计数按零呈现（只为不凭空建出那个文件）；跑一次导出会把它建回来"]
-    elif (store.DB_PATH.exists()
-            and exclusions.path_for(store.DB_PATH).exists()):
+    # `purge_chat_targets` 用同一配方：库不在 ≡ 零计数。
+    if store.DB_PATH.exists():
+        # 位置跟着 `path_for(DB_PATH)` 走：那正是 `store.connect` ATTACH 的目标
+        ex_path = exclusions.path_for(store.DB_PATH)
+        if not ex_path.exists():
+            # 手工删过它。计数照读：下面只开 index.db，不会把清单补建出来（F9）
+            schema_notes.append(
+                f"排除清单不在（{ex_path}）而索引库在——用 `purge --chat` 删过的内容"
+                "会在下次导出时回来；那次导出会重建一份空清单")
         try:
             # **只读连接，不走 `store.open()`**：那个会 executescript(SCHEMA) 并在旧库上
             # 跑迁移——诊断命令变成写操作，而 `status` 是故障时最先跑的那条；另一个进程
@@ -60,10 +54,10 @@ def index_snapshot() -> tuple[dict, list[str]]:
             # 到处在消灭的形态（message_media / chat_export / message_parts / chat_index
             # 四处同立场）。计数仍按零呈现（形状不变），但这条说明必须带上。
             stale = store.is_lock_error(exc)
-            schema_notes = [
+            schema_notes.append(
                 f"索引库读不出来（{errors.redact(str(exc))}）——index 计数按零呈现；"
                 + ("多半是别的进程正持写锁（导出 / 构建 / 另一个 MCP server），等它结束再试"
-                   if stale else errors.INDEX_REPAIR_HINT)]
+                   if stale else errors.INDEX_REPAIR_HINT))
     return index, schema_notes
 
 

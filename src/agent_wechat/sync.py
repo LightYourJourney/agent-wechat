@@ -421,6 +421,8 @@ def _sync_vector(acct: str) -> dict:
         # 索引库打不开 / 迁移失败 / 模型不可用：都算**向量阶段**失败——消息已经同步完了，
         # 归类成 vector_unavailable（部分成功），而不是把整次同步说成失败。
         return {"error": str(exc)}
+    except (sqlite3.Error, OSError) as exc:      # 读 `vector_meta` 那一句的裸错误，同上
+        return {"error": str(store.index_unavailable(exc))}
 
 
 def run_sync(account: str | None = None, *, full: bool = False,

@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -204,6 +205,23 @@ def test_vector_failure_is_partial_not_total(tmp_path, monkeypatch):
     assert _count("messages") == 2, "消息阶段已完成"
     with store.open() as con:
         assert store.load_sync_state(con, ACCT)["status"] == "vector_unavailable"
+
+
+def test_vector_stage_sqlite_error_is_partial_success(tmp_path, monkeypatch):
+    """向量阶段读索引时的裸 sqlite 错误：消息已经同步完，只算向量不可用。此前它一路穿到
+    编排层兜底，整次同步被记成 `failed`。"""
+    _env(tmp_path, monkeypatch)
+    hit = []
+
+    def broken(con):
+        hit.append(1)
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(sync, "_vector_ready", broken)
+    res = sync.run_sync(ACCT)
+    assert hit, "注入的故障必须真的打到"
+    assert res.status == "vector_unavailable" and res.exported == 2, res
+    assert "本地检索库不可用" in res.vector["error"]
 
 
 # ---------------------------------------------------------------- 诊断
