@@ -112,6 +112,13 @@ def _reset_process_caches(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_refetch_wall_clock(monkeypatch):
+    """语义检索补取候选有 0.5 秒的墙钟预算，机器一忙，「该补够一页」的用例就会假红。
+    要测预算本身的用例自己把它设成 0。"""
+    monkeypatch.setattr(vector, "REFETCH_BUDGET_S", float("inf"))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_index_db(tmp_path, monkeypatch, request):
     """每条用例一个自己的 HOME_DIR 与 index.db —— 谁也不可能写到用户真实的那个。"""
     monkeypatch.setattr(private, "HOME_DIR", tmp_path / "home")
