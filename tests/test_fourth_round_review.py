@@ -14,6 +14,7 @@ from agent_wechat import (account, cli, decrypt, derived, errors, exclusions, ke
                           media, messages, moments, private, purge, search,
                           sns_media, store, sync, tasks, usecases)
 from agent_wechat.usecases import _core
+from agent_wechat.scope import ReadScope
 from test_reader_export_pipeline import PW as WX_PW, SELF as WX_SELF, enc_db
 from helpers import acct_root
 
@@ -195,14 +196,16 @@ def test_resolve_filters_denied_candidates_and_hides_all_denied(monkeypatch):
         def __init__(self):
             self.account = ACCT
             self._reader = _ResolveReader(cands)
+            self.scope = ReadScope((BLOCKED,))
 
     ctx = _Ctx()
-    nc = ctx.resolve("张三", deny=frozenset({BLOCKED}))
+    nc = ctx.resolve("张三")
     assert isinstance(nc, usecases.NeedConfirm)
     assert [c.username for c in nc.candidates] == ["wxid_testacct01"]
     assert nc.total == 1
+    ctx.scope = ReadScope(("wxid_testacct01", BLOCKED))
     with pytest.raises(errors.ContactNotFound):
-        ctx.resolve("张三", deny=frozenset({"wxid_testacct01", BLOCKED}))
+        ctx.resolve("张三")
 
 
 def _contact_wx(tmp_path, monkeypatch, rows):
@@ -228,8 +231,8 @@ def test_contacts_filter_deny_before_pagination(tmp_path, monkeypatch):
         ("wxid_testacct01", None, "2 甲", None, None),
         ("wxid_other", None, "3 乙", None, None),
     ])
-    first = usecases.contacts(limit=1, offset=0, deny=frozenset({BLOCKED}), account=ACCT)
-    second = usecases.contacts(limit=1, offset=1, deny=frozenset({BLOCKED}), account=ACCT)
+    first = usecases.contacts(limit=1, offset=0, scope=ReadScope((BLOCKED,)), account=ACCT)
+    second = usecases.contacts(limit=1, offset=1, scope=ReadScope((BLOCKED,)), account=ACCT)
     assert [r["username"] for r in first] == ["wxid_testacct01"]
     assert [r["username"] for r in second] == ["wxid_other"]
 

@@ -13,6 +13,7 @@ from agent_wechat import mcp_budget
 from agent_wechat import (derived, errors, keys, messages, private, purge, retrieval, store,
                           sync, tasks, usecases, webui)
 from agent_wechat.usecases import retrieve as uc_retrieve
+from agent_wechat.scope import ReadScope
 from test_reader_export_pipeline import PW, build_shard, enc_db
 
 ACCT = "wxid_testacct01_ab12"
@@ -150,7 +151,7 @@ def test_derived_delete_deny_does_not_echo_chat_id(tmp_path, monkeypatch):
             (did, key, ACCT, CHAT, "ocr", "x", "e", 1))
         con.commit()
     with pytest.raises(errors.ScopeDenied) as ei:
-        derived.delete_derived(did, deny=frozenset({CHAT}))
+        derived.delete_derived(did, scope=ReadScope((CHAT,)))
     assert CHAT not in str(ei.value)
 
 

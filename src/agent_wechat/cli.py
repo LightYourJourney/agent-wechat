@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from . import account, bootstrap, errors, keys, private
 from .retrieval_modes import MODES as RETRIEVAL_MODES
+from .scope import UNRESTRICTED
 
 if TYPE_CHECKING:
     # 仅类型检查期：usecases 会连带拉起 vector→fastembed，不能进 CLI 的启动路径
@@ -88,7 +89,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     _, notes = usecases.index_snapshot()
     for note in notes:
         print(f"索引库: {note}")
-    # AGENT_WECHAT_DENY 写成展示名时静默失效（CLI 不按它过滤，但 MCP 按它；status 是排查入口）。
+    # AGENT_WECHAT_DENY 写成展示名时静默失效（CLI 只有 retrieve / context 按它过滤，MCP 与工作台
+    # 全按它；status 是排查入口）。
     # 本机终端原样回显条目；MCP 那边只报序号
     for note in usecases.deny_notes(show_entries=True):
         print(f"读取范围: {note}")
@@ -266,14 +268,15 @@ def _shorten(v: object, limit: int = 80) -> str:
 
 def cmd_contacts(args: argparse.Namespace) -> int:
     from . import usecases
-    for c in usecases.contacts(query=args.query, account=args.account):
+    for c in usecases.contacts(query=args.query, account=args.account, scope=UNRESTRICTED):
         print(f"{c['username']:<32} {c['kind']:<9} {c['display']}")
     return 0
 
 
 def cmd_recent(args: argparse.Namespace) -> int:
     from . import usecases
-    res = usecases.recent_messages(args.contact, limit=args.n, account=args.account)
+    res = usecases.recent_messages(args.contact, limit=args.n, account=args.account,
+                                   scope=UNRESTRICTED)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
     for m in res.messages:
@@ -300,7 +303,8 @@ def _note_skipped(n: int) -> None:
 
 def cmd_export(args: argparse.Namespace) -> int:
     from . import usecases
-    plan = usecases.export_plan(contact=args.contact, full=args.full, account=args.account)
+    plan = usecases.export_plan(contact=args.contact, full=args.full, account=args.account,
+                                scope=UNRESTRICTED)
     if isinstance(plan, usecases.NeedConfirm):
         return _need_confirm(args.contact, plan)
 
@@ -354,7 +358,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     with store.readonly_scope():
         _require_index_for_cli()
         res = usecases.search_history(args.query, contact=args.contact, limit=args.n,
-                                      account=args.account)
+                                      account=args.account, scope=UNRESTRICTED)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
     print(f"mode={res['mode']} total={res['total']}")
@@ -454,18 +458,19 @@ def cmd_derived(args: argparse.Namespace) -> int:
     elif args.derived_cmd == "list":
         with store.readonly_scope():
             res = derived.list_derived(args.account, chat=args.chat, kind=args.kind,
-                                       status=args.status, limit=args.limit)
+                                       status=args.status, limit=args.limit, scope=UNRESTRICTED)
     elif args.derived_cmd == "search":
         with store.readonly_scope():
             res = derived.search_derived(args.query, account=args.account,
-                                         chat_id=args.chat, limit=args.limit)
+                                         chat_id=args.chat, limit=args.limit,
+                                         scope=UNRESTRICTED)
     elif args.derived_cmd == "show":
         with store.readonly_scope():
             res = derived.get_derived(args.derivation_id)
     elif args.derived_cmd == "edit":
         res = derived.edit_derived(args.derivation_id, args.text)
     else:
-        res = derived.delete_derived(args.derivation_id)
+        res = derived.delete_derived(args.derivation_id, scope=UNRESTRICTED)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
@@ -633,7 +638,8 @@ def cmd_semantic(args: argparse.Namespace) -> int:
     with store.readonly_scope():
         _require_index_for_cli()
         res = usecases.semantic_search(args.query, contact=args.contact, limit=args.n,
-                                       account=args.account, max_distance=args.max_distance)
+                                       account=args.account, max_distance=args.max_distance,
+                                       scope=UNRESTRICTED)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
     print(f"mode={res['mode']} total={res['total']}")
@@ -661,7 +667,8 @@ def cmd_media_export(args: argparse.Namespace) -> int:
     months = usecases.split_csv("--months", args.months)
     res = usecases.media_export(args.chat, kinds=kinds, months=months,
                                 out_dir=args.out, limit=args.limit, force=args.force,
-                                account=args.account, with_cdn=args.with_cdn)
+                                account=args.account, with_cdn=args.with_cdn,
+                                scope=UNRESTRICTED)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.chat, res)
     rep = res.report.to_dict()
@@ -747,7 +754,8 @@ def cmd_media_locate(args: argparse.Namespace) -> int:
     months = usecases.split_csv("--months", args.months)
     with store.readonly_scope():
         res = usecases.message_media(args.chat, keys=keys, months=months, limit=args.limit,
-                                     cursor=args.cursor, out_dir=args.out, account=args.account)
+                                     cursor=args.cursor, out_dir=args.out, account=args.account,
+                                     scope=UNRESTRICTED)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.chat, res)
     print(f"会话 {res.chat_id}    产物根 {res.out_dir}")
@@ -798,7 +806,7 @@ def cmd_moments_export(args: argparse.Namespace) -> int:
     months = usecases.split_csv("--months", args.months)
     res = usecases.moments_export(
         args.chat, months=months, with_media=args.with_media,
-        limit=args.limit, out_dir=args.out, account=args.account)
+        limit=args.limit, out_dir=args.out, account=args.account, scope=UNRESTRICTED)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.chat, res)
     r = res.report
@@ -827,7 +835,8 @@ def cmd_chat_export(args: argparse.Namespace) -> int:
     months = usecases.split_csv("--months", args.months)
     formats = tuple(usecases.split_csv("--format", args.format) or ())
     res = usecases.chat_export(args.chat, months=months, limit=args.limit,
-                               formats=formats, out_dir=args.out, account=args.account)
+                               formats=formats, out_dir=args.out, account=args.account,
+                               scope=UNRESTRICTED)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.chat, res)
     kinds = "  ".join(f"{k}={v}" for k, v in sorted(res.counts.items()))

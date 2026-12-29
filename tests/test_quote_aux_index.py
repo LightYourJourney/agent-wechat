@@ -19,6 +19,7 @@ import pytest
 
 from agent_wechat import (appmsg, cli, exclusions, export, mcp_server, messages, migrations,
                           purge, retrieval, search, store, usecases, vector)
+from agent_wechat.scope import ReadScope
 
 from test_reader_export_pipeline import ACCT, FRIEND, T0, build_shard, md5
 from test_sync_audit import SHARD, _base, _key
@@ -211,7 +212,7 @@ def test_short_query_uses_like_on_the_aux_text_too(env):
 
 
 def test_quote_hits_respect_tombstone_deny_window_chat_and_limit(env):
-    assert search.search("三点开会", account=ACCT, exclude_chats=[FRIEND])["hits"] == []
+    assert search.search("三点开会", account=ACCT, scope=ReadScope((FRIEND,)))["hits"] == []
     assert search.search("三点开会", account=ACCT, after_ts=T0 + 100)["hits"] == []
     assert search.search("三点开会", account=ACCT, before_ts=T0 + 2)["hits"] == []
     assert search.search("三点开会", account=ACCT, chat_id="other@chatroom")["hits"] == []

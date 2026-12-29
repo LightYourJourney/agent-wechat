@@ -17,6 +17,7 @@ import zstandard
 
 from agent_wechat import (errors, export, keys, messages, private, reader, search, store,
                           usecases, vector)
+from agent_wechat.scope import ReadScope
 
 from helpers import acct_root, ext_buffer, member, mk_row
 
@@ -445,11 +446,11 @@ def test_resolve_exact_hit_on_denied_chat_still_denied(env, monkeypatch):
          "alias": None, "kind": "direct"}])
     for name in ("同事1", "nick1"):
         with pytest.raises(errors.ContactNotFound) as ei:
-            usecases.recent_messages(name, account=ACCT, deny=frozenset({"wxid_a1"}))
+            usecases.recent_messages(name, account=ACCT, scope=ReadScope(("wxid_a1",)))
         assert "wxid_a1" not in str(ei.value) and "wxid_a10" not in str(ei.value)
         assert "同事10" not in str(ei.value)
     with pytest.raises(errors.ScopeDenied) as ei:
-        usecases.recent_messages("wxid_a1", account=ACCT, deny=frozenset({"wxid_a1"}))
+        usecases.recent_messages("wxid_a1", account=ACCT, scope=ReadScope(("wxid_a1",)))
     assert "wxid_a1" in str(ei.value)
 
 

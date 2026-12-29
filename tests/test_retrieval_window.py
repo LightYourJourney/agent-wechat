@@ -17,6 +17,7 @@ import json
 import pytest
 
 from agent_wechat import retrieval, search, store, usecases, vector
+from agent_wechat.scope import ReadScope
 from helpers import T0, mk_row
 from test_mcp_round8 import ACCT, _account_env, _call
 
@@ -308,7 +309,7 @@ def test_denied_chat_matches_are_neither_counted_nor_make_the_window_exhausted(m
     _check(res, 5, 20)
     assert hashlib.md5(OTHER.encode()).hexdigest() not in json.dumps(res)
     assert search.chat_hit_counts(WORD, account=ACCT,
-                                  exclude_chats={OTHER})["chat_hits"] == {CHAT: 5}
+                                  scope=ReadScope((OTHER,)))["chat_hits"] == {CHAT: 5}
 
 
 # ---------------------------------------------------------------- 语义检索的「有没有下一页」

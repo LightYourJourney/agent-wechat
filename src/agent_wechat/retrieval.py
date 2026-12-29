@@ -17,12 +17,12 @@
 from __future__ import annotations
 
 import math
-import os
 import re
 import sqlite3
 import time
 
 from . import appmsg, derived, errors, exclusions, messages, private, search, store, vector
+from .scope import ReadScope, from_env
 
 RRF_K = 60                     # RRF 常数：k 越大，头部排名差的影响越小
 DEFAULT_LIMIT = 20
@@ -66,40 +66,6 @@ _SYSTEM_USERNAMES = frozenset({
     "brandservicesessionholder", "mphelper", "weibo", "qqfriend", "topstory",
     "exmail_tool", "userexperience_alarm",
 })
-
-
-def denied_chat_ids() -> frozenset[str]:
-    """用户声明的**读取范围**：`AGENT_WECHAT_DENY` 里的会话一律不返回。
-
-    逗号分隔；用户写的是 `chat_id`（wxid / `*@chatroom`），判据按 **`chat_md5` 取并集**——
-    同一会话在索引里可能同时有真名与退化 id `md5:<hex>` 两种 `chat_id`，只比 `chat_id`
-    会漏掉退化那一批（见 `denied_chat_md5s`）。这是本地配置，不是安全边界——数据仍在本机
-    索引里，它只约束「本工具的检索结果」。
-    """
-    raw = os.environ.get("AGENT_WECHAT_DENY", "")
-    return frozenset(x.strip() for x in raw.split(",") if x.strip())
-
-
-def _denied_md5(chat_id: str, denied: frozenset[str] | None = None) -> bool:
-    """这个 `chat_id` 的会话是否被拒读（`denied` 省略 = 读环境变量）。
-
-    **按 `chat_md5` 判，不按 `chat_id` 字面比**：同一会话在索引里可以同时有真名与退化 id
-    `md5:<hex>` 两种 `chat_id`，而两者共享同一个 `chat_md5`（`messages.chat_md5` 两侧共用
-    同一个解析）——只比 `chat_id` 时退化那一批照常返回，读取范围就静默漏掉半个会话。
-    """
-    return messages.chat_md5(chat_id) in {
-        messages.chat_md5(c) for c in (denied_chat_ids() if denied is None else denied)}
-
-
-def ensure_allowed(chat_id: str | None, denied: frozenset[str] | None = None, *,
-                   shown: str | None = None) -> None:
-    """会话被拒读就抛 `ScopeDenied`。`denied` 省略 = 读环境变量（本模块两个工具的口径）；
-    usecases 的其它用例由 MCP 入口显式传入，CLI 不传（空集合 = 不限）。`shown` 是错误文案
-    里回显的会话标识（调用方传用户原样输入，避免把解析后的规范 username 写进错误）。"""
-    if chat_id and _denied_md5(chat_id, denied):
-        raise errors.ScopeDenied(
-            f"会话 {shown or chat_id} 不在读取范围内（AGENT_WECHAT_DENY）",
-            hint="从 AGENT_WECHAT_DENY 里去掉它，或改用其它会话")
 
 
 def custom_id_pattern(account: str) -> re.Pattern[str] | None:
@@ -248,10 +214,10 @@ def fuse(keyword_hits: list[dict], semantic_hits: list[dict],
 
 def _keyword(query: str, *, account: str, chat_id: str | None, limit: int,
              after_ts: int | None, before_ts: int | None,
-             exclude_chats: frozenset[str]) -> tuple[list[dict], list[dict]]:
+             scope: ReadScope) -> tuple[list[dict], list[dict]]:
     res = search.search(query, chat_id=chat_id, limit=limit, account=account,
                         after_ts=after_ts, before_ts=before_ts,
-                        exclude_chats=exclude_chats)
+                        scope=scope)
     return res.get("hits", []), res.get("degraded", [])
 
 
@@ -264,15 +230,13 @@ _SEMANTIC_RELAY = ("candidates_capped", "capped_hint", "hint")
 
 def _semantic(query: str, *, account: str, chat_id: str | None, limit: int,
               after_ts: int | None, before_ts: int | None,
-              exclude_chats: frozenset[str]) -> tuple[list[dict], list[dict], dict]:
+              scope: ReadScope) -> tuple[list[dict], list[dict], dict]:
     """语义一路：(命中, 降级说明, 要带到顶层的键（见 `_SEMANTIC_RELAY`）)。"""
-    # 向量路按 `acct_chat`（= account|chat_md5）分区，`exclude_chats` 进去就是按 md5 排的，
-    # 已覆盖真名与退化 id 两种形态，所以不需要额外的 md5 集合。
     try:
         res = vector.semantic_search(query, chat_id=chat_id, limit=limit,
                                      account=account,
                                      after_ts=after_ts, before_ts=before_ts,
-                                     exclude_chats=exclude_chats)
+                                     scope=scope)
         # 向量层的降级（ANN 没用上的原因）随语义一路带出来
         extra = {k: res[k] for k in _SEMANTIC_RELAY if k in res}
         if extra.get("hint") not in (None, vector.SEMANTIC_CHAT_EMPTY_HINT):
@@ -323,14 +287,13 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         raise errors.SearchInputError(
             f"未知检索模式：{mode}（可用：{', '.join(MODES)}）")
     limit = max(1, min(int(limit), MAX_LIMIT))
-    ensure_allowed(chat_id)
+    scope = from_env()
+    scope.ensure(chat_id)
     window = min(limit * CANDIDATE_FACTOR, MAX_LIMIT)
     probe = window + 1               # 每路多取 1 条：取到了就证实窗口外还有命中
     # 拒读会话在**三路取数的 SQL / KNN 里**就排除：取回后再滤（哪怕在截断之前），被拒会话
     # 的命中也会先占满每路 limit×4 的候选窗，把放行会话挤出去；`candidates` 还会把它们
     # 数进去——等于透露「那个会话里有几条匹配」。
-    denied = denied_chat_ids()
-
     keyword_hits: list[dict] = []
     semantic_hits: list[dict] = []
     semantic_extra: dict = {}
@@ -338,12 +301,12 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
     if mode in ("keyword", "hybrid"):
         keyword_hits, notes = _keyword(query, account=account, chat_id=chat_id,
                                        limit=probe, after_ts=after_ts,
-                                       before_ts=before_ts, exclude_chats=denied)
+                                       before_ts=before_ts, scope=scope)
         degraded.extend(notes)
     if mode in ("semantic", "hybrid"):
         semantic_hits, notes, semantic_extra = _semantic(
             query, account=account, chat_id=chat_id, limit=probe, after_ts=after_ts,
-            before_ts=before_ts, exclude_chats=denied)
+            before_ts=before_ts, scope=scope)
         degraded.extend(notes)
     derived_hits: list[dict] = []
     if mode == "hybrid":
@@ -351,7 +314,7 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         try:
             dres = derived.search_derived(query, account=account, chat_id=chat_id,
                                           after_ts=after_ts, before_ts=before_ts,
-                                          limit=probe, exclude_chats=denied)
+                                          limit=probe, scope=scope)
             derived_hits = dres["hits"]
         except errors.DerivedInputError:
             derived_hits = []
@@ -541,7 +504,7 @@ def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) 
                 raise errors.DataNotFound(
                     f"找不到消息 {msg_key}",
                     hint="它可能还没导出：先运行一次 export_full_history / export")
-            ensure_allowed(row["chat_id"])
+            from_env().ensure(row["chat_id"])
             # 同会话的真名 / 退化 id 一并算，邻居同样避开已立碑的消息。
             chat_sql, chat_args = search.chat_filter(con, account, row["chat_id"])
             base = select + f" WHERE m.account=? AND {chat_sql} AND {search.not_tombstoned()}"
@@ -596,7 +559,7 @@ def get_context_at(chat_id: str, at: str, *, account: str,
     位置不在 `at` 这一分钟里按参数错误拒。
     """
     t0 = parse_at(at)
-    ensure_allowed(chat_id)
+    from_env().ensure(chat_id)
     before, after = _clamp_context(before, after)
     if resume is not None and not t0 <= resume[0] < t0 + 60:
         raise errors.SearchInputError(

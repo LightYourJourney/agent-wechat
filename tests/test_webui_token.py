@@ -12,6 +12,7 @@ import pytest
 
 import test_webui as tw
 from agent_wechat import derived, messages, store, webui
+from agent_wechat.scope import ReadScope
 
 ACCT, CHAT, T0 = tw.ACCT, tw.CHAT, tw.T0
 BLOCKED = "wxid_blocked"
@@ -170,12 +171,12 @@ def _seed_blocked_derived(n: int) -> None:
 
 def test_list_derived_excludes_chats_in_sql(srv):
     _seed_blocked_derived(4)
-    res = derived.list_derived(ACCT, limit=2, exclude_chats=[BLOCKED])
+    res = derived.list_derived(ACCT, limit=2, scope=ReadScope((BLOCKED,)))
     assert res["total"] == 1
     assert [it["chat_id"] for it in res["items"]] == [CHAT]
     # 退化形态写进拒读名单也一样排除
     md5 = hashlib.md5(BLOCKED.encode()).hexdigest()
-    res = derived.list_derived(ACCT, limit=2, exclude_chats=[f"md5:{md5}"])
+    res = derived.list_derived(ACCT, limit=2, scope=ReadScope((f"md5:{md5}",)))
     assert [it["chat_id"] for it in res["items"]] == [CHAT]
     # 不传时行为不变
     assert derived.list_derived(ACCT, limit=10)["total"] == 5

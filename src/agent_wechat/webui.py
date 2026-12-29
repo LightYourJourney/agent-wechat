@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import account as account_mod
 from . import derived, errors, private, retrieval, store, sync, usecases
+from .scope import from_env
 
 DEFAULT_PORT = 8765
 MAX_LIMIT = 100
@@ -497,8 +498,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if not isinstance(acct_raw, str) or not acct_raw.strip():
                     raise errors.DerivedInputError("account 必须是非空字符串")
                 acct = _account({"account": [acct_raw.strip()]})
-            _json(self, 200, derived.delete_derived(
-                derivation_id, deny=retrieval.denied_chat_ids(), account=acct))
+            _json(self, 200, derived.delete_derived(derivation_id, account=acct))
         except (ValueError, errors.AgentWeChatError) as exc:
             payload = (errors.to_payload(exc) if isinstance(exc, errors.AgentWeChatError)
                        else {"error": errors.redact(str(exc))})
@@ -629,15 +629,14 @@ def _route_impl(path: str, qs: dict) -> dict:
         # 只读工作台不得顺手建库：没有索引就如实说，不制造一个空库。
         raise errors.DataNotFound(
             "索引库不存在", hint="先运行一次 `agent-wechat sync` 或导出")
-    denied = retrieval.denied_chat_ids()
+    # 读取范围（AGENT_WECHAT_DENY）由被调函数按默认值执行
     if path == "/api/chats":
         limit = _limit(qs, 50)
-        return {"chats": usecases.chats(acct, query=_one(qs, "q"), limit=limit, deny=denied)}
+        return {"chats": usecases.chats(acct, query=_one(qs, "q"), limit=limit)}
     if path == "/api/timeline":
         chat = _one(qs, "chat")
         if not chat:
             raise errors.SearchInputError("timeline 需要 chat")
-        retrieval.ensure_allowed(chat, denied)
         return usecases.timeline(chat, account=acct, before_ts=_int(qs, "ts"),
                                  before_local_id=_int(qs, "local_id"),
                                  before_msg_key=_opt(qs, "msg_key"),
@@ -659,20 +658,15 @@ def _route_impl(path: str, qs: dict) -> dict:
             raise errors.SearchInputError("evidence 只按 msg_key 取，不做名字解析")
         return res
     if path == "/api/derived":
-        chat = _opt(qs, "chat")
-        if chat:
-            retrieval.ensure_allowed(chat, denied)
-        # 拒读会话在 SQL 里排除：先截断再滤，被拒会话占满窗口时结果变少、total 少报
-        return derived.list_derived(acct, chat=chat, limit=_limit(qs, 100),
-                                    exclude_chats=denied)
+        return derived.list_derived(acct, chat=_opt(qs, "chat"), limit=_limit(qs, 100))
     if path == "/api/media":
         # 注意：语音消息四态探测会解密本机 media_*.db（与 CLI `media locate` 同源）
         key = _one(qs, "key")
         chat = _one(qs, "chat")
         if not (key and chat):
             raise errors.SearchInputError("media 需要 key 与 chat")
-        retrieval.ensure_allowed(chat, denied)
-        res = usecases.message_media(chat, keys=[key], account=acct, limit=1, deny=denied)
+        from_env().ensure(chat)          # 先拒再解析会话：否则要先解密 contact.db 才拒
+        res = usecases.message_media(chat, keys=[key], account=acct, limit=1)
         return dataclasses.asdict(res) if dataclasses.is_dataclass(res) else dict(res)
     if path == "/api/diagnostics":
         info = sync.diagnose(acct)

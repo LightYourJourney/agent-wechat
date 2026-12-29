@@ -19,7 +19,7 @@
 |---|---|
 | 这个词是什么意思（账号 / 会话 / 分片 / 水位线 / 用例…） | [CONTEXT.md](../CONTEXT.md) 领域词表 |
 | 整体怎么分层、数据怎么流 | [ARCHITECTURE.md](ARCHITECTURE.md) §1（原则）、§2（**模块逐个说明**）、§3（数据流） |
-| 为什么这么设计 | [docs/adr/](adr/)：0001 私有产物模块、0002 响应预算、0003 用例层接缝、0004 账号级产物目录、0005 同秒复合游标分页、0006 模块边界（Phase 06：哪些不拆、为什么） |
+| 为什么这么设计 | [docs/adr/](adr/)：0001 私有产物模块、0002 响应预算、0003 用例层接缝、0004 账号级产物目录、0005 同秒复合游标分页、0006 模块边界（Phase 06：哪些不拆、为什么）、0007 读取范围默认受限 |
 | 表结构、重建能力、人工数据 | [DATA_MODEL.md](DATA_MODEL.md)（§15 分类的唯一来源是 `retention.py`） |
 | 一个 MCP 工具的参数与返回 | [TOOLS.md](TOOLS.md)（`tests/test_tools_doc.py` 与 `mcp_server.py` 逐参数对账） |
 | 一个 CLI 子命令的参数 | `cli.py`（Phase 06 起参数声明在 `build_parser()`；`tests/cli_defaults.json` 是默认值快照）；说明见 [USAGE.md](USAGE.md) |
@@ -167,5 +167,7 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
 
 - Python 3.12+，类型注解齐全，模块级 docstring 说明职责与关键不变量
 - 注释密度向现有代码看齐：解释"为什么"，不复述"是什么"
+- 读会话内容的新接口收 `scope: ReadScope | None = None`，没传就按 `AGENT_WECHAT_DENY` 限制
+  （[ADR-0007](adr/0007-read-scope-defaults-to-restricted.md)）；用例层漏了这个参数，`tests/test_scope.py` 会红
 - 错误信息一律中文并带下一步指引；用户可见输出不经由 print 散落在核心层
   （核心层抛异常/返回数据，展示归 CLI/MCP 层）

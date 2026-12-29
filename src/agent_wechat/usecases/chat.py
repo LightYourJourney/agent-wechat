@@ -1,16 +1,16 @@
 """会话类用例：账号状态、联系人、时间线、导出、会话导出与总目录页。"""
 from __future__ import annotations
 
-import os
 import pathlib
 import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .. import (appmsg, artifacts, chatview, errors, exclusions, export, keys, media, messages,
-                migrations, moments, msgextra, private, reader, retrieval, search, store, tasks)
+                migrations, moments, msgextra, private, reader, search, store, tasks)
 from .. import account as acc_mod
 from .. import chat_index as index_html
+from ..scope import ReadScope, from_env, or_env
 from . import _core
 from . import media as uc_media
 from . import retrieve as uc_retrieve
@@ -75,13 +75,13 @@ _DENY_TAIL = "这里要写 username（wxid_… / …@chatroom / 自定义微信�
 def _deny_suspects() -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """`AGENT_WECHAT_DENY` 里不像 chat_id 的条目，分成 (查不到的, 无法核实的)，各为 [(序号, 条目)]。
 
-    序号从 1 起、按用户写的顺序（解析规则同 `retrieval.denied_chat_ids`，那边是无序集合）。
+    序号从 1 起、按用户写的顺序（`scope.ReadScope.entries`）。
     自定义微信号也不像 chat_id，所以要问索引：任一账号下有这个会话（真名或退化 `md5:` 形态），
     或联系人名册（`display_names.member_key`，含从没导出过消息的联系人）里有这个 username，
     就不算可疑。名册一行都没有（没有索引、名册没刷过、或库读不出来）时剩下的条目判不了，
     归「无法核实」——不下「挡不住」的结论：`get_recent_messages` 直接读微信库，合法的自定义
     微信号照样拦得住。只读，不建库。"""
-    entries = [x.strip() for x in os.environ.get("AGENT_WECHAT_DENY", "").split(",") if x.strip()]
+    entries = from_env().entries
     suspects = [(i, e) for i, e in enumerate(entries, 1) if not reader.is_chat_id(e)]
     if not suspects:
         return [], []
@@ -154,27 +154,27 @@ def account_status(account: str | None = None) -> dict:
 
 def contacts(query: str = "", limit: int = 200,
              account: str | None = None, offset: int = 0,
-             deny: Collection[str] = ()) -> list[dict]:
+             scope: ReadScope | None = None) -> list[dict]:
     """联系人模糊搜索。limit 默认 200 是 reader 的默认值：MCP 传 20，CLI 不传。
     offset：跳过前面多少条（MCP 截断后续取用；负数按 0）。
 
-    `deny`（`AGENT_WECHAT_DENY`）：排除命中的联系人（按 `chat_md5` 判，覆盖真名 / 退化 id），
-    在分页之前过滤——否则被拒联系人会占满一页、让 `next_offset` 把后面的人挤掉。
+    `scope`（读取范围，省略 = 按 `AGENT_WECHAT_DENY`）：排除不许读的联系人，在分页之前过滤
+    ——否则被拒联系人会占满一页、让 `next_offset` 把后面的人挤掉。
     """
     off = _core.clamp_limit(offset, (0, None))
     lim = _core.clamp_limit(limit)
+    scope = or_env(scope)
     reader_ = _core.ChatContext(account).reader
-    if not deny:
+    if not scope.entries:
         rows = reader_.contacts(query=query or None, limit=off + lim)
         return rows[off:]
-    denied_md5 = {messages.chat_md5(c) for c in deny}
     need = off + lim
-    # 按有界窗口取而不是全量加载：被拒条目最多占 len(deny) 个，先多取这么多；不够再翻倍，
+    # 按有界窗口取而不是全量加载：被拒条目最多占 len(denied_md5) 个，先多取这么多；不够再翻倍，
     # 直到凑齐 need 条或读到通讯录末尾。
-    window = need + len(deny)
+    window = need + len(scope.denied_md5)
     while True:
         rows = reader_.contacts(query=query or None, limit=window)
-        kept = [r for r in rows if messages.chat_md5(r["username"]) not in denied_md5]
+        kept = [r for r in rows if scope.allows(r["username"])]
         if len(kept) >= need or len(rows) < window:
             return kept[off:off + lim]
         window *= 2
@@ -182,11 +182,14 @@ def contacts(query: str = "", limit: int = 200,
 
 def timeline(chat_id: str, *, account: str | None = None,
              before_ts: int | None = None, before_local_id: int | None = None,
-             before_msg_key: str | None = None, limit: int = 50) -> dict:
-    """工作台时间线：从**索引**分页读，不经微信库、不返回全量。"""
+             before_msg_key: str | None = None, limit: int = 50,
+             scope: ReadScope | None = None) -> dict:
+    """工作台时间线：从**索引**分页读，不经微信库、不返回全量。
+    `scope`（省略 = 按 `AGENT_WECHAT_DENY`）不许读该会话时拒绝。"""
     acct = _core.norm_text("account", account) or acc_mod.resolve_account(None)
     if not chat_id:
         raise errors.ContactNotFound("会话不能为空")
+    or_env(scope).ensure(chat_id)
     try:
         with store.open() as con:
             return store.message_page(con, acct, chat_id, before_ts=before_ts,
@@ -198,12 +201,12 @@ def timeline(chat_id: str, *, account: str | None = None,
 
 
 def chats(account: str | None = None, query: str = "", limit: int = 50, *,
-          deny: frozenset[str] = frozenset()) -> list[dict]:
+          scope: ReadScope | None = None) -> list[dict]:
     """会话选择器：索引里出现过的会话（有界、不读微信库）。"""
     acct = _core.norm_text("account", account) or acc_mod.resolve_account(None)
     try:
         with store.open() as con:
-            return store.chats_in_index(con, acct, query=query, deny=deny,
+            return store.chats_in_index(con, acct, query=query, scope=scope,
                                         limit=_core.clamp_limit(limit, (1, 100)))
     except sqlite3.DatabaseError as exc:      # 同 timeline
         raise store.index_unavailable(exc) from exc
@@ -222,12 +225,12 @@ def warm_up(account: str | None = None) -> None:
 def recent_messages(contact: str, limit: int = 50,
                     account: str | None = None,
                     before_ts: int | None = None, *,
-                    deny: frozenset[str] = frozenset(),
+                    scope: ReadScope | None = None,
                     whole_second: bool = False,
                     cursor: str | None = None) -> RecentMessages | NeedConfirm:
     """before_ts（unix 秒，不含）：只取它之前的消息，用来往前翻页。
 
-    `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
+    `scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`。
     `whole_second`（MCP 翻页用）：每一页都以**整秒**为界——最旧那一秒哪怕只差一条也整块取全
     （可能超过 limit），并在 `earlier` 里答「更早还有没有」。before_ts 只到秒，这样下一页传
     「本页最早一条的秒」既不重复也不漏（边界落在半秒时只能给「该秒 + 1」，下一页会重复一两条）。
@@ -238,7 +241,7 @@ def recent_messages(contact: str, limit: int = 50,
     消息正文已给出的字符数（它是本页最新一条时才有）。
     """
     search.check_ts("before_ts", before_ts)      # 超出 int64 的值绑定进 SQL 时抛裸 OverflowError
-    ctx = _core.ChatContext(account)
+    ctx = _core.ChatContext(account, scope=scope)
     pos = None
     cursor = cursor or None          # 空串当作没给（模型常把没用的参数填成 ""）
     if cursor is not None:
@@ -246,10 +249,9 @@ def recent_messages(contact: str, limit: int = 50,
             raise errors.SearchInputError("cursor 只用于分页入口（MCP get_recent_messages）")
         pos = uc_retrieve.decode_cursor(cursor, ctx.account)
         before_ts = None       # 游标已含位置：以它为准，调用方沿用首页的 before_ts 也无妨
-    chat_id = ctx.resolve(contact, deny=deny)
+    chat_id = ctx.resolve(contact)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
-    retrieval.ensure_allowed(chat_id, deny, shown=contact)
     lim = _core.clamp_limit(limit, LIMIT_RECENT)
     earlier, offset = None, 0
     if whole_second:
@@ -315,11 +317,12 @@ def _whole_second_page(ctx, chat_id: str, before_ts: int | None,
 
 def export_plan(contact: str | None = None, full: bool = False,
                 account: str | None = None, *,
-                deny: frozenset[str] = frozenset()) -> ExportPlan | NeedConfirm:
+                scope: ReadScope | None = None) -> ExportPlan | NeedConfirm:
     """导出目标解析：歧义/未命中和其它工具同一策略（不再自成一派）。
-    `deny` 只用于过滤歧义候选；`export_full_history` 本身按文档不受 DENY 约束。"""
-    ctx = _core.ChatContext(account, fresh=True)
-    chat_id = ctx.resolve_optional(contact, deny=deny)
+    `scope`（省略 = 按 `AGENT_WECHAT_DENY`）只用于过滤歧义候选与按名字解析到的会话；
+    点名会话 id 时按文档仍可导出。"""
+    ctx = _core.ChatContext(account, fresh=True, scope=scope)
+    chat_id = ctx.resolve_optional(contact, named_ok=True)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     return ExportPlan(account=ctx.account, chat_id=chat_id, full=full)
@@ -327,13 +330,13 @@ def export_plan(contact: str | None = None, full: bool = False,
 
 def export_history(contact: str | None = None, full: bool = False,
                    account: str | None = None, *,
-                   deny: frozenset[str] = frozenset()) -> dict | NeedConfirm:
+                   scope: ReadScope | None = None) -> dict | NeedConfirm:
     """登记导出长任务，立即返回 {task_id, status}（MCP 走这条；CLI 同步跑 export_plan）。
 
     任务登记归本层所有：core 模块只提供管道（export.run_export / vector.build_index），
     不带任务注册表。
     """
-    plan = export_plan(contact=contact, full=full, account=account, deny=deny)
+    plan = export_plan(contact=contact, full=full, account=account, scope=scope)
     if isinstance(plan, NeedConfirm):
         return plan
 
@@ -401,7 +404,7 @@ class ChatExportResult:
 def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 500,
                 formats: Sequence[str] = ("html", "md"), out_dir: str | None = None,
                 account: str | None = None,
-                deny: frozenset[str] = frozenset()) -> ChatExportResult | NeedConfirm:
+                scope: ReadScope | None = None) -> ChatExportResult | NeedConfirm:
     """导出会话为可读时间线（HTML / Markdown）。产物落 `{--out}/{账号目录}/{chat_md5}/chat/index.*`
     （账号目录见 `artifacts.account_namespace`：同一联系人在不同账号下互不覆盖，ADR-0004）。
 
@@ -420,17 +423,16 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
     contact 表漂移时回落 `chat_id`（漂移随 degraded 出去）。
 
     `out_dir` 落在微信容器目录之内时**拒绝**（C-11）——在任何读取之前叫停。
-    `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
+    `scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`。
     """
     contact = _core.need_text("contact", contact)
     validate_months(months)                  # 参数错在任何解析与读取之前叫停
     if out_dir:
         private.refuse_container_out(out_dir)
-    ctx = _core.ChatContext(account, fresh=True)
-    chat_id = ctx.resolve(contact, deny=deny)
+    ctx = _core.ChatContext(account, fresh=True, scope=scope)
+    chat_id = ctx.resolve(contact)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
-    retrieval.ensure_allowed(chat_id, deny, shown=contact)
     after_ts = before_ts = None
     if months:
         bounds = media.month_bounds(months)
@@ -700,7 +702,7 @@ class MessagePartsResult:
 
 
 def message_parts(contact: str, *, keys: Sequence[str], account: str | None = None,
-                  deny: frozenset[str] = frozenset()) -> MessagePartsResult | NeedConfirm:
+                  scope: ReadScope | None = None) -> MessagePartsResult | NeedConfirm:
     """消息 → appmsg 结构化内容（spec §4.5 的 `get_message_parts`）。
 
     `keys` 只答**属于该会话**的：`msg_key = account|chat_md5|shard|local_id|create_time`，第二段对不上
@@ -717,11 +719,10 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     contact = _core.need_text("contact", contact)
     if not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-    ctx = _core.ChatContext(account)
-    chat_id = ctx.resolve(contact, deny=deny)
+    ctx = _core.ChatContext(account, scope=scope)
+    chat_id = ctx.resolve(contact)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
-    retrieval.ensure_allowed(chat_id, deny, shown=contact)   # 读取范围（MCP 入口传入，CLI 不传）
     prefix = messages.msg_key_prefix(ctx.account, messages.chat_md5(chat_id))
     # 去重保序在**这里**做（与 `message_media` 的 `list(dict.fromkeys(keys))` 同位置）：
     # 入口只管把逗号串拆成 list，归属过滤与去重是入口策略。
@@ -749,7 +750,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
             backfilled = store.count_msg_parts(con, ctx.account) > 0
             # 「缺内容的 appmsg」与「本来就不是 appmsg」按**这条消息在索引里的类型**分：是 appmsg
             # 却不在 msg_parts 里，就是导出写 msg_parts 之前入库的历史（或载荷为空），跑回填可补。
-            # 只问 `wanted` 里没答出的那些——它已按会话前缀与墓碑滤过，DENY 在入口就拒了，
+            # 只问 `wanted` 里没答出的那些——它已按会话前缀与墓碑滤过，读取范围在解析会话时就拒了，
             # 不会借这个信号泄露别的会话或已销毁消息的类型。
             missing = [k for k in wanted if k not in got]
             late: set[str] = set()

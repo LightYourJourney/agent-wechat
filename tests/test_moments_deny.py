@@ -9,6 +9,7 @@ import hashlib
 import pathlib
 
 from agent_wechat import media, moments, usecases
+from agent_wechat.scope import ReadScope
 from moments_fixtures import ACCT, build_env
 
 GIF = b"GIF89a" + bytes(32)
@@ -65,7 +66,7 @@ def test_denied_commenter_and_liker_are_dropped(tmp_path, monkeypatch):
     def no_fetch(m):
         raise AssertionError("本用例没有正文媒体，不应调 fetch")
     res = usecases.moments_export(account=ACCT, with_media=True, fetch=no_fetch,
-                                  deny=frozenset({"wxid_z"}))
+                                  scope=ReadScope(("wxid_z",)))
     assert isinstance(res, usecases.MomentsExportResult)
     doc = (pathlib.Path(res.out_dir) / "index.html").read_text("utf-8")
     assert "甲被拒" not in doc and "甲的悄悄话" not in doc

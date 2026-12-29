@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from .. import (appmsg, artifacts, errors, exclusions, media, messages, migrations, private, store,
                 vector)
+from ..scope import UNRESTRICTED
 from . import _core
 from ._core import NeedConfirm, in_flight
 
@@ -79,7 +80,8 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
     那一支走 `exclusions.standalone()`（`:memory:` + ATTACH），同样不落文件。
     """
     contact = _core.need_text("contact", contact)
-    ctx = _core.ChatContext(account, fresh=True)
+    # 销毁不受读取范围限制：被禁读的会话必须仍能 `purge --chat`
+    ctx = _core.ChatContext(account, fresh=True, scope=UNRESTRICTED)
     chat_id = ctx.resolve(contact, prefer_exact=False)
     if isinstance(chat_id, NeedConfirm):
         return chat_id

@@ -19,7 +19,6 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
-from collections.abc import Collection
 from typing import Iterator
 import pathlib
 import shutil
@@ -29,6 +28,7 @@ import time
 import uuid
 
 from . import errors, exclusions, media, messages, private, search, store, tasks
+from .scope import ReadScope, or_env
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MIN_FREE_BYTES = 50 * 1024 * 1024
@@ -496,22 +496,25 @@ def ingest(account: str, chat: str | None = None, *,
 
 def list_derived(account: str, *, chat: str | None = None, kind: str | None = None,
                  status: str | None = None, limit: int = 100,
-                 exclude_chats: Collection[str] = ()) -> dict:
-    """`exclude_chats`（`AGENT_WECHAT_DENY`）在 SQL 里排除——先 LIMIT 再滤的话，被拒会话
-    占满窗口时结果变少、total 少报。"""
+                 scope: ReadScope | None = None) -> dict:
+    """`scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`。点名不许读的会话直接拒；其余在 SQL 里
+    排除——先 LIMIT 再滤的话，被拒会话占满窗口时结果变少、total 少报。"""
+    scope = or_env(scope)
+    if chat:
+        scope.ensure(chat)
     limit = max(1, min(int(limit), 500))
     where = ["account = ?"]
     args: list[object] = [account]
     prefix_len = len(account) + 1 + 32 + 1
-    if exclude_chats:
-        # 按 `chat_md5` 判（同 `search_derived`）：派生表没有 chat_md5 列、`chat_id` 可能停在
-        # 退化形态，而 msg_key 的前两段就是 `account|chat_md5|`——取它比 JOIN messages 好：
-        # 源消息行不在的派生行也排除得掉。
-        where.append(f"substr(msg_key, 1, {prefix_len}) NOT IN"
-                     f" ({','.join('?' * len(exclude_chats))})")
-        args.extend(f"{account}|{messages.chat_md5(c)}|" for c in exclude_chats)
+    # 按 `chat_md5` 判（同 `search_derived`）：派生表没有 chat_md5 列、`chat_id` 可能停在
+    # 退化形态，而 msg_key 的前两段就是 `account|chat_md5|`——取它比 JOIN messages 好：
+    # 源消息行不在的派生行也排除得掉。
+    clause, denied = scope.sql(f"substr(msg_key, 1, {prefix_len})")
+    if clause:
+        where.append(clause)
+        args.extend(f"{account}|{m}|" for m in denied)
     if chat:
-        # 同 exclude_chats：按 msg_key 前缀（account|chat_md5|）判，覆盖真名与退化 `md5:<hex>`
+        # 同上：按 msg_key 前缀（account|chat_md5|）判，覆盖真名与退化 `md5:<hex>`
         # 两种 chat_id 形态，且不依赖 messages 行仍存在。
         where.append(f"substr(msg_key, 1, {prefix_len}) = ?")
         args.append(f"{account}|{messages.chat_md5(chat)}|")
@@ -580,11 +583,12 @@ def edit_derived(derivation_id: str, text: str, *, now: int | None = None) -> di
 
 
 def delete_derived(derivation_id: str, *, now: int | None = None,
-                   deny: Collection[str] = (), account: str | None = None) -> dict:
+                   scope: ReadScope | None = None, account: str | None = None) -> dict:
     """清空正文、留墓碑。重扫不得复活。
 
-    `deny`（工作台传入的 `AGENT_WECHAT_DENY`）命中该派生所属会话时拒绝；`account` 非空时
+    `scope`（省略 = 按 `AGENT_WECHAT_DENY`）不许读该派生所属会话时拒绝；`account` 非空时
     还要求行属于该账号（工作台显式账号校验）。"""
+    scope = or_env(scope)
     stamp = int(now if now is not None else time.time())
     with tasks.claim("derived_delete"), _open_index() as con:
         store.begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
@@ -593,8 +597,7 @@ def delete_derived(derivation_id: str, *, now: int | None = None,
             raise errors.DataNotFound(
                 f"找不到派生文本 {derivation_id}",
                 hint="用 `agent-wechat derived list` 查看现有 derivation_id")
-        if deny and messages.chat_md5(row["chat_id"]) in {
-                messages.chat_md5(c) for c in deny}:
+        if not scope.allows(row["chat_id"]):     # 不用 `ensure`：文案不回显 chat_id
             raise errors.ScopeDenied(
                 "该派生文本所属会话不在读取范围内（AGENT_WECHAT_DENY）",
                 hint="从 AGENT_WECHAT_DENY 里去掉它，或改用其它会话")
@@ -616,11 +619,10 @@ SEARCH_MAX_LIMIT = 101
 
 def search_derived(query: str, *, account: str, chat_id: str | None = None,
                    after_ts: int | None = None, before_ts: int | None = None,
-                   limit: int = 20, exclude_chats: Collection[str] = ()) -> dict:
+                   limit: int = 20, scope: ReadScope | None = None) -> dict:
     """在派生文本里检索，返回带 `msg_key` 的证据片段（供 retrieve 融合与 CLI 使用）。
 
-    `exclude_chats`（`AGENT_WECHAT_DENY`）在 SQL 里排除，按 `chat_md5` 判，理由见
-    `search.search`。"""
+    `scope` 同 `search.search`：省略 = 按 `AGENT_WECHAT_DENY`，在 SQL 里排除。"""
     if not query or not query.strip():
         raise errors.DerivedInputError("检索串不能为空")
     if "\x00" in query:
@@ -641,11 +643,10 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     if before_ts is not None:
         filt += " AND m.ts < ?"
         args.append(int(before_ts))
-    if exclude_chats:
-        # 按 `chat_md5` 判：派生表的 `chat_id` 可能停在退化形态 `md5:<hex>`，两种形态共享
-        # 同一个 md5，一个谓词覆盖两者（同 `search.search`）。
-        filt += f" AND m.chat_md5 NOT IN ({','.join('?' * len(exclude_chats))})"
-        args.extend(messages.chat_md5(c) for c in exclude_chats)
+    clause, denied = or_env(scope).sql("m.chat_md5")
+    if clause:
+        filt += f" AND {clause}"
+        args.extend(denied)
     q_stripped = query.strip()
     with store.open() as con:
         # 源消息已立碑（purge 两段式的中间态：墓碑已提交、删行未提交）也不返回，口径同 `search.search`；

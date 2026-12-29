@@ -11,7 +11,8 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .. import appmsg, artifacts, errors, media, messages, msgextra, private, retrieval, search, store, tasks
+from .. import appmsg, artifacts, errors, media, messages, msgextra, private, search, store, tasks
+from ..scope import ReadScope
 from . import _core
 from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, validate_months)
 
@@ -32,7 +33,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
                  out_dir: str | None = None, limit: int = 500, force: bool = False,
                  account: str | None = None,
                  with_cdn: bool = False,
-                 deny: frozenset[str] = frozenset()) -> MediaExportResult | NeedConfirm:
+                 scope: ReadScope | None = None) -> MediaExportResult | NeedConfirm:
     """媒体导出用例：会话消歧 + 交 media.export_media。kinds/months 由入口解析成列表。
 
     chat_ids 恒为单元素——当前调用方一次只导一个会话，重复无从发生，故**不去重**；
@@ -53,7 +54,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     `AGENT_WECHAT_HOME` 落在同一范围时同样拒绝：本用例的默认产物根是 `HOME_DIR/media`，
     而 `media.export_media` 在语音分支之前就先 `ensure_tree(export_root())`——不在这里
     先过闸，`--kinds image`（默认根）就会把图片写进容器的 `media/`（整支复审实测）。
-    `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
+    `scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`。
     """
     contact = _core.need_text("contact", contact)
     if out_dir:
@@ -70,11 +71,10 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     # 不能等 `store.open()` 把刚被 purge --index 删掉的空索引库已建出来才发现。
     with tasks.claim("media_export", account=account) as in_flight_id:
         private.ensure_home_dirs()
-        ctx = _core.ChatContext(account, fresh=True)
-        chat_id = ctx.resolve(contact, deny=deny)
+        ctx = _core.ChatContext(account, fresh=True, scope=scope)
+        chat_id = ctx.resolve(contact)
         if isinstance(chat_id, NeedConfirm):
             return chat_id
-        retrieval.ensure_allowed(chat_id, deny, shown=contact)
         tasks.update(in_flight_id, account=ctx.account, chat_id=chat_id)
         index_note = None
         kinds_to_export = list(kinds)
@@ -364,7 +364,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                   _con: sqlite3.Connection | None = None,
                   _voice_memo: dict | None = None,
                   _chat_id: str | None = None,
-                  deny: frozenset[str] = frozenset()) -> MessageMediaResult | NeedConfirm:
+                  scope: ReadScope | None = None) -> MessageMediaResult | NeedConfirm:
     """消息 → 媒体状态（spec §4.1 的四态）。
 
     keys=None → 该会话**所有媒体类型的消息**（msg_type ∈ {3,43,34,47}），受 limit 约束
@@ -385,15 +385,15 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     validate_months(months)         # 与 media_export / moments_export 同一口径
     if _con is None and not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-    ctx = _ctx or _core.ChatContext(account)
+    ctx = _ctx or _core.ChatContext(account, scope=scope)
     if _chat_id is not None:
-        # 批量调用方（chat_export）已解析并校验过会话，直接复用，省掉每批重复解析 contact.db。
+        # 批量调用方（chat_export）已解析会话、并按它 `_ctx` 的读取范围校验过，直接复用，
+        # 省掉每批重复解析 contact.db。
         chat_id = _chat_id
     else:
-        chat_id = ctx.resolve(contact, deny=deny)
+        chat_id = ctx.resolve(contact)
         if isinstance(chat_id, NeedConfirm):
             return chat_id
-    retrieval.ensure_allowed(chat_id, deny, shown=contact)   # 读取范围（MCP 入口传入，CLI 不传）
     cm = messages.chat_md5(chat_id)
     prefix = messages.msg_key_prefix(ctx.account, cm)
     after = _decode_cursor(cursor, prefix) if cursor is not None else None

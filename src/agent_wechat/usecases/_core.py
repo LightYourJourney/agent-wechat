@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from typing import ParamSpec, TypeVar
 
 from .. import account as acc_mod
-from .. import artifacts, errors, messages, reader, store, tasks
+from .. import artifacts, errors, reader, store, tasks
+from ..scope import ReadScope, or_env
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -213,13 +214,16 @@ class ChatContext:
     （contact.db 只解密一次），两个入口也不再各自构造 MessageReader。
     """
 
-    def __init__(self, account: str | None = None, *, fresh: bool = False) -> None:
+    def __init__(self, account: str | None = None, *, fresh: bool = False,
+                 scope: ReadScope | None = None) -> None:
+        # `scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`。
         # `fresh`：会写盘 / 导出 / 重建 / 销毁的用例传 True——启动前现探一次当前账号，不信
         # 进程内缓存（同 pid 切号时缓存会滞后至 `ACCOUNT_TTL`）；只读检索沿用缓存。
         account = norm_text("account", account)
         if fresh and account is None:       # 显式给了账号就不探测当前账号，也不清别人在用的缓存
             acc_mod.invalidate()
         self.account = acc_mod.resolve_account(account)
+        self.scope = or_env(scope)
         self._reader: reader.MessageReader | None = None
 
     @property
@@ -229,28 +233,28 @@ class ChatContext:
         return self._reader
 
     def resolve(self, contact: str, *, prefer_exact: bool = True,
-                deny: frozenset[str] = frozenset()) -> str | NeedConfirm:
-        """contact → 唯一 chat_id；歧义返回候选，未命中抛 ContactNotFound。
+                named_ok: bool = False) -> str | NeedConfirm:
+        """contact → 唯一 chat_id；歧义返回候选，未命中抛 ContactNotFound。读取范围在这里拒：
 
-        `deny`（`AGENT_WECHAT_DENY`）命中的候选从列表里排除，且不计入 `total`；全部被拒时
-        按找不到处理，不泄露被拒联系人的元数据（显示名 / username / 数量）。
+        点名（用户给的就是会话 id / 规范 chat_id）不许读的会话抛 `ScopeDenied`；由展示名 /
+        备注 / 昵称唯一解析到的按找不到处理。不许读的候选从列表里排除、不计入 `total`，全部
+        被拒时同样按找不到处理，不泄露被拒联系人的元数据（显示名 / username / 数量）。
+        `named_ok=True` 只给 `export_plan`（文档承诺：点名仍可导出，只滤候选）。
         """
         contact = need_text("contact", contact)
         chat_id, cands = self.reader.resolve_one(contact, prefer_exact=prefer_exact)
         if chat_id:
-            if deny and messages.chat_md5(chat_id) in {
-                    messages.chat_md5(c) for c in deny}:
+            if not self.scope.allows(chat_id):
                 # 只有用户显式给出的会话 id / 规范 chat_id（含自定义 username 整串相等）才算
-                # 「点名拒读」，交由调用方的 ensure_allowed 回显用户输入；由展示名 / 备注 / 昵称
-                # 或子串唯一解析到被拒会话时按找不到处理，不确认其存在、也不泄露规范 username。
+                # 「点名拒读」，错误里回显用户输入；由展示名 / 备注 / 昵称或子串唯一解析到
+                # 被拒会话时按找不到处理，不确认其存在、也不泄露规范 username。
                 explicit = reader.is_chat_id(contact) or contact.lower() == chat_id.lower()
                 if not explicit:
                     raise errors.ContactNotFound(f"找不到联系人「{contact}」")
+                if not named_ok:
+                    self.scope.ensure(chat_id, shown=contact)
             return chat_id
-        if deny and cands:
-            denied_md5 = {messages.chat_md5(c) for c in deny}
-            cands = [c for c in cands
-                     if messages.chat_md5(c["username"]) not in denied_md5]
+        cands = [c for c in cands if self.scope.allows(c["username"])]
         if not cands:
             # 文案保持中立于入口：CLI 该提示 `contacts`、MCP 该提示 `list_contacts`，
             # 后缀由各自的适配层追加——本层不产生展示文案。
@@ -260,15 +264,14 @@ class ChatContext:
                            total=len(cands))
 
     def resolve_optional(self, contact: str | None, *,
-                         deny: frozenset[str] = frozenset()
-                         ) -> str | None | NeedConfirm:
+                         named_ok: bool = False) -> str | None | NeedConfirm:
         """可选 contact：`None` → None（不限会话）；空串 / 全空白报错（不是「不限」）；
         否则同 resolve（歧义给候选、未命中抛错）。
 
         「可选 contact」的用例共用，省得同一段判断在每处重写。
         """
         contact = norm_text("contact", contact)
-        return self.resolve(contact, deny=deny) if contact is not None else None
+        return self.resolve(contact, named_ok=named_ok) if contact is not None else None
 
     def drift(self) -> tuple[Degradation, ...]:
         """本次调用见过的降级（`Degradation` 元组——结果类型里装的是它，转成信封归入口层）。

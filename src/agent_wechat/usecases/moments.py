@@ -5,6 +5,7 @@ import dataclasses
 from typing import TYPE_CHECKING
 
 from .. import artifacts, errors, private
+from ..scope import ReadScope
 from . import _core
 from ._core import NeedConfirm, in_flight, validate_months
 from .media import _resolve_out
@@ -26,7 +27,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
                    with_media: bool = False, limit: int = 500, out_dir: str | None = None,
                    account: str | None = None,
                    fetch: Callable[[moments.SnsMedia], bytes] | None = None,
-                   deny: frozenset[str] = frozenset(),
+                   scope: ReadScope | None = None,
                    ) -> "MomentsExportResult | NeedConfirm":
     """朋友圈导出用例：解析 →（可选）下载解密 → 渲染 HTML。
 
@@ -43,13 +44,11 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     # 而本入口此前不过任何闸——相对 AGENT_WECHAT_HOME 下会经 `media.ensure_tree` 在 CWD 里
     # 建出整棵树（EA-003 的后果换了个入口）。同 `store.connect` / `keys.save_cached_hex` 的立场。
     private.ensure_home_dirs()
-    from .. import messages, moments, moments_html, retrieval, sns_media
-    ctx = _core.ChatContext(account, fresh=True)
-    author = ctx.resolve_optional(contact, deny=deny)
+    from .. import moments, moments_html, sns_media
+    ctx = _core.ChatContext(account, fresh=True, scope=scope)
+    author = ctx.resolve_optional(contact)
     if isinstance(author, NeedConfirm):
         return author
-    retrieval.ensure_allowed(author, deny, shown=contact)
-    denied_md5 = {messages.chat_md5(c) for c in deny}
     cap = _core.clamp_limit(limit)          # 不再硬卡 2000
     do_fetch = fetch if fetch is not None else sns_media.fetch
 
@@ -66,10 +65,10 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     hi: int | None = None
     for p in moments.iter_posts(ctx.account, chat_filter=author, months=months,
                                 report=report):
-        if denied_md5 and p.username and messages.chat_md5(p.username) in denied_md5:
+        if not ctx.scope.allows(p.username):
             continue
-        if denied_md5:
-            p = _drop_denied_comments(p, denied_md5)
+        if ctx.scope.entries:
+            p = _drop_denied_comments(p, ctx.scope)
         if len(kept) >= cap:
             report.truncated = True
             report.remaining += 1
@@ -113,21 +112,16 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     return MomentsExportResult(out_dir=str(out_root), report=report)
 
 
-def _drop_denied_comments(p: "moments.SnsPost", denied_md5: set[str]) -> "moments.SnsPost":
+def _drop_denied_comments(p: "moments.SnsPost", scope: ReadScope) -> "moments.SnsPost":
     """去掉被拒者的评论与点赞（连同其表情 / 图片评论——在取件之前去掉，被拒者的东西一件都不联网）。
 
     「A 回复 X」里 X 被拒：回复本身是 A 的，留下；但把 `ref_nickname` 清空，走解析层「被回复者
     昵称查不到」的同一条渲染路径（只显示「A：…」）。不换成占位符：「回复 [已屏蔽]」本身就泄露了
-    「这里有个被拒的人参与过」。判据与作者过滤同一个（`chat_md5`）。
+    「这里有个被拒的人参与过」。判据与作者过滤同一个（`ReadScope.allows`）。
     """
-    from .. import messages
-
-    def denied(u: str | None) -> bool:
-        return bool(u and messages.chat_md5(u) in denied_md5)
-
     kept = tuple(
-        dataclasses.replace(c, ref_nickname=None, ref_username=None)
-        if denied(c.ref_username) else c
-        for c in p.comments if not denied(c.username))
+        c if scope.allows(c.ref_username)
+        else dataclasses.replace(c, ref_nickname=None, ref_username=None)
+        for c in p.comments if scope.allows(c.username))
     return p if kept == p.comments else dataclasses.replace(p, comments=kept)
 

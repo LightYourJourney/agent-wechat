@@ -159,7 +159,7 @@
 | 06-B8 | 候选边界 8：媒体查询与导出（`media.py` 2,343 行） | — | 延期处理（待核） | 报告「不做」：隔离带价值大于体量，无重复规则；`_export_stickers` 212 行记延期 | 无代码改动 |
 | 06-B9 | 候选边界 9：CLI 参数声明与渲染 | — | 已复现并修复 | 即 06-R1 | 457b68e（合并 eb08936） |
 | 06-B10 | 候选边界 10：长任务状态 `tasks.py` | — | 已修复且原有实现已覆盖 | 报告「不做」：已「不认识具体任务」，purge 两处在飞闸文案不同不是重复 | 无代码改动 |
-| 06-N1 | 入口策略 `deny=` 靠各入口显式传，忘传即绕过 `AGENT_WECHAT_DENY` | — | 延期处理 | 报告 §1.4 / §6：设计取舍，建议另立变更把「是否应用 deny」收进用例参数枚举 | 无代码改动 |
+| 06-N1 | 入口策略 `deny=` 靠各入口显式传，忘传即绕过 `AGENT_WECHAT_DENY` | — | 延期处理 | 报告 §1.4 / §6：设计取舍，建议另立变更把「是否应用 deny」收进用例参数枚举（0.8.0 已修，见 E-r3） | 无代码改动 |
 | 06-N2 | usecases 四处异常翻译不区分锁 / 损坏，库被锁时仍提示「索引库可能损坏」并带销毁类 hint | — | 已复现并修复 | Phase 06 报告记「未改」；之后修：`tests/test_usecases.py::test_usecase_index_unavailable_says_locked_not_corrupt_when_locked`（修前红） | 27c1ea2 |
 | 06-N3 | 测试专用生产接口（`key_info_dat` / `key_info_db` / `store.get_watermark`） | — | 延期处理 | 报告「留给后续」：删除需同时改 vulture 基线与测试 | 无代码改动 |
 | 06-N4 | `tests/test_cli_doc.py::_parser` 注释仍称 parser「内联在 main()」 | — | 延期处理 | 报告「属 Phase 08 范围，未改」；主代理任务清单里仍开着 | 无代码改动 |
@@ -412,7 +412,7 @@
 |---|---|---|---|
 | E-r1 | ANN 拆分、`store.connect` 搬家需与测试同批改动（95 / 241 处引用）；ADR-0006 | 开放 | 06 §6 |
 | E-r2 | 长函数 `_export_stickers`（212）、`retrieval.search_messages`（185）、`sync.run_sync`（184）仍在 | 开放 | 06 §6 |
-| E-r3 | `deny` 参数由各入口传入的隐含契约（MCP 9 个工具各自传，`search_messages` / `get_message_context` 在用例层自取，新工具漏传即绕过 `AGENT_WECHAT_DENY`）；建议另立变更 | 开放（设计风险） | 06 §1.4 / §6；主代理任务清单 |
+| E-r3 | `deny` 参数由各入口传入的隐含契约（MCP 9 个工具各自传，`search_messages` / `get_message_context` 在用例层自取，新工具漏传即绕过 `AGENT_WECHAT_DENY`）；建议另立变更 | 已闭环（0.8.0：读取范围收成 `scope.ReadScope`，没传就按环境变量限制；[ADR-0007](../adr/0007-read-scope-defaults-to-restricted.md)、`tests/test_scope.py`） | 06 §1.4 / §6；主代理任务清单 |
 | E-r4 | 测试专用生产接口 `key_info_dat` / `key_info_db` / `store.get_watermark` 仍在；`reader` → `private._write_gate_refuses` 等 14 处跨模块私有名 | 开放 | 06 §1.1 / §1.4 |
 | E-r5 | `tests/test_cli_doc.py::_parser` 注释过时 | 开放 | 06 §1.4；主代理任务清单 |
 | E-r6 | usecases 锁冲突仍提示「库可能损坏」 | 已闭环 | 06 §1.4 → 06-N2（27c1ea2） |

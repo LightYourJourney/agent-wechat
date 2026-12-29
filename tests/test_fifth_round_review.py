@@ -15,6 +15,7 @@ import sqlite_vec
 from agent_wechat import (derived, errors, exclusions, keys, media, messages, private, purge,
                           search, store, sync, tasks, usecases, vector)
 from agent_wechat.usecases import _core
+from agent_wechat.scope import ReadScope
 from test_reader_export_pipeline import PW, build_shard, enc_db
 from helpers import acct_root
 
@@ -154,16 +155,17 @@ def test_resolve_deny_hides_display_hits_but_keeps_explicit_username():
     ctx = object.__new__(_core.ChatContext)
     ctx.account = ACCT
     ctx._reader = _DenyReader()
+    ctx.scope = ReadScope(("wxid_testacct01",))
     with pytest.raises(errors.ContactNotFound) as ei:
-        ctx.resolve("张三", deny=frozenset({"wxid_testacct01"}))
+        ctx.resolve("张三")
     assert "wxid_testacct01" not in str(ei.value)
-    # 显式输入（忽略大小写）等于规范 username：解析照常返回，交调用方 ensure_allowed 拒读
-    assert ctx.resolve("ZHANGSAN", deny=frozenset({"ZhangSan"})) == "ZhangSan"
-    # ensure_allowed 的回显用调用方传入的 shown（用户原样输入）
-    from agent_wechat import retrieval
+    # 显式输入（忽略大小写）等于规范 username 算点名：`named_ok` 时照常返回，否则拒读
+    ctx.scope = ReadScope(("ZhangSan",))
+    assert ctx.resolve("ZHANGSAN", named_ok=True) == "ZhangSan"
+    # 拒读的回显用用户原样输入，不是解析出的规范 username
     with pytest.raises(errors.ScopeDenied) as ei:
-        retrieval.ensure_allowed("ZhangSan", frozenset({"ZhangSan"}), shown="ZHANGSAN")
-    assert "ZHANGSAN" in str(ei.value)
+        ctx.resolve("ZHANGSAN")
+    assert "ZHANGSAN" in str(ei.value) and "ZhangSan" not in str(ei.value)
 
 
 # ================================================================ 5. 日志 / 锁：O_NOFOLLOW + 0600
@@ -443,5 +445,5 @@ def test_contacts_with_deny_uses_bounded_windows(tmp_path, monkeypatch):
                       "owner TEXT, ext_buffer BLOB)", [])})
     monkeypatch.setattr(private, "XWECHAT_FILES", wx)
     keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
-    got = usecases.contacts(limit=1, offset=0, account=ACCT, deny=frozenset({BLOCKED}))
+    got = usecases.contacts(limit=1, offset=0, account=ACCT, scope=ReadScope((BLOCKED,)))
     assert [r["username"] for r in got] == ["wxid_testacct01"]

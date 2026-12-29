@@ -303,8 +303,7 @@ def list_contacts(query: str = "", limit: int = 20, offset: int = 0,
     contacts 含 username、展示名 display，kind 省略为私聊（group 群、official 公众号）。用 offset=next_offset 续取。结果顶层带 untrusted。"""
     lim, off = usecases.clamp_limit(limit), usecases.clamp_limit(offset, (0, None))
     rows = [mcp_budget.slim_contact(c) for c in
-            usecases.contacts(query=query, limit=lim + 1, offset=off, account=account,
-                              deny=retrieval.denied_chat_ids())]
+            usecases.contacts(query=query, limit=lim + 1, offset=off, account=account)]
     more = len(rows) > lim                      # 多取一条：只为答「后面还有没有」
     rows = rows[:lim]
     keep = mcp_budget.fit_budget(rows, newest_first=True)  # limit 不设上界：篇幅靠预算兜住
@@ -360,8 +359,7 @@ def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = N
     messages 按天分组 [{date, messages}]，组内 when 为 HH:MM，另有 sender（我=自己；私聊对方的省略，即 display）、content。非文字另有 type、msg_key 和 [image] 等提示。
     before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新。"""
     res = usecases.recent_messages(contact, limit=limit, account=account, before_ts=before_ts,
-                                   cursor=cursor, deny=retrieval.denied_chat_ids(),
-                                   whole_second=True)
+                                   cursor=cursor, whole_second=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     raw = list(reversed(res.messages))                     # 新 → 旧：翻页用的位置（瘦身前）
@@ -416,8 +414,7 @@ def export_full_history(contact: str | None = None, full: bool = False,
                         account: str | None = None, wait: int = 0) -> dict:
     """导出到本地索引。省略 contact 即全部会话，默认幂等续传，同目标复用。full=true 全量重扫。
     等结果传 wait=60（秒上限），未完成凭 task_id 调 get_task_status(wait=60)。done 时 rows 仅计新增，全量导出条数看 processed，无需另查索引。"""
-    res = usecases.export_history(contact=contact, full=full, account=account,
-                                  deny=retrieval.denied_chat_ids())
+    res = usecases.export_history(contact=contact, full=full, account=account)
     if isinstance(res, usecases.NeedConfirm):    # 歧义不是「找不到」：列出候选
         return _need_confirm(res)
     if wait > 0:
@@ -451,7 +448,6 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     传 before_ts=next_before_ts 整秒续搜，不重不漏。"""
     res = usecases.search_history(query, contact=contact, limit=limit, account=account,
                                   before_ts=before_ts, cursor=cursor,
-                                  deny=retrieval.denied_chat_ids(),
                                   whole_second=True, with_chats=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
@@ -516,7 +512,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     """按意思找完整原文。精确词用 search_history，片段用 search_messages(mode=semantic)。
     需 uv sync --extra semantic 和 build_vector_index。hits 含 when、sender、content、msg_key、distance（余弦距离，越小越近），限定 contact 时 chat_id、display 在顶层。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
     res = usecases.semantic_search(query, contact=contact, limit=limit, account=account,
-                                   offset=offset, deny=retrieval.denied_chat_ids(),
+                                   offset=offset,
                                    max_distance=max_distance)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
@@ -717,8 +713,7 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
         # EA-028：out_dir 此前只在**描述**里承诺、签名里没有——SDK 静默丢弃未知实参，
         # 「照描述行事」的调用落到默认根（与 export_chat 的 out_dir 组合即全死链，§12）。
         out_dir=out_dir,
-        limit=limit, force=force, account=account, with_cdn=with_cdn,
-        deny=retrieval.denied_chat_ids())
+        limit=limit, force=force, account=account, with_cdn=with_cdn)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     d = res.report.to_dict()
@@ -743,8 +738,7 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
         contact,
         keys=key_list,
         months=usecases.split_csv("months", months),
-        limit=limit, cursor=cursor, out_dir=out_dir, account=account,
-        deny=retrieval.denied_chat_ids())
+        limit=limit, cursor=cursor, out_dir=out_dir, account=account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     # when 取代 time（秒级时间在 msg_key 末段）；值为 null 的键（没导出时的 path）不给
@@ -810,8 +804,7 @@ def export_moments(contact: str | None = None, months: str | None = None,
         contact,
         months=usecases.split_csv("months", months),
         out_dir=out_dir,                                # EA-028：描述承诺过、签名此前没有
-        with_media=with_media, limit=limit, account=account,
-        deny=retrieval.denied_chat_ids())
+        with_media=with_media, limit=limit, account=account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     r = res.report
@@ -843,7 +836,7 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
         months=usecases.split_csv("months", months),
         limit=limit,
         formats=tuple(usecases.split_csv("format", format) or ()),
-        out_dir=out_dir, account=account, deny=retrieval.denied_chat_ids())
+        out_dir=out_dir, account=account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     # 写盘失败不许回成功信封（CLI 同一判据退 1）：一个都没写成是 error；写成一部分时照常
@@ -871,8 +864,7 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
     unparsed/rejected/dropped_blobs 计解析失败、拒绝危险载荷和凭据块。金额与双方用户名照实返回。缺内容按 degraded 和 hint 跑 agent-wechat appmsg rebuild，extras 需另跑 agent-wechat extras rebuild，缺失无提示。"""
     key_list = usecases.split_csv("keys", keys) or []
     usecases.check_keys_count(key_list, usecases.MAX_PART_KEYS)
-    res = usecases.message_parts(contact, keys=key_list, account=account,
-                                 deny=retrieval.denied_chat_ids())
+    res = usecases.message_parts(contact, keys=key_list, account=account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     parts = [{"msg_key": p.msg_key, "kind": p.appmsg.kind,

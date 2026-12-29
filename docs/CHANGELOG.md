@@ -3,6 +3,17 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号语义为 0.x 阶段（API 可能变动）。
 
+### 未发布
+
+- **修复**：
+  - `status` / `get_account_status` 在 `exclusions.db` 缺失时照报索引规模，不再整段报 0；会话数按 `chat_md5` 去重，
+    同一会话的真名行与退化 id 行不再算成两个。
+  - `sync` 的向量阶段遇到裸 sqlite 错误时，这一轮记 `partial_failed` 并给「向量不可用」的降级说明，不再把已完成的导出记成失败。
+- **架构**：读取范围（`AGENT_WECHAT_DENY`）收成一个值 `scope.ReadScope`，读取接口没传就按环境变量限制，只有显式传
+  `UNRESTRICTED` 才不限（[ADR-0007](adr/0007-read-scope-defaults-to-restricted.md)）。删除 `retrieval.denied_chat_ids` /
+  `ensure_allowed` 与 `deny=` / `exclude_chats=` 参数。命令行与 MCP 的行为、错误文案不变。
+- **测试**：6 条用例不再依赖本机时区。
+
 ### 0.7.0：全面质量提升（2026-12-21）
 
 - 版本号 `0.6.1` → `0.7.0`，发布说明与升级步骤见 [RELEASE_NOTES_0.7.0.md](RELEASE_NOTES_0.7.0.md)，各阶段审计报告见

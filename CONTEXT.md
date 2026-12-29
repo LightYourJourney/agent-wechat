@@ -19,6 +19,14 @@ ADR-0004 之前的 `media/<会话md5>/` 等布局叫**旧布局产物**——归
 `building`（导出 / 同步在跑）、`incomplete`（上次同步没完整完成）、`unavailable`（索引读不出来）；`imported` 表示真没有匹配，不附说明。
 MCP 与 CLI 同源（`usecases.index_state(account).note(…)`，只把命令名换成各自入口的）。出处：`usecases/retrieve.py`。
 
+## 读取范围（read scope）
+一次读取**不许看哪些会话**，来自环境变量 `AGENT_WECHAT_DENY`。按 `chat_md5` 判，所以同一会话的真名与退化 id 一起算。
+调用方没说就按环境变量限制；命令行里不受限制的命令显式声明不限。**点名**读取被禁的会话会被拒，**由名字解析到**的按
+「找不到联系人」答，不确认它存在。它是本地配置，不是安全边界。
+_不要与排除清单混用_：读取范围只管返回什么，数据还在；排除清单记的是已经销毁、不许再进索引的消息。
+（schema 迁移里的 `scope` 是另一回事：那是 `core` / `vector` 两组各自编号的迁移。）
+出处：`scope.py`、[ADR-0007](docs/adr/0007-read-scope-defaults-to-restricted.md)。
+
 ## 私有产物（private artifact）
 本工具在数据目录 / 导出目标里创建或持有的本地文件与目录：`index.db`、`exclusions.db`、
 `tasks.json`、`passphrase.json`、各类日志与锁、`tmp/`，以及 `media/` / `moments/` 等导出树。

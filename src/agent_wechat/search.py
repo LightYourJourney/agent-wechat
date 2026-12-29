@@ -14,10 +14,10 @@ import itertools
 import re
 import sqlite3
 import string
-from collections.abc import Collection
 
 from . import errors, messages, store
 from .errors import SearchInputError
+from .scope import ReadScope, or_env
 
 # 命中行的列清单（fts / like 两条路径共用；两处 SQL 曾各抄一份）
 _HIT_COLUMNS = (
@@ -158,9 +158,9 @@ def check_text(query: str) -> None:
 
 
 def _check_and_where(query: str, account: str, after_ts: int | None,
-                     before_ts: int | None, exclude_chats: Collection[str]
+                     before_ts: int | None, scope: ReadScope
                      ) -> tuple[list[str], list[object]]:
-    """入参闸 + 公共 WHERE 片段（账号、时间窗、DENY）与参数。`search` 与 `chat_hit_counts` 共用，
+    """入参闸 + 公共 WHERE 片段（账号、时间窗、读取范围）与参数。`search` 与 `chat_hit_counts` 共用，
     两处的过滤口径不会漂开；墓碑与会话片段要查库，由各自在开库后追加。"""
     if not query.strip():
         # EA-073：空/全空白 query 曾退化成 LIKE '%%'（全表匹配）——在入口直接拒绝，
@@ -180,9 +180,10 @@ def _check_and_where(query: str, account: str, after_ts: int | None,
     if before_ts is not None:
         where.append("m.ts < ?")
         args.append(int(before_ts))
-    if exclude_chats:
-        where.append(f"m.chat_md5 NOT IN ({','.join('?' * len(exclude_chats))})")
-        args.extend(messages.chat_md5(c) for c in exclude_chats)
+    clause, denied = scope.sql("m.chat_md5")
+    if clause:
+        where.append(clause)
+        args.extend(denied)
     return where, args
 
 
@@ -349,7 +350,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
 def search(query: str, chat_id: str | None = None, limit: int = 20,
            account: str | None = None, *,
            after_ts: int | None = None, before_ts: int | None = None,
-           exclude_chats: Collection[str] = ()) -> dict:
+           scope: ReadScope | None = None) -> dict:
     """返回 {"hits": [...], "mode": "fts"|"short"|"like", "total": n, "degraded": [...]}。
 
     `short`（v14）：1–2 字查询走短词索引，命中集合与 `like` 逐条相同（见 `store.SHORT_FTS_DDL`）；
@@ -365,14 +366,11 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
     account 必传：检索严格限定该账号的数据（多账号索引隔离）。
     时间窗：`after_ts` 含下界、`before_ts` 不含上界（与 `messages_in_range` /
     `media.month_bounds` 同口径）——这是 Phase 05 给统一检索加的参数，默认不限。
-    `exclude_chats`：在 SQL 里排除的会话（`AGENT_WECHAT_DENY`），按它们的 `chat_md5` 判。
-    必须在取数时排除而不是取回后再滤：先按 `LIMIT` 取再滤，被拒会话的命中会占满候选、
-    把放行会话挤出去。**判 md5 而不是 chat_id**：同一会话在索引里可能同时是真名与退化 id
-    `md5:<hex>` 两种 `chat_id`，而两者共享同一个 `chat_md5`——比 md5 一个谓词就覆盖两种形态。
+    `scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`（见 `scope.ReadScope`）；不许读的会话在 SQL 里排除。
     """
     if not account:
         raise SearchInputError("search 需要显式 account（多账号索引隔离）")
-    where, args = _check_and_where(query, account, after_ts, before_ts, exclude_chats)
+    where, args = _check_and_where(query, account, after_ts, before_ts, or_env(scope))
 
     notes: list[dict] = []
     with store.open() as con:
@@ -611,12 +609,12 @@ def _body_match_rows(con: sqlite3.Connection, q: str, w: str, args: list[object]
 
 
 def chat_hit_counts(query: str, *, account: str | None, after_ts: int | None = None,
-                    before_ts: int | None = None, exclude_chats: Collection[str] = (),
+                    before_ts: int | None = None, scope: ReadScope | None = None,
                     max_rows: int | None = None, max_chats: int | None = None) -> dict:
     """关键词命中**按会话**的条数，回答「哪些会话提到了 X」：不限会话、不受翻页与 `limit` 影响。
 
     命中口径与 `search` 完全一致——正文一路（`_body_match_rows`）加辅助文本一路（`_aux_rows`，
-    引用原文 / 合并转发子消息），同一组 WHERE（账号、时间窗、DENY、墓碑，见 `_check_and_where`），
+    引用原文 / 合并转发子消息），同一组 WHERE（账号、时间窗、读取范围、墓碑，见 `_check_and_where`），
     按消息去重：正文与辅助文本同时命中的消息只算一次。
 
     会话按 `chat_md5` 归并（同一会话的真名与退化 `md5:<hex>` 两种 `chat_id` 合成一个），
@@ -631,7 +629,7 @@ def chat_hit_counts(query: str, *, account: str | None, after_ts: int | None = N
     max_chats = CHAT_HITS_MAX_CHATS if max_chats is None else max_chats
     if not account:
         raise SearchInputError("search 需要显式 account（多账号索引隔离）")
-    where, args = _check_and_where(query, account, after_ts, before_ts, exclude_chats)
+    where, args = _check_and_where(query, account, after_ts, before_ts, or_env(scope))
     q = query.strip()
     with store.open() as con:
         try:

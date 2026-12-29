@@ -21,6 +21,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 from . import appmsg, errors, exclusions, messages, migrations, private
+from .scope import ReadScope, or_env
 
 DB_PATH = private.HOME_DIR / "index.db"
 
@@ -1952,7 +1953,7 @@ def chat_md5_in_index(con: sqlite3.Connection, account: str) -> set[str]:
 
 
 def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
-                   limit: int = 50, deny: frozenset[str] = frozenset()) -> list[dict]:
+                   limit: int = 50, scope: ReadScope | None = None) -> list[dict]:
     """索引里出现过的会话（有界），供工作台的会话选择器使用。**不读微信库、不要密钥。**
 
     计数只算未立碑的消息（`purge --chat` 两段式的中间态里行还在），全部立碑的会话不出现。
@@ -1963,8 +1964,8 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
               .replace("%", "\\%").replace("_", "\\_"))
     # 账号没有墓碑就不带墓碑谓词：这条聚合读全行，逐行查排除清单慢一个量级（见 tombstone_filter）
     tomb = "".join(f" AND {t}" for t in search.tombstone_filter(con, account))
-    blocked = [messages.chat_md5(c) for c in deny]
-    scope = f" AND m.chat_md5 NOT IN ({','.join('?' * len(blocked))})" if blocked else ""
+    clause, blocked = or_env(scope).sql("m.chat_md5")     # 省略 scope = 按 AGENT_WECHAT_DENY
+    in_scope = f" AND {clause}" if clause else ""
     # 同一会话在索引里可能同时有真名与退化 `md5:<hex>` 两种 `chat_id`（见 `ChatIdentity`）；
     # 按 `chat_md5` 归并、优先取真名作 `chat_id`，否则会话选择器会出现两行、计数劈成两半。
     # 过滤里的 `m.chat_id LIKE` 仍按行判（查询词可能命中真名或退化形态），组级只输出一个规范 id。
@@ -1977,7 +1978,7 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
         " FROM messages m LEFT JOIN display_names dn"
         "   ON dn.account = m.account AND dn.chat_id = m.chat_id"
         "  AND dn.member_key = m.chat_id"
-        " WHERE m.account = ?" + tomb + scope +
+        " WHERE m.account = ?" + tomb + in_scope +
         " AND (m.chat_id LIKE ? ESCAPE '\\'"
         "   OR COALESCE(dn.display_name, '') LIKE ? ESCAPE '\\')"
         " GROUP BY m.chat_md5 ORDER BY last_ts DESC, chat_id LIMIT ?",

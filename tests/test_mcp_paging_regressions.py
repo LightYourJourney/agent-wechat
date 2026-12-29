@@ -7,7 +7,7 @@ import json
 import pytest
 
 from agent_wechat import mcp_budget
-from agent_wechat import export, mcp_server, messages, store, usecases, vector
+from agent_wechat import cli, export, mcp_server, messages, store, vector
 from helpers import flat_days, mk_row
 from test_msg_key_v10 import ACCT, FRIEND, T0, md5, wx  # noqa: F401  （夹具）
 
@@ -198,16 +198,23 @@ def test_semantic_search_pushes_the_deny_list_into_knn(wx, monkeypatch):
                         lambda *a, **k: seen.update(k) or {"hits": [], "total": 0})
     monkeypatch.setenv("AGENT_WECHAT_DENY", FRIEND)
     _call("semantic_search", {"query": "会议"})
-    assert set(seen["exclude_chats"]) == {FRIEND}
+    assert seen["scope"].entries == (FRIEND,)
 
 
-def test_the_cli_path_is_not_scoped_by_the_deny_list(wx, monkeypatch):
-    """usecases 被 CLI 共用：读取范围只由 MCP 入口传入，CLI 的 recent / search 照旧。"""
+def test_the_cli_path_is_not_scoped_by_the_deny_list(wx, monkeypatch, capsys):
+    """usecases 默认按读取范围限制；CLI 显式声明不限，recent / search 照旧。"""
     wx([(1, T0, "会议")])
     export.run_export(ACCT)
     monkeypatch.setenv("AGENT_WECHAT_DENY", FRIEND)
-    assert [m.content for m in usecases.recent_messages("张三", account=ACCT).messages] == ["会议"]
-    assert usecases.search_history("会议", account=ACCT)["total"] == 1
+
+    def run(*argv) -> str:
+        with pytest.raises(SystemExit) as ei:
+            cli.main([*argv, "--account", ACCT])
+        assert ei.value.code == 0
+        return capsys.readouterr().out
+
+    assert run("recent", "张三").rstrip().endswith(": 会议")
+    assert "total=1\n" in run("search", "会议")
 
 
 # ---------- 6. semantic_search 的命中也省略空值 ----------

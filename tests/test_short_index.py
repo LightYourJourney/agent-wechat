@@ -18,6 +18,7 @@ import pytest
 
 from agent_wechat import (export, messages, migrations, purge, retrieval, search,
                           store, sync)
+from agent_wechat.scope import ReadScope
 
 from test_reader_export_pipeline import ACCT, FRIEND, T0, md5
 from test_sync_audit import _base, _key
@@ -191,7 +192,7 @@ def test_limit_window_chat_deny_tombstone_and_source_deleted_match_the_like_path
     assert _hits("猫", limit=3)[1] == newest_first[:3]
     assert _hits("猫", after_ts=T0 + 4, before_ts=T0 + 8)[1] == [k[7], k[6], k[5], k[4]]
     assert _hits("猫", chat_id=CHAT)[1] == [k[i] for i in (9, 7, 5, 3, 1)]
-    assert _hits("猫", exclude_chats=[OTHER])[1] == [k[i] for i in (9, 7, 5, 3, 1)]
+    assert _hits("猫", scope=ReadScope((OTHER,)))[1] == [k[i] for i in (9, 7, 5, 3, 1)]
     with store.open() as con:
         con.execute("INSERT INTO exclusions.excluded(msg_key, account, chat_md5, excluded_at) "
                     "VALUES (?,?,?,0)", (k[9], ACC, messages.md5_of(CHAT)))

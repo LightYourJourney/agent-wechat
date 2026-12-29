@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
 from . import appmsg, errors, exclusions, messages, migrations, private, search, store
 from .errors import SearchInputError, VectorError, VectorIndexEmpty, redact
+from .scope import ReadScope, or_env
 
 
 def _sqlite_vec() -> Any:
@@ -1607,7 +1608,7 @@ _DENY_PUSHDOWN_MAX = 8
 
 def _exact_candidates(con: sqlite3.Connection, qvec: bytes, k: int, *, account: str,
                       chat_id: str | None,
-                      exclude_chats: Collection[str]) -> tuple[list[tuple[int, float]], bool]:
+                      scope: ReadScope) -> tuple[list[tuple[int, float]], bool]:
     """sqlite-vec 精确 KNN 的候选 (msg_rowid, 距离)，按 (距离, rowid) 升序、每条消息一次（取它最近的那个
     向量）。第二个返回值：有一张表取满了 k（加大 k 后面可能还有）。
 
@@ -1617,24 +1618,23 @@ def _exact_candidates(con: sqlite3.Connection, qvec: bytes, k: int, *, account: 
     严格小于 `edge` 的那些就是全部向量里离得最近的消息、距离也是各自最近的那个，与 k 无关；恰好等于
     `edge` 的交给 `semantic_search` 的同距规则（留到下一轮整批进）。两张表都没取满时全部返回。
 
-    拒读会话（`exclude_chats`）：限定会话时不下推（入口已 `ensure_allowed`；点名的就是被拒的则返回空）。
+    读取范围（`scope`）：限定会话时不下推（入口已拒读；点名的就是被拒的则返回空）。
     全局时只看本账号确实有消息的那几个，不超过 `_DENY_PUSHDOWN_MAX` 个就每个一条 `acct_chat != ?` 下推，
     多了改成取回之后在这里滤掉（同 ANN 路径）——sqlite-vec 0.1.9 的 KNN 约束一多（实测约 14 条 `!=`
     起，且不单调）就报 `unable to use function MATCH in the requested context`。滤掉的只是候选，`edge`
     仍按取回的第 k 名算，所以留下的照样是不拒读的向量里最近的那些；不够一页由调用方加大 k 补取。"""
     where = " AND account = ?"
     args: list = [account]
-    denied_md5 = {messages.chat_md5(c) for c in exclude_chats}
     denied: set[str] = set()                            # 取回之后再滤的分区键
     if chat_id:
         # 特判 reader 的 "md5:<hex>" 退化 id（见 messages.chat_md5），
         # 否则该会话永远过滤不到任何消息（静默返回空）
-        if messages.chat_md5(chat_id) in denied_md5:
+        if not scope.allows(chat_id):
             return [], False
         where += " AND acct_chat = ?"
         args.append(messages.acct_chat(account, messages.chat_md5(chat_id)))
     else:
-        denied = {messages.acct_chat(account, m) for m in denied_md5 if con.execute(
+        denied = {messages.acct_chat(account, m) for m in scope.denied_md5 if con.execute(
             "SELECT 1 FROM messages WHERE account = ? AND chat_md5 = ? LIMIT 1",
             (account, m)).fetchone()}
         if len(denied) <= _DENY_PUSHDOWN_MAX:
@@ -2008,11 +2008,11 @@ AnnCache = dict[int, "tuple[float, str, str, int] | None"]
 
 
 def _ann_candidates(con: sqlite3.Connection, ann: AnnSet, query_vec: Sequence[float], qvec: bytes,
-                    k: int, *, account: str, exclude_chats: Collection[str],
+                    k: int, *, account: str, scope: ReadScope,
                     cache: AnnCache | None = None) -> tuple[list[tuple[int, float]], bool]:
     """ANN（主文件 + 增量，去掉墓碑，见 `AnnSet.candidates`）取 k × `ANN_OVERFETCH` 个 rowid，回
     `vec_messages` 用 sqlite-vec 的 `vec_distance_cosine`（与 KNN 的 `distance` 同一个函数，实测逐位
-    相等）精确重算距离，按账号与拒读会话过滤，按 (距离, rowid) 升序返回**全部**取到的候选。ANN 只决定
+    相等）精确重算距离，按账号与读取范围过滤，按 (距离, rowid) 升序返回**全部**取到的候选。ANN 只决定
     「看哪些行」，返回的距离与精确路径完全一致；ANN 里有、表里已经没有的行自然被丢掉。
 
     `cache`（ANN 键 → (距离, acct_chat, account, msg_rowid) 或 None）跨轮复用：补取时 k 翻倍，前一轮
@@ -2025,7 +2025,7 @@ def _ann_candidates(con: sqlite3.Connection, ann: AnnSet, query_vec: Sequence[fl
     import numpy as np
     cache = {} if cache is None else cache
     keys, more = ann.candidates(np.asarray(query_vec, dtype=np.float32), k * ANN_OVERFETCH)
-    denied = {messages.acct_chat(account, messages.chat_md5(c)) for c in exclude_chats}
+    denied = {messages.acct_chat(account, m) for m in scope.denied_md5}
     best: dict[int, float] = {}
     for key in keys:
         if key not in cache:
@@ -2563,7 +2563,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
                     account: str = "", embedder: FastEmbedEmbedder | None = None, *,
                     after_ts: int | None = None,
                     before_ts: int | None = None,
-                    exclude_chats: Collection[str] = (), offset: int = 0,
+                    scope: ReadScope | None = None, offset: int = 0,
                     max_distance: float | None = None, page_size: int | None = None) -> dict:
     """KNN 语义检索。account 必传（多账号隔离，与 search.search 规则一致）。
 
@@ -2577,9 +2577,9 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     （传 2 才是不过滤）。默认上限把候选全丢光时返回空结果与 `hint`（`SEMANTIC_THRESHOLD_HINT`）；
     显式给的上限丢光了不提示——那是调用方自己选的。
 
-    `exclude_chats`（`AGENT_WECHAT_DENY`）：全局精确 KNN 里本账号确实有的拒读会话不超过 8 个时下推
-    （每个一条 `acct_chat != ?`；**不能写成 `NOT IN`**——实测 sqlite-vec 对分区键的 `NOT IN` 静默返回
-    空集），多了取回之后过滤；限定会话时不下推。见 `_exact_candidates`。
+    `scope`（读取范围，省略 = 按 `AGENT_WECHAT_DENY`）：全局精确 KNN 里本账号确实有的拒读会话
+    不超过 8 个时下推（每个一条 `acct_chat != ?`；**不能写成 `NOT IN`**——实测 sqlite-vec 对分区键的
+    `NOT IN` 静默返回空集），多了取回之后过滤；限定会话时不下推。见 `_exact_candidates`。
 
     先 KNN 取 rowid 与 distance，再单独查 messages —— 不用 JOIN+LIMIT
     （sqlite-vec issue #96：JOIN 与标准 LIMIT 子句在 KNN 下不兼容）。
@@ -2618,6 +2618,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     if not query.strip():
         raise SearchInputError("检索串不能为空（或全空白）")
     search.check_text(query)     # 孤立代理字符：与关键词检索同一闸，别让嵌入器抛裸编码错误
+    scope = or_env(scope)
     con = store.connect()
     try:
         if limit < 1:
@@ -2667,9 +2668,9 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         def fetch(k: int) -> tuple[list[tuple[int, float]], bool]:
             if ann is not None:
                 return _ann_candidates(con, ann, vec, qvec, k, account=account,
-                                       exclude_chats=exclude_chats, cache=cache)
+                                       scope=scope, cache=cache)
             return _exact_candidates(con, qvec, k, account=account, chat_id=chat_id,
-                                     exclude_chats=exclude_chats)
+                                     scope=scope)
 
         need = offset + limit
         initial = min(need * 3, K_MAX)                  # 不算过滤时这一页要看的候选数
