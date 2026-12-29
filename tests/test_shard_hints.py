@@ -27,7 +27,7 @@ def _shard(tmp_path: pathlib.Path, data: bytes = b"shard") -> pathlib.Path:
 
 
 def _learn(hints, shard, md5, below) -> None:
-    """记一条提示而不读盘（`before=inf` 不读）：相当于这个进程还没翻过页就扫到了。"""
+    """记一条提示（`before=inf`：看最近消息那种，没有时间上界）。"""
     hints.learn(hints.look(shard, md5, INF), below)
 
 
@@ -166,6 +166,19 @@ def test_a_forgotten_chat_is_not_written_back_by_a_resident_process(tmp_path, mo
 
     assert _on_disk() == ([keeper] if state == "present" else [])
     assert not _knows(resident, shard, victim, 0)
+
+
+def test_what_was_learned_before_the_first_older_page_does_not_outlive_a_purge(tmp_path):
+    """常驻进程起来后只看过最近消息（不带时间上界），学到「这片里没有张三」；别的进程随后 `purge --chat`
+    了他；本进程这时才头一次往前翻。翻页前后的 purge 计数不能都算成自己的，否则张三的 md5 又被写回文件。"""
+    shard = _shard(tmp_path)
+    victim, other = "a" * 32, "b" * 32
+    resident = shard_hints.ShardHints()
+    _learn(resident, shard, victim, INF)
+    shard_hints.ShardHints().forget([victim])            # 另一个进程的 purge --chat
+    resident.learn(resident.look(shard, other, 200), 100)
+    resident.flush()
+    assert victim not in _on_disk()
 
 
 def test_a_refused_lock_file_does_not_break_reading(tmp_path):

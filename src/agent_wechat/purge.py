@@ -702,7 +702,7 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
         raise errors.PurgeRefused(
             f"待删路径是符号链接，共 {len(links)} 处，拒绝删除：{links[0]}"
             + (f"（另有 {len(links) - 1} 处）" if len(links) > 1 else ""),
-            hint="删链接不会删目标，会造成「已清干净」的假象；请手工处理")
+            hint="删链接不会删目标，会造成「已清干净」的假象；请手工处理。目标现在不在的，先看是不是外置盘没插")
     hard = found.hard
     if hard:
         raise errors.PurgeRefused(
@@ -1137,9 +1137,14 @@ def _live_index_pages(plan: ChatPlan) -> tuple[pathlib.Path, ...]:
     return tuple(dict.fromkeys(pages))
 
 
-def _check_export_root_is_sane() -> None:
-    """`purge --chat` 的导出物根（`media/`）不得经符号链接解析进微信容器：rmtree 会跟随父级
-    链接删掉容器里的同名目录。判不出来（None）同样拒绝（fail-closed）。"""
+def check_export_root() -> None:
+    """`purge --chat` 的导出物根（`media/`）过不了这道闸就拒绝：
+
+    - 不得经符号链接解析进微信容器：rmtree 会跟随父级链接删掉容器里的同名目录。判不出来（None）
+      同样拒绝（fail-closed）。
+    - 它可以是指到外置盘的链接，但目标得够得着：盘没插时每个会话目录看起来都「不存在」，照走就会
+      报「已删除」，插回来明文还在。
+    """
     root = media.export_root()
     verdict = private.container_verdict(root)
     if verdict is True:
@@ -1150,13 +1155,21 @@ def _check_export_root_is_sane() -> None:
         raise errors.PurgeRefused(
             f"无法确认导出目录是否落在微信容器内，拒绝销毁：{root}",
             hint="请先修正父目录权限后重试")
+    try:
+        reachable = root.exists() or not destroy.name_there(root)
+    except OSError:
+        reachable = False
+    if not reachable:
+        raise errors.PurgeRefused(
+            f"导出目录现在够不着，没法确认里面还有没有这个会话：{root} → {_link_target(root)}",
+            hint="它是符号链接，目标不在或进不去：在外置盘上就先接上再重试；确定不要了就先手工删掉这个链接")
 
 
 def _check_export_dir_is_sane(d: pathlib.Path) -> None:
     """要删的**会话目录**本身的闸门：解析后不得落进微信容器（True 与判不出来 None 都拒绝），
     且它的父级——账号目录这一层——不得是符号链接。
 
-    `_check_export_root_is_sane` 只判 `media/` 根；ADR-0004 在根与会话目录之间加了账号目录这一层，
+    `check_export_root` 只判 `media/` 根；ADR-0004 在根与会话目录之间加了账号目录这一层，
     它若被换成指向容器的链接，`rmtree(media/<账号目录>/<md5>)` 会顺着它删进微信的同名目录，而
     链接闸门只看会话目录自身及其内部、不查父级。非容器的链接也一并拒绝：删进去的东西
     无法证明在本工具的范围内。旧布局目录的父级就是 `media/` 根，根的链接由上面那道闸判。
@@ -1228,7 +1241,7 @@ def plan_chat(resolved: list[dict], *, cross_account: bool = False) -> ChatPlan:
     只有 `cross_account`（= `--all-accounts` 的跨账号授权）才进删除面，否则只列出、绝不动。
     """
     _check_home_is_sane(private.HOME_DIR)
-    _check_export_root_is_sane()
+    check_export_root()
     try:
         entries = []
         for item in resolved:
@@ -1316,8 +1329,10 @@ def _remove_export_dir(d: pathlib.Path) -> bool:
         return False
 
 
-def execute_chat(plan: ChatPlan) -> tuple[ChatReport, ...]:
-    """占一条 `purge_chat` 在飞任务记录后执行（见 `_execute_chat_locked`）。
+@contextlib.contextmanager
+def chat_claim() -> Iterator[str]:
+    """占一条 `purge_chat` 在飞任务记录，产出它的 id。**执行与核查要在同一次占位里**：执行完就放开的话，
+    等在外面的同步会把这个会话的水位线与回看游标写回来，核查把它们当成没删掉的残留。
 
     记录的意义是与 `chat index` 互斥：它先登记 `chat_index` 再检查 `running()`，这里先登记
     `purge_chat` 再检查 `running()`——两边都看得到对方，不可能一个在删 `media/<账号目录>/<md5>/` 与
@@ -1327,8 +1342,15 @@ def execute_chat(plan: ChatPlan) -> tuple[ChatReport, ...]:
     抛的是 `PrivateArtifactRefused`——而本命令对坏 HOME 的口径是 `PurgeRefused`（「未做任何
     删除」），文案与修法都不同。"""
     _check_home_is_sane(private.HOME_DIR)
-    _check_export_root_is_sane()
+    check_export_root()
     with tasks.claim("purge_chat") as own:
+        yield own
+
+
+def execute_chat(plan: ChatPlan, *, own_task: str | None = None) -> tuple[ChatReport, ...]:
+    """按计划删（见 `_execute_chat_locked`）。`own_task` 是调用方已经占着的那次 `chat_claim`；
+    省略 = 只为这次执行占一次，不接着核查时用。"""
+    with (chat_claim() if own_task is None else contextlib.nullcontext(own_task)) as own:
         return _execute_chat_locked(plan, own)
 
 
@@ -1402,7 +1424,8 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
             f"导出目录里有 {len(links)} 处链接指向待删目录之外，拒绝删除："
             f"{links[0]} → {_link_target(links[0])}"
             + (f"（另有 {len(links) - 1} 处，同在该目录树内）" if len(links) > 1 else ""),
-            hint="删链接不会删目标，会造成「已清干净」的假象；请手工处理这些链接后重试")
+            hint="删链接不会删目标，会造成「已清干净」的假象；请手工处理这些链接后重试。"
+                 "目标现在不在的，先看是不是外置盘没插")
     if hard:
         raise errors.PurgeRefused(
             f"导出目录里有 {len(hard)} 处硬链接（同一个 inode 还有别的名字），拒绝删除："

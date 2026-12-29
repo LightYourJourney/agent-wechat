@@ -176,6 +176,28 @@ def test_purge_chat_without_index_and_clean_traces_still_exits_0(tmp_path, monke
     assert ei.value.code == 0
 
 
+def test_purge_chat_without_index_does_not_vouch_for_an_unplugged_disk(tmp_path, monkeypatch, capsys):
+    """导出物放在外置盘上、盘没插：判不出还在不在，不许退 0，痕迹也先留着。"""
+    home, md5 = _seed_no_index(tmp_path, monkeypatch)
+    disk = tmp_path / "disk"
+    (home / "media").symlink_to(disk, target_is_directory=True)
+    shard_hints.path().write_text(json.dumps({"version": 1, "entries": [
+        ["/x/message_0.db", md5, "d", 1]]}))
+
+    def run() -> int:
+        with pytest.raises(SystemExit) as ei:
+            cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
+        return ei.value.code
+
+    assert run() == 1
+    assert "导出目录现在够不着" in capsys.readouterr().err
+    assert md5 in shard_hints.path().read_text()
+
+    disk.mkdir()                               # 接上（里面没有这个会话）：照常清痕迹、退 0
+    assert run() == 0
+    assert md5 not in shard_hints.path().read_text()
+
+
 # ---------- D4 / F6. 任务终态的记账 ----------
 
 def test_a_finish_that_failed_to_persist_keeps_done_and_rows(monkeypatch):

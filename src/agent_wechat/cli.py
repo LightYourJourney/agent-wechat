@@ -1463,17 +1463,18 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
     if not args.yes:
         print("\n未删除任何文件。加 --yes 执行。")
         return 0
-    reports = purge.execute_chat(plan)
-    _render_chat_reports(reports)
-    # 汇总。导出物**按目录去重**（见 _chat_export_dirs），且只数真删掉的那些——失败的那些
-    # 仍占着磁盘，算进「已释放」就是谎报。索引那句必须点明文件不会变小（spec §5.7）：
-    # vec0 只在整块清空时才回收空间，要真回收得 `purge --index` 或重跑 export。
-    freed = {e.export_dir: e.export_size
-             for e, r in zip(plan.entries, reports) if r.export_removed}
-    print(f"\n导出物 {_human_size(sum(freed.values()))} 已释放；"
-          f"索引内 {sum(sum(r.deleted.values()) for r in reports):,} 行已删除"
-          "（**索引文件不会因此变小**，要回收空间得 purge --index 或重跑 export）")
-    res = purge.verify_chat(plan)
+    with purge.chat_claim() as own:
+        reports = purge.execute_chat(plan, own_task=own)
+        _render_chat_reports(reports)
+        # 汇总。导出物**按目录去重**（见 _chat_export_dirs），且只数真删掉的那些——失败的那些
+        # 仍占着磁盘，算进「已释放」就是谎报。索引那句必须点明文件不会变小（spec §5.7）：
+        # vec0 只在整块清空时才回收空间，要真回收得 `purge --index` 或重跑 export。
+        freed = {e.export_dir: e.export_size
+                 for e, r in zip(plan.entries, reports) if r.export_removed}
+        print(f"\n导出物 {_human_size(sum(freed.values()))} 已释放；"
+              f"索引内 {sum(sum(r.deleted.values()) for r in reports):,} 行已删除"
+              "（**索引文件不会因此变小**，要回收空间得 purge --index 或重跑 export）")
+        res = purge.verify_chat(plan)
     print("\n核查：")
     print(_render_chat_residue(res))
     # 判据从「报告」与「核查」两侧各取一份。**今天前两项与后两项互为冗余**（实测：摘掉

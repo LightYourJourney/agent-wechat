@@ -1844,21 +1844,26 @@ def test_purge_chat_plan_lists_each_accounts_export_dir_once_with_its_own_size(
     assert out.count("1.2 MB") == 2 and "2.4 MB" not in out, "每个账号目录各算各的体积"
 
 
-def test_purge_chat_reports_an_undeletable_export_dir_and_exits_1(tmp_path, monkeypatch, capsys):
-    """`ChatReport.export_removed == False` 是「删了但没删掉」的**唯一**信号，
-    必须被用户看见、并因此退 1——Task 6 的安全论证依赖这条通道存在。
-
-    形状取**悬空符号链接**（裁决有意保留的那个不对称）：计划侧走 `exists()` 说「不存在」，
-    而 execute 的 re-check 与 verify 走不跟随链接的判据 → False + 残留。
-    """
+@pytest.fixture
+def undeletable_export(tmp_path, monkeypatch):
+    """`victim` 的导出目录删不掉：目录不可写，里面的文件 unlink 不了。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受 chmod 500 限制")
     home = _isolate(tmp_path, monkeypatch)
     from agent_wechat import messages
-    md5 = messages.md5_of("victim")
-    media = acct_root(home / "media", "a")
-    media.mkdir(parents=True)
-    link = media / md5
-    link.symlink_to(media / "早就没有了")
+    d = acct_root(home / "media", "a") / messages.md5_of("victim")
+    d.mkdir(parents=True)
+    (d / "index.html").write_text("导出物")
     (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
+    d.chmod(0o500)
+    yield d
+    d.chmod(0o700)
+
+
+def test_purge_chat_reports_an_undeletable_export_dir_and_exits_1(undeletable_export, tmp_path,
+                                                                  monkeypatch, capsys):
+    """`ChatReport.export_removed == False` 是「删了但没删掉」的**唯一**信号，
+    必须被用户看见、并因此退 1——Task 6 的安全论证依赖这条通道存在。"""
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1)])
     _contact_tree(tmp_path, monkeypatch, "victim")
@@ -1867,11 +1872,7 @@ def test_purge_chat_reports_an_undeletable_export_dir_and_exits_1(tmp_path, monk
     assert ei.value.code == 1, "导出物没删掉就必须退 1"
     out = capsys.readouterr().out
     assert "导出物" in out and "未能删除" in out, "「删了但没删掉」必须在报告里说出来"
-    assert str(link) in out, "核查那行要点名残留的是哪个目录"
-    # 计划侧那个**有意保留的不对称**（裁决要的）：它走 `exists()`，问的是「有没有内容可删」，
-    # 悬空链接答「没有」——所以计划表说「不存在」，而 execute 报失败、核查列残留。
-    # 谁要是把 plan 侧也改成不跟随链接的判据，这行会红。
-    assert "（不存在）" in out and "—" in out
+    assert f"导出目录仍在：{undeletable_export}" in out, "核查那行要点名残留的是哪个目录"
 
 
 def test_purge_chat_refuses_an_escaping_link_before_deleting_anything(
@@ -1942,7 +1943,8 @@ def test_purge_chat_puts_the_link_count_before_redaction_can_hide_it(
     assert "3 处" in err, f"被 300 字上限剪掉之前，必须先说清有几处：{err!r}"
 
 
-def test_purge_chat_exits_1_even_when_the_check_says_clean(tmp_path, monkeypatch, capsys):
+def test_purge_chat_exits_1_even_when_the_check_says_clean(undeletable_export, tmp_path,
+                                                           monkeypatch, capsys):
     """报告侧那一句**自己**也是退出码的判据（注入式判据，不是真夹具）。
 
     今天 `export_removed == False` 必然伴随核查侧的残留，所以「只信核查」的写法也能过——
@@ -1950,13 +1952,7 @@ def test_purge_chat_exits_1_even_when_the_check_says_clean(tmp_path, monkeypatch
     本特性反复修过的地方。把核查换成一份干净的桩，报告侧那一句就成了唯一的判据：
     摘掉 `all(r.export_removed ...)`，这条必红。
     """
-    home = _isolate(tmp_path, monkeypatch)
-    from agent_wechat import messages, purge
-    md5 = messages.md5_of("victim")
-    media = acct_root(home / "media", "a")
-    media.mkdir(parents=True)
-    (media / md5).symlink_to(media / "早就没有了")
-    (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
+    from agent_wechat import purge
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1)])
     _contact_tree(tmp_path, monkeypatch, "victim")
@@ -1966,6 +1962,33 @@ def test_purge_chat_exits_1_even_when_the_check_says_clean(tmp_path, monkeypatch
         cli.main(["purge", "--chat", "小李", "--account", ACCT, "--all-accounts", "--yes"])
     assert ei.value.code == 1, "报告说导出物没删掉，就不能退 0"
     assert "未能删除" in capsys.readouterr().out
+
+
+def test_purge_chat_checks_the_result_before_letting_writers_back_in(tmp_path, monkeypatch, capsys):
+    """执行完就放开占位的话，等在外面的同步抢在核查之前跑完，会把这个会话的水位线与回看游标写回来，
+    核查就把它们报成没删掉的残留、退 1。"""
+    _isolate(tmp_path, monkeypatch)
+    from agent_wechat import purge, tasks
+    with store.open() as con:
+        store.upsert_batch(con, [_chat_row(1)])
+    _contact_tree(tmp_path, monkeypatch, "victim")
+    let_in = []
+    real = purge.verify_chat
+
+    def verify(plan):
+        try:
+            with tasks.claim("sync"):
+                let_in.append(True)
+        except errors.AgentWeChatError:
+            let_in.append(False)
+        return real(plan)
+
+    monkeypatch.setattr(purge, "verify_chat", verify)
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--all-accounts", "--yes"])
+    assert (ei.value.code, let_in) == (0, [False])
+    with tasks.claim("sync"):                  # 命令结束后照常放行
+        pass
 
 
 def test_purge_excluded_and_undo_do_not_recreate_the_index(tmp_path, monkeypatch, capsys):

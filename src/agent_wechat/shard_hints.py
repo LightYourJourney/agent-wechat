@@ -96,10 +96,12 @@ class ShardHints:
         self._epoch: tuple[str, int] | None = None
 
     def look(self, shard: pathlib.Path, md5: str, before: float) -> Look:
-        """开库之前问一眼。`before` 是不含的时间上界，inf = 不限；有限时首次先把落盘的条目
-        读回来。返回的 `Look` 带着此刻的分片签名，读完交给 `learn`。"""
-        if before != float("inf"):
-            self._load()
+        """开库之前问一眼。`before` 是不含的时间上界，inf = 不限。返回的 `Look` 带着此刻的分片签名，
+        读完交给 `learn`。
+
+        首次先把落盘的条目连同 purge 计数读回来，不管 `before` 是什么：计数要早于本进程学到的一切。
+        晚读的话，期间别的进程 purge 掉的会话会带着新计数被 `flush` 当成刚学到的写回去。"""
+        self._load()
         key = (private.file_sig(shard), md5)
         with self._lock:
             return Look(key, self._below.get(key, float("-inf")) >= before)

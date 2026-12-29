@@ -61,6 +61,12 @@ def _escaping_link(d: pathlib.Path, outside: pathlib.Path):
     return (d / "leak").unlink
 
 
+def _link_to_nothing(d: pathlib.Path, outside: pathlib.Path):
+    """目标现在不在（外置盘没插也是这样）：插回来又在了，删掉链接不等于删掉它。"""
+    (d / "unplugged").symlink_to(outside / "disk" / "secret.txt")
+    return (d / "unplugged").unlink
+
+
 def _hard_link(d: pathlib.Path, outside: pathlib.Path):
     os.link(outside / "secret.txt", d / "second-name")
     return (d / "second-name").unlink
@@ -89,6 +95,7 @@ def _sealed_subdir(d: pathlib.Path, outside: pathlib.Path):
 BLOCKERS = {
     # 名字: (造出来并返回撤掉它的函数, 按范围那条的文案, --chat 那条的文案)
     "escaping_link": (_escaping_link, "待删路径是符号链接", "链接指向待删目录之外"),
+    "link_to_nothing": (_link_to_nothing, "待删路径是符号链接", "链接指向待删目录之外"),
     "hard_link": (_hard_link, "待删路径存在硬链接", "处硬链接"),
     "hard_linked_link": (_hard_linked_link, "待删路径存在硬链接", "处硬链接"),
     "sealed_subdir": (_sealed_subdir, "无法判定待删路径是否为符号链接",
@@ -134,6 +141,36 @@ def test_both_purge_paths_refuse_the_same_blockers(tmp_path, home, blocker, path
     else:
         assert report[0].export_removed is True and not d.exists()
         assert _db_rows()[0] == []
+
+
+# ---------- 整个 media/ 在外置盘上 ----------
+
+def test_no_purge_vouches_for_exports_on_an_unplugged_disk(tmp_path, home):
+    """`media/` 是指到外置盘的链接、盘没插：每个会话目录看起来都「不存在」，照走就报「已删除」、立碑、退 0，
+    而插回来明文还在。"""
+    disk, unplugged = tmp_path / "disk", tmp_path / "unplugged"
+    disk.mkdir()
+    with store.open() as con:
+        store.upsert_batch(con, [mk_row(ACCT, CHAT, 1, "一条消息")])
+    (home / "media").symlink_to(disk, target_is_directory=True)
+    d = purge.chat_export_dir(ACCT, CHAT)
+    d.mkdir(parents=True)
+    (d / "index.html").write_text("导出物")
+    target = [{"account": ACCT, "chat_id": CHAT}]
+    plan, everything = purge.plan_chat(target), purge.plan(frozenset(), all_=True)
+    rows = _db_rows()
+
+    disk.rename(unplugged)
+    for attempt in (lambda: purge.plan_chat(target), lambda: purge.execute_chat(plan)):
+        with pytest.raises(errors.PurgeRefused, match="导出目录现在够不着"):
+            attempt()
+    with pytest.raises(errors.PurgeRefused, match="待删路径是符号链接"):
+        purge.execute(everything)
+    assert _db_rows() == rows and (home / "media").is_symlink()
+
+    unplugged.rename(disk)                     # 插回来：同一份计划照常删干净
+    assert purge.execute_chat(plan)[0].export_removed and not d.exists()
+    assert _db_rows()[0] == []
 
 
 # ---------- 报错里印的第一条 ----------
@@ -205,11 +242,14 @@ def test_blockers_reports_a_link_that_leaves_the_tree(tmp_path):
     assert destroy.blockers([d]) == destroy.Blockers((d / "out",), ())
 
 
-def test_blockers_lets_a_dangling_link_inside_the_tree_through(tmp_path):
+def test_blockers_judges_a_dangling_link_by_where_it_points(tmp_path):
+    """指到树内的：树看得见，确实没有那样东西。指到树外的：看不见，不等于没有。"""
     d = tmp_path / "d"
     d.mkdir()
-    (d / "gone").symlink_to(tmp_path / "nowhere")
+    (d / "inside").symlink_to(d / "nowhere")
     assert destroy.blockers([d]) == destroy.Blockers((), ())
+    (d / "outside").symlink_to(tmp_path / "nowhere")
+    assert destroy.blockers([d]) == destroy.Blockers((d / "outside",), ())
 
 
 def test_blockers_counts_a_link_whose_target_cannot_be_probed(tmp_path):

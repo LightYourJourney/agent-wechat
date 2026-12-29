@@ -90,6 +90,10 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
     accounts = {t["account"] for t in targets}
     left: list[pathlib.Path] = []
     unknown: list[str] = []
+    try:
+        purge.check_export_root()
+    except errors.PurgeRefused as exc:
+        unknown.append(str(exc))
     for t in targets:
         d = purge.chat_export_dir(t["account"], t["chat_id"])
         try:

@@ -52,19 +52,14 @@ def _escapes_roots(link: pathlib.Path, roots: Sequence[pathlib.Path]) -> bool:
 
     判据不是「目标在 home 之外」，而是「本次真正会被 rmtree 删掉的目录删完后，目标还会不会在」：
       · 本身是符号链接的根 `r` **绝不**把 `r.resolve()` 放入合法根集合 `rs`（`rmtree` 不会删除链接目标）；
-      · 目标落在某个非链接删除根内 → 会随 rmtree 一并删掉 → False；
-      · 目标不存在（断链）→ 删掉链接不留东西 → False；
-      · 目标存在且在所有删除根之外、或解析/存在性判定出错 → 无法保证 → True（fail-closed）。
+      · 目标落在某个非链接删除根内 → 会随 rmtree 一并删掉（或本来就没有）→ False；
+      · 目标在所有删除根之外、或解析不了 → 无法保证 → True（fail-closed）。**目标此刻不存在也一样**：
+        外置盘没插时链接就是断的，插回来东西还在。
     """
     try:
         rs = [r.resolve(strict=False) for r in roots if not r.is_symlink()]
         target = link.resolve(strict=False)
     except (OSError, RuntimeError):
-        return True
-    try:
-        if not target.exists():
-            return False      # 断链：目标本就不存在，删掉链接不留任何东西
-    except OSError:
         return True
     return not any(target.is_relative_to(r) for r in rs)
 

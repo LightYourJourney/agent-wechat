@@ -1274,13 +1274,10 @@ def test_an_unreadable_index_page_fails_closed_with_its_own_message(tmp_path, mo
         purge.plan_chat([{"account": "a", "chat_id": VICTIM}])
 
 
-def test_plan_chat_does_not_report_a_dangling_export_symlink_as_removed(tmp_path):
-    """`media/<md5>` 是**悬空符号链接**时：`rmtree` 跟随它、抛 `FileNotFoundError`，
-    而链接本身原封不动（M-B）。
-
-    于是「FileNotFoundError → 成功」这条幂等分支会报「已删除」，核查若用 `exists()`
-    （问「有没有内容」，悬空链接答「没有」）也跟着说干净——**说删了、东西还在、核查说干净**，
-    正是本项目最忌讳的那一类。判据要用 `lstat`（问「这个名字还在吗」）。
+def test_a_dangling_export_symlink_is_never_reported_as_removed(tmp_path):
+    """`media/<md5>` 是**悬空符号链接**时：目标不在不等于没有东西（外置盘没插也是这样），删链接也不删目标，
+    所以动手之前就拒绝，索引与排除清单一个字节不动。核查问的是「这个名字还在吗」（`lstat`），
+    不是「有没有内容」（`exists()`，悬空链接答「没有」）：否则就是说删了、东西还在、核查说干净（M-B）。
     """
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
@@ -1289,9 +1286,12 @@ def test_plan_chat_does_not_report_a_dangling_export_symlink_as_removed(tmp_path
     link = media / VICTIM_MD5
     link.symlink_to(media / "早就没有了")
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
-    report = purge.execute_chat(plan)
-    assert report[0].export_removed is False, "链接还在，就不算删掉"
-    assert os.path.lexists(link), "前提：rmtree 没能删掉这个悬空链接"
+    with pytest.raises(errors.PurgeRefused, match="链接指向待删目录之外"):
+        purge.execute_chat(plan)
+    assert os.path.lexists(link)
+    with store.open() as con:
+        assert store.chat_row_counts(con, "a", VICTIM)["messages"] == 1
+        assert exclusions.count(con) == 0
     res = purge.verify_chat(plan)
     assert res.export_still_there is True
     assert str(link) in cli._render_chat_residue(res)
@@ -1333,28 +1333,23 @@ def test_execute_chat_contains_a_failing_export_recheck(tmp_path, monkeypatch):
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
-    media = acct_root(home / "media", "a"); media.mkdir(parents=True)
-    link = media / VICTIM_MD5
-    link.symlink_to(media / "早就没有了")   # 先让 rmtree 走 ENOENT 那一支
-    # 前提断言（`test_plan_chat_does_not_report_a_dangling_export_symlink_as_removed` 同款）：
-    # 链接没造出来时 rmtree 走的是另一支，这条测试就测不到它要测的那个 handler。
-    assert os.path.lexists(link), "前提：悬空链接确实在盘上"
+    d = acct_root(home / "media", "a") / VICTIM_MD5       # 没导出过：目录本来就不在，走 ENOENT 那一支
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
 
     real = destroy.name_there
     asked: list[pathlib.Path] = []
 
     def boom(p):
-        if p != link:
+        if p != d:
             return real(p)
         asked.append(p)
-        if len(asked) == 1:            # 删之前问「在不在」那一次照实答，才走得到删与回看
+        if len(asked) <= 2:            # 闸门扫树、删之前各问一次「在不在」，照实答才走得到回看
             return real(p)
         raise PermissionError(13, "Permission denied（桩）")
 
     monkeypatch.setattr(destroy, "name_there", boom)
     report = purge.execute_chat(plan)
-    assert len(asked) == 2, "回看那一次必须真的走到"
+    assert len(asked) == 3, "回看那一次必须真的走到"
     assert report[0].export_removed is False, \
         "判不出来 = 没删掉：不许报成功，更不许把裸 OSError 抛出 execute_chat"
 
@@ -1849,7 +1844,7 @@ def test_execute_all_does_not_count_a_failed_path_as_removed(tmp_path, monkeypat
     判据（条目的验收）：`removed ∩ {failed 的路径} == ∅`，且 `removed` 里每个路径都真的不在。
     """
     home = tmp_path / "home"; home.mkdir()
-    (home / "dangling.db").symlink_to("/nonexistent/target")
+    (home / "dangling.db").symlink_to(home / "nonexistent")
     (home / "keep.txt").write_text("x")
     home.chmod(0o500)                                  # 可读可进入、不可写
     monkeypatch.setattr(private, "HOME_DIR", home)
@@ -1967,8 +1962,8 @@ def test_escapes_home_refuses_everything_it_cannot_prove_is_inside(tmp_path):
     或 `strict=False` 任一处改掉，`test_purge.py` 全绿。删错一个文件是不可逆的。
 
     四条各钉一头：
-    ① 树内目标 → False；② 解析到树外 → True；③ 断链 → False（删链接不留东西）；
-    ④ 符号链接环 → True（判不出来就拒绝，且不许裸异常穿出）。
+    ① 树内目标 → False；② 解析到树外 → True；③ 断链按指向哪里判：树内 → False（确实没有东西），
+    树外 → True（外置盘没插时也是断链）；④ 符号链接环 → True（判不出来就拒绝，且不许裸异常穿出）。
     """
     home = tmp_path / "home"
     inside = home / "media"
@@ -1984,9 +1979,12 @@ def test_escapes_home_refuses_everything_it_cannot_prove_is_inside(tmp_path):
     escape.symlink_to(outside)
     assert destroy._escapes_home(escape, home) is True
 
-    broken = inside / "broken"
-    broken.symlink_to(tmp_path / "does-not-exist")
-    assert destroy._escapes_home(broken, home) is False
+    broken_in = inside / "broken-in"
+    broken_in.symlink_to(home / "does-not-exist")
+    assert destroy._escapes_home(broken_in, home) is False
+    broken_out = inside / "broken-out"
+    broken_out.symlink_to(tmp_path / "does-not-exist")
+    assert destroy._escapes_home(broken_out, home) is True
 
     loop = inside / "loop"
     loop.symlink_to(loop)
@@ -1995,25 +1993,6 @@ def test_escapes_home_refuses_everything_it_cannot_prove_is_inside(tmp_path):
     # home 自己不存在时也不许裸异常（`strict=False` 那处）
     missing_home = tmp_path / "not-yet"
     assert destroy._escapes_home(in_tree, missing_home) is True   # 树外 ⇒ 拒绝
-
-
-def test_escapes_home_refuses_when_existence_cannot_be_probed(tmp_path, monkeypatch):
-    """B 阶段（T14）：`_escapes_home` 的 `except OSError: return True`（探测存在性失败
-    ⇒ 判为逃逸）没有用例——删掉或改成 False，删除边界会在「读不到」时放行。
-
-    EACCES 是真实形态（`Path.exists()` 只吞 ENOENT/ENOTDIR/EBADF/ELOOP）。
-    """
-    link = tmp_path / "x"
-    link.write_bytes(b"x")
-    real = pathlib.Path.exists
-
-    def boom(self):
-        raise PermissionError(13, "Permission denied")
-    monkeypatch.setattr(pathlib.Path, "exists", boom)
-    try:
-        assert destroy._escapes_home(link, tmp_path) is True
-    finally:
-        monkeypatch.setattr(pathlib.Path, "exists", real)
 
 
 # ---------- B 复核后的真缺口（§5.4）：purge ----------
