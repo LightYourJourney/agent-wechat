@@ -462,9 +462,9 @@ def test_render_plan_shows_tree_size_for_directory(tmp_path, monkeypatch, capsys
     """目录行必须显示**整树**体积，不能是 inode 自身大小。
 
     这条此前是反过来的（要求目录行印「—」占位）：当时 `PlanItem.size` 对目录取
-    `lstat().st_size`，与 execute 汇总行的 `_tree_size` 差好几个数量级，渲染器只好回避。
+    `lstat().st_size`，与 execute 汇总行的 `destroy.tree_size` 差好几个数量级，渲染器只好回避。
     回避的代价是**最大的一项看不到体积**——media/ 有 10 GB，在那张用户据以说 --yes 的表上
-    看起来无事发生。修法挪到了源头：`_item` 对目录走 `_tree_size`，两处同源，渲染器不必再藏。
+    看起来无事发生。修法挪到了源头：`_item` 对目录走 `destroy.tree_size`，两处同源，渲染器不必再藏。
     """
     home = _isolate(tmp_path, monkeypatch)
     (home / "tmp").mkdir()
@@ -1880,7 +1880,7 @@ def test_purge_chat_refuses_an_escaping_link_before_deleting_anything(
 
     不拒的后果是 false-clean：`rmtree` 把链接当普通条目 unlink、**目标明文原封不动**，
     而运行报「导出物已删除」、核查也报干净——用户以为外面那份没了，它还在。
-    判据与具名范围的目录型产物同源（`_tree_entries` + `_escapes_home`）。
+    判据与具名范围的目录型产物同源（`destroy` 的整树扫描与逃逸判据）。
 
     **判别性**：摘掉 `execute_chat` 开头那道闸门，这条当场红——删除会照常跑完
     （messages 归零、墓碑落库、导出目录消失），只剩树外那份文件还在。
@@ -2024,7 +2024,7 @@ def test_purge_chat_without_an_index_names_the_leftover_export(tmp_path, monkeyp
 
     不说这句，用户会把「没有活消息可删」读成「这个会话在本工具里什么都不剩了」——而那份
     解密后的图/视频/语音（外加双击就能打开的 HTML）还摊在盘上，且本命令这一支一个字节
-    都不会动它。判据走 `purge.name_there`（不跟随符号链接）：这里用**悬空符号链接**钉住
+    都不会动它。判据走 `destroy.name_there`（不跟随符号链接）：这里用**悬空符号链接**钉住
     这一点——`exists()` 会说「不在」，而那个名字确实还在。
     """
     home = _isolate(tmp_path, monkeypatch)

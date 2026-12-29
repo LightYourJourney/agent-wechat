@@ -1016,9 +1016,9 @@ def cmd_purge(args: argparse.Namespace) -> int:
     if plan.manual is not None:
         # 删后一句：index.db 真没了才说「已永久删除」（删失败时它还在，说「已删」就是假话）；
         # 数量是删前那份盘点，不是删后重读。
-        from . import retention, store
+        from . import destroy, retention, store
         try:
-            gone = not purge.name_there(store.DB_PATH)
+            gone = not destroy.name_there(store.DB_PATH)
         except OSError:
             gone = False
         if gone and (note := retention.destroyed_summary(plan.manual)):
@@ -1073,7 +1073,7 @@ def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
     # 而「将删除：」这四个字是这张表唯一的上下文。
     print(f"目标目录：{private.HOME_DIR.resolve()}")
     for i in plan.items:
-        # 目录现在也有整树体积（_item 走 _tree_size），不再印「—」——那张表是用户据以说
+        # 目录现在也有整树体积（_item 走 destroy.tree_size），不再印「—」——那张表是用户据以说
         # --yes 的唯一依据，而「—」让最大的一项（media/，10 GB）看起来无事发生。
         size = _human_size(i.size) if i.exists else "—"
         if i.artifact.kind == "table" and i.exists:

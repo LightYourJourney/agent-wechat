@@ -14,8 +14,8 @@ import pathlib
 
 import pytest
 
-from agent_wechat import (artifacts, derived, errors, exclusions, private, purge, retention, store,
-                          usecases, vector)
+from agent_wechat import (artifacts, derived, destroy, errors, exclusions, private, purge, retention,
+                          store, usecases, vector)
 
 from test_account_scoped_artifacts import A, B, FRIEND, FRIEND_MD5, _purge_seed, _seed, two  # noqa: F401
 from test_retention import (ACCT, CHAT, CHAT2, T0, _export, _fresh_home, _md5, _row,  # noqa: F401
@@ -297,13 +297,13 @@ def test_purge_chat_targets_sees_dangling_link_and_does_not_leak_permission_erro
     assert not d.exists()
     t = usecases.purge_chat_targets(FRIEND, account=A, all_accounts=True)
     assert B in {x["account"] for x in t}
-    real = purge.name_there
+    real = destroy.name_there
 
     def eacces(p):
         if p == d:
             raise PermissionError(13, "Permission denied", str(p))
         return real(p)
-    monkeypatch.setattr(purge, "name_there", eacces)
+    monkeypatch.setattr(destroy, "name_there", eacces)
     with pytest.raises(errors.PurgeRefused):
         usecases.purge_chat_targets(FRIEND, account=A, all_accounts=True)
 

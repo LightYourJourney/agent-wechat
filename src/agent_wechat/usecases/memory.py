@@ -6,8 +6,8 @@ import sqlite3
 
 from typing import TYPE_CHECKING
 
-from .. import (appmsg, artifacts, chat_copies, errors, exclusions, media, messages, migrations,
-                private, store, vector)
+from .. import (appmsg, artifacts, chat_copies, destroy, errors, exclusions, media, messages,
+                migrations, private, store, vector)
 from ..scope import UNRESTRICTED
 from . import _core
 from ._core import NeedConfirm, in_flight
@@ -134,11 +134,10 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
     # 磁盘上有该会话账号目录的账号也算「持有」：`purge --index` 之后索引里没有行，导出物仍在盘上
     held = {r[0] for r in rows}
     export_root = media.export_root()
-    from .. import purge      # 惰性：与 `purge_chat_without_index` 同款，别让每个使用者都载入销毁模块
     try:
         for a in private.account_dirs():
             # 存活判据与删除 / 核查同一个（`name_there`）：悬空链接也算「在」，EACCES 不吞成「不在」
-            if a not in held and purge.name_there(artifacts.chat_dir(export_root, a, md5)):
+            if a not in held and destroy.name_there(artifacts.chat_dir(export_root, a, md5)):
                 held.add(a)
     except OSError as exc:
         raise errors.PurgeRefused(

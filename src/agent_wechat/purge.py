@@ -15,18 +15,16 @@ import errno
 import glob
 import os
 import pathlib
-import shutil
 import sqlite3
 import stat
 import subprocess
 import tempfile
-import time
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 
 from . import artifacts as layout
-from . import (bootstrap, decrypt, errors, exclusions, keys, media, messages, migrations, moments,
-               private, retention, shard_hints, store, tasks, vector)
+from . import (bootstrap, decrypt, destroy, errors, exclusions, keys, media, messages, migrations,
+               moments, private, retention, shard_hints, store, tasks, vector)
 
 _run = subprocess.run          # 模块级替换点（同 account._run）：测试注入桩
 
@@ -210,7 +208,7 @@ def _table_rows(a: Artifact) -> int | None:
     """表产物当前的行数；库文件不在 → None。**只读打开**（`mode=ro`）：plan / verify 都不许
     把库建出来，也不许跑迁移（`store.open()` 两样都做）。表还没建（旧库）算 0 行。
     读不了（损坏 / 权限 / 被锁）原样抛 `sqlite3.Error` / `OSError`，由调用方翻成 PurgeRefused。"""
-    if not name_there(a.path):
+    if not destroy.name_there(a.path):
         return None
     con = sqlite3.connect(private.sqlite_ro_uri(a.path), uri=True)
     try:
@@ -236,7 +234,7 @@ def _purge_table(a: Artifact, failed: list[tuple[pathlib.Path, str]],
     的 ANN 文件随后删掉（同 `--chat`），删不掉的记进 `failed`（行已删掉、照样算删了；核查另由
     `verify` 的 ANN 残留一项报出）。两张表各调一次：第二次通常是空操作，只兜住两步之间新写进来的
     辅助文本。"""
-    if not name_there(a.path):
+    if not destroy.name_there(a.path):
         return False
     parts = a.scope == "parts"
     with _open_index() as con:                       # 加载 sqlite-vec：parts 要碰 vec_chunks
@@ -283,12 +281,12 @@ def _item(a: Artifact) -> PlanItem:
     is_link = a.path.is_symlink()
     # 目录量整树。此前目录一律由渲染器印「—」来回避这件事（inode 大小与整树体积差几个数量级），
     # 代价是**最大的一项看不到体积**——media/ 有 10 GB，印成「—」等于让用户在据以说 --yes 的
-    # 那张表上看不见自己要删掉多少东西。而 execute 汇总行用的正是 _tree_size，两个数字本来就
+    # 那张表上看不见自己要删掉多少东西。而 execute 汇总行用的正是 destroy.tree_size，两个数字本来就
     # 该是同一个（T4 已在 freed 上修过这个错，这是它最后一块残留）。
     # `not is_link` 的理由同 _loose_entry：跟随链接会把**目标**的整树算进来，而删除时 unlink
     # 的只是链接本身，目标是留存的。
     if a.kind == "dir" and not is_link:
-        return PlanItem(a, True, _tree_size(a.path), False)
+        return PlanItem(a, True, destroy.tree_size(a.path), False)
     return PlanItem(a, True, st.st_size, is_link)
 
 
@@ -302,7 +300,7 @@ def _loose_entry(p: pathlib.Path) -> LooseEntry:
     """
     try:
         if p.is_dir() and not p.is_symlink():
-            return LooseEntry(p, _tree_size(p))
+            return LooseEntry(p, destroy.tree_size(p))
         return LooseEntry(p, p.lstat().st_size)
     except OSError:
         return LooseEntry(p, 0)
@@ -330,7 +328,7 @@ def _user_homes() -> tuple[pathlib.Path, ...]:
 
     为什么要 resolve：调用方拿 `home.resolve()` 的**产物**来比，而 `Path.home()` 是未解析的。
     macOS 上 `/tmp → /private/tmp` 恒成立，只解析一边会让两条判据**永远为假**——
-    `_escapes_home` 里同一个错误已经修过（那里注释明写「两边都要解析过才能比」）。
+    符号链接逃逸判据（`destroy._escapes_roots`）同样要两边都解析过才能比。
     """
     raw = {pathlib.Path.home()}
     uids = [os.getuid()]
@@ -550,26 +548,6 @@ def _looks_like_ours(d: pathlib.Path) -> bool:
     return False
 
 
-_PURGING_INFIX = ".purging-"
-
-
-def _purging_leftovers(home: pathlib.Path) -> tuple[pathlib.Path, ...]:
-    """上次 `--all` 中途被打断留下的同级改名目录（`<数据目录名>.purging-*`，见
-    `_remove_home_tree`）。只认真实目录（符号链接不认）；父目录读不了就当没有。"""
-    prefix = home.name + _PURGING_INFIX
-    try:
-        names = sorted(n for n in os.listdir(home.parent) if n.startswith(prefix))
-    except OSError:
-        return ()
-    out = []
-    for n in names:
-        q = home.parent / n
-        with contextlib.suppress(OSError):
-            if stat.S_ISDIR(q.lstat().st_mode):
-                out.append(q)
-    return tuple(out)
-
-
 def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
     """生成删除计划。**纯只读**：不创建、不删除、不写任何东西。
 
@@ -637,7 +615,7 @@ def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
     # 只动可重建的载荷表，不涉及。盘点是只读的（`mode=ro`），失败只让对应项变「未知」，不拦销毁。
     destroys_index = all_ or "index" in scopes
     return PurgePlan(all_=all_, items=items, loose=loose,
-                     leftovers=_purging_leftovers(home) if all_ else (),
+                     leftovers=destroy.leftovers(home) if all_ else (),
                      manual=retention.inventory() if destroys_index else None,
                      gone=(retention.inventory(only=(retention.SOURCE_GONE_KEY,))
                            if not destroys_index and scopes & {"parts", "extras"} else None))
@@ -655,107 +633,8 @@ class PurgeReport:
 
 
 def _remove(item: PlanItem) -> bool:
-    """删除单个产物，返回是否真的删掉了东西。kind 决定 unlink 还是 rmtree——调用方不猜。
-
-    入口重查存在性：CLI 是「先 plan（默认 dry-run）→ 用户确认 → 再 execute」，
-    两步之间产物可能已被删掉，spec §5.1 第 5 步要求这算**成功**而不是失败。
-
-    **判据是 `name_there`，不是 `exists()`**（EA-029）：`exists()` 跟随符号链接，悬空链接
-    答「没有」，于是 `purge --media --yes`（`media/` 是悬空链接）走进上面那条幂等短路——
-    报「已删除 0 项」、退 0，而同一份输出里的核查印 ❌「计划内仍未删除」。模块早就在
-    `verify` / `execute_chat` / CLI 三处收敛到 `name_there`（「这个名字还在不在」），
-    `_remove` 与 CLI 的退出码是这条例外的最后两处——判据只有一处时「报告说删了」与
-    「核查说还在」不可能打架。
-    """
-    if not name_there(item.artifact.path):
-        return False
-    if item.artifact.kind == "file":
-        item.artifact.path.unlink(missing_ok=True)
-    else:
-        shutil.rmtree(item.artifact.path)
-    return True
-
-
-def _escapes_roots(link: pathlib.Path, roots: Sequence[pathlib.Path]) -> bool:
-    """该符号链接的目标**是否会在删掉这些根之后留下东西**，或**判不出来**——后者也返回 True。
-
-    判据不是「目标在 home 之外」，而是「本次真正会被 rmtree 删掉的目录删完后，目标还会不会在」：
-      · 本身是符号链接的根 `r` **绝不**把 `r.resolve()` 放入合法根集合 `rs`（`rmtree` 不会删除链接目标）；
-      · 目标落在某个非链接删除根内 → 会随 rmtree 一并删掉 → False；
-      · 目标不存在（断链）→ 删掉链接不留东西 → False；
-      · 目标存在且在所有删除根之外、或解析/存在性判定出错 → 无法保证 → True（fail-closed）。
-    """
-    try:
-        rs = [r.resolve(strict=False) for r in roots if not r.is_symlink()]
-        target = link.resolve(strict=False)
-    except (OSError, RuntimeError):
-        return True
-    try:
-        if not target.exists():
-            return False      # 断链：目标本就不存在，删掉链接不留任何东西
-    except OSError:
-        return True
-    return not any(target.is_relative_to(r) for r in rs)
-
-
-def _escapes_home(link: pathlib.Path, home: pathlib.Path) -> bool:
-    """整棵 `home` 树版本的逃逸判定（`--all` 及单元测试共用）。"""
-    return _escapes_roots(link, (home,))
-
-
-def _raise_oserror(exc: OSError) -> None:
-    raise exc
-
-
-def _tree_entries(root: pathlib.Path) -> list[pathlib.Path]:
-    """整树的每个条目。指向目录的符号链接也要收——os.walk 把它们放进 dirnames
-    且不跟随（followlinks 默认 False），只遍历 filenames 会漏掉它们。
-
-    根不存在时返回空列表；存在的不可读子目录由 `onerror=_raise_oserror` fail-closed 抛出
-    （外层转为 `PurgeRefused`），避免 `0o000` 子目录内藏匿逃逸符号链接/硬链接。
-    """
-    if not name_there(root):
-        return []
-    out: list[pathlib.Path] = []
-    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_oserror):
-        for name in (*dirnames, *filenames):
-            out.append(pathlib.Path(dirpath) / name)
-    return out
-
-
-def _has_another_name(p: pathlib.Path) -> bool:
-    """这个路径在盘上**还有第二个名字**吗（硬链接）——判不出来也算有。
-
-    与 `_escapes_home` 同一口径：判不出来就别删。**目录恒不适用**：目录的 `st_nlink` 是
-    `2 + 子目录数`，天生 > 1（本机实测 `~/.agent-wechat` 32,151 个**文件**的 nlink 全为 1，
-    所以正常安装不会被误伤）。
-
-    `lstat` 而不是 `stat`：符号链接要按链接**自身**的 nlink 算（链接的 nlink 通常为 1），
-    目标是不是硬链接由目标那条路径自己负责。
-    """
-    try:
-        st = p.lstat()
-    except FileNotFoundError:
-        return False                 # 这个名字本来就不在：没有第二个名字的问题（幂等路径）
-    except OSError:
-        return True                  # 判不出来就别删
-    return not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1
-
-
-def _tree_size(root: pathlib.Path) -> int:
-    """整树的字节数（只读元数据）。供 --all 用：那条路径绕过 items 循环，没有现成体积可加。
-
-    os.walk 默认吞掉遍历中的 OSError——与「部分失败继续」同一语义：算不准的项不计入，
-    不因为一个不可读的子目录就让整次汇报失败。
-    """
-    total = 0
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for name in filenames:
-            try:
-                total += os.lstat(os.path.join(dirpath, name)).st_size
-            except OSError:
-                continue
-    return total
+    """删除单个产物，返回是否真的删掉了东西（幂等与判据见 `destroy.remove`）。"""
+    return destroy.remove(item.artifact.path, item.artifact.kind)
 
 
 def execute(plan: PurgePlan) -> PurgeReport:
@@ -772,7 +651,7 @@ def execute(plan: PurgePlan) -> PurgeReport:
     # 写入者也照常经这条链接登记——不登记的话，期间启动的导出 / 同步会被放行。
     if private.HOME_DIR.exists() and not (plan.all_ and private.HOME_DIR.is_symlink()):
         # 记录进 claim 前的整树体积（供 --all 计算 freed，不把本次 claim 临时写入的 tasks.json 算进去）
-        pre_size = _tree_size(private.HOME_DIR) if plan.all_ else 0
+        pre_size = destroy.tree_size(private.HOME_DIR) if plan.all_ else 0
         with contextlib.ExitStack() as stack:
             # **只容忍「登记不进注册表」**（写不动）：那时没有互斥、照常删。读不出来（损坏 / 无权限）
             # 不在此列——看不见别的进程的在飞任务，fail closed（`tasks.registry_unreadable`）。
@@ -803,48 +682,28 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
     # 符号链接检查在 **execute 时刻**重算，不用 plan 时刻的 i.is_symlink：CLI 是
     # 「先 plan（dry-run）→ 用户确认 → 再 execute」，这个窗口内路径被换成链接就漏掉了。
     try:
-        dir_roots = tuple(i.artifact.path for i in files if i.artifact.kind == "dir")
-        links = [i.artifact.path for i in files
-                 if i.artifact.path.is_symlink()
-                 and (_escapes_home(i.artifact.path, private.HOME_DIR)
-                      if plan.all_
-                      else (i.artifact.kind == "file"
-                            or _escapes_roots(i.artifact.path, dir_roots)))]
-        hard: list[pathlib.Path] = [
-            i.artifact.path for i in files
-            if not plan.all_ and i.artifact.kind == "file"
-            and _has_another_name(i.artifact.path)]
         if plan.all_:
-            # `--all` 扫整棵 HOME_DIR 即可，不再对具名子目录重复做第二遍 os.walk
-            for p in _tree_entries(private.HOME_DIR):
-                if p.is_symlink():
-                    if _escapes_home(p, private.HOME_DIR):
-                        links.append(p)
-                elif _has_another_name(p):
-                    hard.append(p)
-            if private.HOME_DIR.is_symlink():
-                links.append(private.HOME_DIR)
+            # `--all` 删的是整棵 HOME_DIR：扫整棵树即可，具名子目录不再单独走第二遍
+            found = destroy.blockers_in_tree(private.HOME_DIR,
+                                             first=[i.artifact.path for i in files])
+            links = found.links
         else:
-            for i in files:
-                if i.artifact.kind != "dir" or i.artifact.path.is_symlink():
-                    continue
-                for p in _tree_entries(i.artifact.path):
-                    if p.is_symlink():
-                        if _escapes_roots(p, dir_roots):
-                            links.append(p)
-                    elif _has_another_name(p):
-                        hard.append(p)
+            named = [i.artifact.path for i in files]
+            found = destroy.blockers(
+                [i.artifact.path for i in files if i.artifact.kind == "dir"],
+                [i.artifact.path for i in files if i.artifact.kind == "file"])
+            # 报错只印第一条：待删路径本身（用户认得出是哪个范围）排在树内条目之前
+            links = sorted(found.links, key=lambda p: p not in named)
     except OSError as exc:
         raise errors.PurgeRefused(
             f"无法判定待删路径是否为符号链接，拒绝删除：{exc}",
             hint="请先修正权限（父目录需要读 + 进入权限），再重试") from exc
-    links = list(dict.fromkeys(links))     # 同一路径可能既在 items 又在树扫描里，去重
     if links:
         raise errors.PurgeRefused(
             f"待删路径是符号链接，共 {len(links)} 处，拒绝删除：{links[0]}"
             + (f"（另有 {len(links) - 1} 处）" if len(links) > 1 else ""),
             hint="删链接不会删目标，会造成「已清干净」的假象；请手工处理")
-    hard = list(dict.fromkeys(hard))
+    hard = found.hard
     if hard:
         raise errors.PurgeRefused(
             f"待删路径存在硬链接，共 {len(hard)} 处（同一个 inode 还有别的名字），"
@@ -881,13 +740,13 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
     if not plan.all_:
         for item in files:
             try:
-                if not item.exists and not name_there(item.artifact.path):
+                if not item.exists and not destroy.name_there(item.artifact.path):
                     continue
             except OSError as exc:
                 failed.append((item.artifact.path, str(exc)))
                 continue
             try:
-                size = _tree_size(item.artifact.path) if item.artifact.kind == "dir" else (
+                size = destroy.tree_size(item.artifact.path) if item.artifact.kind == "dir" else (
                     item.size if item.exists else item.artifact.path.lstat().st_size)
                 if not _remove(item):
                     continue
@@ -909,12 +768,17 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
     home_removed = False
     if plan.all_:
         # 先取上次遗留的改名目录：本次改名出来的那个（删失败时）不在其中，留给核查去报
-        stale = _purging_leftovers(private.HOME_DIR)
+        stale = destroy.leftovers(private.HOME_DIR)
+        # 任务注册表与它的锁最后删（只在它们直属数据目录时）：别的写入者入场时（`tasks.claim` /
+        # `tasks.start`）靠注册表里那条 purge 记录拒绝。改名失败退回原地删时，这条记录得在整个
+        # 删除期间一直在，否则别的进程读到空注册表就被放行，往半删的目录里写。
+        last = [p.name for p in (tasks.TASKS_FILE, tasks.lock_file())
+                if p.parent == private.HOME_DIR]
         if private.HOME_DIR.exists():
-            freed = pre_size if pre_size is not None else _tree_size(private.HOME_DIR)
+            freed = pre_size if pre_size is not None else destroy.tree_size(private.HOME_DIR)
             shown = ([i.artifact.path for i in plan.items if i.exists]
                      + [e.path for e in plan.loose])
-            root = _remove_home_tree(private.HOME_DIR, failed)
+            root = destroy.remove_tree(private.HOME_DIR, failed, last=last)
 
             def moved(p: pathlib.Path) -> pathlib.Path:
                 # 计划里的路径是改名前的；改名成功后它们（若还在）在 root 之下
@@ -923,20 +787,20 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
                 except ValueError:
                     return p
             if root.exists():
-                freed = max(0, freed - _tree_size(root))
+                freed = max(0, freed - destroy.tree_size(root))
             failed_paths = {p for p, _ in failed}
             removed = []
             for p in shown:
                 if moved(p) in failed_paths:
                     continue
                 try:
-                    if not name_there(moved(p)):
+                    if not destroy.name_there(moved(p)):
                         removed.append(p)
                 except OSError:
                     continue
             try:
                 # 改名成功时看的是改名后的那棵树：之后进场的写入者新建的数据目录不算没删掉
-                home_removed = not name_there(root)
+                home_removed = not destroy.name_there(root)
             except OSError:
                 home_removed = False
         for left in stale:
@@ -944,117 +808,17 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
                 if not _looks_like_ours(left):
                     failed.append((left, "看起来不是本工具的数据目录，未删除（请手工确认）"))
                     continue
-                size = _tree_size(left)
+                size = destroy.tree_size(left)
             except OSError as exc:
                 failed.append((left, str(exc)))
                 continue
-            _remove_tree_by_fd(left, failed)
+            destroy.remove_leftover(left, failed, last=last)
             with contextlib.suppress(OSError):
-                if not name_there(left):
+                if not destroy.name_there(left):
                     removed.append(left)
                     freed += size
     return PurgeReport(tuple(removed), tuple(failed), freed, home_removed,
                        tuple(sorted(ann_affected)))
-
-
-def _remove_home_tree(home: pathlib.Path,
-                      failed: list[tuple[pathlib.Path, str]]) -> pathlib.Path:
-    """`--all` 的整树删除：**先把数据目录原子改名为同级的 `<名>.purging-<pid>-<ns>`，再删**。
-    返回最后要删的那棵树的根（改名成功时是改名后的目录，否则是 `home`），供调用方核对。
-
-    改名之前，别的写入者入场时（`tasks.claim` / `tasks.start`）靠 tasks.json 里那条 purge 记录
-    拒绝；改名之后再进场的写入者看到数据目录不在，建的是一个全新的目录——那是 purge 之后的
-    正常数据，不会写进正在删的树，也不会让收尾的 rmdir 失败。改名失败（父目录不可写等）时退回
-    原地删：tasks.json 与它的锁文件**最后删**（删除期间那条记录一直在）。中途被打断留下的
-    改名目录由下次 `--all` 清掉（`_purging_leftovers`）。
-
-    **按目录 fd 删，不按路径删**：安全检查到这里之间隔着 lsof（窗口可达 15 s），这期间数据目录
-    被换成符号链接时，逐条路径删会跟随链接、清空链接目标。`O_NOFOLLOW` 打开拿到 fd 之后，改名
-    再核对改名出去的正是这个 fd 指的目录（不是就改回去、一个字节都不删），列条目与删除都相对
-    这个 fd（`dir_fd=`）；打开就遇到链接（ELOOP）时记进 `failed`，一个字节都不删。
-    部分失败不中止（同 `rmtree` 的 onexc 语义），逐条记进 `failed`。
-    """
-    try:
-        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
-        failed.append((home, str(exc)))
-        return home
-    try:
-        root = _rename_aside(home, fd, failed)
-        if root is None:
-            return home
-        _clear_dir_fd(fd, root, failed)
-    finally:
-        os.close(fd)
-    try:
-        root.rmdir()      # rmdir 不跟随末级链接（是链接时 ENOTDIR），照实进 failed
-    except OSError as exc:
-        failed.append((root, str(exc)))
-    return root
-
-
-def _rename_aside(home: pathlib.Path, fd: int,
-                  failed: list[tuple[pathlib.Path, str]]) -> pathlib.Path | None:
-    """把 `home` 改名到同级临时名并核对身份。返回要删的树根；身份不符 → 改回去并返回 None。"""
-    tmp = home.with_name(f"{home.name}{_PURGING_INFIX}{os.getpid()}-{time.time_ns()}")
-    try:
-        os.rename(home, tmp)
-    except OSError:
-        return home                       # 退回原地删
-    try:
-        st, fst = os.lstat(tmp), os.fstat(fd)
-        same = (st.st_dev, st.st_ino) == (fst.st_dev, fst.st_ino)
-    except OSError:
-        same = False
-    if same:
-        return tmp
-    # 改名改走的不是刚才打开并检查过的那个目录（期间被替换了）：改回去，一个字节都不删
-    with contextlib.suppress(OSError):
-        os.rename(tmp, home)
-    failed.append((home, "数据目录在检查与删除之间被替换，未删除"))
-    return None
-
-
-def _clear_dir_fd(fd: int, root: pathlib.Path,
-                  failed: list[tuple[pathlib.Path, str]]) -> None:
-    """删掉 fd 所指目录里的全部条目（相对 fd，不跟随链接）；任务注册表最后删。"""
-    def onexc(_fn: object, p: str | os.PathLike, exc: BaseException) -> None:
-        q = pathlib.Path(p)
-        failed.append((q if q.is_absolute() else root / q, str(exc)))
-
-    last = [p.name for p in (tasks.TASKS_FILE, tasks.lock_file())
-            if p.parent == private.HOME_DIR]
-    try:
-        with os.scandir(fd) as it:
-            names = sorted(e.name for e in it)
-    except OSError as exc:
-        failed.append((root, str(exc)))
-        return
-    for name in [n for n in names if n not in last] + [n for n in last if n in names]:
-        try:
-            if stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
-                shutil.rmtree(name, dir_fd=fd, onexc=onexc)
-            else:
-                os.unlink(name, dir_fd=fd)       # 文件与符号链接：只删名字，不跟随
-        except OSError as exc:
-            onexc(None, name, exc)
-
-
-def _remove_tree_by_fd(root: pathlib.Path, failed: list[tuple[pathlib.Path, str]]) -> None:
-    """不改名的整树删除（清上次遗留的改名目录用）：O_NOFOLLOW 打开、按 fd 清空、再 rmdir。"""
-    try:
-        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
-        failed.append((root, str(exc)))
-        return
-    try:
-        _clear_dir_fd(fd, root, failed)
-    finally:
-        os.close(fd)
-    try:
-        root.rmdir()
-    except OSError as exc:
-        failed.append((root, str(exc)))
 
 
 @dataclass(frozen=True)
@@ -1091,7 +855,7 @@ def _ann_left(db: pathlib.Path, accounts: Iterable[str] | None = None) -> list[s
     所有账号（兼容直接调 `verify` 的调用方）；给了列表就只看这些账号，不把别的账号早先留下的
     旧残留算进来。
     **只读打开**（同 `_table_rows`）；库不在（同时给了 `--index`）就无从对照，不报。"""
-    if not name_there(db):
+    if not destroy.name_there(db):
         return []
     try:
         con = sqlite3.connect(private.sqlite_ro_uri(db), uri=True)
@@ -1124,14 +888,14 @@ def verify(plan: PurgePlan, *, parts_accounts: Iterable[str] | None = None) -> R
                + [e.path for e in plan.loose])
     if plan.all_:
         # 改名后没删完的树（本次的或更早的）：都算计划内仍未删除
-        planned += [p for p in _purging_leftovers(private.HOME_DIR) if p not in planned]
+        planned += [p for p in destroy.leftovers(private.HOME_DIR) if p not in planned]
     # 判据收敛到 `name_there`（模块里只留一个存活判据）：它不跟随符号链接（断链也算残留
     # ——`exists()` 会把「链接还在」判成「已删除」，在这门专门用来抓假象的字段里制造假象），
     # 也不把 `OSError` 吞成 False（`os.path.lexists` 会：父目录不可搜索时它会对残留报
     # 「不在」，同样是假象，M-4）。它抛出的 `OSError` 就地翻成 `PurgeRefused`——「核查不了」
     # 与「核查通过」必须分开，core 层也不许裸穿（同 `verify_chat`）。
     try:
-        not_removed = tuple(p for p in planned if name_there(p))
+        not_removed = tuple(p for p in planned if destroy.name_there(p))
     except OSError as exc:
         raise errors.PurgeRefused(
             f"核查失败，本次结果不可信：{exc}",
@@ -1288,27 +1052,6 @@ class ChatResidue:
         return self.tombstone_written >= self.tombstone_expected
 
 
-
-def name_there(p: pathlib.Path) -> bool:
-    """**这个路径名还在吗**——不跟随符号链接（悬空链接也算在），判不出来就抛。
-
-    与 `exists()` 的分工：`exists()` 问「有没有内容」，悬空链接答「没有」，于是「说删了、
-    链接还在、核查说干净」这种假象就成立了；这里问的是「这个名字还在不在」。
-    与 `os.path.lexists()` 的分工：那个把 OSError 吞成 False——父目录不可搜索（EACCES）
-    时它会对残留报「不在」，同样是假象。走 `Path.lstat()`（EACCES 会抛，由调用方的
-    try 翻成 PurgeRefused），只有真的没有这个名字才返回 False。
-
-    **公开**（此前叫 `_name_there`）：入口层已经在消费它了——`purge --chat` 在索引库不在
-    的那条路上要判导出物在不在，而它必须与核查、与删除用的是**同一个**存活判据（CLI 另写
-    一套 `exists()` 就会把悬空链接读成「已删除」）。私有名是谎，改成公开。
-    """
-    try:
-        p.lstat()
-    except FileNotFoundError:
-        return False
-    return True
-
-
 def chat_export_dir(account: str, chat_id: str) -> pathlib.Path:
     """该账号下该会话的导出物目录：`media.export_root() / <账号目录> / md5(chat_id)`。
 
@@ -1415,9 +1158,9 @@ def _check_export_dir_is_sane(d: pathlib.Path) -> None:
 
     `_check_export_root_is_sane` 只判 `media/` 根；ADR-0004 在根与会话目录之间加了账号目录这一层，
     它若被换成指向容器的链接，`rmtree(media/<账号目录>/<md5>)` 会顺着它删进微信的同名目录，而
-    `_escaping_links` 只看会话目录自身及其内部、不查父级。非容器的链接也一并拒绝：删进去的东西
+    链接闸门只看会话目录自身及其内部、不查父级。非容器的链接也一并拒绝：删进去的东西
     无法证明在本工具的范围内。旧布局目录的父级就是 `media/` 根，根的链接由上面那道闸判。
-    只补不放：根闸门与 `_escaping_links` 照旧。"""
+    只补不放：根闸门与链接闸门照旧。"""
     verdict = private.container_verdict(d)
     if verdict is True:
         raise errors.PurgeRefused(
@@ -1451,7 +1194,7 @@ def unlisted_namespace_dirs(chat_ids: Iterable[str],
             continue
         for md5 in md5s:
             d = root / name / private.safe_part(md5)
-            if d not in skip and name_there(d):
+            if d not in skip and destroy.name_there(d):
                 out.append(d)
     return tuple(out)
 
@@ -1498,7 +1241,7 @@ def plan_chat(resolved: list[dict], *, cross_account: bool = False) -> ChatPlan:
             exists = d.exists()
             entries.append(ChatEntry(
                 item["account"], item["chat_id"], md5, counts, counts["messages"],
-                d, exists, _tree_size(d) if exists and not d.is_symlink() else 0))
+                d, exists, destroy.tree_size(d) if exists and not d.is_symlink() else 0))
         chat_ids = [e.chat_id for e in entries]
         other_ns = (unlisted_namespace_dirs(chat_ids, (e.export_dir for e in entries))
                     if cross_account else ())
@@ -1517,7 +1260,7 @@ def plan_chat(resolved: list[dict], *, cross_account: bool = False) -> ChatPlan:
         # 契约），所以在模块边界翻，并点名**哪一步**失败。
         # EA-074 之后 `store.connect()` 会把建立段的 sqlite 错误先翻成 `IndexUnavailable`
         # ——那也是「读不了」，在同一处一并翻（`__cause__` 保持最深那层病因）。
-        # `exists()` / `_tree_size()` 也在 try 里：`media/` 父目录不可搜索时 pathlib 抛 EACCES
+        # `exists()` / `destroy.tree_size()` 也在 try 里：`media/` 父目录不可搜索时 pathlib 抛 EACCES
         # （EACCES 不在它忽略的 errno 里），同样不许裸穿。
         raise errors.PurgeRefused(
             f"读取索引失败，未生成销毁计划：{exc}",
@@ -1549,45 +1292,6 @@ def _write_tombstone(con: sqlite3.Connection, account: str, chat_id: str) -> int
             + exclusions.add_from_side_tables(con, account, chat_id))
 
 
-def _escaping_links(plan: ChatPlan, _home: pathlib.Path | None = None) -> list[pathlib.Path]:
-    """导出物里**删完之后还会留下东西**的链接（判不出来也算）——按目录去重。
-
-    判据的根是**本次要删的各 `export_dir`**（不是 `HOME_DIR`）：目标逃出这批实际删除目录
-    （含指向 `HOME_DIR` 下其他保留目录，或根本身是非悬空符号链接）一律拒绝。
-    保留可选参数 `_home` 兼容既有单测调用签名。
-    """
-    out: list[pathlib.Path] = []
-    # 本次要删的各目录（账号目录；`cross_account` 时含旧布局目录）：同一棵树只扫一遍。
-    roots = _export_roots(plan)
-    for d in roots:
-        if d.is_symlink():
-            # 根是链接时不再往下走：`os.walk` 会**跟随**它，列出来的全是目标的内部条目。
-            if _escapes_roots(d, roots):
-                out.append(d)
-            continue
-        out += [p for p in _tree_entries(d) if p.is_symlink() and _escapes_roots(p, roots)]
-    return out
-
-
-def _hardlinked_entries(plan: ChatPlan) -> list[pathlib.Path]:
-    """导出树里**还有第二个名字**的条目（硬链接）——`execute_chat` 的闸门之一（EA-030）。
-
-    `rmtree` 删的是目录项：同 inode 的另一个名字不受影响，而报告（`export_removed=True`）
-    与核查（`export_still_there=False`）都会说「清干净了」。判据、取舍与产物轴同源
-    （`_has_another_name`：只判文件，目录的 `st_nlink` 天生 > 1）。
-
-    **导出树那一侧不设「树内目标」那样的例外**：硬链接没有「目标」——两个名字是平的，
-    谁也说不准另一个是不是也在删除面里（`--chat` 的删除面只有 `media/<md5>/`，而另一个
-    名字按定义在树外才构成问题；在树内的情形见 `--all` 那条的取舍说明）。
-    """
-    out: list[pathlib.Path] = []
-    for d in _export_roots(plan):
-        if d.is_symlink():
-            continue              # 根是链接时 `os.walk` 会跟随它，列出来的是目标的内部条目
-        out += [p for p in _tree_entries(d) if _has_another_name(p)]
-    return out
-
-
 def _link_target(link: pathlib.Path) -> str:
     """链接指向哪里——**只用于错误消息**。读不出来就照实说，不猜。"""
     try:
@@ -1600,23 +1304,15 @@ def _remove_export_dir(d: pathlib.Path) -> bool:
     """删一个导出目录，返回「这个名字现在不在了」。**幂等**：目录不在了也算成功（沿用既有约定
     「计划生成后已被删掉」= 成功）。部分失败不抛：返回 False，由调用方逐条报告、退 1。"""
     try:
-        shutil.rmtree(d)
-        return True
-    except FileNotFoundError:
-        # 「不在了」有两种：真的删掉了（幂等成功），以及 `d` 是**悬空符号链接**
-        # ——`rmtree` 会**跟随**它、报 FileNotFoundError，而链接本身原封不动。后者必须报
-        # False：它是残留，报成功就是「说删了、东西还在」，随后核查还会跟着说干净。
-        #
-        # 这次 re-check **自己抛的 OSError 不会被下面那个兄弟处理器接住**：Python 里
-        # 处理器内抛出的异常不走同一 try 的同级 handler。所以就地兜住、按同一口径记 False
-        # ——否则父目录在这两步之间变得不可搜索（EACCES）或不再是目录（NotADirectoryError）
-        # 时，同一个错误从 `rmtree` 来是 `removed = False`、从 `lstat` 来却是裸 OSError
-        # 穿透出去（违反「core 层只抛项目异常」）。
-        try:
-            return not name_there(d)
-        except OSError:
-            return False
+        with contextlib.suppress(FileNotFoundError):
+            if destroy.remove(d, "dir"):
+                return True
+        # 「不在了」有两种：真的没有这个名字，以及 `d` 是**悬空符号链接**——`rmtree` 会
+        # **跟随**它、报 FileNotFoundError，而链接本身原封不动。后者必须报 False：它是残留，
+        # 报成功就是「说删了、东西还在」，随后核查还会跟着说干净。
+        return not destroy.name_there(d)
     except OSError:
+        # 删不动，或连名字在不在都判不出来（父目录不可搜索等）：一律按没删掉
         return False
 
 
@@ -1694,12 +1390,13 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
     try:
         for d in _export_roots(plan):
             _check_export_dir_is_sane(d)
-        links = _escaping_links(plan)
-        hard = _hardlinked_entries(plan)
+        # 删除根是本次要删的各导出目录（不是 `HOME_DIR`）：指到别的保留目录也算逃出去
+        found = destroy.blockers(_export_roots(plan))
     except OSError as exc:
         raise errors.PurgeRefused(
             f"无法判定导出目录里的链接状态，拒绝删除：{exc}",
             hint="请先修正目录权限后重试") from exc
+    links, hard = found.links, found.hard
     if links:
         raise errors.PurgeRefused(
             f"导出目录里有 {len(links)} 处链接指向待删目录之外，拒绝删除："
@@ -1930,18 +1627,18 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
         # 这里问的是「这个名字还在吗」，不是「有没有内容」。
         # 它必须在 try 里：父目录不可搜索时 `lstat` 抛 EACCES（EACCES 不在 pathlib 忽略的
         # errno 里），那也要翻成 PurgeRefused，不许裸穿、更不许被吞成「不在」。
-        surviving = tuple(d for d in _export_roots(plan) if name_there(d))
+        surviving = tuple(d for d in _export_roots(plan) if destroy.name_there(d))
         # 不在授权范围内、故意没动的旧布局目录：只提示，不算残留
         # 旧总目录页同口径：计划表会印它「不会删除」，核查也得说「没动」（重算当下是否仍列着本会话）
         untouched: tuple[pathlib.Path, ...] = ()
         if not plan.cross_account:
-            untouched = tuple(d for d in plan.legacy_dirs if name_there(d))
+            untouched = tuple(d for d in plan.legacy_dirs if destroy.name_there(d))
             legacy_page = legacy_index_page_listing(e.chat_id for e in plan.entries)
-            if legacy_page is not None and name_there(legacy_page):
+            if legacy_page is not None and destroy.name_there(legacy_page):
                 untouched += (legacy_page,)
         # 重算当下总目录页（含 plan→execute 期间新建或未能删除的符号链接页）
         for live_index in _live_index_pages(plan):
-            if name_there(live_index):
+            if destroy.name_there(live_index):
                 leftover.append(f"总目录页 {live_index}")
         leftover += chat_trace_residue((e.chat_id for e in plan.entries),
                                        {e.account for e in plan.entries})

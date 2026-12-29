@@ -10,7 +10,7 @@ import pathlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from .. import errors, store, tasks, vector
+from .. import destroy, errors, store, tasks, vector
 from . import _core
 from . import chat as uc_chat
 from ._core import Degradation, ExportPlan, to_accounts
@@ -75,7 +75,7 @@ class IndexlessChatPurge:
 
 def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
                              cross_account: bool = False) -> IndexlessChatPurge:
-    """判据全走 purge 的那一份（`chat_export_dir` / `name_there` / `index_page_listing`）：
+    """判据与 `purge` 同一份（`chat_export_dir` / `index_page_listing` 与 `destroy.name_there`）：
     不跟随符号链接、不把 EACCES 吞成「不在」，入口不另写一套存活判据。
 
     只看**被选账号**（`targets` 的账号）的导出物；旧布局目录（归属不明）仅 `cross_account`
@@ -93,7 +93,7 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
     for t in targets:
         d = purge.chat_export_dir(t["account"], t["chat_id"])
         try:
-            if purge.name_there(d):
+            if destroy.name_there(d):
                 left.append(d)
         except OSError as exc:
             unknown.append(f"{d}（{exc}）")

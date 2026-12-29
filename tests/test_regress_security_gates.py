@@ -20,6 +20,7 @@ from agent_wechat import (
     chat_text,
     cli,
     derived,
+    destroy,
     errors,
     mcp_server,
     messages,
@@ -93,20 +94,20 @@ def test_purge_escapes_roots_rejects_symlinked_root_to_outside_or_sibling(tmp_pa
     media_link = home / "media"
     media_link.symlink_to(outside)
     # 根本身是指向外部目录的符号链接：绝不可把它的 resolve 目标加入合法根集合
-    assert purge._escapes_roots(media_link, (media_link,)) is True
+    assert destroy._escapes_roots(media_link, (media_link,)) is True
 
     # 具名目录内的软链指向同 HOME 下的保留目录：必须判为逃逸
     real_tmp = home / "tmp"
     real_tmp.mkdir()
     cross = real_tmp / "leak"
     cross.symlink_to(kept)
-    assert purge._escapes_roots(cross, (real_tmp,)) is True
+    assert destroy._escapes_roots(cross, (real_tmp,)) is True
     # 同一子树内部链接放行
     inner = real_tmp / "sub"
     inner.mkdir()
     ok_link = real_tmp / "ok"
     ok_link.symlink_to(inner)
-    assert purge._escapes_roots(ok_link, (real_tmp,)) is False
+    assert destroy._escapes_roots(ok_link, (real_tmp,)) is False
 
 
 def test_purge_all_with_tasks_claim_does_not_recreate_home_dir(tmp_path, monkeypatch):
@@ -159,7 +160,7 @@ def test_purge_tree_entries_fail_closed_on_unreadable_subdir(tmp_path):
     sub.chmod(0o000)
     try:
         with pytest.raises(OSError):
-            purge._tree_entries(root)
+            destroy._tree_entries(root)
     finally:
         sub.chmod(0o700)
 

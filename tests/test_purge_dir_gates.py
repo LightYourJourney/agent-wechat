@@ -14,8 +14,8 @@ import time
 
 import pytest
 
-from agent_wechat import (cli, errors, exclusions, messages, private, purge, shard_hints, store,
-                          sync, tasks)
+from agent_wechat import (cli, destroy, errors, exclusions, messages, private, purge, shard_hints,
+                          store, sync, tasks)
 
 from test_cli import ACCT, _contact_tree, _isolate
 from test_purge_registry import _redirect
@@ -77,7 +77,7 @@ def test_remove_home_tree_still_deletes_everything_with_registry_last(tmp_path, 
 
     monkeypatch.setattr(os, "unlink", spy)
     failed: list = []
-    purge._remove_home_tree(home, failed)
+    destroy.remove_tree(home, failed, last=[tasks.TASKS_FILE.name, tasks.lock_file().name])
 
     assert not failed, failed
     assert not os.path.lexists(home)
@@ -113,7 +113,7 @@ def test_tmp_scope_under_a_system_parent_is_refused(raw, monkeypatch):
     if not (pathlib.Path(raw) / "tmp").is_dir():
         pytest.skip("本机没有这种拼写")
     monkeypatch.setattr(private, "HOME_DIR", pathlib.Path(raw))
-    monkeypatch.setattr(purge, "_tree_size", lambda p: 0)    # 修前别去量整个系统 tmp
+    monkeypatch.setattr(destroy, "tree_size", lambda p: 0)    # 修前别去量整个系统 tmp
     with pytest.raises(errors.PurgeRefused, match="系统或共享目录"):
         purge.plan(frozenset({"tmp"}))
 
