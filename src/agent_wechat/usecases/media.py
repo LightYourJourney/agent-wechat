@@ -83,7 +83,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
             if "video" in kinds or "sticker" in kinds:
                 # 视频与贴纸的**归属**需要索引（语音走 media_*.db）。索引不存在时先摘掉它们：
                 # 不能走 `store.open()`——那会在空数据目录里凭空建出空 index.db。
-                if not store.DB_PATH.exists():
+                if not store.index_exists():
                     index_note = "本地索引还不存在"
                     kinds_to_export = [k for k in kinds if k not in ("video", "sticker")]
                 else:
@@ -98,7 +98,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
             elif "image" in kinds:
                 # 只导图片时仍要读 `media_refs` 计 `image.missing`：只读连接，索引不存在就不打开
                 # （不在空目录里建库），按「计数不可用」降级。
-                if not store.DB_PATH.exists():
+                if not store.index_exists():
                     index_note = "本地索引还不存在"
                 else:
                     try:

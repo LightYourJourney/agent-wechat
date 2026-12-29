@@ -377,6 +377,7 @@ def test_account_cached_pids_does_not_cache_empty(monkeypatch):
 def test_sync_launchd_plist_escapes_xml_special_chars(tmp_path, monkeypatch):
     odd = tmp_path / "a&b<c>"
     monkeypatch.setattr(private, "HOME_DIR", odd)
+    monkeypatch.setattr(account, "resolve_account", lambda a: a)     # 只看转义，不管账号在不在
     xml_text = sync.launchd_plist(account="acct&1<2>", interval_minutes=15)
     parsed = plistlib.loads(xml_text.encode("utf-8"))
     assert parsed["ProgramArguments"][-1] == "acct&1<2>"

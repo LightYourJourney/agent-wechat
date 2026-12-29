@@ -340,7 +340,9 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | `disk_error` | 磁盘错误（EIO/ENOSPC 等） | 修磁盘/权限后重跑 |
 | `failed` | 未预期异常（详情带类型） | 看 `detail` 后重跑；持续失败请报 issue |
 
-`agent-wechat doctor` 只读、不建库：先看它的 `problems` 数组，再按上面的表处置。
+`agent-wechat doctor` 只读、不建库：先看它的 `problems` 数组，再按上面的表处置。读不出来的项给 `null`（例如 `disk.free_bytes`、
+数据目录进不去时的 `index.exists`、微信目录进不去时的 `wechat`），原因在 `problems` 里；`--account` 写错（本机目录与索引里都没有）时
+`problems` 会列出已知的账号。同步被 Ctrl-C 打断过的，`problems` 说「上次同步不完整：被中断」，重跑一次即可。
 `problems` 里出现「FTS 行数不一致」时，重跑一次导出即可重建；出现「首次导出的 FTS 批量
 重建被中断」时不用管——那是上次导出中途被杀留下的标记，下一次以读写方式打开索引（`export` /
 `sync` 等写命令）会自动补建（约每 10 万条 1 秒）；只读检索 / MCP 只读工具与 `doctor` 本身只读、

@@ -32,6 +32,7 @@ from . import account as account_mod
 from . import decrypt, errors, export, keys, migrations, private, store, tasks, vector
 
 MIN_FREE_BYTES = 200 * 1024 * 1024        # 同步前至少留 200 MB
+MAX_INTERVAL_MINUTES = 525600             # 一年：再大多半是写错了单位，天文数字还会让 plist 序列化溢出
 LOCK_NAME = "sync.lock"
 LOG_NAME = "sync.log"
 LAUNCHD_LOGS = ("sync.launchd.out.log", "sync.launchd.err.log")
@@ -70,8 +71,10 @@ def is_incomplete(state: Mapping[str, Any] | None) -> bool:
     stats 是 JSON 文本，坏了 / 不是对象按「没有跳过」。"""
     if not state:
         return False
-    if state.get("status") in INCOMPLETE_STATUSES:
-        return True
+    return state.get("status") in INCOMPLETE_STATUSES or _has_skipped_shards(state)
+
+
+def _has_skipped_shards(state: Mapping[str, Any]) -> bool:
     try:
         return bool((json.loads(state.get("stats") or "{}") or {}).get("skipped_shards"))
     except (ValueError, TypeError, AttributeError):
@@ -139,13 +142,6 @@ def _sync_lock() -> Iterator[None]:
         yield
 
 
-def _free_bytes() -> int:
-    try:
-        return shutil.disk_usage(private.HOME_DIR).free
-    except OSError:
-        return 0
-
-
 def _vector_ready(con: sqlite3.Connection) -> bool:
     """向量索引是否已存在（存在才有「处理脏队列」这一步；不存在不算故障）。"""
     if not store.has_table(con, "vector_meta"):
@@ -165,6 +161,22 @@ def _model_cache_ready() -> bool:
         return any(vector.MODEL_CACHE_DIR.iterdir())
     except OSError:
         return False
+
+
+def _unknown_account(account: str) -> str | None:
+    """账号既不在本机账号目录里、也不在索引里 → 问题文案；两边有一边读不出来就不下结论。"""
+    try:
+        known = set(private.account_dirs())
+        if account in known:
+            return None
+        if store.index_exists():
+            with store.open_readonly() as con:
+                known |= {a for (a,) in con.execute("SELECT DISTINCT account FROM messages")}
+    except (errors.AgentWeChatError, sqlite3.Error, OSError):
+        return None
+    if account in known:
+        return None
+    return f"账号目录不存在: {account}（已知: {sorted(known)}）"
 
 
 def _append_log(rec: dict) -> None:
@@ -187,9 +199,9 @@ def _record(result: SyncResult, stats: dict | None = None) -> None:
     """
     if result.status == CONCURRENT or not result.account:
         return
-    if not store.DB_PATH.exists():
-        return
     try:
+        if not store.index_exists():
+            return
         with store.open() as con:
             store.record_sync_state(
                 con, result.account, started_at=result.started_at,
@@ -209,7 +221,7 @@ def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> di
         "account": account,
         "wechat": None,
         "key": {"cached": None},
-        "index": {"exists": store.DB_PATH.exists()},
+        "index": {"exists": None},
         "schema": {"latest": store.SCHEMA_VERSION, "version": None, "pending": None},
         "fts": {"messages": None, "indexed": None, "triggers_ok": None, "desync": None,
                 "bulk_pending": None, "short": None},
@@ -227,24 +239,28 @@ def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> di
         "source": {"container": None, "accounts": None, "shards": None},
         "problems": [],
     }
-    st = account_mod.status()
-    out["wechat"] = {"running": st.running, "current": st.current,
-                     "accounts": len(st.accounts)}
-    try:
+    current: str | None = None
+    try:                    # 微信目录进不去时 `status()` 也抛：记成问题，本地这一侧照常诊断
+        st = account_mod.status()
+        current = st.current
+        out["wechat"] = {"running": st.running, "current": current,
+                         "accounts": len(st.accounts)}
         out["source"]["accounts"] = len(private.account_dirs())
         if account:
             out["source"]["shards"] = len(private.message_shards(account))
     except errors.AgentWeChatError as exc:
         out["problems"].append(f"源目录读不了：{exc}")
-    out["source"]["container"] = private.XWECHAT_FILES.exists()
+    out["source"]["container"] = os.path.exists(private.XWECHAT_FILES)    # 进不去算没有，上面已记过问题
+    if account and (unknown := _unknown_account(account)):
+        out["problems"].append(unknown)
     # 看**该账号**有没有缓存的密钥：缓存文件在、里面却没有这个账号（或文件损坏）时，导出照样要先
     # bootstrap。没给 --account 就按当前登录账号判（与其它子命令「省略即当前登录账号」同口径）；
     # 连登录账号都判不出时才退回只看文件在不在——没有账号可比对，只能说「有没有缓存」。
-    who = account or st.current
+    who = account or current
     try:
         out["key"]["cached"] = (keys.load_cached_hex(private.bare_wxid(who)) is not None
                                 if who else keys.CACHE_FILE.exists())
-    except errors.AgentWeChatError as exc:
+    except (OSError, errors.AgentWeChatError) as exc:
         out["problems"].append(f"密钥缓存读不了：{exc}")
     # 解密后端（Phase 02）：进程内是默认；回退到 CLI 时没有 sqlcipher 命令就什么都读不了
     backend = decrypt.backend()
@@ -254,17 +270,18 @@ def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> di
                                "（`uv sync` 装回 sqlcipher3-wheels，或 brew install sqlcipher）")
 
     try:
+        out["index"]["exists"] = store.index_exists()     # 数据目录进不去时抛，落到下面那句
         stat = os.stat(private.HOME_DIR)
         mode = stat.st_mode & 0o777
         out["permissions"] = {"home_mode": oct(mode), "private": mode & 0o077 == 0}
         if not out["permissions"]["private"]:
             out["problems"].append("数据目录权限不是 0700（其它用户可读）")
-    except OSError:
+    except (OSError, errors.HomeUnavailable):
         out["problems"].append("数据目录不存在或不可读")
 
-    free = _free_bytes()
+    free = store.free_bytes()
     out["disk"] = {"free_bytes": free}
-    if free and free < MIN_FREE_BYTES:
+    if free is not None and free < MIN_FREE_BYTES:
         out["problems"].append(f"磁盘可用空间低于 {MIN_FREE_BYTES // (1024 * 1024)} MB")
 
     # 走 `tasks.snapshot()`（读 + 解析 + 收割，**纯内存、无写入**），不走 `tasks.status()`：
@@ -278,12 +295,16 @@ def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> di
             "running": sum(1 for r in recs.values() if r.get("status") == "running"),
             "failed": sum(1 for r in recs.values() if r.get("status") == "failed"),
         }
-    if tasks.quarantine_file().exists():
+    # 进不去时 `exists()` 抛裸异常；那一情形上面已经记过问题
+    quarantined = False
+    with contextlib.suppress(OSError):
+        quarantined = tasks.quarantine_file().exists()
+    if quarantined:
         out["problems"].append(
             f"任务注册表曾损坏、已改名留底：{tasks.quarantine_file()}（确认没有任务在跑后删除它；"
             "它在时 purge 拒绝执行）")
 
-    if not store.DB_PATH.exists():
+    if not out["index"]["exists"]:
         return out
 
     try:
@@ -373,7 +394,9 @@ def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> di
                 out["sync_state"] = last_sync or store.load_sync_state(con, account)
                 last = out["sync_state"] or {}
                 if is_incomplete(last):
-                    out["problems"].append(f"上次同步不完整：{last.get('error') or '有消息库被跳过'}")
+                    why = last.get("error") or ("有消息库被跳过" if _has_skipped_shards(last)
+                                                else "原因没有记下来，重跑一次同步")
+                    out["problems"].append(f"上次同步不完整：{why}")
     except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
         out["problems"].append(f"索引库读取出错：{exc}")
     return out
@@ -453,8 +476,8 @@ def run_sync(account: str | None = None, *, full: bool = False,
         # 另一个同步时，本次在注册表里短暂占一条 running（拿锁失败即随 claim 退出删掉）。
         stack.enter_context(tasks.claim("sync", account=acct))
         stack.enter_context(_sync_lock())
-        free = _free_bytes()
-        if free and free < MIN_FREE_BYTES:
+        free = store.free_bytes()
+        if free is not None and free < MIN_FREE_BYTES:
             raise _Abort(DISK_LOW,
                          f"磁盘可用空间不足（{free // (1024 * 1024)} MB"
                          f" < {MIN_FREE_BYTES // (1024 * 1024)} MB）",
@@ -568,6 +591,11 @@ def run_sync(account: str | None = None, *, full: bool = False,
         # / `--index` 正在删的就是它，写一笔会把刚删的库建回来。
         res.status, res.detail, res.hint = CONCURRENT, str(exc), exc.hint
         record = False
+    except KeyboardInterrupt:
+        # 终态照常落盘（下面的 finally），但要记下为什么没干完：不然 doctor 只能猜。
+        # 终态已定、中断在最后的健康快照里时保留原说明
+        res.detail = res.detail or "被中断"
+        raise
     except errors.AccountNotFound as exc:
         res.status, res.detail = ACCOUNT_NOT_FOUND, str(exc)
     except errors.AgentWeChatError as exc:
@@ -640,6 +668,12 @@ def launchd_plist(*, account: str | None = None,
         raise errors.SyncInputError(
             f"interval_minutes 至少 5 分钟（收到 {interval_minutes}）",
             hint="用 --interval-minutes 给一个 ≥5 的值（默认 360）")
+    if interval_minutes > MAX_INTERVAL_MINUTES:
+        raise errors.SyncInputError(
+            f"interval_minutes 至多 {MAX_INTERVAL_MINUTES} 分钟（一年）",
+            hint="用 --interval-minutes 给一个更小的值（默认 360）")
+    if account is not None:        # 装进定时任务后才发现账号写错，每一轮都会失败且没人看见
+        account_mod.resolve_account(account)
     # 数据目录的位置闸门与 `ensure_home_dirs` / `logs clean` 同一份：填进 plist 的
     # StandardOutPath / StandardErrorPath 由 launchd 在进程启动前自行打开，绕得过 Python
     # 侧任何写闸门——HOME 在容器 / 系统目录 / 相对路径时必须在生成 plist 之前拒绝。

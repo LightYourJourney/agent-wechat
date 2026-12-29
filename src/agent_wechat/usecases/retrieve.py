@@ -564,7 +564,7 @@ def index_state(account: str | None = None) -> IndexState:
             acct = acc_mod.resolve_account(None)
         except errors.AccountNotFound:
             acct = None
-    if not store.DB_PATH.exists():
+    if not store.index_exists():
         return IndexState(NO_INDEX, acct)
     from .. import sync      # 惰性：只为同步终态的判据（单一来源在 sync），别让每个用例使用者都载入它
     last_sync: dict | None = None

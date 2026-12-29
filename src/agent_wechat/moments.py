@@ -437,7 +437,7 @@ def iter_posts(account: str, *, chat_filter: str | None = None,
     `report=None` 表示只读遍历（真机探针），不计数。
     """
     db = private.db_storage(account) / "sns" / "sns.db"
-    if not db.exists():
+    if private.source_missing(db):
         raise errors.DataNotFound(f"{db} 不存在（该微信版本可能没有朋友圈库）")
     want = set(months) if months else None
     with decrypt.open_db(db, keys.get_passphrase(account)) as con:

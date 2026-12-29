@@ -114,7 +114,9 @@
   捕获并翻译内部异常，**不会有任何异常逃到传输层**。参数类型错或缺必填参数在进入工具之前就被
   MCP SDK 的参数校验拒绝，`_Server.call_tool` 把它翻成同一个信封：
   `{"error": "参数不合法：<字段>：<原因>[；…]", "hint": "按工具 inputSchema 修正参数后重试"}`
-  （逐字段，原因为中文：缺少必填参数 / 应为字符串 / 应为整数 …；未知的工具名仍是 SDK 自己的错误）。`hint` 仅在存在可执行修复动作时
+  （逐字段，原因为中文：缺少必填参数 / 应为字符串 / 应为整数 …；未知的工具名仍是 SDK 自己的错误）。
+  **写错的参数名同样拒绝**：`{"error": "参数不合法：chat：不认识的参数", "hint": "export_full_history 可用的参数名：contact、…"}`，
+  工具不会被调用——静默丢掉它的话，`export_full_history(chat="张三")` 会变成导出全部会话。`hint` 仅在存在可执行修复动作时
   出现，文案已含指引则不重复。未预期的内部错误返回
   `{"error": "内部错误: <异常类型>: <说明>"}`。
   `SystemExit` 不在这条承诺的覆盖里，靠的是**另一条不变量**：core 任何模块都不抛它
@@ -401,7 +403,7 @@ appmsg（49）就是 `type49`，要认出 appmsg 看 `content` 的 `[appmsg: 标
 注册表文件**读不出来**（损坏 / 权限 / I/O 错误）时，`get_task_status` 返回 `error`「任务注册表读不出来」，
 **不会**答「空列表」或「未知任务」（那等于说任务不存在）；文件缺失才是空表。下一次登记任务会把坏文件改名留底为 `tasks.json.unreadable` 再写新表（留底在时 purge 拒绝，见 TROUBLESHOOTING §2.7）；本进程自己登记的任务带 `task_id` 照常可查。
 
-`status`: `running` / `done` / `failed`；失败时 `error` 含中文原因。`rows` 与 `skipped`
+`status`: `running` / `done` / `failed`；失败时 `error` 含中文原因与完整的恢复步骤。`rows` 与 `skipped`
 **按 kind 各有各的口径，别混用**：
 
 - `kind: "export"`（`export_full_history`）：记录带 `chat_id`（省略 `contact` 时为 `null`）与 `full`；`rows` = 本轮**新插入索引的行数**（已在库里的行被重扫、改写都不计：微信里删掉会话最新一条、之后又没有新消息时的整表重扫、

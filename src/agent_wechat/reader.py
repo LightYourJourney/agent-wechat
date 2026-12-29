@@ -290,7 +290,7 @@ class MessageReader:
     @contextlib.contextmanager
     def _open(self, rel: str) -> Iterator[decrypt.ReadConnection]:
         db = private.db_storage(self.acct) / rel
-        if not db.exists():
+        if private.source_missing(db):
             raise DataNotFound(f"{db} 不存在")
         with decrypt.open_db(db, self.passphrase) as con:
             con.text_factory = bytes   # 库内 TEXT 含非 UTF-8 字节，统一按 bytes 取

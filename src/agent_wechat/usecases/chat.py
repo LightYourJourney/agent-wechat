@@ -28,7 +28,7 @@ def index_snapshot() -> tuple[dict, list[str]]:
     # EA-025：**只读诊断不许建库**。`store.open()` 会 executescript(SCHEMA)——HOME 空的
     # 机器上跑一次 `status` 就凭空建出 index.db 与 exclusions.db（实测）。与
     # `purge_chat_targets` 用同一配方：库不在 ≡ 零计数。
-    if store.DB_PATH.exists():
+    if store.index_exists():
         # 位置跟着 `path_for(DB_PATH)` 走：那正是 `store.connect` ATTACH 的目标
         ex_path = exclusions.path_for(store.DB_PATH)
         if not ex_path.exists():
@@ -88,7 +88,7 @@ def _deny_suspects() -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
         return [], []
     found: set[str] = set()
     has_roster = False
-    if store.DB_PATH.exists():
+    if store.index_exists():
         try:
             with store.open_readonly() as con:
                 accts = [a for (a,) in con.execute("SELECT DISTINCT account FROM messages")]
@@ -862,7 +862,7 @@ def _index_account(account: str | None) -> str | None:
     except errors.AccountNotFound:
         if account is not None:
             raise
-    if not store.DB_PATH.exists():
+    if not store.index_exists():
         return None
     with store.reading() as con:
         accts = [r[0] for r in con.execute(
@@ -917,7 +917,7 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
     rows: list[tuple] = []
     # 索引库不存在时**不打开**：按「索引里查不到」回落成 md5 形态——`purge --index` 之后重建
     # 索引页不该因此失败。库在而读不了则报错：退回「没有已导出的会话」是谎报（产物明明在）。
-    if store.DB_PATH.exists():
+    if store.index_exists():
         with store.reading() as con:
             # 两阶段销毁中已立碑但尚未删行的消息不计入条数（与其它读路径同口径）。
             tomb = readable.tombstones(con, acct, alias="messages")

@@ -217,7 +217,8 @@ def snapshot(db: pathlib.Path, td: pathlib.Path) -> pathlib.Path:
         # 第一步，失败就整条走不通——按 core 契约只能是项目异常。
         raise errors.SourceUnreadable(
             f"无法快照微信数据库（只读复制失败）：{db.name}",
-            hint=f"{exc}；请确认数据目录与 AGENT_WECHAT_HOME 都有空间、且可写"
+            hint=f"{exc}；微信数据目录要读得了（「完全磁盘访问权限」，见 INSTALL.md §3.3），"
+                 "AGENT_WECHAT_HOME 要有空间且可写"
         ) from exc
     raise errors.SourceUnreadable(
         f"无法快照微信数据库：{db.name} 在复制期间被反复改写（{SNAPSHOT_TRIES} 次）",

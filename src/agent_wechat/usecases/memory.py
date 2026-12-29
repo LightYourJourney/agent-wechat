@@ -85,7 +85,7 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
         return chat_id
     md5 = messages.chat_md5(chat_id)
     try:
-        if store.DB_PATH.exists():
+        if store.index_exists():
             # 索引侧的账号来自**每一张**存会话副本的表（`store.accounts_holding_chat`）：只看
             # `messages` 会漏掉「消息没导过、`msg_parts` / `media_refs` / 名册里却有它」的账号
             # ——计划 0 条、核查 ✅，那些行原样留着。判据含退化 id（只剩 `md5:<hex>` 的账号）。

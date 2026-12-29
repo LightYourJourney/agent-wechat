@@ -15,6 +15,7 @@ import os
 import pathlib
 import re
 import secrets
+import shutil
 import sqlite3
 import threading
 import time
@@ -885,9 +886,31 @@ def _index_missing(hint: str = "请先运行一次导出") -> errors.IndexMissin
     return errors.IndexMissing("本地索引还不存在", hint=hint)
 
 
+def free_bytes() -> int | None:
+    """数据目录所在卷的可用字节数；探测失败返回 None——0 是真的满了，不能拿它当「未知」。"""
+    try:
+        return shutil.disk_usage(private.HOME_DIR).free
+    except OSError:
+        return None
+
+
+def index_exists(path: pathlib.Path | None = None) -> bool:
+    """索引库文件在不在（默认 `DB_PATH`）。数据目录进不去时抛 `HomeUnavailable`：`Path.exists`
+    在那时抛裸 `PermissionError`（更新的解释器则答 False，会让人去重新导出）。"""
+    path = path or DB_PATH
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise errors.HomeUnavailable(f"读不了数据目录：{path.parent}",
+                                     hint="检查该目录的权限") from exc
+    return True
+
+
 def require_index(*, hint: str = "请先运行一次导出") -> None:
     """索引库文件不在 → `IndexMissing`。只看文件在不在，不打开、不建库。"""
-    if not DB_PATH.exists():
+    if not index_exists():
         raise _index_missing(hint)
 
 

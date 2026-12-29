@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -146,12 +147,34 @@ def test_source_unavailable_is_distinct(tmp_path, monkeypatch):
     assert res.status == "source_unavailable"
 
 
-def test_disk_low_stops_before_writing(tmp_path, monkeypatch):
+def _disk_free(monkeypatch, free: int | None) -> None:
+    """桩磁盘可用空间；None = 探测本身失败。"""
+    def usage(_path):
+        if free is None:
+            raise OSError("statvfs failed")
+        return SimpleNamespace(total=1 << 40, used=0, free=free)
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+
+
+@pytest.mark.parametrize("free", [0, 4096])
+def test_disk_low_stops_before_writing(tmp_path, monkeypatch, free):
     _env(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync, "_free_bytes", lambda: 1)
+    _disk_free(monkeypatch, free)
     res = sync.run_sync(ACCT)
     assert res.status == "disk_low"
     assert not store.DB_PATH.exists()
+    info = sync.diagnose(ACCT)
+    assert info["disk"] == {"free_bytes": free}
+    assert any("磁盘可用空间低于" in p for p in info["problems"])
+
+
+def test_unknown_free_space_lets_sync_run(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    _disk_free(monkeypatch, None)
+    assert sync.run_sync(ACCT).status == "ok"
+    info = sync.diagnose(ACCT)
+    assert info["disk"] == {"free_bytes": None}
+    assert not any("磁盘" in p for p in info["problems"])
 
 
 def test_a_second_sync_process_is_refused(tmp_path, monkeypatch):
@@ -554,3 +577,98 @@ def test_doctor_does_not_call_the_reembed_queue_a_backlog_without_a_vector_index
     info = sync.diagnose(ACCT)
     assert info["dirty"]["pending"] == 1, "统计照报"
     assert not any("积压" in p for p in info["problems"]), info["problems"]
+
+
+# ---------------------------------------------------------------- 被中断
+
+def _sync_state() -> dict:
+    with store.open() as con:
+        return store.load_sync_state(con, ACCT)
+
+
+def test_an_interrupted_sync_is_recorded_and_doctor_says_so(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    assert sync.run_sync(ACCT).ok
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sync.export, "run_export", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        sync.run_sync(ACCT)
+    assert _sync_state()["error"] == "被中断"
+    problems = sync.diagnose(ACCT)["problems"]
+    assert "上次同步不完整：被中断" in problems
+    assert not any("跳过" in p for p in problems)
+
+
+@pytest.mark.parametrize("stats, said", [
+    ({"skipped_shards": ["message/message_1.db"]}, "有消息库被跳过"),
+    ({}, "原因没有记下来，重跑一次同步"),
+], ids=["skipped", "unknown"])
+def test_doctor_names_skipped_stores_only_when_there_are_some(tmp_path, monkeypatch, stats, said):
+    _env(tmp_path, monkeypatch)
+    assert sync.run_sync(ACCT).ok
+    with store.open() as con:
+        store.record_sync_state(con, ACCT, started_at=1, finished_at=2, status="partial",
+                                error=None, stats=json.dumps(stats))
+        con.commit()
+    assert f"上次同步不完整：{said}" in sync.diagnose(ACCT)["problems"]
+
+
+# ---------------------------------------------------------------- 账号写错
+
+BARE = ACCT.rsplit("_", 1)[0]               # 漏了目录名后缀，最常见的写错法
+
+
+def _unknown(account: str) -> list[str]:
+    return [p for p in sync.diagnose(account)["problems"] if p.startswith("账号目录不存在")]
+
+
+def test_doctor_reports_an_account_it_has_never_heard_of(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    assert _unknown(BARE) == [f"账号目录不存在: {BARE}（已知: {[ACCT]}）"]     # 还没有索引
+    assert sync.run_sync(ACCT).ok
+    assert _unknown(BARE) == [f"账号目录不存在: {BARE}（已知: {[ACCT]}）"]
+    assert _unknown(ACCT) == []
+
+
+def test_doctor_accepts_an_account_that_only_the_index_knows(tmp_path, monkeypatch):
+    env = _env(tmp_path, monkeypatch)
+    assert sync.run_sync(ACCT).ok
+    (env.wx / ACCT).rename(env.wx.parent / "moved")           # 本机目录没了，索引里还有
+    assert _unknown(ACCT) == []
+    assert _unknown(BARE), "正对照：索引里也没有的账号照报"
+
+
+def test_doctor_does_not_call_an_account_unknown_when_it_cannot_look(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    store.DB_PATH.write_bytes(b"not a database" * 100)
+    assert _unknown(BARE) == []
+    store.DB_PATH.unlink()
+
+    def unreadable():
+        raise errors.DataNotFound("读不了微信数据目录")
+
+    monkeypatch.setattr(private, "account_dirs", unreadable)
+    assert _unknown(BARE) == []
+
+
+def test_schedule_refuses_an_unknown_account_and_writes_nothing(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync.shutil, "which", lambda _n: "/opt/bin/agent-wechat")
+    with pytest.raises(errors.AccountNotFound):
+        sync.launchd_plist(account=BARE)
+    with pytest.raises(errors.AccountNotFound):
+        sync.schedule_install(account=BARE)
+    assert not private.launch_agents_dir().exists()
+    assert not (private.HOME_DIR / sync.LAUNCHD_LOGS[0]).exists()
+    assert sync.schedule_install(account=ACCT).exists()      # 正对照
+
+
+@pytest.mark.parametrize("minutes", [525601, 10 ** 30])
+def test_an_astronomical_interval_is_a_project_error(tmp_path, monkeypatch, minutes):
+    _env(tmp_path, monkeypatch)
+    with pytest.raises(errors.SyncInputError):
+        sync.launchd_plist(interval_minutes=minutes)
+    assert "<integer>31536000</integer>" in sync.launchd_plist(interval_minutes=525600)

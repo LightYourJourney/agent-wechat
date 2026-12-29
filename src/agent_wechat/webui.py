@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hmac
 import ipaddress
@@ -225,12 +226,18 @@ async function doSearch(signal) {
   const items = res.hits.map((h) => {
     const li = el('li');
     li.append(el('div', h.snippet));
-    li.append(el('div', fmt(h.ts) + ' · ' + h.sender + ' · ' + h.sources.join('+') +
+    li.append(el('div', fmt(h.ts) + ' · ' + (h.sender || '?') + ' · ' + h.sources.join('+') +
                  deletedNote(h), 'meta'));
     li.addEventListener('click', () => showEvidence(h.msg_key));
     return li;
   });
   $('hits').replaceChildren(...items);
+  if (!items.length) $('hits').append(el('li', '没有命中', 'meta'));
+  // 没给全要说出来：只列出条数上限内的几条时，页面上看不出后面还有
+  if (res.truncated) {
+    $('hits').append(el('li', '结果没有给全：调大条数（最多 100），或缩小时间范围、换更具体的关键词', 'meta'));
+  }
+  if (res.hint) $('hits').append(el('li', res.hint, 'meta'));
   if (res.degraded.length) $('hits').append(el('li', '降级：' + JSON.stringify(res.degraded), 'meta'));
 }
 function showEvidence(msgKey) {
@@ -245,7 +252,7 @@ async function loadEvidence(msgKey, signal) {
   const box = $('evidence');
   box.replaceChildren(...res.messages.map((m) => {
     const d = el('div');
-    d.append(el('div', fmt(m.time) + ' · ' + m.sender + ' · ' + m.msg_key + deletedNote(m), 'meta'));
+    d.append(el('div', fmt(m.time) + ' · ' + (m.sender || '?') + ' · ' + m.msg_key + deletedNote(m), 'meta'));
     d.append(el('div', m.content));
     return d;
   }));
@@ -274,7 +281,7 @@ async function loadTimeline(signal) {
   if (stale(account)) return;
   const rows = res.messages.map((m) => {
     const d = el('div');
-    d.append(el('div', fmt(m.ts) + ' · ' + m.sender + deletedNote(m), 'meta'));
+    d.append(el('div', fmt(m.ts) + ' · ' + (m.sender || '?') + deletedNote(m), 'meta'));
     d.append(el('div', m.content || m.media_hint || ''));
     d.addEventListener('click', () => showEvidence(m.msg_key));
     return d;
@@ -361,30 +368,34 @@ def _same(given: str, expect: str) -> bool:
 
 def _json(handler: BaseHTTPRequestHandler, code: int, obj: object) -> None:
     raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    handler.send_response(code)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Content-Length", str(len(raw)))
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.send_header("Referrer-Policy", "no-referrer")
-    handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
-    handler.end_headers()
-    handler.wfile.write(raw)
+    with contextlib.suppress(ConnectionError):      # 对端已断开，见 `_text`
+        handler.send_response(code)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Referrer-Policy", "no-referrer")
+        handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        handler.end_headers()
+        handler.wfile.write(raw)
 
 
 def _text(handler: BaseHTTPRequestHandler, code: int, text: str,
           ctype: str) -> None:
     raw = text.encode("utf-8")
-    handler.send_response(code)
-    handler.send_header("Content-Type", ctype)
-    handler.send_header("Content-Length", str(len(raw)))
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.send_header("Referrer-Policy", "no-referrer")
-    handler.send_header("Content-Security-Policy", _CSP)
-    handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
-    handler.end_headers()
-    handler.wfile.write(raw)
+    # 浏览器换会话 / 重搜时会中止在途请求：对端断开是常事，安静放弃。不接住的话它在请求处理里
+    # 落进兜底分支，再写一次 500、再抛一次，终端刷两段 traceback。
+    with contextlib.suppress(ConnectionError):
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Referrer-Policy", "no-referrer")
+        handler.send_header("Content-Security-Policy", _CSP)
+        handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        handler.end_headers()
+        handler.wfile.write(raw)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -481,10 +492,10 @@ class _Handler(BaseHTTPRequestHandler):
         if path.path != "/api/derived/delete":
             _json(self, 404, {"error": "not found"})
             return
-        if not store.DB_PATH.exists():
-            _json(self, 400, {"error": "本地索引还不存在"})
-            return
         try:
+            if not store.index_exists():
+                _json(self, 400, {"error": "本地索引还不存在"})
+                return
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0 or length > 4096:
                 raise errors.DerivedInputError("请求体缺失或过大")
@@ -702,15 +713,21 @@ def _status() -> dict:
         default = accounts[0]
     else:
         default = None
-    return {
+    out = {
         "accounts": accounts,
         "wechat_running": st.running,
         "current": st.current,
         "default_account": default,
         "choose_account": default is None and len(accounts) > 1,
-        "index_exists": store.DB_PATH.exists(),
+        "index_exists": None,
         "notice": "本页面只读且只监听本机；检索结果会进入你的浏览器，不要截图外传。",
     }
+    # 数据目录进不去时账号照样列出来，页面的状态区如实写原因（不能答成「没有索引」）
+    try:
+        out["index_exists"] = store.index_exists()
+    except errors.HomeUnavailable as exc:
+        out["problem"] = _scrub_abs_paths(errors.to_text(exc))
+    return out
 
 
 def create_server(host: str = "127.0.0.1", port: int = DEFAULT_PORT
@@ -748,7 +765,8 @@ def serve(port: int = DEFAULT_PORT, *, host: str = "127.0.0.1",
     addr = f"[{host}]" if ":" in host else host
     # 带访问令牌的链接只印在这里：凭它进门，别贴给别人（同 Jupyter）。令牌放 fragment，不发给服务器。
     url = f"http://{addr}:{httpd.server_address[1]}/#token={httpd.aw_state.token}"  # type: ignore[attr-defined]
-    print(f"本地工作台：{url}（仅本机；链接含访问令牌，勿外传；Ctrl-C 停止）")
+    # flush：stdout 是管道 / 文件时默认整块缓冲，链接要到进程退出才写出来
+    print(f"本地工作台：{url}（仅本机；链接含访问令牌，勿外传；Ctrl-C 停止）", flush=True)
     if open_browser:
         import webbrowser
         webbrowser.open(url)

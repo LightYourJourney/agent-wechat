@@ -164,6 +164,17 @@ class _Server(MCPServer):
             errors.refuse_unencodable(arguments or {})
         except errors.SearchInputError as exc:
             return _envelope(errors.to_payload(exc))
+        # SDK 的参数模型默认丢掉不认识的键：`contact` 写成 `chat`、`account` 写成 `acount` 时
+        # 范围会静默扩大成全部会话 / 全部账号，所以进 SDK 之前就拒绝。广播的 schema 里不加
+        # additionalProperties（体积有预算，客户端对它处理也不一致）。不认识的工具名交给 SDK。
+        tool = self._tool_manager.get_tool(name)
+        if tool is not None:
+            known = tool.parameters.get("properties", {})
+            if unknown := [k for k in arguments or {} if k not in known]:
+                return _envelope({
+                    "error": errors.redact("参数不合法：" + "；".join(
+                        f"{k}：{_VALIDATION_MSG['extra_forbidden']}" for k in unknown)),
+                    "hint": f"{name} 可用的参数名：{'、'.join(known) or '无'}"})
         try:
             res = await super().call_tool(name, arguments, context)
         except ToolError as exc:

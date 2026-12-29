@@ -44,6 +44,39 @@ def test_mcp_missing_required_argument_is_named():
     assert payload["error"] == "参数不合法：contact：缺少必填参数"
 
 
+@pytest.mark.parametrize("name, args, bad", [
+    ("export_full_history", {"chat": "张三"}, "chat"),
+    ("build_vector_index", {"acount": "x", "rebuild": True}, "acount"),
+])
+def test_mcp_unknown_argument_is_refused_before_the_use_case(monkeypatch, name, args, bad):
+    """参数名写错被静默丢掉时，范围随之扩大：导出变成全部会话、重建变成全部账号。"""
+    calls = _spy_wide_usecases(monkeypatch)
+    payload = json.loads(_call(name, args).content[0].text)
+    assert payload["error"] == f"参数不合法：{bad}：不认识的参数"
+    assert "account" in payload["hint"]
+    assert calls == []
+
+
+def test_mcp_every_unknown_argument_is_listed_and_known_ones_reach_the_use_case(monkeypatch):
+    calls = _spy_wide_usecases(monkeypatch)
+    payload = json.loads(_call("build_vector_index", {"acount": "x", "force": True}).content[0].text)
+    assert payload["error"] == "参数不合法：acount：不认识的参数；force：不认识的参数"
+    assert payload["hint"].endswith("rebuild、account")
+    assert calls == []
+    _call("build_vector_index", {"account": "x", "rebuild": True})          # 正对照
+    _call("export_full_history", {"contact": "张三"})
+    assert [c[0] for c in calls] == ["build_vector_index", "export_history"]
+
+
+def _spy_wide_usecases(monkeypatch) -> list:
+    from agent_wechat import usecases
+    calls: list = []
+    for name in ("build_vector_index", "export_history"):
+        monkeypatch.setattr(usecases, name,
+                            lambda *a, _n=name, **k: (calls.append((_n, a, k)), {})[1])
+    return calls
+
+
 def test_mcp_unknown_tool_still_raises():
     from mcp.server.mcpserver.exceptions import ToolError
     with pytest.raises(ToolError):

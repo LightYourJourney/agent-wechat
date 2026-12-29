@@ -388,7 +388,7 @@ def export_manual(dest: str | pathlib.Path, *,
         raise errors.ManualBackupError(f"目标目录不存在：{dest.parent}",
                                        hint="先创建该目录，或换一个路径")
     db = pathlib.Path(db_path or store.DB_PATH)
-    if not os.path.lexists(db):
+    if not (os.path.islink(db) or store.index_exists(db)):   # 进不去要如实报，不能答「没有」
         raise errors.ManualBackupError("本地索引不存在：没有人工数据可导出",
                                        hint="索引还没建过（或已被 purge --index 删除）")
     try:

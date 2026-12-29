@@ -193,7 +193,7 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
         private.refuse_home_entry_out(target)
     acc = account.resolve_account(args.account)
     db = _db_under_storage(acc, args.db)
-    if not db.exists():
+    if private.source_missing(db):
         print(f"库不存在: {db}", file=sys.stderr)
         return 1
     passphrase = keys.get_passphrase(acc)
@@ -233,7 +233,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     """schema 探测：解密指定库，dump 全部表结构与样本行。微信升级后的第一站。"""
     acc = account.resolve_account(args.account)
     db = _db_under_storage(acc, args.db)
-    if not db.exists():
+    if private.source_missing(db):
         print(f"库不存在: {db}", file=sys.stderr)
         return 1
     passphrase = keys.get_passphrase(acc)
@@ -430,7 +430,7 @@ def cmd_vector_status(args: argparse.Namespace) -> int:
     import json
 
     from . import store, vector
-    if not store.DB_PATH.exists():
+    if not store.index_exists():
         # 只读诊断不许「看一次就建库」（与 `status` 同一条规矩）：没有索引就答零。
         info = {"model": vector.MODEL_ID, "embedded": 0, "skipped": 0,
                 "watermark": {}, "pending": 0, "failed": 0, "max_attempts": 0,
@@ -1425,7 +1425,7 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
             hint="索引与排除清单里都没有它——这不是预期形态，请报告这个形状")
     if args.undo:
         return _cmd_purge_chat_undo(targets, yes=args.yes, all_accounts=args.all_accounts)
-    if not store.DB_PATH.exists():
+    if not store.index_exists():
         # 索引库不在（`purge --index` 之后）+ 有墓碑 → targets 是「只剩墓碑」的那些账号。
         # 删除这条路会让 `plan_chat` 的 `store.open()` 把刚删掉的索引连 schema 建回来；
         # 而活消息一条都没有，本来就没有东西可删——说清楚，别默默重建。判定、清痕迹与核查

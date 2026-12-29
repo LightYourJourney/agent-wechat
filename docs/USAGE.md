@@ -708,6 +708,8 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 >
 > 要保留人工记录：销毁**之前**先 `agent-wechat manual export <文件>`（见下一节），之后用
 > `manual import` 恢复。`--yes` 是明确授权，命令只提示、不拦、**不替你备份，也不偷偷留副本**。
+> 装过定时同步（`schedule install` 且启用了）的，`purge --index` / `--all` 之后下一轮同步会把索引重新建出来：不想要它回来，
+> 先 `schedule uninstall` 并执行它打印的停用命令。
 > 索引报「损坏 / 读不出来」时也先别 purge：错误提示会指向 `manual export`（读不出来它会如实说，
 > 不会写出空备份冒充成功）。`exclusions.db` 另算：`purge --index` 不动它，`purge --all` 会删它。
 
@@ -1023,6 +1025,8 @@ agent-wechat logs clean --yes       # 清理 sync.log 与 launchd out/err（默�
   `sync.log`（以及带 `--account <账号>` 时的 `doctor` `sync_state` / `problems`）都点名是哪个库（第十轮审查；
   此前记成 `ok` / `no_new`，只在那一次的 JSON 里提一句）。
   `exported` 是本轮**新插入**的消息行数，重扫或改写已有行不计。不带 `--json` 时，被永久排除挡下的行数与降级说明印在 stderr。
+- `schedule print` / `install` 先核对 `--account`：本机没有这个账号目录就报错、什么都不写（装进去才发现写错，每一轮都会失败而没人看见）；
+  `--interval-minutes` 至多 525600（一年）。
 - 调度写 `~/Library/LaunchAgents/com.agent-wechat.sync.plist`，并在数据目录里预建两个 0600 的日志文件
   （`sync.launchd.out.log` / `sync.launchd.err.log`）；启用/停用命令打印给你自己执行。
   数据目录不是默认的 `~/.agent-wechat`（设了 `AGENT_WECHAT_HOME`）时，生成的 plist 会带
@@ -1107,6 +1111,7 @@ agent-wechat ui --host ::1          # 只解析 IPv6 的机器：监听 [::1]，
 检索；日期筛选按**本地日界**、「止」含当天（此前按 UTC 零点且不含当天）；会话输入框**不解析展示名**，
 填 wxid / 群 id 或从列表选。选定会话后加载时间线，点击搜索结果或时间线条目查看上下文与媒体状态。
 切换账号会清空上个账号的会话、关键词、结果和证据。切换会话也会重置结果、证据与时间线。
+0 命中时结果区写「没有命中」；没给全时写明后面还有、怎么收窄。
 工作台唯一的写接口是派生文本删除，需要页面令牌和同源检查。
 服务默认关闭、只监听本机、无访问日志；不提供导出/purge/bootstrap 等危险操作。
 会话列表、时间线、检索、派生文本与媒体也按 `AGENT_WECHAT_DENY` 排除或拒绝被拒会话（见 §11）。

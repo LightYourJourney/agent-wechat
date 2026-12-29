@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import sys
 import threading
 import urllib.parse
+from types import SimpleNamespace
 
 import pytest
 
@@ -424,3 +426,69 @@ def test_chats_applies_deny_before_the_hard_limit(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_WECHAT_DENY", ",".join(blocked))
     page = webui._route("/api/chats", {"account": [ACCT], "limit": ["100"]})
     assert [c["chat_id"] for c in page["chats"]] == [CHAT]
+
+
+def test_search_says_whether_the_results_are_complete(srv):
+    """页面的「没有给全」提示读的是接口这个键。"""
+    def search(limit: int) -> dict:
+        res, body = _req(srv, f"/api/search?account={ACCT}&mode=keyword&limit={limit}&q="
+                              + urllib.parse.quote("条消息"))
+        return _json(res, body)
+
+    assert search(2)["truncated"] is True
+    assert search(20)["truncated"] is False
+
+
+# ---------------------------------------------------------------- 终端与断开的连接
+
+def test_serve_flushes_the_link_before_blocking(monkeypatch):
+    """stdout 是管道时缓冲不刷，带令牌的链接要等进程退出才看得到，而它只印在这一处。"""
+    events: list[tuple[str, str]] = []
+
+    class Out:
+        def write(self, text):
+            events.append(("write", text))
+
+        def flush(self):
+            events.append(("flush", ""))
+
+    fake = SimpleNamespace(server_address=("127.0.0.1", 1), aw_state=SimpleNamespace(token="tok"),
+                           serve_forever=lambda: events.append(("serve", "")),
+                           server_close=lambda: None)
+    monkeypatch.setattr(webui, "create_server", lambda host, port: fake)
+    monkeypatch.setattr(sys, "stdout", Out())
+    webui.serve(1)
+    kinds = [kind for kind, _ in events]
+    assert "#token=tok" in "".join(text for _, text in events)
+    assert "flush" in kinds[:kinds.index("serve")]
+
+
+def _handler_that_cannot_write(path: str, exc: OSError, writes: list):
+    handler = webui._Handler.__new__(webui._Handler)
+
+    def write(data):
+        writes.append(data)
+        raise exc
+
+    handler.wfile = SimpleNamespace(write=write)
+    handler.server = SimpleNamespace(aw_state=SimpleNamespace(port=1, token="tok"))
+    handler.path, handler.command, handler.request_version = path, "GET", "HTTP/1.1"
+    handler.requestline = f"GET {path} HTTP/1.1"
+    handler.client_address = ("127.0.0.1", 1)
+    handler.headers = {"Host": "127.0.0.1:1", "X-AW-Token": "tok"}
+    return handler
+
+
+@pytest.mark.parametrize("path", ["/", "/api/status"])
+@pytest.mark.parametrize("exc", [BrokenPipeError, ConnectionResetError, ConnectionAbortedError])
+def test_a_closed_connection_is_ignored_and_not_written_twice(monkeypatch, path, exc):
+    monkeypatch.setattr(webui, "_route", lambda *a: {})
+    writes: list = []
+    _handler_that_cannot_write(path, exc(), writes).do_GET()
+    assert len(writes) == 1
+
+
+def test_other_write_errors_still_surface():
+    writes: list = []
+    with pytest.raises(OSError, match="磁盘"):
+        _handler_that_cannot_write("/", OSError("磁盘"), writes).do_GET()

@@ -494,7 +494,7 @@ def default_embedder() -> FastEmbedEmbedder:
 def warm_up_if_ready() -> bool:
     """装了 fastembed、已有向量索引、模型已在本地时，预先载好默认嵌入器的模型：首次语义 /
     混合检索省掉约 4 s 的载入。条件不满足返回 False；载入失败照常抛（调用方决定吞不吞）。"""
-    if not semantic_installed() or not store.DB_PATH.exists():
+    if not semantic_installed() or not store.index_exists():
         return False
     try:
         if not any(MODEL_CACHE_DIR.iterdir()):

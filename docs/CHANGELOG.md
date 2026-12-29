@@ -60,6 +60,17 @@
   - `chat index` 没有可列的会话时也提示旧布局产物还在盘上。
   - 几处提示补全：微信库结构对不上时给出能照抄的 `agent-wechat inspect <库>`；事实主张不能迁移时列全允许的迁移；
     同步被占用时的 `doctor` 带上 `--account`；会话导出缺 appmsg 内容时说清哪些回填也补不出来。
+  - MCP 工具收到不认识的参数名时报错并列出可用的参数名。此前静默丢掉：`contact` 写成 `chat` 的导出变成导出全部会话，
+    `account` 写成 `acount` 的重建变成重建全部账号。
+  - 磁盘恰好写满（可用 0 字节）时 `sync` 与识别任务如实报空间不足，不再当成「探测失败」放行、最后说成索引损坏；
+    `doctor` 的 `disk.free_bytes` 读不出来时是 `null`。
+  - `doctor --account` 写错账号时点名并列出已知账号，不再报一切正常；`schedule print` / `install` 先核对账号，间隔至多一年。
+  - 数据目录或微信目录进不去（权限）时，各命令给一行中文原因，不再印整屏 traceback，也不再说成「索引还不存在」「库不存在」；
+    `doctor` 把它记进 `problems`，其余照常诊断。
+  - Ctrl-C 打断 `sync` 之后，`doctor` 说「上次同步不完整：被中断」，不再编成「有消息库被跳过」。
+  - 后台任务失败时，`get_task_status` 的 `error` 保留完整的恢复步骤，不再截在半句。
+  - 工作台：检索没给全、0 命中时页面上有说明；发送者未知时显示 `?`；标准输出不是终端时也能立刻看到带令牌的链接；
+    浏览器中止请求时终端不再刷 traceback。
   - MCP：server instructions 写明带 `next_*` 也表示没取全；`search_history` 的 `chats` 每页都有、`semantic_search` 没有命中时
     顶层不带 `chat_id`、群消息带 `sender_id`，三处工具说明改成实际行为。
 - **架构**：

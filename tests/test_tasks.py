@@ -1,4 +1,5 @@
 """通用长任务注册表：登记/进度/持久化/孤儿收割/跨进程新鲜度/失败不崩进程。"""
+import asyncio
 import json
 import os
 import pathlib
@@ -356,13 +357,32 @@ def test_failure_error_carries_hint(tmp_path, monkeypatch):
     assert st["error"] == "索引与当前模型不一致（请改用 rebuild=True 重建）"
 
 
-def test_failure_error_is_bounded(tmp_path, monkeypatch):
+def test_failure_error_bounds_message_and_hint_separately(tmp_path, monkeypatch):
+    """消息与提示各自不超过 300 字；拼起来再截一次会把排在后面的恢复步骤切掉。"""
     monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
-    st = _fail_with(errors.VectorError("超长" * 1000, hint="修"))
+    hint = "先备份再重建，" * 40                                   # 280 字，单独不超限
+    st = _fail_with(errors.VectorError("超长" * 1000, hint=hint))
     assert st["status"] == "failed"
-    # 上限是 redact 的 300 字 + 省略号（原先断言 <=500，抓不到 500→300 的收窄）
-    assert st["error"].endswith("…")
-    assert len(st["error"]) <= 301
+    assert st["error"] == "超长" * 150 + f"…（{hint}）"
+
+
+def test_the_whole_recovery_hint_reads_back_from_get_task_status(tmp_path, monkeypatch):
+    from agent_wechat import mcp_server, store
+
+    monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
+    exc = store.index_unavailable(OSError("No space left on device"))
+    tid = tasks.start("vector", lambda _tid: (_ for _ in ()).throw(exc), account=None)
+    _wait_done(tid)
+    res = asyncio.run(mcp_server.server.call_tool("get_task_status", {"task_id": tid}))
+    assert exc.hint in json.loads(res.content[0].text)["error"]
+
+
+def test_a_bare_exception_is_still_redacted_and_cut(tmp_path, monkeypatch):
+    monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
+    secret = "ab" * 32
+    st = _fail_with(RuntimeError(secret + " " + "超长" * 1000))
+    assert secret not in st["error"] and "<已脱敏>" in st["error"]
+    assert st["error"].endswith("…") and len(st["error"]) <= 301
 
 
 def test_a_running_record_with_a_live_pid_is_not_harvested(tmp_path, monkeypatch):

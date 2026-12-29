@@ -458,11 +458,12 @@ def _error_text(exc: BaseException) -> str:
     `errors.to_text` 看得到修复路径，MCP 用户看不到，就是这里丢的。非项目异常也过
     `errors.redact`：这条 error 是作为**成功结果**返回给 agent 的，不经过 `_guard`。
 
-    长度上限由 `errors.redact` 自己的 300 字负责（此处曾有一道 `[:_MAX_ERROR]`
-    切片，但它在 redact 之后执行、恒定不生效，已删除）。
+    项目异常不在外面再套一层 `redact`：`to_text` 已对消息与提示分别脱敏、限长，拼起来再截
+    一次会把排在后面的恢复步骤切掉。
     """
-    text = errors.to_text(exc) if isinstance(exc, errors.AgentWeChatError) else str(exc)
-    return errors.redact(text)
+    if isinstance(exc, errors.AgentWeChatError):
+        return errors.to_text(exc)
+    return errors.redact(str(exc))
 
 
 def _finish(task_id: str, *, status: str, rows: int | None = None,
@@ -542,9 +543,12 @@ def flush_unsaved() -> None:
     注册表文件不在（`purge --all` 刚删完）不写——`_persist_locked` 会把数据目录建回来。
     常驻 MCP 进程在每次工具调用入口也调它（`mcp_server._Server.call_tool`）：没人查任务状态时
     终态照样能尽快落盘。"""
-    if not _unsaved or not TASKS_FILE.exists():
+    if not _unsaved:
         return
     with contextlib.suppress(OSError, errors.AgentWeChatError):
+        # 数据目录进不去时 `exists()` 自己就抛裸 `PermissionError`，要一起接住
+        if not TASKS_FILE.exists():
+            return
         with _lock, _file_lock(create=False):
             # 锁外那次 exists() 与这里之间 purge --all 可能刚删完：进锁后再看一次
             if not TASKS_FILE.exists():

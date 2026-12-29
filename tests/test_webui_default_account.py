@@ -198,3 +198,69 @@ respond = (p) => p === '/api/status'
   assert.equal($('hits').children.length, 0);
 }})().catch(e => {{console.error(e); process.exitCode = 1;}});
 """)
+
+
+# ---------------------------------------------------------------- 检索结果区：没给全要说、0 命中要说
+
+_SEARCH_PAGE = """
+respond = (p) => p === '/api/status'
+  ? {accounts:['ACCT'], current:'ACCT', default_account:'ACCT', choose_account:false, index_exists:false}
+  : p === '/api/search' ? SEARCH
+  : p === '/api/timeline' ? {messages:[{ts:1, sender:null, content:'c', msg_key:'k'}], next_cursor:null}
+  : p === '/api/evidence' ? {chat_id:null, messages:[{time:1, sender:null, msg_key:'k', content:'c'}]}
+  : {};
+const texts = (n) => [n.textContent, ...n.children.flatMap(texts)].filter(Boolean);
+"""
+
+
+def _search_page(response: str) -> str:
+    return _SEARCH_PAGE.replace("ACCT", ACCT).replace("SEARCH", response)
+
+
+@node
+def test_page_says_when_search_results_are_incomplete():
+    hit = "{snippet:'s', sources:['keyword'], sender:null, ts:1}"
+    _node(_search_page(f"{{hits:[{hit}], degraded:[], truncated:true, hint:'<b>缩小时间窗</b>'}}") + """
+(async () => {
+  await tick(); await tick();
+  $('q').value = 'x';
+  $('search').click();
+  await tick(); await tick();
+  const shown = texts($('hits')).join('|');
+  assert.match(shown, /没有给全/);
+  assert.ok(shown.includes('<b>缩小时间窗</b>'), shown);     // 原样进 textContent，不当 HTML
+  assert.ok(!shown.includes('没有命中') && !shown.includes('null'), shown);
+  assert.ok(shown.includes(' · ? · '), shown);
+})().catch(e => {console.error(e); process.exitCode = 1;});
+""")
+
+
+@node
+def test_page_says_when_there_is_no_hit():
+    _node(_search_page("{hits:[], degraded:[], truncated:false}") + """
+(async () => {
+  await tick(); await tick();
+  $('q').value = 'x';
+  $('search').click();
+  await tick(); await tick();
+  assert.deepEqual(texts($('hits')), ['没有命中']);
+})().catch(e => {console.error(e); process.exitCode = 1;});
+""")
+
+
+@node
+def test_page_shows_a_question_mark_for_a_missing_sender():
+    _node(_search_page("{}") + """
+(async () => {
+  await tick(); await tick();
+  $('chat').value = 'c';
+  $('chat').change();
+  await tick(); await tick();
+  $('timeline').children[0].click();
+  await tick(); await tick();
+  for (const id of ['timeline', 'evidence']) {
+    const shown = texts($(id)).join('|');
+    assert.ok(shown.includes(' · ?') && !shown.includes('null'), shown);
+  }
+})().catch(e => {console.error(e); process.exitCode = 1;});
+""")

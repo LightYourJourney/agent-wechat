@@ -173,13 +173,6 @@ def _lock() -> Iterator[None]:
         yield
 
 
-def _free_bytes() -> int:
-    try:
-        return shutil.disk_usage(private.HOME_DIR).free
-    except OSError:
-        return 0
-
-
 _UNWRITTEN = "派生数据写不进去"      # 写入失败的文案开头（事务体与提交段同一句）
 
 
@@ -377,9 +370,9 @@ def ingest(account: str, chat: str | None = None, *,
         result["skipped"][reason] = result["skipped"].get(reason, 0) + 1
 
     with tasks.claim("derived_ingest", account=account), _lock():
-        free = _free_bytes()
-        # 0 = 探测失败（未知），与 sync 同一口径放行：当成「磁盘满」会报出一句错话。
-        if free and free < MIN_FREE_BYTES:
+        free = store.free_bytes()
+        # 探测失败（None）与 sync 同一口径放行：当成「磁盘满」会报出一句错话。
+        if free is not None and free < MIN_FREE_BYTES:
             raise errors.HomeUnavailable(
                 f"磁盘可用空间不足 {MIN_FREE_BYTES // (1024 * 1024)} MB，派生任务已停止",
                 hint="清理磁盘后重试（识别结果要写索引库）")

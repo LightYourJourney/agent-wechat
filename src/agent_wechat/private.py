@@ -661,6 +661,18 @@ def message_shards(account: str) -> list[pathlib.Path]:
     return [p for _, p in sorted(shards)]
 
 
+def source_missing(db: pathlib.Path) -> bool:
+    """微信的这个库**确定**不在。所在目录进不去时答 False：`Path.exists` 在那时抛裸
+    `PermissionError`，而往下走到快照那一步会如实报读不了，调用方也按「解不开的库」降级。"""
+    try:
+        os.stat(db)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def file_sig(db: pathlib.Path) -> tuple:
     """一个库「变没变过」的签名：库文件与 `-wal` 的 (inode, 大小, mtime_ns)，不在的记 None。
     微信一写库签名就变，按它缓存的结果随之作废。"""

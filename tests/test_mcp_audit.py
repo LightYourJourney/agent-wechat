@@ -12,7 +12,9 @@ from test_msg_key_v10 import ACCT, FRIEND, T0, wx  # noqa: F401
 
 
 def _call(name, **args):
-    result = asyncio.run(mcp_server.server.call_tool(name, {"account": ACCT, **args}))
+    if name != "get_task_status":              # 唯一没有 account 参数的工具；多给会被拒绝
+        args = {"account": ACCT, **args}
+    result = asyncio.run(mcp_server.server.call_tool(name, args))
     return json.loads(result.content[0].text)
 
 
