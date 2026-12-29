@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -407,3 +408,53 @@ def test_all_accounts_deletes_legacy_index_page_and_verify_has_no_untouched(two)
     purge.execute_chat(plan)
     res = purge.verify_chat(plan)
     assert not page.exists() and res.legacy_untouched == () and not res.leftover
+
+
+# ---------------------------------------------------------------- 第二次销毁刷新墓碑时间
+
+def _destroy(monkeypatch, chat: str, at: int) -> None:
+    """`purge --chat` 的索引那一半：同一事务里立碑、删行，时刻定在 `at`。"""
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: at))
+    with store.open() as con:
+        exclusions.add_from_messages(con, ACCT, chat)
+        store.delete_chat(con, account=ACCT, chat_id=chat)
+
+
+def test_a_second_purge_also_covers_claims_recorded_after_the_first(home, tmp_path, monkeypatch):
+    """第二次销毁时该会话没有新消息可立碑，销毁时刻也得是这一次的——否则两次之间记的主张
+    被当成「销毁之后新建的」，从备份里复活。"""
+    j1 = _row(1, CHAT2)["msg_key"]
+    with store.open() as con:
+        store.upsert_batch(con, [_row(1), _row(1, CHAT2)])
+    _destroy(monkeypatch, CHAT, T0 + 100)
+    between = derived.add_claim(ACCT, "两次销毁之间记的", evidence=[j1], chat_id=CHAT,
+                                now=T0 + 200)["claim_id"]
+    backup = _export(tmp_path)
+    _destroy(monkeypatch, CHAT, T0 + 300)
+    after = derived.add_claim(ACCT, "第二次销毁之后记的", evidence=[j1], chat_id=CHAT,
+                              now=T0 + 400)["claim_id"]
+    later = retention.export_manual(tmp_path / "later.json").path
+    assert retention.import_manual(backup).tables["fact_claim"]["skipped_excluded"] == 1
+    with store.open() as con:
+        assert [r[0] for r in con.execute("SELECT claim_id FROM fact_claim")] == [after]
+    derived.delete_claim(after)
+    rep = retention.import_manual(later)                        # 正对照：销毁之后的照常恢复
+    assert rep.tables["fact_claim"]["inserted"] == 1
+    assert derived.get_claim(after)["status"] == "candidate"
+    with pytest.raises(errors.DataNotFound):
+        derived.get_claim(between)
+
+
+def test_refreshing_tombstones_creates_none(home, monkeypatch):
+    with store.open() as con:
+        store.upsert_batch(con, [_row(1, CHAT2)])
+    _destroy(monkeypatch, CHAT2, T0 + 100)
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: T0 + 300))
+    with store.open() as con:
+        assert exclusions.add_from_messages(con, ACCT, CHAT) == 0      # 这个会话没有墓碑
+        assert exclusions.count(con) == 1
+        assert [r[0] for r in con.execute("SELECT excluded_at FROM exclusions.excluded")] \
+            == [T0 + 100], "别的会话的时刻不动"
+        assert exclusions.add_from_messages(con, ACCT, CHAT2) == 0     # 重复销毁：不新增
+        assert [r[0] for r in con.execute("SELECT excluded_at FROM exclusions.excluded")] \
+            == [T0 + 300]

@@ -960,11 +960,14 @@ agent-wechat manual import ~/Documents/aw-manual.json   # 恢复进索引（索�
 - **尊重排除清单**：被 `purge --chat` 销毁的内容，其主张 / 证据 / 派生文本 / 墓碑**不会**被备份带回来
   （报「未恢复」）；证据全被销毁的主张按 purge 的口径落成 `retracted`。备份不是销毁的后门。
   「已销毁」**按时间判**：键本身有墓碑，或该会话有墓碑且该消息的时间（`msg_key` 第 5 段）不晚于该会话最晚一次销毁
-  （覆盖「之后在微信里删了、重导回不来、所以没有墓碑」的消息）；4 段旧键按已销毁处理；主张按 `created_at` 同样判。
+  （覆盖「之后在微信里删了、重导回不来、所以没有墓碑」的消息）；主张按 `created_at` 同样判。
   **销毁之后才到的新消息**及其上建的主张 / 人工 OCR 不受影响，照常恢复。
 - **校验更严**：备份里每列的类型（文本 / 整数 / 数值）与 `counts` 的形状都要符合，不符时报出是哪一处（如「备份的 counts 不符…」「表 … 有不符合格式的记录」），一行都不写；
   证据的主张既不在备份里也不在索引里（孤儿）不写（报「未恢复」）。
 - 恢复的证据 / 派生文本挂在 `msg_key` 上；索引里还没有对应消息时它们暂时「悬空」，重新 `export` 之后自然对上。
+- **很早以前的备份**（键还是 4 段、不带时间）：导入时换成索引里现在的键，恢复出来就能搜到、能确认；换不了的照样写入，
+  汇总里印「旧格式的键在索引里找不到对应消息，暂时用不上 N」——先 `export` 把消息导回来，再导入一次；仍归「已销毁」判据管
+  （所在会话销毁过、又对不上消息的旧键按已销毁处理）。
 - 登记在飞任务 `manual_import`，与 `purge` 双向互斥。只在 CLI，不进 MCP。
 
 ## 8. 账号切换
@@ -1074,9 +1077,9 @@ agent-wechat memory confirm <claim_id>
 - 只处理**已导出**的本机媒体（先跑 `media export`）；引擎和模型都要你自己准备，
   程序不下载、不联网。
 - `derived ingest` 必须指定非空的 `--chat` 或显式使用 `--all`，一次最多识别 50 条（`--limit` 只能调小），剩下的重跑接着做；
-  `--force` 重新识别机器识别过的行，人工编辑过的永不覆盖。每批复用一次引擎可用性与版本探测结果。
+  `--force` 重新识别机器识别过的行，从最久没重做的开始，重跑同样接着往下；人工编辑过的永不覆盖。每批复用一次引擎可用性与版本探测结果。
 - `derived list` 可按 `--status auto|edited|deleted` 筛，`memory list` 可按 `--status candidate|confirmed|retracted|disputed` 筛；
-  `--limit` 限条数。`memory add` / `confirm` / `retract` / `dispute` 都能用 `--note` 写备注。
+  `--limit` 限条数：`total` 是符合条件的总数，没列全时带 `"truncated": true`。`memory add` / `confirm` / `retract` / `dispute` 都能用 `--note` 写备注。
 - `derived delete` 留墓碑，重扫不会复活；`purge --chat` 会连同派生与证据一起销毁。
 - `memory add` 永远是**候选**；只有 `memory confirm` 才是用户确认。
 - `memory delete <claim_id>` 是硬删除；id 不存在时报「找不到主张」、退出码 1（不会静默回成功）。
@@ -1086,6 +1089,7 @@ agent-wechat memory confirm <claim_id>
   证据行、且不是 `retracted` 的主张转 `retracted`。
 - 这几个命令的 `--chat`（`derived ingest` / `derived list` / `derived search` / `memory add`）**不解析展示名**，
   按原始 `chat_id`（username：wxid / `…@chatroom`）匹配——填联系人备注会匹配不到，用 `contacts` 查 username。
+  `memory add --chat` 填了索引、名册与排除清单里都没有的会话时直接报错：写错的 id 落进库里，之后 `purge --chat` 就找不到这条主张。
 
 
 ## 13. 本地工作台（Phase 07）

@@ -59,6 +59,16 @@ def _structural_degrade(notes: list[dict], msg: str) -> None:
                             "那是数据销毁，会删掉人工编辑的文本与事实记忆）"})
 
 
+def _body_not_searched(notes: list[dict], msg: str) -> None:
+    """LIKE 兜底也因结构不完整失败：此前记下的「已退回逐行扫描」不成立了，换成「没有搜」
+    ——不然 0 条会被读成「搜过了、没有」。"""
+    notes[:] = [n for n in notes if n["capability"] not in ("search_fts", "search_short")]
+    notes.append({"capability": "search_fts",
+                  "effect": f"索引库结构不完整（{msg}）——这次没有搜消息正文，0 命中不代表没有；"
+                            "重跑一次导出会自动补齐索引结构（不要为此 purge --index："
+                            "那是数据销毁，会删掉人工编辑的文本与事实记忆）"})
+
+
 _INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
 
 
@@ -223,7 +233,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
                           # 让 agent 读到一个它敲不了的东西（EA-096 的裁定：core 中立 +
                           # 入口补后缀——同一批已把 4 处同类文案改成「重跑一次导出即可重建」）。
                           "effect": "FTS 索引失同步：索引里一行都没有而消息表非空——这次检索已退回逐行"
-                                    "扫描（结果完整，较慢）；重跑一次全量导出即可重建"})
+                                    "扫描（结果完整，较慢）；重跑一次导出即可重建"})
     short = None
     if not rows and mode == "fts" and not bulk and len(q) <= 2:
         # v14：1–2 字走短词索引（命中集合与下面的 LIKE 逐条相同）；没补完 / 失同步 / 结构不完整
@@ -250,7 +260,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
             if _is_structural(msg):
                 rows = []
                 failed = True
-                _structural_degrade(notes, msg)
+                _body_not_searched(notes, msg)
             else:
                 raise
     return rows, mode, not failed

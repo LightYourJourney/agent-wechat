@@ -69,15 +69,14 @@ CREATE TABLE messages (
 **`source_gone_at`（源库删除：标记，不删）**：微信里删掉或被缓存淘汰的消息**留在索引里**，照样被检索，
 只是读路径据此标「微信里已删除」（MCP / JSON 里是 `source_deleted: true`，只在为真时出现）。
 - **谁写**：导出管道（`reader.MessageReader.iter_all` → `store.mark_source_gone`）。每读完一段**完整的**
-  local_id 区间——前向扫描的 `(水位线, 表尾]`（`--full`、表重建、首次时即整表）、回看的
-  `(游标, 本段最后一行]`（本段不足回看行数即读到表尾）——就取索引里这段区间内尚未标记的行
+  local_id 区间——前向扫描的 `(水位线, ∞)`（`--full`、表重建、首次时即整表）、回看的
+  `(游标, 本段最后一行]`（本段不足回看行数即读到表尾，同样不设上界）——就取索引里这段区间内尚未标记的行
   （`store.source_gone_candidates`，走 `idx_msg_src`），按 `(local_id, create_time)` 分批（每批 500 条）回源表查，查不到的标上。前向那段在扫描之前核对：同一份快照，先后结果一样，放在后面本轮刚写的行也会白查一遍。
 - **不标**：分片文件不在、该会话表在这个分片里不在（分不清删了还是搬走了）、分片解不开或读到一半
-  失败（那个分片本轮核对出的结果整批丢掉）。区间外的行不动。「表尾」是本轮分片快照里该表的最大
-  local_id（与本轮开始时的水位线取大）：并发的另一个导出从更新的快照写进来的行在快照之外，不核对。
-  候选还只取本轮取任何分片快照**之前**就已提交的行（`id` 不超过导出开头读的 `store.max_message_id`）：
-  并发的导出之后写进来的行可能来自更新的快照——微信删表重建后的新一代与旧快照里的同号行 create_time
-  对不上，回查「找不到」不等于删了；它们留给下一轮核对。
+  失败（那个分片本轮核对出的结果整批丢掉）。区间外的行不动。
+  候选只取本轮取任何分片快照**之前**就已提交的行（`id` 不超过导出开头读的 `store.max_message_id`）：
+  并发的导出之后写进来的行可能来自更新的快照（新消息，或微信删表重建后的新一代），这份快照里回查「找不到」
+  不等于删了；它们留给下一轮核对。区间不设上界靠的就是这一条：被判的行都来自更早的源状态，这份快照里没有就是真没了。
 - **清**：之后任何一次写入（前向或回看）又在源里读到同一 `msg_key`，`upsert_batch_counted` 当场置回 NULL。
 - **只动这一列**：FTS 与重嵌触发器都不监听它，正文、向量、检索排序一概不变；已标记的行再被发现不刷新时间。
 - 表重建时旧一代的键确实不在源里了，标上；新一代是另一批键，不标（判据详见 ARCHITECTURE.md §7）。
@@ -389,7 +388,8 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
   同一轮还会由 `exclusions.add_from_side_tables` 把该会话在 `msg_parts` / `media_refs` /
   `msg_extras` 里的**孤儿** `msg_key` 也写进清单（`messages` 里有的那些已由
   `add_from_messages` 写过，`OR IGNORE` 跳过）——不挡的话，下次回填命令会把刚删掉的
-  载荷原样写回来。读出端有三类：那五条复活路径上的拦截判据；所有返回消息内容的查询（检索、时间线、上下文、语义、
+  载荷原样写回来。写完之后把该会话**全部**墓碑的 `excluded_at` 刷成这一次的时间：再次销毁时若没有新消息可立碑，
+  时间停在上一次，两次之间记下的主张就会从备份里复活（§15「恢复时的『已销毁』判据」）。读出端有三类：那五条复活路径上的拦截判据；所有返回消息内容的查询（检索、时间线、上下文、语义、
   派生文本、事实记忆，删除没做完时行还在也不返回）；`manual import` 与 `purge --excluded`。
 
 **一个会话在哪些表里**：唯一来源是 `chat_copies.COPIES`——每张表一行，写明按哪一列认这个会话（`msg_key` 前缀 /
@@ -663,7 +663,7 @@ CREATE TABLE IF NOT EXISTS audit_cursor (
 （先游标后数据会丢历史；反过来最坏只是重看一遍，upsert 幂等）。`purge --chat` 按
 `account` + `chat_md5` 一并删掉该会话的 `audit_cursor` 行。
 回看读过的那段区间同时用来核对源库删除（`messages.source_gone_at`，见 §2）：区间是
-`(游标, 本段最后一行]`，本段不足回看行数时上界取本轮分片快照的表尾。
+`(游标, 本段最后一行]`，本段不足回看行数时不设上界。
 
 **`pending_reembed`**——内容/发送者/类型被改写、等待重嵌的消息：
 
@@ -786,7 +786,7 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 | **只能部分重建** | `messages` 中 `source_gone_at` 非空（微信里已删除、源库已无）及其连带的 `msg_parts` / 辅助文本 / 向量 | 重导读不到；只在索引里还有一份 |
 | | 机器识别的 `derived_text`（`status='auto'`） | 可重算，但要 `media/` 里的原文件与本机引擎 |
 | **可重建** | `messages` 及全文 / 短词索引（`messages_fts`、`msg_short_fts`、`short_backfill`）、`msg_parts` / `msg_extras` / `msg_aux_text`（含 `msg_aux_fts`、`aux_backfill`）/ `media_refs` | `export --full`、`appmsg rebuild`、`extras rebuild`、`media rebuild-refs` |
-| | OCR / ASR 的检索索引 `derived_fts` | 由 `derived_text` 上的触发器维护 |
+| | OCR / ASR 的检索索引 `derived_fts` | 由 `derived_text` 上的触发器维护；行数对不上时下一次导出重建 |
 | | 向量与近似索引元数据（`vec_*`、`vector_*`、`pending_reembed`、`reembed_failures`） | `vector-build`（约 2.5–3 小时 / 68 万向量） |
 | | 水位线 / 回看游标 / 同步终态 / 名册 / 批量灌库标记 / 版本表（`watermark`、`audit_cursor`、`sync_state`、`display_names`、`roster_meta`、`fts_bulk_pending`、`schema_version`） | 下一次导出 / 同步自动重建 |
 | 另一个文件 | `exclusions.db`（被销毁会话的墓碑） | **不可重建**；`purge --index` 不动，`purge --all` 会删 |
@@ -802,10 +802,13 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 `{format, version, created_at, schema_version, counts, sha256, tables}`，`tables` 含 `fact_claim`、`fact_evidence`、
 `derived_text`（只含 `edited` / `deleted`）、`derived_tombstone` 四张表的全部列；`sha256` 对
 `{format, version, tables}` 的规范化 JSON（键排序、无空白、UTF-8）计算。校验按列类型认值（与表的列亲和性一致：
-TEXT 列只能是字符串，INTEGER 列只能是整数，`derived_text.quality`（REAL）可为整数或浮点；布尔、嵌套值一律拒绝），
-`counts` 只认这四张表且值为整数。
+TEXT 列只能是字符串，INTEGER 列只能是 64 位整数，`derived_text.quality`（REAL）可为整数或有限的浮点；布尔、嵌套值一律拒绝），
+`counts` 只认这四张表且值为整数。顶层 `created_at` 只用来给人看，转不成日期时按「未知」。
 
-**恢复时的「已销毁」判据**（`retention._Destroyed`，唯一实现）：键本身有墓碑（含 4 段旧墓碑），或该会话有墓碑且
+**旧备份里的 4 段键**（schema v10 之前导出的）在写入前换成库里的 5 段键（`derived_text.derivation_id` 里内嵌的那份一起换）；
+索引里找不到对应消息、或对应不止一条时原样写入，另记一个数。
+
+**恢复时的「已销毁」判据**（`retention._Destroyed`，唯一实现，按换过之后的键判）：键本身有墓碑（含 4 段旧墓碑），或该会话有墓碑且
 键的 create_time（第 5 段）≤ 该会话墓碑 `excluded_at` 的最大值；会话有墓碑而键是 4 段旧键（没有时间）时按已销毁处理；主张按
 `created_at` 与同一时刻比。销毁之后新建的数据不受影响。证据的 `claim_id` 须在备份或索引中存在，否则不写。
 

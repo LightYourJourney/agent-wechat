@@ -576,7 +576,8 @@ def cmd_manual(args: argparse.Namespace) -> int:
               "kept_existing": "保留现有（索引里已有不同的人工记录，未覆盖）",
               "skipped_excluded": "未恢复（属于已被 purge --chat 销毁的内容）",
               "skipped_orphan": "未恢复（证据对应的主张既不在备份里也不在索引里）",
-              "retracted_for_purge": "证据已被销毁，按 retracted 恢复"}
+              "retracted_for_purge": "证据已被销毁，按 retracted 恢复",
+              "legacy_key_unresolved": "旧格式的键在索引里找不到对应消息，暂时用不上"}
     for name, stats in rep.tables.items():
         parts = "，".join(f"{labels[k]} {stats[k]:,}" for k in labels if stats.get(k))
         print(f"  {table_labels[name]:<24} {parts or '无记录'}")

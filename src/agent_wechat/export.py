@@ -99,6 +99,9 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False, *,
                 _write_parts(con, parts)
                 store.upsert_batch(con, rows)
 
+            # 全文索引与正文表失同步（库损坏抢救、丢表）先重建：不修的话撤回那一行的触发器会对着
+            # 残缺索引报错、整趟导出失败。限定会话的导出也做（对得上时只是几次计数）。
+            store.repair_text_indexes(con)
             # v13 之前写下的 msg_parts 还没有辅助检索文本：在导出开始前分批补完（每批一个短写事务，
             # 补完即不再扫）。放在这里而不是迁移里：迁移事务里逐行解压 + 解析会长时间持写锁。
             backfill_aux(con)

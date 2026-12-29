@@ -29,7 +29,7 @@ from collections.abc import Iterator, Mapping
 from typing import Any
 
 from . import account as account_mod
-from . import decrypt, errors, export, keys, migrations, private, store, tasks, vector
+from . import decrypt, errors, exclusions, export, keys, migrations, private, store, tasks, vector
 
 MIN_FREE_BYTES = 200 * 1024 * 1024        # 同步前至少留 200 MB
 MAX_INTERVAL_MINUTES = 525600             # 一年：再大多半是写错了单位，天文数字还会让 plist 序列化溢出
@@ -303,6 +303,13 @@ def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> di
         out["problems"].append(
             f"任务注册表曾损坏、已改名留底：{tasks.quarantine_file()}（确认没有任务在跑后删除它；"
             "它在时 purge 拒绝执行）")
+
+    if os.path.exists(exclusions.path_for(store.DB_PATH)):      # 进不去算没有，同上
+        try:
+            with exclusions.standalone(store.DB_PATH, readonly=True) as con:
+                exclusions.count(con)
+        except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
+            out["problems"].append(f"排除清单读不出来：{errors.redact(str(exc.__cause__ or exc))}")
 
     if not out["index"]["exists"]:
         return out

@@ -553,3 +553,34 @@ def test_only_chat_id_tables_cover_the_degraded_form(_temp_index):
     for table, col in (("display_names", "chat_id"), ("fact_claim", "chat_id")):
         left = con.execute(f"SELECT count(*) FROM {table} WHERE {col}=?", (deg,)).fetchone()[0]
         assert left == 0, f"{table} 里还留着退化形态那一行"
+
+
+# ---------------------------------------------------------------- 没删到向量就不作废近似索引
+
+@pytest.mark.parametrize("chat", [VICTIM, "wxid_friend02"], ids=["no_vectors", "not_in_index"])
+def test_deleting_a_chat_without_vectors_keeps_the_ann_generation(_temp_index, chat):
+    """换了 token 就是整个账号的近似索引作废：重跑同一次 purge、销毁从没导出过的会话，都不该
+    付这个代价。有向量的会话照旧作废（正对照）。"""
+    con = _temp_index
+    con.enable_load_extension(True)
+    sqlite_vec.load(con)
+    con.enable_load_extension(False)
+    con.executescript(store.VECTOR_SCHEMA)
+    con.execute(
+        "INSERT INTO vec_messages(msg_rowid, embedding, acct_chat, account, ts, preview) "
+        "VALUES (?,?,?,?,?,NULL)",
+        (1, sqlite_vec.serialize_float32([0.1] * store.VECTOR_DIM),
+         messages.acct_chat("a", KEEPER_MD5), "a", 100))
+    con.execute("INSERT INTO vector_state(account, token, vectors) VALUES ('a', 'tok', 1)")
+    con.execute("INSERT INTO vector_changes(account, msg_rowid, op) VALUES ('a', 1, 'add')")
+    con.commit()
+
+    def state():
+        return (tuple(con.execute("SELECT token, vectors FROM vector_state").fetchone()),
+                con.execute("SELECT count(*) FROM vector_changes").fetchone()[0])
+
+    assert store.delete_chat(con, account="a", chat_id=chat)["vectors"] == 0
+    assert state() == (("tok", 1), 1)
+    assert store.delete_chat(con, account="a", chat_id=KEEPER)["vectors"] == 1
+    token, vectors = state()[0]
+    assert token != "tok" and vectors == 0 and state()[1] == 0

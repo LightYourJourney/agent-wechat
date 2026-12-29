@@ -983,8 +983,8 @@ class MessageReader:
         几乎必然不同），都宁可重扫一遍（幂等）。锚点那行在但 create_time 对不上不走抽查：
         同号换了一条消息，增量从水位线之后读会漏掉它。
         `indexed_in` / `on_source_gone`（schema v12，两个都给才启用）：源库删除的标记。每读完一段
-        **完整的** local_id 区间——前向扫描的 `(起点, 表尾]`、回看的 `(游标, 本段最后一行]`
-        （本段不足 `audit_rows` 行即读到了表尾）——就向调用方要索引里这段区间
+        **完整的** local_id 区间——前向扫描的 `(起点, ∞)`、回看的 `(游标, 本段最后一行]`
+        （本段不足 `audit_rows` 行即读到了表尾，同样不设上界）——就向调用方要索引里这段区间
         内尚未标记的行 `indexed_in(shard, chat_md5, lo, hi)`，分批回源表核对，源表里按
         `(local_id, create_time)` 找不到的经 `on_source_gone(shard, chat_md5, [(local_id, ts)])`
         交回去标记。保守判据（宁漏不错）：
@@ -993,11 +993,13 @@ class MessageReader:
         - 分片解不开或读到一半失败（被跳过、记降级）：这个分片本轮核对出的结果**整批丢掉**——
           标记攒到分片读完才交出去；
         - 表重建（水位线归零重扫）：旧一代的键确实不在源里了，标上；新一代照常写入、不标；
-        - 「表尾」是**这份快照**里该表的最大 local_id（与本轮开始时的水位线取大），不是索引里的：
-          并发的另一个导出 / sync 从更新的快照写进来的行在快照之外，不核对。
-        - 候选只该是本轮取快照之前就已提交的行（调用方的 `indexed_in` 负责，见
-          `store.source_gone_candidates` 的 `max_id`）：并发的导出写进来的新一代（删表重建后
-          local_id 从 1 重来）与这份旧快照里的同号行 create_time 对不上，同样不是删了。
+        - 区间不以快照表尾为上界：删掉的正是最新几条（或整段清空、表重建后新一代编号更小）时，
+          该标的行编号就在表尾之外，而那时水位线可能已经清掉（`full`、识别出重建后这一轮又中途
+          失败），没有别的东西记得它们存在过。
+        - 不设上界也不误标，靠的是：候选只取本轮取快照之前就已提交的行（调用方的 `indexed_in`
+          负责，见 `store.source_gone_candidates` 的 `max_id`），被判的行都来自比这份快照更早的
+          源状态，这份快照里没有就是真没了。并发的另一个导出 / sync 从更新的快照写进来的行（新消息，
+          或删表重建后 local_id 从 1 重来的新一代）提交得晚，不在候选里。
 
         yield (rows, refs, parts)：rows 是 list[dict]，字段与 store.upsert_batch 对齐；refs 是
         [(msg_key, media_kind, file_key, xml_md5)]，与 store.upsert_media_refs 对齐——
@@ -1028,7 +1030,6 @@ class MessageReader:
                         # EA-112：不再逐表比对 want_md5——`_shard_tables(con, want_md5)` 已早退到
                         # 唯一那张表，这里再判一次是恒真分支（同一判据两处维护）。
                         start = resume.get((shard.name, md5hex), 0)
-                        wm = start          # 本轮开始时读到的水位线（重建判定会把 start 清零）
                         anchor = (anchors or {}).get((shard.name, md5hex))
                         rebuilt = bool(start and anchor is not None
                                        and self._table_rebuilt(con, table, start, anchor))
@@ -1043,20 +1044,13 @@ class MessageReader:
                             start = 0
                             if on_rebuilt is not None:
                                 on_rebuilt(shard.name, md5hex)
-                        # 核对区间的上界：**这份快照**的表尾，而不是索引的表尾。导出与 sync 互不排斥，
-                        # 本轮取完快照之后，另一个导出可能从更新的快照写进 local_id 更大的行——它们
-                        # 不在这份快照里，回查必然「找不到」，开到索引表尾就会被误标成已删除。
-                        # 再与本轮开始时的水位线取大：水位线以内的行是更早的快照写下的（水位线在取
-                        # 快照之前读），这份快照里没有就是真没了——表被删除重建（新一代编号更小）、
-                        # 最新几条被删时，旧行照标。
-                        tail = max(self._max_local_id(con, table), wm) if probe is not None else 0
                         if probe is not None:
-                            # 前向扫描接下来读的是 `(start, 表尾]` 整段。核对放在扫描**之前**：同一份
+                            # 前向扫描接下来读的是 `start` 之后的整段。核对放在扫描**之前**：同一份
                             # 快照，先后结果一样；放在之后的话，本轮刚写进去的行（首次导出就是整张表）
                             # 也成了候选，白做一遍回查。
                             lo = start - 1 if latest_gone else start
                             gone = self._source_gone(con, table,
-                                                     probe(shard.name, md5hex, lo, tail))
+                                                     probe(shard.name, md5hex, lo, None))
                             if gone:
                                 source_gone.append((md5hex, gone))
                         cur = con.execute(
@@ -1088,11 +1082,11 @@ class MessageReader:
                             # 仅在 audit_sink 全部提交成功后推进游标，防止中途异常跳过未提交段
                             self.audit_marks[(shard.name, md5hex)] = (
                                 0 if len(got) < audit_rows else int(got[-1][0]))
-                            # 本段读过的区间：`(a_start, 最后一行]`；不足一段 = 读到了表尾，上界取快照
-                            # 表尾（同前向核对，不开到索引表尾）。
+                            # 本段读过的区间：`(a_start, 最后一行]`；不足一段 = 读到了表尾，不设上界
+                            # （同前向核对）。
                             # 前向扫描从 0 读过整表时（全量 / 重建 / 首次）上面已经核对过整段。
                             if probe is not None and start > 0:
-                                hi = int(got[-1][0]) if len(got) >= audit_rows else tail
+                                hi = int(got[-1][0]) if len(got) >= audit_rows else None
                                 gone = self._source_gone(con, table,
                                                          probe(shard.name, md5hex, a_start, hi))
                                 if gone:

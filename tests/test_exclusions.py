@@ -447,3 +447,96 @@ def test_parts_write_after_the_temp_table_write_is_still_locked(tmp_path, monkey
         assert resurrected == 0, "墓碑已提交而载荷还在——appmsg 原始载荷被写回来了（永久复活）"
         assert seen.get("blocked"), \
             "appmsg rebuild 的入口没把事务开成 IMMEDIATE——判据读在写事务之外，窗口存在"
+
+
+# ---------------------------------------------------------------- 只有排除清单坏了
+
+def _healthy_index(tmp_path, monkeypatch):
+    """两个库都好的起点：导出过一轮。"""
+    from agent_wechat import export
+    _wx_appmsg(tmp_path, monkeypatch, [(1, 1700000001, "<msg><appmsg><title>t</title>"
+                                                       "<type>5</type></appmsg></msg>")])
+    export.run_export(ACCT)
+
+
+def _corrupt_exclusions():
+    for suf in ("-wal", "-shm", "-journal"):
+        exclusions.path().with_name("exclusions.db" + suf).unlink(missing_ok=True)
+    exclusions.path().write_bytes(b"not a database" * 200)
+
+
+def _doctor_problems(monkeypatch) -> list[str]:
+    from agent_wechat import account as account_mod
+    from agent_wechat import sync
+    fake = account_mod.AccountStatus(running=True, current=ACCT, accounts=[ACCT], pid=1)
+    monkeypatch.setattr(sync.account_mod, "status", lambda: fake)
+    return sync.diagnose(ACCT)["problems"]
+
+
+def _uses_of_the_index():
+    from agent_wechat import export, search, store
+
+    def writable():
+        with store.open():
+            pass
+
+    def readonly():
+        with store.reading():
+            pass
+
+    return {"writable": writable, "readonly": readonly,
+            "export": lambda: export.run_export(ACCT),
+            "search": lambda: search.search("分享", account=ACCT)}
+
+
+@pytest.mark.parametrize("use", ["writable", "readonly", "export", "search"])
+def test_a_corrupt_exclusions_db_is_named_and_never_blamed_on_the_index(tmp_path, monkeypatch,
+                                                                        use):
+    from agent_wechat import errors
+    _healthy_index(tmp_path, monkeypatch)
+    _corrupt_exclusions()
+    with pytest.raises(errors.IndexUnavailable) as ei:
+        _uses_of_the_index()[use]()
+    assert str(ei.value).startswith("排除清单不可用：")
+    assert "purge --index" not in ei.value.hint and "先别删它" in ei.value.hint
+
+
+def test_a_corrupt_index_is_not_blamed_on_the_exclusions(tmp_path, monkeypatch):
+    from agent_wechat import errors, store
+    _healthy_index(tmp_path, monkeypatch)
+    for suf in ("-wal", "-shm"):
+        store.DB_PATH.with_name("index.db" + suf).unlink(missing_ok=True)
+    store.DB_PATH.write_bytes(b"not a database" * 200)
+    for use in ("writable", "readonly"):
+        with pytest.raises(errors.IndexUnavailable) as ei:
+            _uses_of_the_index()[use]()
+        assert "排除清单" not in str(ei.value), use
+
+
+def test_a_locked_exclusions_db_says_retry_not_corrupt(tmp_path, monkeypatch):
+    import sqlite3
+
+    from agent_wechat import errors, store
+    _healthy_index(tmp_path, monkeypatch)
+    real = sqlite3.connect
+    monkeypatch.setattr(store.sqlite3, "connect",
+                        lambda *a, **kw: real(*a, **{**kw, "timeout": 0.1}))
+    holder = real(exclusions.path())
+    try:
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("UPDATE excluded SET excluded_at = excluded_at")
+        holder.execute("CREATE TABLE held (x)")
+        with pytest.raises(errors.IndexUnavailable) as ei:
+            _uses_of_the_index()["writable"]()
+    finally:
+        holder.close()
+    assert str(ei.value).startswith("排除清单不可用：") and "稍后重试" in ei.value.hint
+    assert "损坏" not in ei.value.hint
+
+
+def test_doctor_names_an_unreadable_exclusions_db(tmp_path, monkeypatch):
+    _healthy_index(tmp_path, monkeypatch)
+    assert not any("排除清单" in p for p in _doctor_problems(monkeypatch))     # 正对照
+    _corrupt_exclusions()
+    assert any(p.startswith("排除清单读不出来：") for p in _doctor_problems(monkeypatch))

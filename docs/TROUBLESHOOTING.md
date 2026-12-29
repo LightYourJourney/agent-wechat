@@ -231,6 +231,10 @@ CLI 的 `search` / `semantic` / `retrieve` 同样判定：0 命中且不是「�
 
 「本地索引还不存在」「本地索引还没有建好」是另一回事：还没导出过，跑一次 `agent-wechat export`。
 
+**`排除清单不可用：…`** 说的是旁边的 `exclusions.db`，不是索引库：删 `index.db` 没有用，索引与只剩索引里还有的消息白丢。
+先查权限与磁盘空间；文件真坏了也**别急着删**——删掉后被 `purge --chat` 销毁过的内容下次导出会回来。先复制留底，能抢救就用抢救出来的，
+实在救不回来再删，删完重新 `purge --chat` 那些会话。`doctor` 的 `problems` 里对应「排除清单读不出来」。
+
 ## 4. 版本适配（微信升级后）
 
 **症状**：bootstrap HMAC 全失败 / `inspect` 报错 / 导出内容异常。
@@ -343,7 +347,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 `agent-wechat doctor` 只读、不建库：先看它的 `problems` 数组，再按上面的表处置。读不出来的项给 `null`（例如 `disk.free_bytes`、
 数据目录进不去时的 `index.exists`、微信目录进不去时的 `wechat`），原因在 `problems` 里；`--account` 写错（本机目录与索引里都没有）时
 `problems` 会列出已知的账号。同步被 Ctrl-C 打断过的，`problems` 说「上次同步不完整：被中断」，重跑一次即可。
-`problems` 里出现「FTS 行数不一致」时，重跑一次导出即可重建；出现「首次导出的 FTS 批量
+`problems` 里出现「FTS 行数不一致」时，重跑一次导出即可重建（`export` / `sync` 每轮开头核账；引用 / 转发与 OCR/ASR 的检索表同样处理）；出现「首次导出的 FTS 批量
 重建被中断」时不用管——那是上次导出中途被杀留下的标记，下一次以读写方式打开索引（`export` /
 `sync` 等写命令）会自动补建（约每 10 万条 1 秒）；只读检索 / MCP 只读工具与 `doctor` 本身只读、
 不修，只会在搜索降级说明里提示需重跑一次导出修复；出现「版本高于本程序」时必须升级程序，不要用旧版继续写库。

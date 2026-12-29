@@ -223,9 +223,14 @@ def engine_status(ocr: TesseractOcr | None = None,
 def _candidates(con: sqlite3.Connection, account: str, chat: str | None,
                 wants: set[str], limit: int, *,
                 force: bool = False,
-                before: tuple[int, int, str] | None = None) -> list[sqlite3.Row]:
-    """一页候选（新→旧）。`before` 是上一页最后一行的 `(ts, local_id, msg_key)`：keyset 分页，
-    下一页从它之后接着取——`msg_key` 是并列时的决胜键（不同分片的 local_id 可以相同）。"""
+                before: tuple[int, int, int, str] | None = None) -> list[sqlite3.Row]:
+    """一页候选。不带 `force` 按新→旧；`force` 时先按上次识别的时间旧→新（没识别过的最前），
+    否则每一轮都只重做最新的那一批，重跑永远接不下去。同一时间仍按新→旧。
+
+    `before` 是上一页最后一行的 `(done_at, ts, local_id, msg_key)`：keyset 分页，下一页从它之后
+    接着取——`msg_key` 是并列时的决胜键（不同分片的 local_id 可以相同）。`done_at` 不带 `force`
+    时恒为 0。
+    """
     where = ["m.account = ?"]
     args: list[object] = [account]
     wanted_types = []
@@ -241,7 +246,12 @@ def _candidates(con: sqlite3.Connection, account: str, chat: str | None,
         chat_sql, chat_args = readable.of_chat(con, account, chat)
         where.append(chat_sql)
         args.extend(chat_args)
-    if not force:
+    join, done_at = "", "0"
+    if force:
+        join = (" LEFT JOIN derived_text d ON d.derivation_id = m.msg_key ||"
+                " CASE WHEN m.msg_type = ? THEN '|ocr' ELSE '|asr' END")
+        done_at = "coalesce(d.created_at, -1)"
+    else:
         # 已派生的消息**不再出现在候选里**：既让扫描能推进到更早的媒体，也保证
         # 用户纠正过的文本不会被下一次摄取覆盖（force 仍需逐行跳过 edited）。
         where.append(
@@ -249,15 +259,22 @@ def _candidates(con: sqlite3.Connection, account: str, chat: str | None,
             " AND d.kind = CASE WHEN m.msg_type = ? THEN 'ocr' ELSE 'asr' END)")
         args.append(messages.TYPE_IMAGE)
     if before is not None:
-        where.append("(m.ts, m.local_id, m.msg_key) < (?, ?, ?)")
-        args.extend(before)
+        older = "(m.ts, m.local_id, m.msg_key) < (?, ?, ?)"
+        if force:
+            where.append(f"({done_at} > ? OR ({done_at} = ? AND {older}))")
+            args.extend((before[0], before[0], *before[1:]))
+        else:
+            where.append(older)
+            args.extend(before[1:])
+    if force:
+        args.insert(0, messages.TYPE_IMAGE)          # JOIN 里的占位符排在 WHERE 之前
     args.append(limit)
     return con.execute(
         "SELECT m.msg_key, m.account, m.chat_id, m.chat_md5, m.ts, m.local_id,"
-        " m.msg_type, r.file_key FROM messages m"
-        " LEFT JOIN media_refs r ON r.msg_key = m.msg_key"
+        f" m.msg_type, r.file_key, {done_at} AS done_at FROM messages m"
+        f" LEFT JOIN media_refs r ON r.msg_key = m.msg_key{join}"
         f" WHERE {' AND '.join(where)}"
-        " ORDER BY m.ts DESC, m.local_id DESC, m.msg_key DESC LIMIT ?",
+        " ORDER BY done_at, m.ts DESC, m.local_id DESC, m.msg_key DESC LIMIT ?",
         args).fetchall()
 
 
@@ -268,14 +285,14 @@ def _paged_candidates(con: sqlite3.Connection, account: str, chat: str | None,
     此前只取最新的 `limit × 4` 条：本机没导出的媒体每轮都占满名额（它们不会被标记），
     于是每一轮都卡在同一批上，更早那些已导出的图永远轮不到。
     """
-    before: tuple[int, int, str] | None = None
+    before: tuple[int, int, int, str] | None = None
     while True:
         rows = _candidates(con, account, chat, wants, page, force=force, before=before)
         yield from rows
         if len(rows) < page:
             return
         last = rows[-1]
-        before = (last["ts"], last["local_id"], last["msg_key"])
+        before = (last["done_at"], last["ts"], last["local_id"], last["msg_key"])
 
 
 def _kind_of(msg_type: int) -> str | None:
@@ -391,9 +408,13 @@ def ingest(account: str, chat: str | None = None, *,
                         available, version = False, None
                     result["engines"][kind] = {
                         "name": eng.name, "available": available, "version": version}
+                # `force` 按识别时间排：本轮重做过的行时间变成现在、会在后面的页里再出现一次
+                redone: set[str] = set()
                 for row in _paged_candidates(con, account, chat, wants, limit * 4, force=force):
                     if sum(result["counts"].values()) >= limit:
                         break
+                    if row["msg_key"] in redone:
+                        continue
                     kind = _kind_of(row["msg_type"])
                     if kind is None or kind not in wants:
                         continue
@@ -457,6 +478,7 @@ def ingest(account: str, chat: str | None = None, *,
                                       now=int(now if now is not None else time.time()))
                     _commit(con)
                     if written:
+                        redone.add(row["msg_key"])
                         hit(kind)
                     else:
                         skip(_unwritten_reason(con, row, kind))
@@ -501,18 +523,26 @@ def list_derived(account: str, *, chat: str | None = None, kind: str | None = No
     if status:
         where.append("status = ?")
         args.append(status)
-    args.append(limit)
     with store.reading() as con:
         # purge 先立碑再删行。派生表可能只有孤儿行，直接从 msg_key 还原旧键，不依赖 messages。
         con.create_function("aw_legacy_key", 1, messages.legacy_key, deterministic=True)
         where.append("NOT EXISTS (SELECT 1 FROM exclusions.excluded x"
                      " WHERE x.msg_key IN (d.msg_key, aw_legacy_key(d.msg_key)))")
+        cond = f" FROM derived_text d WHERE {' AND '.join(where)}"
+        total = con.execute("SELECT count(*)" + cond, args).fetchone()[0]
         rows = con.execute(
             "SELECT derivation_id, msg_key, chat_id, kind, text, engine,"
             " engine_version, quality, status, created_at, edited_at"
-            f" FROM derived_text d WHERE {' AND '.join(where)}"
-            " ORDER BY created_at DESC LIMIT ?", args).fetchall()
-    return {"total": len(rows), "items": [dict(r) for r in rows]}
+            + cond + " ORDER BY created_at DESC LIMIT ?", (*args, limit)).fetchall()
+    return _listing(total, [dict(r) for r in rows])
+
+
+def _listing(total: int, items: list[dict]) -> dict:
+    """清单的返回形状：`total` 是同条件下的总数；没给全才带 `truncated`。"""
+    res = {"total": total, "items": items}
+    if len(items) < total:
+        res["truncated"] = True
+    return res
 
 
 def _get(con: sqlite3.Connection, derivation_id: str) -> sqlite3.Row:
@@ -665,6 +695,20 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
 
 # ---------------------------------------------------------------- 事实记忆
 
+def _known_chat(con: sqlite3.Connection, account: str, chat_id: str) -> bool:
+    """本账号认不认得这个会话：索引、名册（索引里可能只有退化的 `md5:<hex>` 形态），或排除清单。
+
+    排除清单也算：销毁过、还没有新消息的会话在索引和名册里都没有了（名册重建按墓碑跳过它），
+    但凭别处的证据记它的事是正当的，下一次 `purge --chat` 也照样认得出这条主张。
+    """
+    ident = messages.ChatIdentity.of(account, chat_id)
+    return (con.execute(f"SELECT 1 FROM messages WHERE account=? AND {ident.messages_where} LIMIT 1",
+                        ident.messages_args).fetchone() is not None
+            or con.execute("SELECT 1 FROM display_names WHERE account=? AND chat_id=? LIMIT 1",
+                           (account, chat_id)).fetchone() is not None
+            or exclusions.count_chat(con, account, ident.md5) > 0)
+
+
 def add_claim(account: str, claim: str, *, evidence: list[str],
               chat_id: str | None = None, note: str | None = None,
               now: int | None = None) -> dict:
@@ -698,6 +742,12 @@ def add_claim(account: str, claim: str, *, evidence: list[str],
             raise errors.DataNotFound(
                 f"证据 {missing[0]} 不在本账号的索引里",
                 hint="先用 retrieve 找到证据的 msg_key；被 purge 的消息不能作为证据")
+        if chat_id and not _known_chat(con, account, chat_id):
+            # 写错的会话 id 落进库里，`purge --chat` 那个会话时找不到这条主张，核查却通过
+            raise errors.DerivedInputError(
+                f"没有这个会话：{chat_id}",
+                hint="会话要填它的 username（wxid_…、…@chatroom 之类），不认备注名和昵称；"
+                     "先用联系人查询找到它")
         chat_id = chat_id or rows[0]["chat_id"]
         claim_id = uuid.uuid4().hex
         con.execute(
@@ -783,11 +833,11 @@ def list_claims(account: str, *, status: str | None = None,
                 f"未知状态：{status}", hint=f"可用：{', '.join(CLAIM_STATUSES)}")
         where.append("status = ?")
         args.append(status)
-    args.append(limit)
+    cond = " FROM fact_claim WHERE " + " AND ".join(where)
     with store.reading() as con:
-        rows = con.execute(
-            "SELECT * FROM fact_claim WHERE " + " AND ".join(where)
-            + " ORDER BY updated_at DESC LIMIT ?", args).fetchall()
+        total = con.execute("SELECT count(*)" + cond, args).fetchone()[0]
+        rows = con.execute("SELECT *" + cond + " ORDER BY updated_at DESC LIMIT ?",
+                           (*args, limit)).fetchall()
         ids = [r["claim_id"] for r in rows]
         ev: dict[str, list[str]] = {}
         if ids:
@@ -795,8 +845,7 @@ def list_claims(account: str, *, status: str | None = None,
                     "SELECT claim_id, msg_key FROM fact_evidence WHERE claim_id IN ("
                     + ",".join("?" * len(ids)) + ") ORDER BY created_at", ids):
                 ev.setdefault(e["claim_id"], []).append(e["msg_key"])
-    return {"total": len(rows),
-            "items": [dict(r, evidence=ev.get(r["claim_id"], [])) for r in rows]}
+    return _listing(total, [dict(r, evidence=ev.get(r["claim_id"], [])) for r in rows])
 
 
 def delete_claim(claim_id: str) -> bool:

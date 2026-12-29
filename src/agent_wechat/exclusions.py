@@ -50,6 +50,18 @@ def path_for(db_path: pathlib.Path) -> pathlib.Path:
     return db_path.parent / "exclusions.db"
 
 
+def unavailable(exc: BaseException) -> errors.IndexUnavailable:
+    """排除清单打不开 / 读不了时的报错（`standalone` 与 `store.connect` 共用一份提示）。
+
+    单独点名它：说成「索引库损坏」会让人去删 index.db——删了照样打不开，索引与只剩索引里
+    还有的消息白丢。
+    """
+    return errors.IndexUnavailable(
+        f"排除清单不可用：{errors.redact(str(exc))}",
+        hint="确认数据目录可写、磁盘有空间；仍失败先别删它：排除清单删不回来，"
+             "删掉后被 purge --chat 销毁的内容下次导出会回来（可先复制留底，`purge --excluded` 看规模）")
+
+
 @contextlib.contextmanager
 def standalone(db_path: pathlib.Path | None = None, *,
                readonly: bool = False) -> Iterator[sqlite3.Connection]:
@@ -106,11 +118,7 @@ def standalone(db_path: pathlib.Path | None = None, *,
                 con.close()
         # A 矩阵：连接 / ATTACH / executescript 三处此前裸穿（磁盘满、权限、库损坏都实测到）。
         # 排除清单是本地状态库，进不去就没有降级可言——按 core 契约只能是项目异常。
-        raise errors.IndexUnavailable(
-            f"排除清单不可用：{errors.redact(str(exc))}",
-            hint="确认数据目录可写、磁盘有空间；仍失败先别删它：排除清单删不回来，"
-                 "删掉后被 purge --chat 销毁的内容下次导出会回来（可先复制留底，`purge --excluded` 看规模）"
-        ) from exc
+        raise unavailable(exc) from exc
     try:
         yield con
     finally:
@@ -129,14 +137,22 @@ def add_from_messages(con: sqlite3.Connection, account: str, chat_id: str) -> in
     msg_key 集合、再照着写」：后者在「读集合」与「写墓碑」之间留一个窗口，那期间写进来的
     新消息不在墓碑里、却会被随后的谓词 DELETE 一并删掉——**删了但没挡**，下次 `--full`
     复活（spec §5.1）。`INSERT OR IGNORE` 让重复调用幂等。
+
+    写完之后把该会话**全部**墓碑的 `excluded_at` 刷成这一次的时间：人工数据恢复按它判一条记录是
+    销毁之前还是之后的（`last_excluded_at`）。再次销毁时若没有新消息可立碑，时间停在上一次，
+    两次之间记下的主张就会从备份里复活。
     """
     ident = messages.ChatIdentity.of(account, chat_id)
+    now = int(time.time())
     cur = con.execute(
         "INSERT OR IGNORE INTO exclusions.excluded "
         "(msg_key, account, chat_md5, excluded_at) "
         "SELECT msg_key, account, chat_md5, ? FROM messages "
         f"WHERE account=? AND {ident.messages_where}",
-        (int(time.time()), *ident.messages_args))
+        (now, *ident.messages_args))
+    prefix = messages.msg_key_prefix(account, ident.md5)        # 谓词同 `count_chat` / `remove_chat`
+    con.execute("UPDATE exclusions.excluded SET excluded_at = ? WHERE substr(msg_key, 1, ?) = ?",
+                (now, len(prefix), prefix))
     return cur.rowcount
 
 

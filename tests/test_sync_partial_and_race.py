@@ -78,8 +78,8 @@ def test_a_rebuild_seen_by_a_concurrent_export_is_not_marked_from_the_old_snapsh
         tmp_path, monkeypatch, a_rows, new_gen, audit_rows):
     """A 取快照时表还是旧一代；随后微信删表重建，B 从新快照导出（识别重建、标旧一代、写进新一代）。
     A 接着核对：索引里 B 刚写的新一代行与 A 快照里同号的旧行 create_time 对不上，改前被当成
-    「源里已没有」标上——活着的消息被标成已删除。前向（新一代编号落在 A 的 `(水位线, 快照表尾]`
-    里）与回看（新一代编号落在回看段里）两条路都会中。"""
+    「源里已没有」标上——活着的消息被标成已删除。前向（新一代编号落在 A 的水位线之后）与回看（新一代编号落在回看段里）
+    两条路都会中。"""
     wx_root, _ = _base(tmp_path, monkeypatch, _rows(3))
     assert export.run_export(ACCT, audit_rows=0).rows == 3
     build_shard(wx_root, ACCT, SHARD, {FRIEND: _rows(a_rows)}, [FRIEND])   # A 将看到的旧一代
@@ -113,7 +113,7 @@ def test_a_rebuild_inside_one_snapshot_still_marks_the_old_generation(tmp_path, 
 
 
 def test_snapshot_bound_still_marks_a_deleted_row_inside_it(tmp_path, monkeypatch):
-    """上界收紧到快照里的最大 local_id 之后，快照之内的删除照标（不是一刀切不标了）。"""
+    """并发保护只收紧候选行（按提交先后），不是一刀切不标了：本轮之前写下的行照标。"""
     wx_root, _ = _base(tmp_path, monkeypatch, _rows(4))
     assert export.run_export(ACCT, audit_rows=10).rows == 4
     build_shard(wx_root, ACCT, SHARD, {FRIEND: [r for r in _rows(4) if r[0] != 2]}, [FRIEND])

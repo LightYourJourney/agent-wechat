@@ -914,6 +914,26 @@ def require_index(*, hint: str = "请先运行一次导出") -> None:
         raise _index_missing(hint)
 
 
+@contextlib.contextmanager
+def _excluding() -> Iterator[None]:
+    """`connect()` 里只碰排除清单的那几步：失败点名排除清单，不落进「索引库损坏」那条。"""
+    try:
+        yield
+    except (sqlite3.Error, OSError) as exc:
+        if is_lock_error(exc):
+            raise index_unavailable(exc, what="排除清单不可用") from exc
+        raise exclusions.unavailable(exc) from exc
+
+
+def _attach_exclusions(con: sqlite3.Connection, target: str) -> None:
+    """ATTACH 排除清单并当场读它一次。坏文件往往到第一次读才报错，而 SQLite 装载结构是
+    「所有已挂的库一起来」：不在这里读，错误就会冒在后面某条查索引的语句上。"""
+    con.execute("SELECT 1 FROM main.sqlite_master LIMIT 1")     # 索引库自己的毛病先在外面报出来
+    with _excluding():
+        con.execute("ATTACH DATABASE ? AS exclusions", (target,))
+        con.execute("SELECT 1 FROM exclusions.sqlite_master LIMIT 1")
+
+
 def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     """打开索引库连接（行工厂统一为 sqlite3.Row）。不负责关闭：用 open() 或自行 close()。
 
@@ -958,27 +978,27 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
         con.row_factory = sqlite3.Row
         if readonly:
             if ex_path.exists():
-                con.execute("ATTACH DATABASE ? AS exclusions", (private.sqlite_ro_uri(ex_path),))
+                _attach_exclusions(con, private.sqlite_ro_uri(ex_path))
             else:
                 con.execute("ATTACH DATABASE ':memory:' AS exclusions")
                 con.executescript(exclusions.SCHEMA)
-            # 版本过新的库仍在任何读取之前拒绝；落后的库不在这里升级（只读入口不迁移）。
-            migrations.refuse_if_newer(con, scope=migrations.SCOPE_MAIN, latest=SCHEMA_VERSION)
-            migrations.refuse_if_newer(con, scope=migrations.SCOPE_EXCLUSIONS, latest=1,
-                                       table=migrations.EXCLUSIONS_TABLE)
         else:
             ex_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            con.execute("ATTACH DATABASE ? AS exclusions", (str(ex_path),))
-            # 先判版本、再写：`ensure` 里的 CREATE 也是写。版本过新的库必须在**任何写入之前**
-            # 停下——否则旧程序会先给新库补建对象，再声称「不碰库」。
-            migrations.refuse_if_newer(con, scope=migrations.SCOPE_MAIN, latest=SCHEMA_VERSION)
+            _attach_exclusions(con, str(ex_path))
+        # 先判版本、再写：`ensure` 里的 CREATE 也是写。版本过新的库必须在**任何写入之前**
+        # 停下——否则旧程序会先给新库补建对象，再声称「不碰库」。只读入口同样在任何读取之前
+        # 拒绝，且不升级落后的库。
+        migrations.refuse_if_newer(con, scope=migrations.SCOPE_MAIN, latest=SCHEMA_VERSION)
+        with _excluding():
             migrations.refuse_if_newer(con, scope=migrations.SCOPE_EXCLUSIONS, latest=1,
                                        table=migrations.EXCLUSIONS_TABLE)
+        if not readonly:
             # ensure：整套 DDL 每次连接都跑（自愈：缺表/缺索引就补建）。`CREATE … IF NOT EXISTS`
             # 的重建能力是既有行为，不能挪进「只跑一次」的迁移里。FTS 触发器在迁移之后单独判
             # （见 `_SCHEMA_SANS_FTS_TRIGGERS` 与 `_ensure_fts_triggers`）。
             con.executescript(_SCHEMA_SANS_FTS_TRIGGERS)
-            con.executescript(exclusions.SCHEMA)
+            with _excluding():
+                con.executescript(exclusions.SCHEMA)
             # migrate：只做 ensure 表达不了的变更。两个 scope 各自事务、各自版本；
             # **不假设跨库原子**（index.db 与 exclusions.db 是两个文件，两个都是 WAL）。
             migrations.apply(con, scope=migrations.SCOPE_MAIN, migrations=MIGRATIONS)
@@ -991,7 +1011,8 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
             _ensure_fts_triggers(con)
             _ensure_fts_secure_delete(con)
             private.harden_file_family(pathlib.Path(db), label="索引库")
-            private.harden_file_family(pathlib.Path(ex_path), label="排除清单")
+            with _excluding():
+                private.harden_file_family(pathlib.Path(ex_path), label="排除清单")
     except (errors.SchemaMigrationError, errors.IndexUnavailable,
             errors.PrivateArtifactRefused):
         # 迁移失败/库太新：**原样抛出**（它的文案已带 scope/version 与可执行动作），
@@ -1859,8 +1880,12 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
         # 同一事务里让该账号的 ANN 失效（ANN 文件本身由 purge 删除并核查）、向量数扣掉删的这些；
         # 变更日志整段作废而不是逐条记删：ANN 文件反正要删（int8 向量是被删内容的派生物，增量
         # remove 只是打删除标记、数据还在文件里），下一次构建整份重建。
-        bump_vector_state(con, account, -before["vectors"])
-        reset_vector_changes(con, account)
+        # **只在真删到向量时做**：换 token 等于作废整个账号的近似索引。重跑时（上次提交了删除、
+        # 没来得及删 ANN 文件）这里删到 0 条，旧文件记的 token 仍与当前对不上，`vector.ann_residue`
+        # 照样认得出它。
+        if before["vectors"]:
+            bump_vector_state(con, account, -before["vectors"])
+            reset_vector_changes(con, account)
     # 本会话主张的**全部证据**都要删：证据可能挂在别的会话的消息上（跨会话引用），
     # 只按 msg_key 前缀删会留下孤儿证据，而主张一删就再也没人能定位它们。
     claims = next(c for c in chat_copies.COPIES if c.table == "fact_claim")
@@ -2355,6 +2380,52 @@ def short_index_progress(con: sqlite3.Connection) -> dict:
     total = con.execute("SELECT count(*) FROM messages").fetchone()[0]
     indexed = con.execute(f"SELECT count(*) FROM {SHORT_FTS}_docsize").fetchone()[0]
     return {"ready": short_index_ready(con), "indexed": indexed, "total": total}
+
+
+# 全文索引与各自的正文表：`(索引, 正文表, rowid 列, 建表 DDL)`。`messages_fts` 是外部内容表，
+# `rebuild` 就是按正文表重灌；另两张自带内容副本（DDL 非 None），得丢掉重建再灌。
+_TEXT_INDEXES: tuple[tuple[str, str, str, str | None], ...] = (
+    ("messages_fts", "messages", "id", None),
+    ("msg_aux_fts", AUX_TABLE, "id", AUX_FTS_DDL),
+    ("derived_fts", "derived_text", "rowid", DERIVED_FTS_DDL),
+)
+
+
+def repair_text_indexes(con: sqlite3.Connection) -> None:
+    """全文索引与正文表行数对不上（库损坏后用 `.recover` 抢救、表丢了又被 `connect()` 建回空表）
+    就按正文表重建。由导出调用：检索与 doctor 的提示说的「重跑一次导出即可重建」靠的就是这里。
+
+    每张表一个短写事务、在写锁下核账；对得上时只花两次计数，什么都不写。批量灌库进行中跳过
+    `messages_fts`——那时它本来就是空的，收口时整体 rebuild。
+    """
+    for fts, source, rowid, ddl in _TEXT_INDEXES:
+        try:
+            begin_immediate(con)
+            if (fts == "messages_fts" and not fts_bulk_interrupted(con)
+                    and con.execute("SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone()):
+                con.commit()
+                continue
+            expected = con.execute(f"SELECT count(*) FROM {source}").fetchone()[0]
+            try:        # 数 `_docsize` 影子表：外部内容表本身会回读正文表，空索引照样"有"行
+                indexed = con.execute(f"SELECT count(*) FROM {fts}_docsize").fetchone()[0]
+            except sqlite3.DatabaseError as exc:
+                if is_lock_error(exc):
+                    raise
+                indexed = None                  # 索引这一侧读不出来：同样重建
+            if indexed != expected:
+                if ddl is None:
+                    con.execute(f"INSERT INTO {fts}({fts}) VALUES('rebuild')")
+                else:
+                    con.execute(f"DROP TABLE IF EXISTS {fts}")
+                    con.execute(ddl)
+                    if FTS_SECURE_DELETE_SUPPORTED:     # 配置随表一起丢了
+                        con.execute(f"INSERT INTO {fts}({fts}, rank) VALUES('secure-delete', 1)")
+                    con.execute(f"INSERT INTO {fts}(rowid, text) SELECT {rowid}, text FROM {source}")
+            con.commit()
+        except (sqlite3.Error, OSError) as exc:
+            if con.in_transaction:
+                con.rollback()
+            raise index_unavailable(exc) from exc
 
 
 def short_backfill_step(con: sqlite3.Connection, batch: int) -> int:
