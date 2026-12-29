@@ -24,7 +24,7 @@ FWD_ID = 7
 def env(tmp_path, monkeypatch):
     rows = _quote_rows()[:2] + [(FWD_ID, 49, 1, T0 + FWD_ID, FWD, 0)]
     wx, home = _base(tmp_path, monkeypatch, rows)
-    assert export.run_export(ACCT) == 3
+    assert export.run_export(ACCT).rows == 3
     return wx, home
 
 

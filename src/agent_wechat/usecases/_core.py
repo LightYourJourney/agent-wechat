@@ -330,21 +330,22 @@ def legacy_degraded(out_root: pathlib.Path, account: str | None, chat_md5s=None,
                         drift=False, effect=note),)
 
 
-def skipped_shards(readers: Iterable[reader.MessageReader]) -> list[str]:
-    """这些 reader 上被跳过的（解不开 / 读不了的）消息库的相对路径。`getattr`：测试里的 reader 桩只建模
-    各自用到的状态（同 `sync.run_sync`）。"""
-    return [rel for r in readers for rel, _exc in getattr(r, "skipped_shards", ())]
-
-
 def collect_degradations(rdr: reader.MessageReader) -> tuple[Degradation, ...]:
-    """从 reader 实例收集降级，按 `(capability, table)` 去重（spec §7）。
+    """从 reader 实例收集降级。`_source_notes` 用 getattr 取：测试里的 reader 桩只建模各自路径
+    用到的那部分状态（真实 reader 在 `__init__` 恒有）。"""
+    return degradations_of(rdr._drift, getattr(rdr, "_source_notes", ()))
+
+
+def degradations_of(drift: Iterable[errors.SchemaDrift],
+                    source_notes: Iterable[tuple[str, str]] = ()) -> tuple[Degradation, ...]:
+    """漂移与源级降级 → `Degradation`，按 `(capability, table)` 去重（spec §7）。
 
     `reader._record_drift`（T4）已经用同一把键去过重，所以在**今天的** reader 上这里
     是兜底：`_drift` 的类型是 list，「进来就是去重的」不是它对外保证的东西——将来多一个
     来源（或某条直接 append 的路径）带进重复，用户就会看到几十行一模一样的提示。
     """
     seen: dict[tuple[str, str], Degradation] = {}
-    for d in rdr._drift:
+    for d in drift:
         key = (d.capability, d.table)
         if key not in seen:
             seen[key] = Degradation(
@@ -352,11 +353,10 @@ def collect_degradations(rdr: reader.MessageReader) -> tuple[Degradation, ...]:
                 missing_columns=d.missing_columns,
                 effect=DEGRADE_EFFECT.get(d.capability, "部分功能降级"))
     # F2（T8 复审）：非漂移成因的源级降级（reader._source_notes）——`drift=False` 让
-    # CLI 不加「结构不符」后缀（成因是「读不出来」而不是「结构对不上」）。用 getattr
-    # 取：测试里的 reader 桩只建模各自路径用到的那部分状态（真实 reader 在 __init__ 恒有）。
+    # CLI 不加「结构不符」后缀（成因是「读不出来」而不是「结构对不上」）。
     # F7（T8 复验）：把**哪个库**烘进 effect——信封只带 {capability, effect}，不写进
     # effect 的话两个名字源都坏时 CLI/MCP 各看到两条逐字相同的说明，谁都不知道去修哪个。
-    for capability, db in getattr(rdr, "_source_notes", ()):
+    for capability, db in source_notes:
         key = (capability, db)
         if key not in seen:
             effect = DEGRADE_EFFECT.get(capability, "部分功能降级")

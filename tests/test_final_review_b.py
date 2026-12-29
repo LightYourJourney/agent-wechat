@@ -58,7 +58,7 @@ def _state():
 @pytest.mark.parametrize("status", sorted(sync.INCOMPLETE_STATUSES))
 def test_p1_successful_whole_account_export_clears_incomplete(wx, status):
     wx([(1, T0 + 1, "你好世界"), (2, T0 + 2, "第二条消息")])
-    assert export.run_export(ACCT) == 2
+    assert export.run_export(ACCT).rows == 2
     _mark_sync(status)
     _, before = _raw("search_history", {"query": "根本不存在的词"})
     assert before["index_state"] == "incomplete"
@@ -76,7 +76,7 @@ def test_p1_incremental_export_cli_path_also_clears(wx):
     _mark_sync(sync.FAILED)
     plan = usecases.export_plan(account=ACCT)
     assert isinstance(plan, _core.ExportPlan)
-    usecases.export_now(plan, progress=lambda n: None, on_skipped=lambda n: None)
+    usecases.export_now(plan, progress=lambda n: None)
     assert _state() == "imported"
 
 
@@ -122,6 +122,64 @@ def test_p1_hint_names_an_action_that_clears_it(wx):
     assert "export_full_history" in res["hint"] and "contact" in res["hint"]
     note = usecases.index_state(ACCT).note(export="`agent-wechat export`", tasks="x")
     assert "`agent-wechat export`" in note["hint"]
+
+
+def _doctor_says_incomplete():
+    return any(p.startswith("上次同步不完整") for p in sync.diagnose(ACCT)["problems"])
+
+
+def _sync_row():
+    with store.open() as con:
+        return store.load_sync_state(con, ACCT)
+
+
+def test_index_state_and_doctor_agree_when_shards_were_skipped(wx):
+    """向量阶段也失败时终态是 `vector_unavailable`，跳过的库只留在 stats 里。整账号导出补齐后两边都
+    不再说不完整，但向量那个终态仍成立、不能删。"""
+    wx([(1, T0 + 1, "你好世界")])
+    export.run_export(ACCT)
+    _mark_sync(sync.VECTOR_UNAVAILABLE,
+               stats='{"exported": 3, "skipped_shards": ["message/message_1.db"]}')
+    assert (_state(), _doctor_says_incomplete()) == ("incomplete", True)
+    _, done = _raw("export_full_history", {"wait": 60})
+    assert done["status"] == "done", done
+    assert (_state(), _doctor_says_incomplete()) == ("imported", False)
+    row = _sync_row()
+    assert row["status"] == sync.VECTOR_UNAVAILABLE
+    assert json.loads(row["stats"]) == {"exported": 3}
+
+
+def test_incomplete_hint_says_which_part_did_not_finish(wx):
+    """终态是 `vector_unavailable` 时括号里只写它，读的人会以为只是向量的事。"""
+    wx([(1, T0 + 1, "你好世界")])
+    export.run_export(ACCT)
+    _mark_sync(sync.VECTOR_UNAVAILABLE, stats='{"skipped_shards": ["message/message_1.db"]}')
+    assert usecases.index_state(ACCT).detail == "vector_unavailable，有消息库被跳过"
+    _mark_sync(sync.PARTIAL, stats='{"skipped_shards": ["message/message_1.db"]}')
+    assert usecases.index_state(ACCT).detail == "partial"
+
+
+@pytest.mark.parametrize("status", sorted(sync.INCOMPLETE_STATUSES))
+def test_index_state_and_doctor_agree_on_every_incomplete_status(wx, status):
+    wx([(1, T0 + 1, "你好世界")])
+    export.run_export(ACCT)
+    _mark_sync(status)
+    assert (_state(), _doctor_says_incomplete()) == ("incomplete", True)
+    usecases.settle_sync_state(ACCT, chat_id=None)
+    assert (_state(), _doctor_says_incomplete()) == ("imported", False)
+    assert _sync_row() is None
+
+
+@pytest.mark.parametrize("stats", ["{坏", "[1]", '"x"', "5", "null", ""])
+def test_unreadable_sync_stats_count_as_nothing_skipped(wx, stats):
+    wx([(1, T0 + 1, "你好世界")])
+    export.run_export(ACCT)
+    _mark_sync(sync.VECTOR_UNAVAILABLE, stats=stats)
+    assert (_state(), _doctor_says_incomplete()) == ("imported", False)
+    with store.open() as con:       # 直接调：`settle_sync_state` 会吞异常，经它看不出抛没抛
+        store.clear_sync_state(con, ACCT, sync.INCOMPLETE_STATUSES)
+        con.commit()
+    assert _sync_row()["stats"] == stats
 
 
 # ---------- 2. 距离上限 hint 里的 N 不含探测的那一条 ----------

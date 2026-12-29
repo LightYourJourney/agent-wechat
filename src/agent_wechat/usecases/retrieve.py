@@ -527,12 +527,13 @@ class IndexState:
 
 
 def settle_sync_state(account: str, *, chat_id: str | None, skipped_shards: Sequence[Any] = ()) -> None:
-    """一次**成功**的导出收尾：该账号的同步终态若是「没干完」（`sync.INCOMPLETE_STATUSES`），清掉它。
+    """一次**成功**的导出收尾：该账号的同步记录若是「没干完」（`sync.is_incomplete`），清掉它。
 
     `sync_state` 只由 `sync` 写，它的 `partial` / 失败终态没有别的消除途径——不清的话，手动导出补齐了、
     `index_state` 仍答 `incomplete`，hint 叫人重跑导出也永远消不掉。只有**整账号**的导出才算数
     （限定会话的导出没读别的会话）、且本轮没有消息库被跳过（`skipped_shards` 为空；被跳过的库仍缺消息）。
-    只删「没干完」的那一行：`ok` / `no_new` / `vector_*` 等终态原样保留；`sync` 自己的记账不受影响
+    只删「没干完」的那一行：`ok` / `no_new` / `vector_*` 等终态保留、只去掉 stats 里记着的跳过库
+    （见 `store.clear_sync_state`）；`sync` 自己的记账不受影响
     （它在导出之后照常写自己的终态，覆盖这里）。清不掉（库忙 / 读写出错）不让导出失败——
     最坏是提示多留一轮。"""
     if chat_id is not None or skipped_shards:
@@ -564,8 +565,8 @@ def index_state(account: str | None = None) -> IndexState:
             acct = None
     if not store.DB_PATH.exists():
         return IndexState(NO_INDEX, acct)
-    from .. import sync      # 惰性：只为同步终态的状态词（单一来源在 sync），别让每个用例使用者都载入它
-    sync_status: str | None = None
+    from .. import sync      # 惰性：只为同步终态的判据（单一来源在 sync），别让每个用例使用者都载入它
+    last_sync: dict | None = None
     try:
         with store.open_readonly() as con:
             where, args = ("WHERE account=?", (acct,)) if acct else ("", ())
@@ -576,7 +577,7 @@ def index_state(account: str | None = None) -> IndexState:
                 others = con.execute(
                     "SELECT count(*) FROM (SELECT DISTINCT account FROM messages)").fetchone()[0]
             elif acct and store.has_table(con, "sync_state"):
-                sync_status = (store.load_sync_state(con, acct) or {}).get("status")
+                last_sync = store.load_sync_state(con, acct)
     except (sqlite3.Error, errors.AgentWeChatError) as exc:
         return IndexState(UNAVAILABLE, acct, detail=errors.redact(str(exc)))
     for t in tasks.running():
@@ -584,6 +585,9 @@ def index_state(account: str | None = None) -> IndexState:
             return IndexState(BUILDING, acct, task_id=t.get("id"))
     if not has:
         return IndexState(ACCOUNT_NOT_IMPORTED, acct, other_accounts=others)
-    if sync_status in sync.INCOMPLETE_STATUSES:
-        return IndexState(INCOMPLETE, acct, detail=str(sync_status))
+    if last_sync and sync.is_incomplete(last_sync):
+        detail = str(last_sync["status"])
+        if detail not in sync.INCOMPLETE_STATUSES:      # 终态只说了向量，跳过的库记在 stats 里
+            detail += "，有消息库被跳过"
+        return IndexState(INCOMPLETE, acct, detail=detail)
     return IndexState(IMPORTED, acct)

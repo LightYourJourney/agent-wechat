@@ -37,11 +37,11 @@ from ._core import (DEGRADE_EFFECT, LIMIT_RECENT, LIMIT_SEMANTIC, LIMIT_UNBOUNDE
                     MAX_CANDIDATES, MAX_MEDIA_KEYS, MAX_PART_KEYS, MEDIA_KINDS, MONTH_RE,
                     ROSTER_TTL, Candidate, ChatContext, Degradation, ExportPlan, NeedConfirm,
                     RecentMessages, check_keys_count, clamp_limit, collect_degradations,
-                    norm_text, split_csv, to_accounts, validate_months)
+                    degradations_of, norm_text, split_csv, to_accounts, validate_months)
 from .chat import (ChatExportResult, ChatIndexResult, ExtraPart, MessagePart,
                    MessagePartsResult, account_status, artifact_notes, chat_export, chat_index, chats,
                    contacts, deny_notes, export_history, export_plan, index_snapshot,
-                   message_parts, recent_messages, timeline, warm_up)
+                   message_parts, recent_messages, run_export_plan, timeline, warm_up)
 from .foreground import (ForegroundExport, IndexlessChatPurge, build_vectors_now, export_now,
                          purge_chat_without_index)
 from .media import (LIMIT_MEDIA, MediaExportResult, MediaRefState, MessageMediaResult,

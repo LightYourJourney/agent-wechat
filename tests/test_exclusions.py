@@ -165,7 +165,7 @@ def test_full_reimport_does_not_resurrect(tmp_path):
            "is_self": 0, "content": "本该删掉的", "media_hint": None}
     class _R:
         def iter_all(self, **kw): yield [row], [], []
-    n = export_mod.run_export("a", full=True, on_reader=None, _reader_factory=lambda _a: _R())
+    n = export_mod.run_export("a", full=True, _reader_factory=lambda _a: _R()).rows
     assert n == 0, "被排除的行不许计入导出条数"
     con = store.connect()
     assert con.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
@@ -227,7 +227,7 @@ def test_tombstone_committed_mid_export_still_blocks_later_batches(tmp_path):
             con.close()
             yield [doomed], [], []
 
-    n = export_mod.run_export("a", full=True, on_reader=None, _reader_factory=lambda _a: _R())
+    n = export_mod.run_export("a", full=True, _reader_factory=lambda _a: _R()).rows
     assert n == 1, "第 2 批在被挡下之前就写进去了（陈旧集合）"
     con = store.connect()
     assert [r[0] for r in con.execute("SELECT content FROM messages")] == ["正常的"]

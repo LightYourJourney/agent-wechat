@@ -224,7 +224,7 @@ class _Reader:
 
 
 def _export(rows) -> int:
-    return export.run_export(ACCT, audit_rows=0, _reader_factory=lambda _a: _Reader(rows))
+    return export.run_export(ACCT, audit_rows=0, _reader_factory=lambda _a: _Reader(rows)).rows
 
 
 def test_rescanned_old_rows_are_not_counted_as_exported():

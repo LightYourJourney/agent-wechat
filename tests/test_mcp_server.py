@@ -374,16 +374,19 @@ def test_export_task_is_visible_through_get_task_status(monkeypatch):
 def test_export_progress_is_wired_to_rows(monkeypatch, tmp_path):
     """EA-082：`export_history` 的 runner 曾**不接** `progress`——导出跑了几分钟，
     `get_task_status` 的 `rows` 恒 0（S3-010），agent 见数少了却不知道少在哪。
-    修后 runner 把 progress 接到 `tasks.update(rows=)`；runner 返回 None（无终值）时
-    保留进度值——第二条断言钉的就是这条接线，删掉 `progress=` 必红（桩拿不到回调）。
+    修后 runner 把 progress 接到 `tasks.update(rows=)`；`mid_run` 那条断言钉的就是这条接线，
+    删掉 `progress=` 必红（桩拿不到回调）。
     """
     monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
     monkeypatch.setattr(account, "resolve_account", lambda a: "acct")
 
-    def fake_export(acct, chat_id=None, full=False, on_skipped=None, progress=None,
-                    on_reader=None, on_processed=None):
+    mid_run: list[int] = []
+
+    def fake_export(acct, chat_id=None, full=False, progress=None):
         progress(7)                       # 跑动中的进度快照
-        return None                       # 无终值 → 进度值本身即答案
+        # 终值会覆盖 `rows`，所以「进度接没接上」只能趁任务还在跑时看
+        mid_run.extend(t["rows"] for t in tasks.running())
+        return export.ExportResult(rows=7)
 
     monkeypatch.setattr(export, "run_export", fake_export)
     res = _call(mcp_server.export_full_history)
@@ -393,6 +396,7 @@ def test_export_progress_is_wired_to_rows(monkeypatch, tmp_path):
             break
         time.sleep(0.01)
     assert st["status"] == "done" and st["rows"] == 7, st
+    assert mid_run == [7]
 
 
 def test_export_task_carries_reader_degradations(monkeypatch):

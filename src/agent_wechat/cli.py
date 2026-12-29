@@ -312,7 +312,9 @@ def cmd_export(args: argparse.Namespace) -> int:
         print(f"  已写入 {n} 行…", flush=True)
 
     # 在飞登记（`purge` 的闸门看得见它）与降级收集都在用例里：这里只打印
-    res = usecases.export_now(plan, progress=progress, on_skipped=_note_skipped)
+    res = usecases.export_now(plan, progress=progress)
+    if res.skipped:
+        _note_skipped(res.skipped)
     print(f"完成：本轮 {res.rows} 行；索引总量 {res.counts}")
     _render_degradations(res.degraded)      # 降级走 stderr：成功但有保留（spec §7）
     return 0

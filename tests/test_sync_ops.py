@@ -367,7 +367,8 @@ def test_a_transient_source_error_is_retried_within_the_same_round(tmp_path, mon
         calls.append(1)
         if len(calls) == 1:
             raise errors.SourceUnreadable("读取微信库时页校验失败（页无法解密或已损坏）")
-        return 3
+        k["out"].rows += 3
+        return k["out"]
     monkeypatch.setattr(sync.export, "run_export", torn_once)
     res = sync.run_sync(ACCT, skip_vector=True)
     assert (res.status, res.exported, len(calls)) == ("ok", 3, 2)
@@ -412,18 +413,20 @@ def test_a_real_sigkill_releases_the_lock(tmp_path, monkeypatch):
 def test_degradations_reach_the_result_without_paths(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch)
 
-    class _Drift:
-        pass
-
     class _Reader:
         _drift = (errors.SchemaDrift("roster", "contact/contact.db", "chat_room"),)
         _source_notes = ()
+        audit_marks: dict = {}
 
-    def fake(acct, **kw):
-        kw["on_reader"](_Reader())
-        return 0
+        def __init__(self, acct):
+            pass
 
-    monkeypatch.setattr(sync.export, "run_export", fake)
+        def iter_all(self, **kw):
+            return iter(())
+
+    real = sync.export.run_export
+    monkeypatch.setattr(sync.export, "run_export",
+                        lambda acct, **kw: real(acct, _reader_factory=_Reader, **kw))
     res = sync.run_sync(ACCT)
     assert res.degraded and res.degraded[0]["capability"] == "roster"
     assert all("contact.db" not in json.dumps(d) for d in res.degraded), "降级不带路径"

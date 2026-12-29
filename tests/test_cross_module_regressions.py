@@ -2,7 +2,7 @@
 
 A. purge --chat 与**同步执行**的导出（媒体 / 会话）之间的竞态：`tasks.claim`；
    以及索引库不在时 `purge --chat --yes` 漏查总目录页。
-B. sync 源侧重试：失败那次已提交/已跳过的行由 `export.run_export` 的 `on_partial` 报回。
+B. sync 源侧重试与导出失败：已提交/已跳过的行从调用方传给 `export.run_export` 的 `out` 里数。
 C. `message_content` 源级降级的友好文案。
 D. 只读 sqlite URI 的百分号转义（`private.sqlite_ro_uri`）。
 """
@@ -246,10 +246,80 @@ def test_run_export_reports_partial_counts_on_failure(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch)
     _exclude_first_message()
     _tear_after_first_batch(monkeypatch)
-    got = []
+    out = export.ExportResult()
     with pytest.raises(errors.SourceUnreadable):
-        export.run_export(ACCT, on_partial=lambda n, s: got.append((n, s)))
-    assert got == [(1, 1)]
+        export.run_export(ACCT, out=out)
+    assert (out.rows, out.skipped) == (1, 1)
+
+
+def _second_batch_fails(monkeypatch):
+    """每批 2 行；第二批写库时抛 `IndexUnavailable`（不重试的那一类），第一批已提交。"""
+    monkeypatch.setattr(store, "BATCH", 2)
+    real = store.upsert_batch_counted
+    batches = []
+
+    def failing(con, rows):
+        batches.append(len(rows))
+        if len(batches) == 2:
+            raise errors.IndexUnavailable("本地检索库不可用：disk I/O error")
+        return real(con, rows)
+    monkeypatch.setattr(store, "upsert_batch_counted", failing)
+    return batches
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_a_failed_export_still_reports_committed_rows(tmp_path, monkeypatch, full):
+    _env(tmp_path, monkeypatch, texts=("甲一", "乙二", "丙三"))
+    _exclude_first_message()
+    batches = _second_batch_fails(monkeypatch)
+    out = export.ExportResult()
+    with pytest.raises(errors.IndexUnavailable):
+        export.run_export(ACCT, full=full, out=out)
+    with store.open() as con:
+        in_index = con.execute("SELECT count(*) FROM messages").fetchone()[0]
+    assert batches == [2, 1]
+    assert (out.rows, out.skipped, in_index) == (1, 1, 1)
+
+
+def _sync_counts():
+    """sync 一轮之后 `sync_state.stats` 与 `sync.log` 末行各自记的 (行数, 跳过数)。"""
+    with store.open() as con:
+        stats = json.loads(store.load_sync_state(con, ACCT)["stats"])
+    line = json.loads(sync.log_path().read_text().splitlines()[-1])
+    return ((stats.get("exported"), stats.get("skipped")), (line["exported"], line["skipped"]))
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_sync_reports_committed_counts_when_the_export_fails(tmp_path, monkeypatch, full):
+    """不重试的失败：`full` 下这一次的跳过数也算数（没有下一次重扫来重报）。"""
+    _env(tmp_path, monkeypatch, texts=("甲一", "乙二", "丙三"))
+    _exclude_first_message()
+    batches = _second_batch_fails(monkeypatch)
+    res = sync.run_sync(ACCT, full=full, skip_vector=True)
+    assert batches == [2, 1]
+    assert (res.status, res.exported, res.skipped) == ("index_unavailable", 1, 1)
+    assert _sync_counts() == ((1, 1), (1, 1))
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_sync_counts_when_every_attempt_fails_at_the_source(tmp_path, monkeypatch, full):
+    """两次都读到一半失败，两种模式都只该记 1：增量第二次从水位线之后读、读不到第一次那批；
+    `full` 的两次扫的是同一批被排除的行，只能算一遍。"""
+    _env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync, "SOURCE_RETRY_DELAY", 0)
+    _exclude_first_message()
+    orig = reader.MessageReader.iter_all
+    calls = []
+
+    def always_tears(self, *a, **k):
+        calls.append(1)
+        yield from orig(self, *a, **k)
+        raise errors.SourceUnreadable("读取微信库时页校验失败（页无法解密或已损坏）")
+    monkeypatch.setattr(reader.MessageReader, "iter_all", always_tears)
+    res = sync.run_sync(ACCT, full=full, skip_vector=True)
+    assert len(calls) == 2
+    assert (res.status, res.exported, res.skipped) == ("source_unavailable", 1, 1)
+    assert _sync_counts() == ((1, 1), (1, 1))
 
 
 # ---------------------------------------------------------------- C. 解压失败的降级文案

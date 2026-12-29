@@ -197,7 +197,7 @@ async def calls(tmp: pathlib.Path, chats: int, per_chat: int, runs: int = 5,
     from agent_wechat import export, mcp_server
     acct, friends = build_env(tmp, chats, per_chat, **scale)
     t0 = time.perf_counter()
-    n = export.run_export(acct)
+    n = export.run_export(acct).rows
     export_s = time.perf_counter() - t0
     srv = mcp_server.server
 

@@ -704,17 +704,23 @@ CREATE TABLE IF NOT EXISTS sync_state (
     account          TEXT PRIMARY KEY,
     last_started_at  INTEGER,
     last_finished_at INTEGER,
-    last_status      TEXT,        -- ok|no_new|partial|wechat_not_running|key_missing|…
+    last_status      TEXT,        -- ok|no_new|partial|vector_unavailable|key_missing|…（全部状态见 TROUBLESHOOTING.md §9）
     last_error       TEXT,
     stats_json       TEXT         -- 只含计数，不含正文/密钥/媒体路径
 ) WITHOUT ROWID;
 ```
 
-由 `sync` 在终态写入（upsert），`doctor` 只读展示。它记录的是**最近一次**同步，不是历史；
-日志（`sync.log`，JSONL）才保留多条。`purge --all` 会随整个数据目录一起清掉。
-`partial`（有消息分片读不了、被跳过）时 `last_error` 点名是哪几个库、`stats_json` 带 `skipped_shards`
-（库的相对路径），日志那一行同样带 `skipped_shards`；`doctor` 见到最近一次是 `partial` 就在 `problems`
-里报一条，下一次完整的同步之后消失。
+由 `sync` 在终态写入（upsert）；账号判不出（`wechat_not_running`）、撞上另一个同步（`concurrent`）时不写。它记录的是**最近一次**同步，
+不是历史；日志（`sync.log`，JSONL）才保留多条。读它的有 `doctor --account`（不带 `--account` 时不看这张表）、检索 0 命中时的
+`index_state` 和工作台的诊断页。`purge --all` 会随整个数据目录一起清掉。
+有消息分片读不了、被跳过时 `last_error` 点名是哪几个库、`stats_json` 带 `skipped_shards`（库的相对路径），日志那一行同样带
+`skipped_shards`。中途失败的终态 `stats_json` 也有 `exported` / `skipped`：失败之前已经提交的那部分。
+
+**「上次没干完」只有一个判据**（`sync.is_incomplete`）：终态是 `partial` / `failed` / `key_missing` / `key_invalid` / `source_unavailable` /
+`index_unavailable` / `disk_low` / `disk_error`，或者 `stats_json` 里有 `skipped_shards`（向量阶段也失败时状态记成 `vector_unavailable`，
+跳过的库只留在这里）。
+`doctor --account` 据此在 `problems` 里报「上次同步不完整」，0 命中时的 `index_state` 据此答 `incomplete`。下一次完整的同步之后消失；
+一次成功、没有跳过任何库的**整账号**导出也会消除它：前一类终态整行删掉，后一类只去掉 `skipped_shards`（向量没建成仍是事实，状态保留）。
 
 
 ## 13. 派生文本（Phase 06）

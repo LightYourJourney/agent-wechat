@@ -28,7 +28,7 @@
   | `unavailable` | 索引库存在但读不出来（损坏 / 迁移失败 / 被占用），`hint` 带成因 | 不能：先修复索引库 |
   | `account_not_imported` | 索引可读，但**这个账号**一条记录都没有（别的账号可能有） | 不能：先 `export_full_history(account=…)` |
   | `building` | 该账号（或不限账号）的导出 / 同步正在进行，`hint` 给任务 id | 不能：用 `get_task_status` 等它完成再查 |
-  | `incomplete` | 最近一次同步没完整完成（`partial` 跳过了分片，或中途失败） | 不一定：索引可能缺部分消息。运行**不限定会话**的导出（MCP `export_full_history` 省略 `contact`；CLI `export` 不带会话），成功且没有消息库被跳过时这个状态即清除（`sync` 自己的终态记账不受影响，它跑完照常写自己的）；限定会话的导出不清 |
+  | `incomplete` | 最近一次同步没完整完成（`partial` 跳过了分片，或没做完就停了：源 / 索引读不了、密钥缺失或失效、磁盘问题等） | 不一定：索引可能缺部分消息。运行**不限定会话**的导出（MCP `export_full_history` 省略 `contact`；CLI `export` 不带会话），成功且没有消息库被跳过时这个状态即清除（`sync` 自己的终态记账不受影响，它跑完照常写自己的）；限定会话的导出不清 |
 
   旧版只看整张 `messages` 表有没有数据：A、B 已导入、C 没导入时查 C 得到一个与「C 里确实没有匹配」逐字节相同的空结果。
   状态只在答案为空时才查（非空结果不多付一次查询）。CLI 的 `search` / `semantic` / `retrieve` 在 0 命中时按同一判定把说明打到 stderr（`提示：…`，命令名换成 `agent-wechat export` / `agent-wechat doctor`），stdout 不变。`get_recent_messages` / `list_contacts` 读的是微信库、不走索引，不带此字段。

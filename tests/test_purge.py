@@ -1585,7 +1585,7 @@ def test_media_rebuild_refs_cannot_revive_a_purged_chat(tmp_path, monkeypatch):
     build_shard(wx, acct, "message_0.db",
                 {VICTIM: [(1, 3, 1, 100001, img_xml, 0, b"E" * 32)]}, [VICTIM, WX_SELF])
 
-    assert export.run_export(acct) == 1
+    assert export.run_export(acct).rows == 1
     with store.open() as con:                       # 前提：先有一条，否则「仍是 0」是空话
         assert store.chat_row_counts(con, acct, VICTIM)["refs"] == 1
 

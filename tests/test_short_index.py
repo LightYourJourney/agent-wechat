@@ -316,7 +316,7 @@ def test_export_runs_the_short_backfill(tmp_path, monkeypatch):
 
 def test_first_export_ends_with_a_ready_short_index(tmp_path, monkeypatch):
     _base(tmp_path, monkeypatch, [(i, 1, 1, T0 + i, f"第{i}条首导", 0) for i in range(1, 6)])
-    assert export.run_export(ACCT) == 5
+    assert export.run_export(ACCT).rows == 5
     with store.open() as con:
         assert store.short_index_progress(con) == {"ready": True, "indexed": 5, "total": 5}
         _assert_consistent(con)

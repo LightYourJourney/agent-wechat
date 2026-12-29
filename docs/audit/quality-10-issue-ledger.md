@@ -350,7 +350,7 @@
 | A-11 | `index_state` 的 `building` / `incomplete` 只在 0 命中时提示；非空结果不标「索引正在更新」；`incomplete` 只认同步终态，单独失败的 `export` 任务不参与 | 开放 | 02 #3、#4 |
 | A-12 | 注册表一旦坏了，所有 purge（含 `purge --all`）在手工 `rm tasks.json` 前都拒绝（有意取舍，hint 写明恢复步骤）；另一进程在 purge 通过闸门之后才登记的写入者靠既有双向互斥负责 | 开放（取舍） | followups #4 |
 | A-13 | CLI `recent` / `context` 不查索引；`status` 的旧布局提示只看默认导出根（`--out` 到别处的根只在导出时提示）；`--parts/--extras` 提示的数字是总数上限 | 开放 | followups #1–#3 |
-| A-14 | `sync_state.status=vector_unavailable` 且 `stats.skipped_shards` 非空时，`doctor` 报「上次同步不完整」而 `index_state` 答 `imported` | 开放 | 终审 B 修复报告「已知遗留」 |
+| A-14 | `sync_state.status=vector_unavailable` 且 `stats.skipped_shards` 非空时，`doctor` 报「上次同步不完整」而 `index_state` 答 `imported` | 已闭环（0.8.0：两边共用 `sync.is_incomplete`） | 终审 B 修复报告「已知遗留」 |
 | A-15 | `purge --index` 对源端已删消息的 `--parts/--extras` 部分重建未在预览外提示 | 已闭环 | 01a #2 → FU-2 |
 | A-16 | 三处旧「先 purge --index」提示（01-C 函数） | 已闭环 | 01a #1 → 01A-8 |
 | A-17 | CLI 的 `search` / `retrieve` / `media locate` 未渲染 `index_state` | 已闭环（`media locate` 属另一类，仍不渲染） | 02 #2 → FU-1 |

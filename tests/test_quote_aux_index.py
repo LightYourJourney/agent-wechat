@@ -82,7 +82,7 @@ def _trigrams_left(blob: bytes, word: str) -> list[str]:
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     wx, home = _base(tmp_path, monkeypatch, _rows())
-    assert export.run_export(ACCT) == 6
+    assert export.run_export(ACCT).rows == 6
     return wx, home
 
 
@@ -125,7 +125,7 @@ def test_appmsg_arriving_after_the_backfill_gets_its_parts_on_the_next_export(en
     usecases.appmsg_rebuild_parts(account=ACCT)
     late = (7, 49, 1, T0 + 7, quote_xml("后来的", "周五团建去哪"), 0)
     build_shard(wx, ACCT, SHARD, {FRIEND: _rows() + [late]}, [FRIEND])
-    assert export.run_export(ACCT) == 1
+    assert export.run_export(ACCT).rows == 1
     res = usecases.message_parts(FRIEND, keys=[_key(7)], account=ACCT)
     assert [p.msg_key for p in res.parts] == [_key(7)]
     assert res.parts[0].appmsg.quote.content == "周五团建去哪"
@@ -138,11 +138,10 @@ def test_excluded_appmsg_is_not_written_and_counts_as_skipped(tmp_path, monkeypa
         con.execute("INSERT INTO exclusions.excluded(msg_key, account, chat_md5, excluded_at) "
                     "VALUES (?,?,?,0)", (_key(2), ACCT, md5(FRIEND)))
         con.commit()
-    skipped: list[int] = []
-    export.run_export(ACCT, on_skipped=skipped.append)
+    res = export.run_export(ACCT)
     with store.open() as con:
         assert _key(2) not in _parts(con) and _key(2) not in _aux(con)
-    assert skipped == [2], "消息行与它的 msg_parts 各计一行（跨表口径）"
+    assert res.skipped == 2, "消息行与它的 msg_parts 各计一行（跨表口径）"
 
 
 def test_message_parts_flags_history_exported_before_parts_were_written(env):

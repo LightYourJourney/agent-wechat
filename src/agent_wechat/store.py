@@ -2784,12 +2784,18 @@ def record_sync_state(con: sqlite3.Connection, account: str, *,
 
 
 def clear_sync_state(con: sqlite3.Connection, account: str, statuses: Iterable[str]) -> None:
-    """删掉该账号的同步终态——仅当它的状态在 `statuses` 里（成功的整账号导出补齐了「没干完」的那次）。
-    不 commit（调用方收口）。"""
+    """成功的整账号导出补齐了缺的消息之后收掉「没干完」的记录：终态在 `statuses` 里 → 删掉那一行；
+    其余终态（如 `vector_unavailable`）仍成立、行要留着，只去掉 stats 里的 `skipped_shards`
+    （stats 不是合法 JSON 就不动）。不 commit（调用方收口）。"""
     wanted = list(statuses)
     ph = ",".join("?" * len(wanted))
     con.execute(f"DELETE FROM sync_state WHERE account=? AND last_status IN ({ph})",
                 (account, *wanted))
+    # `CASE` 保证求值顺序：`json_type` 碰到坏 JSON 会抛，不能指望 `AND` 短路
+    con.execute(
+        "UPDATE sync_state SET stats_json = json_remove(stats_json, '$.skipped_shards') "
+        "WHERE account=? AND CASE WHEN json_valid(stats_json) "
+        "THEN json_type(stats_json, '$.skipped_shards') IS NOT NULL ELSE 0 END", (account,))
 
 
 def load_sync_state(con: sqlite3.Connection, account: str) -> dict | None:

@@ -169,9 +169,9 @@ def test_one_corrupt_zstd_frame_is_a_placeholder_with_a_visible_degradation(wx):
     assert got == ["第一条", "[解压失败]", "[解压失败]", "第四条"]
     assert [d.capability for d in usecases.collect_degradations(r)] == ["message_content"]
 
-    degraded: list = []
-    assert export.run_export(ACCT, on_reader=lambda rr: degraded.extend(
-        usecases.collect_degradations(rr))) == 4
+    res = export.run_export(ACCT)
+    assert res.rows == 4
+    degraded = usecases.degradations_of(res.drift, res.source_notes)
     assert [d.db for d in degraded] == ["message/message_0.db"]
     with store.open() as con:
         assert [row[0] for row in con.execute(

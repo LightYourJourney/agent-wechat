@@ -195,7 +195,7 @@ sudo chown -R "$USER" ~/.agent-wechat
 
 MCP 的检索类工具答 0 条时按**账号**说明原因（TOOLS.md「空答案」）：`account_not_imported`（该账号还没导入，
 别的账号可能有）→ 先跑 `agent-wechat export --account …`（见 USAGE.md 场景三）；`building` → 等导出 / 同步完成；
-`incomplete` → 最近一次同步没完整完成，跑 `agent-wechat doctor` 看原因，再重跑 `agent-wechat export`（**不带会话参数**；成功且没有消息库被跳过时这个状态即清除）；`unavailable` → 索引库读不出来，
+`incomplete` → 最近一次同步没完整完成，跑 `agent-wechat doctor --account <账号>` 看原因，再重跑 `agent-wechat export`（**不带会话参数**；成功且没有消息库被跳过时这个状态即清除）；`unavailable` → 索引库读不出来，
 先按 §2 排查。没有 `index_state` 的 0 命中是真的没有匹配。
 
 CLI 的 `search` / `semantic` / `retrieve` 同样判定：0 命中且不是「真没有匹配」时，stderr 打一行 `提示：…`（同样的五种原因，命令名是 CLI 的）；
@@ -312,7 +312,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | `key_invalid` | 解密失败（sqlcipher/密钥） | 重新 bootstrap；确认微信升级过 |
 | `source_unavailable` | 微信数据目录/分片读不到（含快照复制失败；密钥校验通过但库页损坏也归这里） | 检查完整磁盘访问权限与容器路径；库页损坏时重试一次 |
 | `index_unavailable` | 索引库打不开 / 迁移失败 | 看 `doctor` 的 schema 段；必要时恢复备份 |
-| `vector_unavailable` | 消息已同步，向量阶段失败（含**没装**可选组件 `[semantic]` 的情形） | 没装语义检索组件时先装（装进**这条命令所在的环境**：项目 venv `uv sync --extra semantic`；全局命令 `uv tool install --editable "<仓库>[semantic]"`，见 INSTALL.md §2.2）；否则准备本地模型缓存后重跑 `vector-build` |
+| `vector_unavailable` | 消息已同步，向量阶段失败（含**没装**可选组件 `[semantic]` 的情形）。同一轮还有消息库被跳过时 `detail` 一并点名，`doctor` 与 `index_state` 照样按「上次同步不完整」提示 | 没装语义检索组件时先装（装进**这条命令所在的环境**：项目 venv `uv sync --extra semantic`；全局命令 `uv tool install --editable "<仓库>[semantic]"`，见 INSTALL.md §2.2）；否则准备本地模型缓存后重跑 `vector-build` |
 | `vector_busy` | 消息已同步；另一个向量构建（MCP `build_vector_index` / CLI `vector-build`）正持有构建锁，本轮跳过向量阶段。**算成功**（`ok: true`、退出码 0） | 不用处理，下一轮会补上；想立刻补就等那个构建结束后跑 `vector-build` |
 | `disk_low` | 可用空间 < 200 MB | 清理磁盘 |
 | `concurrent` | 另一个同步在跑（全局锁），或正在执行 `purge` | 等它结束；`doctor --account <账号>` 看 `sync_state`（本次不覆盖） |

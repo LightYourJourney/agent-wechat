@@ -367,12 +367,12 @@ def _wait_done(tid, timeout=5.0):
 
 def test_export_task_carries_skipped_rows_beside_rows(tmp_path, monkeypatch):
     """计数契约的**另一半**（spec §5.4）：`rows` 只数实际入库的行，被排除挡下的那些另计、
-    并以一条降级报出。CLI 侧接了 `on_skipped`，MCP 侧此前没接——任务记录里只有变小了的
+    并以一条降级报出。MCP 侧此前没带这个数——任务记录里只有变小了的
     `rows`，agent 见数少了却不知道少在哪，正是「报告与事实不一致」。
 
     判据落在**任务记录**上：种一个被排除的会话 + 一个正常的，跑 MCP 那条路
     （`usecases.export_history` + 轮询到 done），断言 `skipped` = 被挡下的行数、`rows`
-    只数正常那个。去掉 runner 里的 `on_skipped`，`skipped` 键整个不存在，本测试即红。
+    只数正常那个。去掉 runner 里写 `skipped` 的那一句，`skipped` 键整个不存在，本测试即红。
     """
     from agent_wechat import exclusions
     monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
@@ -404,7 +404,7 @@ def test_export_task_carries_skipped_rows_beside_rows(tmp_path, monkeypatch):
             yield victim_rows + keep_rows, [], []  # 微信库里那两条「还在」
 
         audit_marks: dict = {}
-        _drift: list = []        # 真实 reader 的漂移账本：runner 跑完会经 on_reader 收它
+        _drift: list = []        # 真实 reader 的漂移账本：导出跑完会抄进结果
 
     monkeypatch.setattr(reader, "MessageReader", _R)
 

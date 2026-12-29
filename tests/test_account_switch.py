@@ -136,7 +136,8 @@ def test_long_task_keeps_the_account_it_started_with(wx, monkeypatch):
     monkeypatch.setattr(usecases.tasks, "start", fake_start)
     monkeypatch.setattr(usecases.tasks, "update", lambda *a, **k: None)
     monkeypatch.setattr(usecases.export, "run_export",
-                        lambda acct, **k: seen.setdefault("account", acct) and 0)
+                        lambda acct, **k: seen.setdefault("account", acct)
+                        and usecases.export.ExportResult())
     res = usecases.export_history(contact=None, full=False, account=None)
     assert res["task_id"] == "t1" and started["account"] == A
     wx.open = [B]                                      # 任务线程尚未跑时微信切号

@@ -55,7 +55,7 @@ def _dead_pid() -> int:
 
 def test_first_export_fills_without_fts_triggers_then_rebuilds(env, monkeypatch):
     seen = _spy_upserts(monkeypatch)
-    assert export.run_export(ACCT) == 8
+    assert export.run_export(ACCT).rows == 8
     assert seen and all(not (set(store.FTS_TRIGGER_NAMES) & t) for t in seen), \
         "首次导出灌库时 FTS 触发器应已拆掉"
     assert all("msg_reembed_au" in t for t in seen), "重嵌触发器不属于 FTS，不许一起拆"

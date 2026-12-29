@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pathlib
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from .. import (appmsg, artifacts, chatview, errors, exclusions, export, keys, media, messages,
@@ -329,6 +329,16 @@ def export_plan(contact: str | None = None, full: bool = False,
     return ExportPlan(account=ctx.account, chat_id=chat_id, full=full)
 
 
+def run_export_plan(plan: ExportPlan, *, progress: Callable[[int], None]
+                    ) -> tuple[export.ExportResult, tuple[Degradation, ...]]:
+    """按计划跑一趟导出（MCP 与 CLI 共用）：交回结果与降级，成功后收掉「上次同步没干完」的记录。"""
+    res = export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
+                            progress=progress)
+    uc_retrieve.settle_sync_state(plan.account, chat_id=plan.chat_id,
+                                  skipped_shards=res.skipped_shards)
+    return res, _core.degradations_of(res.drift, res.source_notes)
+
+
 def export_history(contact: str | None = None, full: bool = False,
                    account: str | None = None, *,
                    scope: ReadScope | None = None) -> dict | NeedConfirm:
@@ -342,32 +352,21 @@ def export_history(contact: str | None = None, full: bool = False,
         return plan
 
     def _run(tid: str) -> int:
-        used: list[reader.MessageReader] = []
-
-        def note_reader(r: reader.MessageReader) -> None:
-            used.append(r)
-            # 与 CLI `export` 同一份降级：漂移记在导出用的那个 reader 上（spec §6 的
-            # `username_pool`）。此前只有 CLI 接了它，MCP 任务记录里没有这一条。
-            found = [d.envelope() for d in _core.collect_degradations(r)]
-            if found:
-                tasks.update(tid, degraded=found)
-
-        # 计数契约的两半（spec §5.4）：返回值只数**实际入库**的行，被排除挡下的另计并以
-        # `skipped` 随任务记录带回 MCP 信封（与 vector 任务同名字段——`tasks.status()`
-        # 原样透出，入口不需要再翻译）。只修 `rows` 那一半的话，agent 见数少了却不知道
-        # 少在哪：「导出成功」与实际发生的事不一致，正是 spec §7 要消灭的形态。
-        rows = export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
-                                 # EA-082：`rows` 此前恒为 0——progress 没接线（S3-010）。
-                                 # progress 的入参正是**已入库行数**，与终值同口径；
-                                 # 终值由 tasks._run 用返回值覆盖（既有语义保留）。
-                                 progress=lambda n: tasks.update(tid, rows=n),
-                                 on_skipped=lambda n: tasks.update(tid, skipped=n),
-                                 on_reader=note_reader,
-                                 on_processed=(lambda n: tasks.update(tid, processed=n))
-                                 if plan.full else None)
-        uc_retrieve.settle_sync_state(plan.account, chat_id=plan.chat_id,
-                                      skipped_shards=_core.skipped_shards(used))
-        return rows
+        # EA-082：progress 的入参正是**已入库行数**，与终值同口径；终值由 tasks._run 用返回值覆盖
+        res, degraded = run_export_plan(plan, progress=lambda n: tasks.update(tid, rows=n))
+        # 「成功但有保留」要随任务记录带回 MCP 信封（spec §7）：`rows` 只数实际入库的行，只给它
+        # 的话 agent 见数少了却不知道少在哪。`skipped` 与 vector 任务同名字段，`tasks.status()`
+        # 原样透出。降级与 CLI `export` 同一份。
+        fields: dict[str, object] = {}
+        if res.skipped:
+            fields["skipped"] = res.skipped
+        if degraded:
+            fields["degraded"] = [d.envelope() for d in degraded]
+        if plan.full:
+            fields["processed"] = res.processed
+        if fields:
+            tasks.update(tid, **fields)
+        return res.rows
 
     # chat_id/full 一并记进任务元数据（tasks.json 已发布字段），与旧 export.start_task 一致；
     # 两者同时是**准入键**（F1，T7 复审）：缺了 full，「增量在跑时要求全量」会被静默吸收、

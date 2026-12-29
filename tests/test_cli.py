@@ -2163,7 +2163,7 @@ def test_purge_chat_turns_a_broken_index_into_one_line(tmp_path, monkeypatch, ca
 
 
 def test_export_wires_the_skipped_note_to_stderr(env, capsys):
-    """`on_skipped` 的 CLI 接线，三处之一：被排除清单挡下的行走 stderr。
+    """跳过行数的 CLI 接线，三处之一：被排除清单挡下的行走 stderr。
 
     先真实导出落库，再把其中 5 条的 msg_key 写进排除清单；`--full` 重扫时这 5 行被拦下。"""
     from agent_wechat import exclusions, export

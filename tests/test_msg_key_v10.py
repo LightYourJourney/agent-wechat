@@ -57,9 +57,9 @@ def test_a_recreated_table_keeps_the_old_generation_and_exports_the_new_one(wx):
     """修前：重建后的 local_id 1..2 低于旧水位线 3，前向扫描一条都读不到；回看把它们写到
     旧键上，覆盖第一代的正文。修后：两代并存、各自完整。"""
     wx([(1, T0 + 1, "一代一"), (2, T0 + 2, "一代二"), (3, T0 + 3, "一代三")])
-    assert export.run_export(ACCT) == 3
+    assert export.run_export(ACCT).rows == 3
     wx([(1, T0 + 101, "二代一"), (2, T0 + 102, "二代二")])
-    assert export.run_export(ACCT) == 2
+    assert export.run_export(ACCT).rows == 2
     assert _contents() == [(T0 + 1, "一代一"), (T0 + 2, "一代二"), (T0 + 3, "一代三"),
                            (T0 + 101, "二代一"), (T0 + 102, "二代二")]
 
@@ -69,7 +69,7 @@ def test_a_recreated_table_that_already_grew_past_the_old_watermark(wx):
     wx([(1, T0 + 1, "一代一"), (2, T0 + 2, "一代二")])
     export.run_export(ACCT)
     wx([(i, T0 + 100 + i, f"二代{i}") for i in range(1, 5)])
-    assert export.run_export(ACCT) == 4
+    assert export.run_export(ACCT).rows == 4
     assert len(_contents()) == 6
 
 
@@ -82,7 +82,7 @@ def test_the_watermark_is_reset_once_then_incremental_again(wx, monkeypatch):
     real = store.reset_export_watermark
     monkeypatch.setattr(store, "reset_export_watermark",
                         lambda *a: (resets.append(a), real(*a)))
-    assert export.run_export(ACCT) == 0
+    assert export.run_export(ACCT).rows == 0
     assert resets == [], "重建只该被识别一次：水位线归零后锚点换成了新表的那一行"
     with store.open() as con:
         assert tuple(con.execute("SELECT max_local_id, anchor_ts FROM watermark").fetchone()) \
@@ -99,8 +99,8 @@ def test_an_ordinary_append_moves_the_anchor_and_does_not_rescan(wx, monkeypatch
     real = store.reset_export_watermark
     monkeypatch.setattr(store, "reset_export_watermark",
                         lambda *a: (resets.append(a), real(*a)))
-    assert export.run_export(ACCT) == 1
-    assert export.run_export(ACCT) == 0
+    assert export.run_export(ACCT).rows == 1
+    assert export.run_export(ACCT).rows == 0
     assert resets == []
     with store.open() as con:
         assert tuple(con.execute("SELECT max_local_id, anchor_ts FROM watermark").fetchone()) \
@@ -115,7 +115,7 @@ def test_deleting_the_newest_message_rescans_without_duplicates(wx):
     wx([(1, T0 + 1, "一"), (2, T0 + 2, "二")])
     export.run_export(ACCT)
     assert _contents() == [(T0 + 1, "一"), (T0 + 2, "二"), (T0 + 3, "三")]
-    assert export.run_export(ACCT) == 0, "重扫之后回到增量"
+    assert export.run_export(ACCT).rows == 0, "重扫之后回到增量"
 
 
 # ---------- 迁移 ----------
@@ -298,7 +298,7 @@ def test_a_null_anchor_skips_the_rebuild_check(wx, monkeypatch):
     wx([(1, T0 + 101, "别的一代"), (2, T0 + 102, "别的二"), (3, T0 + 103, "三")])
     resets = []
     monkeypatch.setattr(store, "reset_export_watermark", lambda *a: resets.append(a))
-    assert export.run_export(ACCT, audit_rows=0) == 1
+    assert export.run_export(ACCT, audit_rows=0).rows == 1
     assert resets == []
 
 

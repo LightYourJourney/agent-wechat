@@ -54,15 +54,14 @@ def test_one_undecryptable_shard_is_skipped_and_the_rest_exported(env, tmp_path,
     message_0.db 一行都进不来；改后 0 号库照常导出、1 号库水位线不推进、降级点名那个库。"""
     root = _tree_copy(env, tmp_path, monkeypatch)
     _shard(root, "message_1.db").write_bytes(os.urandom(8192))
-    seen = []
-    n = export.run_export(ACCT, full=True, on_reader=seen.append)
-    assert n == 6                                         # friend 5 + group 1（全在 0 号库）
+    res = export.run_export(ACCT, full=True)
+    assert res.rows == 6                                         # friend 5 + group 1（全在 0 号库）
     with store.open() as con:
         wm = store.load_export_watermarks(con, ACCT)
     assert {s for s, _ in wm} == {"message_0.db"}, f"跳过的库水位线不该推进：{wm}"
-    effects = [d.effect for d in usecases.collect_degradations(seen[0])]
+    effects = [d.effect for d in usecases.degradations_of(res.drift, res.source_notes)]
     assert any("message/message_1.db" in e and "已跳过该库" in e for e in effects), effects
-    assert [rel for rel, _ in seen[0].skipped_shards] == ["message/message_1.db"]
+    assert [rel for rel, _ in res.skipped_shards] == ["message/message_1.db"]
 
 
 def test_a_skipped_shard_is_picked_up_once_it_decrypts_again(env, tmp_path, monkeypatch):
@@ -70,20 +69,22 @@ def test_a_skipped_shard_is_picked_up_once_it_decrypts_again(env, tmp_path, monk
     root = _tree_copy(env, tmp_path, monkeypatch)
     good = _shard(root, "message_1.db").read_bytes()
     _shard(root, "message_1.db").write_bytes(os.urandom(8192))
-    assert export.run_export(ACCT, full=True) == 6
+    assert export.run_export(ACCT, full=True).rows == 6
     _shard(root, "message_1.db").write_bytes(good)
-    assert export.run_export(ACCT) == 2
+    assert export.run_export(ACCT).rows == 2
 
 
 def test_all_shards_failing_still_raises_the_original_error(env, tmp_path, monkeypatch):
     """密钥失效时每个库都解不开：必须照旧抛错，不能变成「成功导出 0 条」。"""
     _tree_copy(env, tmp_path, monkeypatch)
     keys.save_cached_hex(SELF, ("f" * 32).encode().hex())
-    partial = []
+    out = export.ExportResult()
     with pytest.raises(errors.DecryptError) as ei:
-        export.run_export(ACCT, full=True, on_partial=lambda *a: partial.append(a))
+        export.run_export(ACCT, full=True, out=out)
     assert not isinstance(ei.value, errors.SourceUnreadable), "密钥不对不是源侧失败"
-    assert partial == [(0, 0)]
+    assert (out.rows, out.skipped) == (0, 0)
+    assert [rel for rel, _ in out.skipped_shards] == ["message/message_0.db",
+                                                      "message/message_1.db"]
     with store.open() as con:
         assert store.load_export_watermarks(con, ACCT) == {}
 
@@ -115,9 +116,9 @@ def test_a_shard_failing_mid_read_is_skipped_too(env, tmp_path, monkeypatch):
         with real(db, pp) as con:
             yield _TornCon(con) if db.name == "message_0.db" else con
     monkeypatch.setattr(decrypt, "open_db", fake)
-    seen = []
-    assert export.run_export(ACCT, full=True, on_reader=seen.append) == 2   # 1 号库那两条
-    assert [rel for rel, _ in seen[0].skipped_shards] == ["message/message_0.db"]
+    res = export.run_export(ACCT, full=True)
+    assert res.rows == 2                                   # 1 号库那两条
+    assert [rel for rel, _ in res.skipped_shards] == ["message/message_0.db"]
 
 
 def test_cli_export_names_the_skipped_shard_on_stderr(env, tmp_path, monkeypatch, capsys):
@@ -458,9 +459,8 @@ def test_sns_allowlist_constrains_the_port(url, ok):
 def test_skipped_shard_degradation_says_what_happened(env, tmp_path, monkeypatch):
     root = _tree_copy(env, tmp_path, monkeypatch)
     _shard(root, "message_1.db").write_bytes(os.urandom(8192))
-    seen = []
-    export.run_export(ACCT, full=True, on_reader=seen.append)
-    effects = [d.effect for d in usecases.collect_degradations(seen[0])]
+    res = export.run_export(ACCT, full=True)
+    effects = [d.effect for d in usecases.degradations_of(res.drift, res.source_notes)]
     assert ("message/message_1.db 读不出来，已跳过该库，本轮其余库照常导出；下轮会重试"
             in effects), effects
     assert not any("消息读取不可用" in e for e in effects), effects

@@ -14,6 +14,11 @@
   - `purge --chat md5:<hex>`（按退化 id 销毁）连同按真名存的群成员显示名与事实主张一起删。此前这两类行留在库里，
     主张的正文还在，核查却报干净。
   - `purge --chat` 的计划、报告与核查多两行：「重嵌队列」「重嵌失败记录」。这两张工作清单一直随会话删除，只是没有数出来。
+  - `sync` 中途失败时，结果、`sync_state` 与 `sync.log` 都给出失败之前已经提交的行数和被排除清单挡下的行数，不再一律报 0。
+  - 「上次同步没做完」只有一个判据，`doctor --account` 与 0 命中时的 `index_state` 共用。各种中途失败两边都认（此前 `doctor`
+    只认跳过了消息库的那种）；向量阶段也失败、同时有消息库被跳过时 `index_state` 不再答「索引完好」；密钥缺失 / 失效也算没做完，
+    不再盖掉上一轮跳过消息库的提示。成功的整账号导出把这些提示一并清掉。
+  - `sync` 结果里的 `health.problems` 数的是本轮的问题，不再把上一轮的「同步不完整」算进来。
 - **架构**：
   - 读取范围（`AGENT_WECHAT_DENY`）收成一个值 `scope.ReadScope`，读取接口没传就按环境变量限制，只有显式传
     `UNRESTRICTED` 才不限（[ADR-0007](adr/0007-read-scope-defaults-to-restricted.md)）。删除 `retrieval.denied_chat_ids` /
@@ -22,6 +27,8 @@
     派生文本与会话导出都从它取；删除 `search.chat_filter` / `not_tombstoned` / `tombstone_filter`。
   - 「一个会话在 `index.db` 的哪些表里」只在 `chat_copies.py` 登记一次，计数、删除、核查、给孤儿行立碑、退化 id 改回真名都遍历它；
     `tests/test_chat_copies.py` 对着真实 schema 逐表核对，加了表没登记就红。此前这份清单在 6 处各写一遍。
+  - 一趟导出交回一份 `export.ExportResult`（新插入 / 挡下 / 处理过的行数、被跳过的消息库、撞上的漂移），MCP、CLI 与 `sync` 读同一份；
+    `run_export` 的四个回调参数删除。「坏一个消息库就跳过、全坏才报错」只写在 `reader._skip_bad` 一处。
 - **测试**：6 条用例不再依赖本机时区。
 
 ### 0.7.0：全面质量提升（2026-12-21）

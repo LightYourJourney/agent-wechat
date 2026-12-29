@@ -54,7 +54,7 @@ def test_a_null_create_time_is_exported_as_zero(wx):
     """源表的 create_time 可空。修前这一行让 `messages.ts NOT NULL` 约束失败，每轮导出都卡在
     同一处；`recent` 的排序也会在 None 与 int 之间抛 TypeError。"""
     wx([(1, None, "没有时间的消息"), (2, T0 + 5, "正常")])
-    assert export.run_export(ACCT) == 2
+    assert export.run_export(ACCT).rows == 2
     with store.open() as con:
         rows = con.execute("SELECT ts, content FROM messages ORDER BY ts").fetchall()
     assert [(r[0], r[1]) for r in rows] == [(0, "没有时间的消息"), (T0 + 5, "正常")]
@@ -372,7 +372,7 @@ def test_purge_sees_a_running_cli_export(wx, monkeypatch):
 
     def spy(*a, **k):
         seen.extend(t.get("kind") for t in tasks.running())
-        return 0
+        return export.ExportResult()
 
     monkeypatch.setattr(export, "run_export", spy)
     with pytest.raises(SystemExit):

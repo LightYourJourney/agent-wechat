@@ -32,14 +32,14 @@ def test_deleting_the_newest_message_marks_it_and_stays_incremental(wx, monkeypa
     export.run_export(ACCT)
     wx([(1, T0 + 1, "一"), (2, T0 + 2, "二"), (4, T0 + 4, "四")])
     resets = _spy_resets(monkeypatch)
-    assert export.run_export(ACCT) == 1
+    assert export.run_export(ACCT).rows == 1
     assert resets == [], "只删了最新一条：不该当表重建清水位线"
     assert _gone_ts() == {T0 + 3}
     assert _contents() == [(T0 + 1, "一"), (T0 + 2, "二"), (T0 + 3, "三"), (T0 + 4, "四")]
     with store.open() as con:
         assert tuple(con.execute("SELECT max_local_id, anchor_ts FROM watermark").fetchone()) \
             == (4, T0 + 4)
-    assert export.run_export(ACCT) == 0
+    assert export.run_export(ACCT).rows == 0
     assert resets == []
 
 

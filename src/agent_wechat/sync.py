@@ -26,7 +26,8 @@ import shutil
 import sqlite3
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from typing import Any
 
 from . import account as account_mod
 from . import decrypt, errors, export, keys, migrations, private, store, tasks, vector
@@ -57,10 +58,25 @@ DISK_ERROR = "disk_error"
 CONCURRENT = "concurrent"
 FAILED = "failed"
 _OK_STATUSES = frozenset({OK, NO_NEW, VECTOR_BUSY, PARTIAL})
-# 最近一次同步没把活干完的终态（`partial` 跳过了分片，其余是中途失败）：`index_state` 据此答 `incomplete`，
-# 成功的整账号导出（`usecases.settle_sync_state`）据此清掉它
-INCOMPLETE_STATUSES = frozenset({PARTIAL, FAILED, SOURCE_UNAVAILABLE, INDEX_UNAVAILABLE,
-                                 DISK_LOW, DISK_ERROR})
+# 最近一次同步没把活干完的终态（`partial` 跳过了分片，其余没做完就停了）：判「干没干完」用
+# `is_incomplete`；成功的整账号导出（`usecases.settle_sync_state`）据此清掉终态行
+INCOMPLETE_STATUSES = frozenset({PARTIAL, FAILED, KEY_MISSING, KEY_INVALID, SOURCE_UNAVAILABLE,
+                                 INDEX_UNAVAILABLE, DISK_LOW, DISK_ERROR})
+
+
+def is_incomplete(state: Mapping[str, Any] | None) -> bool:
+    """最近一次同步（`store.load_sync_state` 的那一行）是否没干完。doctor 与 `index_state` 共用。
+
+    只看终态不够：向量阶段也失败时状态被 `vector_unavailable` 盖掉，跳过的库只留在 stats 里。
+    stats 是 JSON 文本，坏了 / 不是对象按「没有跳过」。"""
+    if not state:
+        return False
+    if state.get("status") in INCOMPLETE_STATUSES:
+        return True
+    try:
+        return bool((json.loads(state.get("stats") or "{}") or {}).get("skipped_shards"))
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 @dataclasses.dataclass
@@ -198,8 +214,10 @@ def _record(result: SyncResult, stats: dict | None = None) -> None:
         pass
 
 
-def diagnose(account: str | None = None) -> dict:
-    """只读健康诊断。**不建库、不加载扩展、不联网。**"""
+def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> dict:
+    """只读健康诊断。**不建库、不加载扩展、不联网。**
+
+    `last_sync` 只有 `run_sync` 传：它取快照时本轮终态还没落库，库里那一行是上一轮的。"""
     out: dict = {
         "account": account,
         "wechat": None,
@@ -365,14 +383,9 @@ def diagnose(account: str | None = None) -> dict:
                     out["problems"].append(f"向量索引已建，但{vector.SEMANTIC_MISSING}"
                                            "（`uv sync --extra semantic`）")
             if has("sync_state") and account:
-                out["sync_state"] = store.load_sync_state(con, account)
+                out["sync_state"] = last_sync or store.load_sync_state(con, account)
                 last = out["sync_state"] or {}
-                try:
-                    skipped = (json.loads(last.get("stats") or "{}") or {}).get("skipped_shards")
-                except (ValueError, AttributeError):
-                    skipped = None
-                # 同一轮向量阶段也失败时状态被 `vector_unavailable` 盖掉，跳过的库仍在 stats 里
-                if last.get("status") == PARTIAL or skipped:
+                if is_incomplete(last):
                     out["problems"].append(f"上次同步不完整：{last.get('error') or '有消息库被跳过'}")
     except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
         out["problems"].append(f"索引库读取出错：{exc}")
@@ -431,7 +444,6 @@ def run_sync(account: str | None = None, *, full: bool = False,
     started = int(now if now is not None else time.time())
     res = SyncResult(account=account or "", status=FAILED, started_at=started)
     stats: dict = {}
-    skipped_rows = {"n": 0}
     record = True
     stack = contextlib.ExitStack()
 
@@ -466,65 +478,49 @@ def run_sync(account: str | None = None, *, full: bool = False,
             raise _Abort(KEY_MISSING, str(exc),
                          "先完成一次性引导（见 INSTALL.md §5）") from exc
 
-        # 降级与「挡下行数」不丢：导出只返回行数，漂移/来源不可读记在 reader 上。
         from . import usecases                 # 函数内导入：core 不静态依赖入口层
 
         try:
             # 源侧的瞬时失败（页校验不过、快照期间主库被反复改写：微信正在写）本轮内再试一次，
-            # 不等下一轮。导出幂等、已提交的批次不重做；第一次读到的降级不重复计。
-            # 计数按各次尝试**累加**：失败的那次可能已提交了部分分片，重试时水位线已前进、
-            # 只返回剩下的行——只记最后一次会把「导进了 N 行」报成 no_new / exported=0。
-            # 失败的尝试拿不到返回值，它已提交/已跳过的行由 `on_partial` 报回来。行数一律累加：
-            # 口径是「真正新插入的行」，`full` 重试清水位线重扫时这些行已在库里、不会再数一遍。
-            # 跳过数在 `full` 下不累加：重扫会把被排除的行再挡一遍、再报一次。
-            base = len(res.degraded)
-            # 单个分片解不开时导出**跳过该库**照常返回（`reader.iter_all`，第十轮）；只有全部
-            # 分片都失败才抛。于是「源侧瞬时失败本轮内再试一次」要看两处：整体抛出的
-            # `SourceUnreadable`（下面的 except），以及成功返回、但有分片因 `SourceUnreadable`
-            # 被跳过（`reader.skipped_shards`）。后者重试用**增量**：`full` 那一趟已把整段历史
-            # 读完、被跳过的库水位线已清零，再全量重扫一遍只会白读其余分片、重复计跳过数。
-            # 被跳过的库若是「解不开」（`DecryptError` 本体）不重试——再试一次也一样。
+            # 不等下一轮。导出幂等、已提交的批次不重做。单个分片解不开时导出**跳过该库**照常返回
+            # （`reader._skip_bad`），只有全部分片都失败才抛，所以要看两处：整体抛出的
+            # `SourceUnreadable`，以及成功返回、但有分片因它被跳过。后者重试用**增量**：`full`
+            # 那一趟已把整段历史读完、被跳过的库水位线已清零，再全量重扫一遍只会白读其余分片、
+            # 重复计跳过数。被跳过的库若是「解不开」（`DecryptError` 本体）不重试——再试也一样。
+            #
+            # 计数按各次尝试**累加**：失败的那次可能已提交了部分分片，重试时水位线已前进、只读到
+            # 剩下的行——只记最后一次会把「导进了 N 行」报成 no_new / exported=0。行数口径是
+            # 「真正新插入的行」，`full` 重扫时这些行已在库里、不会再数一遍；跳过数会：被排除的行
+            # 重扫时再挡一遍，所以「`full` 失败且还要再试」的那一次不加。
             run_full = full
-
-            def _partial(rows: int, skipped: int) -> None:
-                res.exported += rows
-                if not run_full:
-                    skipped_rows["n"] += skipped
-
-            for attempt in range(1 + SOURCE_RETRIES):
-                readers: list[export.reader.MessageReader] = []
-
-                def _on_reader(r: export.reader.MessageReader) -> None:
-                    readers.append(r)
-                    res.degraded.extend(
-                        d.envelope() for d in usecases.collect_degradations(r))
-                try:
-                    res.exported += export.run_export(
-                        acct, full=run_full,
-                        on_reader=_on_reader,
-                        on_skipped=lambda n: skipped_rows.__setitem__(
-                            "n", skipped_rows["n"] + n),
-                        on_partial=_partial)
-                except errors.SourceUnreadable:
-                    if attempt == SOURCE_RETRIES:
-                        res.skipped = skipped_rows["n"]
-                        raise
-                    del res.degraded[base:]
+            try:
+                for attempt in range(1 + SOURCE_RETRIES):
+                    out = export.ExportResult()
+                    retrying = False                     # 这次失败了、接下来还要再试
+                    try:
+                        export.run_export(acct, full=run_full, out=out)
+                    except errors.SourceUnreadable:
+                        if attempt == SOURCE_RETRIES:
+                            raise
+                        retrying = True
+                    finally:
+                        res.exported += out.rows
+                        if not (retrying and run_full):
+                            res.skipped += out.skipped
+                    if not retrying:
+                        torn = any(isinstance(exc, errors.SourceUnreadable)
+                                   for _rel, exc in out.skipped_shards)
+                        if not torn or attempt == SOURCE_RETRIES:
+                            break
+                        run_full = False
                     time.sleep(SOURCE_RETRY_DELAY)
-                    continue
-                # `getattr`：测试里的 reader 桩只建模各自用到的状态（同 `collect_degradations`）
-                torn = any(isinstance(exc, errors.SourceUnreadable)
-                           for r in readers for _rel, exc in getattr(r, "skipped_shards", ()))
-                if not torn or attempt == SOURCE_RETRIES:
-                    break
-                del res.degraded[base:]
-                run_full = False
-                time.sleep(SOURCE_RETRY_DELAY)
-            res.skipped = skipped_rows["n"]
-            stats.update(exported=res.exported, skipped=res.skipped)
-            # 最后一次尝试仍被跳过的库（重试补上了的不算）：本轮记 `partial`，并落进终态与日志
-            res.skipped_shards = [rel for r in readers
-                                  for rel, _exc in getattr(r, "skipped_shards", ())]
+            finally:
+                stats.update(exported=res.exported, skipped=res.skipped)
+            # 降级与跳过的库只报最后一次成功的尝试：重试补上了的不算
+            res.degraded = [d.envelope()
+                            for d in usecases.degradations_of(out.drift, out.source_notes)]
+            # 仍被跳过的库：本轮记 `partial`，并落进终态与日志
+            res.skipped_shards = [rel for rel, _exc in out.skipped_shards]
             if res.skipped_shards:
                 stats["skipped_shards"] = res.skipped_shards
         except errors.KeyNotFound as exc:
@@ -551,11 +547,6 @@ def run_sync(account: str | None = None, *, full: bool = False,
                            ("embedded", "skipped_rows", "skipped")
                            if k in res.vector}
 
-        # 任务书 §2 的最后一步：健康快照（与 doctor 同源，只保留计数摘要）。
-        health = diagnose(acct)
-        res.health = _health_summary(health)
-        stats["health"] = res.health
-
         res.status = (NO_NEW if res.exported == 0 and res.skipped == 0
                       and (res.vector or {}).get("embedded", 0) == 0
                       else OK)
@@ -575,6 +566,11 @@ def run_sync(account: str | None = None, *, full: bool = False,
             res.status = VECTOR_BUSY
             res.detail = res.vector.get("detail")
             res.hint = "消息已同步；另一个向量构建正在进行，本轮跳过向量，下一轮会补上"
+
+        # 任务书 §2 的最后一步：健康快照（与 doctor 同源，只保留计数摘要）。排在定终态之后
+        res.health = _health_summary(diagnose(acct, last_sync={
+            "status": res.status, "error": res.detail, "stats": json.dumps(stats)}))
+        stats["health"] = res.health
 
     except _Abort as exc:
         res.status, res.detail, res.hint = exc.status, exc.detail, exc.hint

@@ -1,56 +1,58 @@
 """导出管道：流式、幂等、断点续传。任务登记在 usecases 层，这里只有管道。"""
 from __future__ import annotations
 
+import dataclasses
 import sqlite3
 from collections.abc import Callable, Sequence
 
-from . import appmsg, reader, store
+from . import appmsg, errors, reader, store
 
 
-def run_export(acct: str, chat_id: str | None = None, full: bool = False,
+@dataclasses.dataclass
+class ExportResult:
+    """一趟导出交回的全部结果。中途抛异常时，调用方传进来的那一份照样有效：已提交的部分。"""
+    rows: int = 0                  # 真正新插入的消息行
+    skipped: int = 0               # 被排除清单挡下的行（跨表：消息、媒体引用、部件都算）
+    processed: int = 0             # 前向批次处理的消息行（含已存在的，不含被排除的、不含回看）
+    skipped_shards: list[tuple[str, errors.DecryptError]] = dataclasses.field(default_factory=list)
+    drift: list[errors.SchemaDrift] = dataclasses.field(default_factory=list)
+    source_notes: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+
+
+def run_export(acct: str, chat_id: str | None = None, full: bool = False, *,
                progress: Callable[[int], None] | None = None,
-               on_reader: Callable[[reader.MessageReader], None] | None = None,
-               on_skipped: Callable[[int], None] | None = None,
-               _reader_factory: Callable[[str], reader.MessageReader] | None = None,
                audit_rows: int | None = None,
-               on_partial: Callable[[int, int], None] | None = None, *,
-               on_processed: Callable[[int], None] | None = None) -> int:
+               out: ExportResult | None = None,
+               _reader_factory: Callable[[str], reader.MessageReader] | None = None
+               ) -> ExportResult:
     """全量/增量导出。恒定内存：reader 流式产批 → store 批量幂等 upsert。
 
-    **返回值 = 本次真正新插入的行数**（spec §5.4 的计数契约；已在索引里的行重读一遍不算——
-    表重建判据触发的整会话重扫、`full` 重扫已有数据时都是如此）。加了排除清单之后
-    「读到的行数」与「入库的行数」不再相等：被 `purge --chat` 删掉的那些仍在微信库里，
-    每次全量重扫都会读到，而它们一条都不许入库。照旧返回读到的行数，CLI 印的
-    「本轮 N 行」与索引总量的增量就对不上，MCP 的 agent 也会据此以为导入了 N 条。
+    结果写进 `out`（省略就新建），返回的就是它本身。三个计数在每批提交之后累加：导出中途抛
+    异常时返回值拿不到，而失败前那些批次已经连同水位线提交——重试不会再读到它们，调用方只能
+    从自己传进来的 `out` 里数到。`skipped_shards` / `drift` / `source_notes` 无论成败都从本趟
+    的 reader 抄过来：降级只落在 reader 身上，不带出来用户只看到「导出成功」，索引里却静默
+    躺着 `md5:<hex>` 会话（spec §7 要消灭的正是这个）。
 
-    `on_reader`：跑完时回调一次，把这次导出**用到的那个 reader** 交给调用方。
-    `username_pool` 是唯一按设计降级的能力（spec §6），而它的漂移只落在 reader 身上，
-    这里的返回值又只有行数——没有这条通道，CLI 就看不到降级：用户只看到「导出成功」，
-    索引里却静默躺着 `md5:<hex>` 会话（spec §7 要消灭的正是这个）。
-    三个入口都接了：CLI 打到 stderr、MCP 写进任务记录的新键 `degraded`、`sync` 收进结果。
+    计数契约（spec §5.4）：
 
-    `on_skipped`：有行被排除时回调一次，参数是本次跳过的**行数**。与 `on_reader` 同构——
-    「成功但有保留」不该只体现在数字变小上（spec §7）。注意它是**跨表**的：
-    被排除的消息行与属于它们的媒体引用行都计入，所以它 ≥ 被排除的消息行数。
-    量词只能是「行」：`media rebuild-refs` / `appmsg rebuild` 那两个同款回调一条 `messages`
-    都不写，说「条」会被读成消息条数（`cli._note_skipped` 记着同一笔账）。
+    - `rows` 只数**真正新插入**的行。已在索引里的行重读一遍不算——表重建判据触发的整会话
+      重扫、`full` 重扫已有数据时都是如此；被 `purge --chat` 删掉的行仍在微信库里，每次全量
+      重扫都会读到，而它们一条都不许入库。照「读到的行数」报的话，与索引总量的增量对不上，
+      MCP 的 agent 也会据此以为导入了 N 条。
+    - `skipped` 是被排除清单挡下的行数。「成功但有保留」不该只体现在数字变小上。它是
+      **跨表**的：被排除的消息行与属于它们的媒体引用行、部件行都计入，所以它 ≥ 被排除的
+      消息行数，量词只能是「行」（见 `cli._note_skipped`）。
+    - `processed` 是前向批次实际处理的消息行数，包括已存在的消息，不计被排除的消息、媒体
+      引用、解析部件或历史回看。全量导出报告用它：只数新增的话重扫一遍看起来什么都没做。
 
-    `on_processed`：成功时报告前向批次实际处理的消息行数，包括已存在的消息，不计被排除
-    的消息、媒体引用、解析部件或历史回看。与仅计新增的返回值分开，供全量导出报告使用。
-
-    `on_partial`：本次**失败**时回调一次 `(已入库行数, 已跳过行数)`，随后异常照常抛出；成功时
-    不回调（两个数在返回值与 `on_skipped` 里）。失败时拿不到返回值、`on_skipped` 也不回调，
-    而失败前那些批次已经连同水位线提交（`upsert_batch` 逐批提交）——重试不会再读到它们，
-    不报出来就永远数不到（`sync` 的源侧重试靠它累加）。行数是**真正新插入**的行：`full` 重跑
-    清水位线重扫整段时，失败那次已插入的行已在库里、不会再数一遍，所以行数照样累加；跳过数在
-    `full` 下由调用方丢弃（重扫会把被排除的行再挡一遍、再报一次）。
+    `progress`：入参是已入库行数，首批与之后每 2 万行回调一次。
 
     `_reader_factory`：测试用的桩入口（省略即 `reader.MessageReader`）。
 
     `audit_rows`（Phase 02）：每个 `(分片, 会话)` 本轮**回看**的行数上限，默认
     `store.audit_rows()`；`0` 关闭回看。回看是「旧消息被改写」的唯一发现途径——前向扫描
-    只读 `local_id > 水位线`，改写在已扫过的区间里，永远不会被它看见。回看**不计入**返回
-    的行数（那条契约是「本轮实际写入的新行」），它的效果是「把改动写回 messages + FTS，
+    只读 `local_id > 水位线`，改写在已扫过的区间里，永远不会被它看见。回看**不计入**
+    `rows`（那条契约是「本轮实际写入的新行」），它的效果是「把改动写回 messages + FTS，
     并在 `pending_reembed` 里投递重嵌标记」。
 
     源库删除（schema v12）：前向扫描与回看每读完一段完整区间，就把索引里这段区间内、源表里已经
@@ -59,12 +61,11 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
 
     appmsg（第十轮）：type 49 的行在**写 messages 的同一事务**里写 `msg_parts` 与辅助检索文本
     （`reader._export_piece` 产出，与 `appmsg rebuild` 同一个 `appmsg.to_part`）。被排除的 key
-    一样不落库，计进跳过数（`on_skipped` 本来就是跨表的行数）。`ref_msg_key` 不在这里解：
-    回指要账号级的 `server_id → msg_key` 表，只有 `appmsg rebuild` 那趟全量扫描建得出来。
+    一样不落库，计进 `skipped`。`ref_msg_key` 不在这里解：回指要账号级的
+    `server_id → msg_key` 表，只有 `appmsg rebuild` 那趟全量扫描建得出来。
     """
+    res = ExportResult() if out is None else out
     r = (_reader_factory or reader.MessageReader)(acct)
-    total = processed = 0
-    skipped = 0
     try:
         with store.open() as con:
             if full and not chat_id:
@@ -92,7 +93,7 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                 # 起手三次读的磁盘 I/O 错误 / 库页损坏此前裸穿 core（逐语句注入扫描发现）
                 raise store.index_unavailable(exc) from exc
             def _audit_sink(rows: list, refs: list, parts: list) -> None:
-                """回看批次：写法与前向一致，但**不计入** `total`（见 run_export 的契约）。"""
+                """回看批次：写法与前向一致，但**不计入**结果里的计数（见 run_export 的契约）。"""
                 if refs:
                     store.upsert_media_refs(con, refs)
                 _write_parts(con, parts)
@@ -124,22 +125,23 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                                                                               max_id=gone_max_id),
                                              on_source_gone=lambda shard, md5, gone: store.mark_source_gone(
                                                  con, acct, shard, md5, gone)):
+                    held = 0                    # 本批挡下的行：连同本批一起提交了才算数
                     if refs:
                         # 先写 refs，再 upsert_batch。refs 自己 BEGIN IMMEDIATE（判据的读也因此落在
                         # 写事务里，Task 4 fix1）；upsert_batch 复用同一事务并在尾部 commit——
                         # 两者同事务（spec §4.3），本批的读与写之间没有窗口。
-                        skipped += store.upsert_media_refs(con, refs)
+                        held += store.upsert_media_refs(con, refs)
                     # appmsg 的 msg_parts（+ 辅助检索文本）同一事务：没有 refs 时由它开 IMMEDIATE
-                    skipped += _write_parts(con, parts)
+                    held += _write_parts(con, parts)
                     dropped, inserted = store.upsert_batch_counted(con, rows)
-                    skipped += dropped
-                    processed += len(rows) - dropped
+                    res.skipped += held + dropped
+                    res.processed += len(rows) - dropped
                     # 只计真正新插入的：表重建判据触发的整会话重扫会把旧行原样再读一遍
-                    total += inserted
-                    if progress and total > last_reported and (
-                            last_reported == 0 or total - last_reported >= 20_000):
-                        last_reported = total
-                        progress(total)
+                    res.rows += inserted
+                    if progress and res.rows > last_reported and (
+                            last_reported == 0 or res.rows - last_reported >= 20_000):
+                        last_reported = res.rows
+                        progress(res.rows)
             if bulk:
                 # 批量路径灌进来的行不逐行切词（见 `store.fts_bulk_begin`）：收口后当场分批补上，
                 # 首次导出一结束 1–2 字检索就走索引
@@ -153,18 +155,12 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False,
                 # 显式取属性：fake reader 忘了 `audit_marks` 时要响亮地红，而不是静默地
                 # 永远不推进游标（那会让同一段历史被无限重读）。
                 store.save_audit_cursors(con, acct, r.audit_marks)
-    except Exception:
-        # 失败前已提交的计数报给调用方（`on_partial`），异常照常抛出。
-        if on_partial is not None:
-            on_partial(total, skipped)
-        raise
-    if on_skipped is not None and skipped:
-        on_skipped(skipped)
-    if on_reader is not None:
-        on_reader(r)
-    if on_processed is not None:
-        on_processed(processed)
-    return total
+    finally:
+        # `getattr`：测试里的 reader 桩只建模各自用到的状态
+        res.skipped_shards = list(getattr(r, "skipped_shards", ()))
+        res.drift = list(getattr(r, "_drift", ()))
+        res.source_notes = list(getattr(r, "_source_notes", ()))
+    return res
 
 
 def _write_parts(con: sqlite3.Connection, parts: Sequence[appmsg.Part]) -> int:
