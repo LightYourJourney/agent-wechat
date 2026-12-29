@@ -186,9 +186,10 @@ def test_a_chat_that_is_neither_indexed_nor_in_the_roster_is_refused(tmp_path, m
     _env(tmp_path, monkeypatch)
     with store.open() as con:                       # 展示名在名册里有，但它不是会话 id
         store.replace_roster(con, ACCT, [(CHAT, CHAT, "张三")])
-    with pytest.raises(errors.DerivedInputError) as ei:
+    with pytest.raises(errors.DerivedInputError, match="索引和名册里都没有这个会话") as ei:
         derived.add_claim(ACCT, "周末去爬山", evidence=[_key(1)], chat_id=chat)
     assert "username" in ei.value.hint and "联系人查询" in ei.value.hint
+    assert "名册" in ei.value.hint          # 名册是缓存：刚加的联系人、从没检索过的机器上可以没有它
     assert _claim_rows() == 0
 
 

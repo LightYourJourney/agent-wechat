@@ -587,18 +587,25 @@ def _legacy_key_account(msg_key: str) -> str | None:
     return kp.account if kp is not None and kp.create_time is None else None
 
 
-def _current_key_row(con: sqlite3.Connection, row: dict) -> dict:
-    """备份行里的 4 段旧键换成库里的 5 段键（`derived_text` 的主键内嵌着它，一起换）；
-    找不到对应消息、或对应不止一条（会话表重建过）时原样返回。"""
+def _current_key_row(con: sqlite3.Connection, row: dict, dead: _Destroyed) -> dict:
+    """备份行里的 4 段旧键换成库里的 5 段键（`derived_text` 的主键内嵌着它，一起换）。原样返回的情形：
+
+    - 会话销毁过（`dead` 按旧键本身判）：会话表重建后编号从头数起，换到的可能是销毁之后的新消息，
+      换完再判就把销毁过的内容挂到它上面放行了；
+    - 找不到对应消息，或对应不止一条；
+    - 对应的那条比这条记录还新：会话表重建过，那是同编号的另一条消息。
+    """
     key = row["msg_key"]
     account = _legacy_key_account(key)
-    if account is None:
+    if account is None or dead.key(key):
         return row
     try:
         new = store.resolve_msg_key(con, account, key)
     except errors.SearchInputError:
         return row
-    if new == key:
+    kp = messages.split_key(new)
+    made = row["created_at"] if "created_at" in row else row["deleted_at"]
+    if kp is None or kp.create_time is None or kp.create_time > made:
         return row
     row = dict(row, msg_key=new)
     if "derivation_id" in row:
@@ -618,7 +625,7 @@ def import_manual(src: str | pathlib.Path, *,
       （销毁的承诺是「下次导出也回不来」，备份不能成为后门）；证据全部被销毁的主张按 purge 的口径落成
       `retracted`。「已销毁」按时间判（`_Destroyed`）：销毁之后新建的人工数据照常恢复；
     - 旧备份里的 4 段键先换成库里的键（`_current_key_row`），否则恢复出来的记录对不上任何消息；
-      「已销毁」也按换过之后的键判；
+      会话销毁过的不换，按已销毁处理；
     - 证据的 `claim_id` 既不在备份里、也不在索引里（孤儿）→ 不写，计 `skipped_orphan`；
     - 整个恢复在一个写事务里，任何一步失败整体回滚。
     登记在飞任务 `manual_import`：与 `purge` 双向互斥，销毁进行中不会把记录写回来。
@@ -628,12 +635,12 @@ def import_manual(src: str | pathlib.Path, *,
     try:
         with tasks.claim("manual_import"), store.open(db_path) as con:
             store.begin_immediate(con)
-            keyed = {name: [_current_key_row(con, r) for r in back.tables[name]]
+            dead = _Destroyed(con)
+            keyed = {name: [_current_key_row(con, r, dead) for r in back.tables[name]]
                      for name in ("fact_evidence", "derived_text", "derived_tombstone")}
             ev_by_claim: dict[str, list[str]] = {}
             for e in keyed["fact_evidence"]:
                 ev_by_claim.setdefault(e["claim_id"], []).append(e["msg_key"])
-            dead = _Destroyed(con)
             skipped_claims: set[str] = set()
             stats: Counter = Counter()
             prepared: list[dict] = []

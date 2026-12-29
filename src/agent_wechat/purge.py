@@ -1493,13 +1493,13 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             # 该账号的 ANN 文件里有这个会话的向量（int8 量化）：删向量的同时删掉它（token 已在
             # `store.delete_chat` 里换过，下一次向量构建按删后的向量重建）。删不掉由核查报出。
-            # 索引里该账号对本会话一行都没有（只为删导出物而设的目标）时不碰任何账号级向量产物：
+            # 没删到向量（只有图片 / 还没嵌入的会话，或只为删导出物而设的目标）时不碰它：
             # 否则会无谓地让这个账号的整份 ANN 作废、下次重建。
             #
-            # 判据与核查同源：计数非零，**或** `vector.ann_residue` 非空（该账号有与当前向量状态对不上的
-            # ANN 文件）。只看计数的话，上一次删行已提交、ANN 没删掉（EACCES / 进程被杀）时重跑计数全 0，
-            # 就再也不删，而核查无条件查残留——永久 ❌；反过来零计数目标撞上陈旧 ANN 又会被报成本次残留。
-            if e.account and (any(e.counts.values()) or _ann_residue_left(e.account)):
+            # 判据与核查同源：删到了向量，**或** `vector.ann_residue` 非空（该账号有与当前向量状态对不上的
+            # ANN 文件）。只看前者的话，上一次删行已提交、ANN 没删掉（EACCES / 进程被杀）时重跑删到 0 条，
+            # 就再也不删，而核查无条件查残留——永久 ❌；反过来没有向量的目标撞上陈旧 ANN 又会被报成本次残留。
+            if e.account and (deleted["vectors"] or _ann_residue_left(e.account)):
                 # `drop_ann` 的容器写闸会抛 `PrivateArtifactRefused`（AgentWeChatError，非
                 # OSError）：删行已提交，这里漏接会跳过导出物删除与后续账号，核查也跑不到。
                 # 吞掉并继续——核查的 ANN 残留一项会把它报出来。

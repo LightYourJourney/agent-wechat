@@ -747,9 +747,9 @@ def add_claim(account: str, claim: str, *, evidence: list[str],
         if chat_id and not _known_chat(con, account, chat_id):
             # 写错的会话 id 落进库里，`purge --chat` 那个会话时找不到这条主张，核查却通过
             raise errors.DerivedInputError(
-                f"没有这个会话：{chat_id}",
+                f"索引和名册里都没有这个会话：{chat_id}",
                 hint="会话要填它的 username（wxid_…、…@chatroom 之类），不认备注名和昵称；"
-                     "先用联系人查询找到它")
+                     "先用联系人查询找到它。没填错的话跑一次检索再试（名册超过 15 分钟没刷新时会重读）")
         chat_id = chat_id or rows[0]["chat_id"]
         claim_id = uuid.uuid4().hex
         con.execute(

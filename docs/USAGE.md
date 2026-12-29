@@ -965,8 +965,8 @@ agent-wechat manual import ~/Documents/aw-manual.json   # 恢复进索引（索�
   证据的主张既不在备份里也不在索引里（孤儿）不写（报「未恢复」）。
 - 恢复的证据 / 派生文本挂在 `msg_key` 上；索引里还没有对应消息时它们暂时「悬空」，重新 `export` 之后自然对上。
 - **很早以前的备份**（键还是 4 段、不带时间）：导入时换成索引里现在的键，恢复出来就能搜到、能确认；换不了的照样写入，
-  汇总里印「旧格式的键在索引里找不到对应消息，暂时用不上 N」——先 `export` 把消息导回来，再导入一次；仍归「已销毁」判据管
-  （所在会话销毁过、又对不上消息的旧键按已销毁处理）。
+  汇总里印「旧格式的键在索引里找不到对应消息，暂时用不上 N」——先 `export` 把消息导回来，再导入一次。
+  所在会话销毁过的旧键一律按已销毁处理（键里没有时间，分不出是不是销毁之后的消息）。
 - 登记在飞任务 `manual_import`，与 `purge` 双向互斥。只在 CLI，不进 MCP。
 
 ## 8. 账号切换
@@ -1090,6 +1090,7 @@ agent-wechat memory confirm <claim_id>
 - 这几个命令的 `--chat`（`derived ingest` / `derived list` / `derived search` / `memory add`）**不解析展示名**，
   按原始 `chat_id`（username：wxid / `…@chatroom`）匹配——填联系人备注会匹配不到，用 `contacts` 查 username。
   `memory add --chat` 填了索引、名册与排除清单里都没有的会话时直接报错：写错的 id 落进库里，之后 `purge --chat` 就找不到这条主张。
+  名册是缓存，刚加的联系人可能还不在里面：`search` / `retrieve` / `semantic` 遇到名册超过 15 分钟没刷新就会重读它，跑一次再试。
 
 
 ## 13. 本地工作台（Phase 07）

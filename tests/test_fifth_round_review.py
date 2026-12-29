@@ -359,7 +359,7 @@ def test_delete_chat_with_empty_account_skips_vector_state(tmp_path, monkeypatch
 
 def test_execute_chat_account_without_any_rows_does_not_drop_ann(tmp_path, monkeypatch):
     """被选账号在索引里对该会话一行都没有（只为删导出物）：不碰账号级向量产物（ADR-0004 之后
-    不再有 `account=""` 的占位目标，判据改为「该账号对本会话的各项计数全 0」）。"""
+    不再有 `account=""` 的占位目标，判据改为「没删到向量」，见下一条）。"""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(private, "HOME_DIR", home)
@@ -375,6 +375,36 @@ def test_execute_chat_account_without_any_rows_does_not_drop_ann(tmp_path, monke
                            0, acct_root(home / "media", "acct_noindex") / md5, False, 0)
     purge.execute_chat(purge.ChatPlan((entry,)))
     assert calls == []
+
+
+def test_only_purging_a_chat_with_vectors_costs_the_account_its_ann(tmp_path, monkeypatch):
+    """删掉近似索引，整个账号要重建一遍。只有图片、还没嵌入的会话没有向量可清，不该付这个代价。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(store, "DB_PATH", home / "index.db")
+    calls: list[str] = []
+    monkeypatch.setattr(vector, "drop_ann", calls.append)
+    embedded = "wxid_friend02"
+    con = vector.connect()
+    try:
+        store.upsert_batch(con, [messages.make_row(
+            account=ACCT, chat_md5=messages.chat_md5(chat), chat_id=chat, shard="message_0.db",
+            local_id=1, ts=1700000001, msg_type=3, sender_id=None, sender_name=None, is_self=0,
+            content="[图片]", media_hint=None) for chat in (CHAT, embedded)])
+        con.execute(
+            "INSERT INTO vec_messages(msg_rowid, embedding, acct_chat, account, ts, preview) "
+            "SELECT id, ?, ?, ?, ts, NULL FROM messages WHERE chat_id=?",
+            (sqlite_vec.serialize_float32([0.1] * store.VECTOR_DIM),
+             messages.acct_chat(ACCT, messages.chat_md5(embedded)), ACCT, embedded))
+        con.commit()
+    finally:
+        con.close()
+    for chat, dropped in ((CHAT, []), (embedded, [ACCT])):
+        plan = purge.plan_chat([{"account": ACCT, "chat_id": chat}])
+        assert plan.entries[0].counts["messages"] == 1
+        purge.execute_chat(plan)
+        assert calls == dropped, chat
 
 
 # ================================================================ 10. chat_index HOME 不可解析

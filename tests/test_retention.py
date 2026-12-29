@@ -747,10 +747,10 @@ def _legacy_backup(tmp_path) -> tuple[pathlib.Path, str, str]:
         store.upsert_batch(con, [_row(1), _row(2)])
         con.execute("INSERT INTO derived_text(derivation_id, msg_key, account, chat_id, kind, text,"
                     " engine, status, created_at, edited_at) VALUES (?,?,?,?,'ocr','人工纠正过的字',"
-                    " 'e','edited',?,?)", (f"{k1}|ocr", k1, ACCT, CHAT, T0, T0 + 1))
+                    " 'e','edited',?,?)", (f"{k1}|ocr", k1, ACCT, CHAT, T0 + 10, T0 + 11))
         con.execute("INSERT INTO derived_tombstone(msg_key, kind, deleted_at) VALUES (?,?,?)",
-                    (k2, "asr", T0))
-    claim = derived.add_claim(ACCT, "旧备份里的主张", evidence=[k1], chat_id=CHAT, now=T0)
+                    (k2, "asr", T0 + 10))
+    claim = derived.add_claim(ACCT, "旧备份里的主张", evidence=[k1], chat_id=CHAT, now=T0 + 10)
     doc = json.loads(_export(tmp_path).read_text(encoding="utf-8"))
     for name in ("fact_evidence", "derived_text", "derived_tombstone"):
         for row in doc["tables"][name]:
@@ -798,3 +798,26 @@ def test_legacy_keys_that_cannot_be_translated_are_kept_and_counted(home, tmp_pa
     with pytest.raises(SystemExit):
         cli.main(["manual", "import", str(backup)])
     assert "旧格式的键在索引里找不到对应消息，暂时用不上 1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("purged", [True, False], ids=["purged", "never_purged"])
+def test_a_legacy_record_never_moves_onto_a_newer_message(home, tmp_path, monkeypatch, purged):
+    """会话表重建过（删会话后再聊，编号从头数起）：旧键恰好对上同编号的一条，那却是另一条消息。
+    会话销毁过时旧记录按已销毁处理；没销毁过时原样留着、计数。"""
+    backup, _claim, k1 = _legacy_backup(tmp_path)
+    _fresh_home(tmp_path, monkeypatch)
+    newer = [dict(r, ts=r["ts"] + 500, msg_key=f"{_as_legacy(r['msg_key'])}|{r['ts'] + 500}")
+             for r in (_row(1), _row(2))]
+    with store.open() as con:
+        if purged:
+            exclusions.add(con, [(k1, ACCT, _md5(CHAT))])
+            con.execute("UPDATE exclusions.excluded SET excluded_at=?", (T0 + 100,))
+        store.upsert_batch(con, newer)
+        assert con.execute("SELECT count(*) FROM messages").fetchone()[0] == 2     # 新消息照常进来
+    rep = retention.import_manual(backup)
+    names = ("fact_evidence", "derived_text", "derived_tombstone")
+    counted = "skipped_excluded" if purged else "legacy_key_unresolved"
+    assert [rep.tables[t][counted] for t in names] == [1, 1, 1]
+    with store.open() as con:
+        kept = [k for t in names for (k,) in con.execute(f"SELECT msg_key FROM {t}")]
+    assert kept == ([] if purged else [_as_legacy(k1), _as_legacy(k1), _as_legacy(_row(2)["msg_key"])])
