@@ -1084,16 +1084,18 @@ def sweep_stale_tmp(dest: pathlib.Path) -> None:
     缓存的半成品也在其列）。判不出来时 `pid_started_after` 答 False，保守不清。"""
     prefix = dest.name + "."
     try:
-        entries = list(dest.parent.iterdir())
+        # 只列名字，挑中的才建路径：每次原子写都走这里，目录里几千个文件时逐个建 `Path`
+        # 比写文件本身还贵
+        names = os.listdir(dest.parent)
     except OSError:
         return
-    for p in entries:
-        n = p.name
+    for n in names:
         if not n.startswith(prefix) or not n.endswith(".tmp"):
             continue
         pid = n[len(prefix):-len(".tmp")].split(".", 1)[0]   # `<pid>` 或 `<pid>.<tid>`
         if not pid.isdigit():
             continue
+        p = dest.parent / n
         if pid_alive(int(pid)):
             try:
                 mtime = int(p.stat().st_mtime)

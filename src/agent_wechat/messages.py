@@ -136,9 +136,19 @@ TYPE_NAMES: dict[int, str] = {
 }
 
 
+SYSTEM_TYPES = (TYPE_SYSTEM, TYPE_REVOKE)
+# 同一判据的 SQL 形态（`msg_type IN (…)` 的内容）
+SYSTEM_TYPES_SQL = ", ".join(map(str, SYSTEM_TYPES))
+
+
+def is_system_type(msg_type: int | None) -> bool:
+    """系统或撤回消息。撤回是把同一行就地改成这一类，原消息的旁表内容随之作废。"""
+    return msg_type in SYSTEM_TYPES
+
+
 def keeps_msg_type(msg_type: int | None) -> bool:
     """系统与撤回消息没有媒体提示可推，`msg_type` 是它们唯一的类型标记，检索命中里要保留。"""
-    return msg_type in (TYPE_SYSTEM, TYPE_REVOKE)
+    return is_system_type(msg_type)
 
 
 # ---------- 哨兵一：md5:<hex> 退化会话 id ----------
@@ -276,13 +286,13 @@ class KeyParts:
 
 # 数字段的上界：SQLite INTEGER 是 int64。超出时绑定参数抛裸 OverflowError（MCP「内部错误」、
 # 批量里一个畸形键拖垮整批），判成「不是键」走调用方的「找不到」分支。
-_INT64_MAX = 2 ** 63 - 1
+INT64_MAX = 2 ** 63 - 1
 
 
 def _is_ascii_uint(s: str) -> bool:
     # 先按去前导零后的位数挡：超长数字串 `int()` 会撞 Python 的字符串转整数位数上限（ValueError）
     return (bool(s) and s.isascii() and s.isdecimal()
-            and len(s.lstrip("0")) <= 19 and _uint(s) <= _INT64_MAX)
+            and len(s.lstrip("0")) <= 19 and _uint(s) <= INT64_MAX)
 
 
 def _uint(s: str) -> int:

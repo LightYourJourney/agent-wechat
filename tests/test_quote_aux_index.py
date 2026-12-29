@@ -489,3 +489,31 @@ def test_tombstone_helper_matches_the_exclusion_module(env):
                     "VALUES (?,?,?,0)", (_key(3), ACCT, md5(FRIEND)))
         con.commit()
         assert exclusions.excluded_keys(con, [_key(3)], batch=10) == {_key(3)}
+
+
+# ================================================================ C. 超出 int64 的载荷数字
+
+def test_a_svrid_beyond_int64_does_not_wedge_the_export(tmp_path, monkeypatch):
+    """绑进 SQLite 时抛裸 OverflowError 的话，这一批永远提交不了、水位线不前进。"""
+    huge = int("9" * 30)
+    _base(tmp_path, monkeypatch, [(1, 49, 1, T0 + 1, quote_xml("好的", "原话", svrid=huge), 0)])
+    assert export.run_export(ACCT).rows == 1
+    with store.open() as con:
+        assert _parts(con)[_key(1)][1] is None
+        assert con.execute("SELECT max_local_id FROM watermark WHERE account = ?",
+                           (ACCT,)).fetchone()[0] == 1
+
+
+def test_mcp_marks_a_withheld_link_url_only_when_it_was_withheld(env):
+    def link_of(key: str) -> dict:
+        (part,) = mcp_server.get_message_parts(contact=FRIEND, keys=key, account=ACCT)["parts"]
+        return part["link"]
+
+    normal = link_of(_key(4))
+    assert normal["url"] == "https://example.invalid/a" and "url_withheld" not in normal
+    _, part = appmsg.to_part(_key(4), LINK.replace("/a</url>", "/a?token=abc</url>"))
+    with store.open() as con:
+        store.upsert_msg_parts(con, [part.row()])
+        con.commit()
+    withheld = link_of(_key(4))
+    assert withheld["url"] is None and withheld["url_withheld"] is True

@@ -110,7 +110,9 @@ def _md_dest_ok(url: str) -> bool:
     这里只决定「要不要把它做成**可点**链接」：判否就退成纯文本 `[链接：…]`——URL 仍看得见，
     只是不可点，与 HTML 侧不安全的那些同一个处置。
     """
-    return not any(ch in _MD_DEST_UNSAFE for ch in url) and not _MD_DEST_ENTITY.search(url)
+    return (not any(ch in _MD_DEST_UNSAFE for ch in url) and not _MD_DEST_ENTITY.search(url)
+            # 目的地是原样拼进去的、不过转义：带双向控制符的也退成纯文本（那条路会抹掉它们）
+            and chat_text.scrub_controls(url) == url)
 
 
 def _indent_width(line: str) -> int:
@@ -252,6 +254,8 @@ def _appmsg_lines(a: AppMsg, ref_anchor: str | None) -> list[str]:
                 out.append(f"[{_esc_md_inline(title)}]({url})（{_esc_md_inline(chat_text.link_host(url))}）")
             else:
                 out.append(f"[链接：{_esc_md_inline(url)}]")
+        elif a.link.url_withheld:
+            out.append(chat_text.URL_WITHHELD_NOTE)
         if a.link.des:
             out.append(_esc_md(a.link.des))
     if a.file is not None:
@@ -277,10 +281,14 @@ def _appmsg_lines(a: AppMsg, ref_anchor: str | None) -> list[str]:
 def _message_lines(m: ViewMsg, prefix: str, out_dir: str) -> list[str]:
     """单条消息。`is_self` 决定「我（自己）」与「别人」的标题 —— 与 HTML 的
     `self` / `other` 同一件事（Markdown 没有对齐，只能用标记）。"""
-    who = chat_text.sender_label(m.is_self, m.sender)
+    who = _esc_md_inline(chat_text.sender_label(m.is_self, m.sender))
+    # 本人的「我」加粗：别人把昵称改成「我（自己）」时标题行仍分得开——昵称里的 `*` 会被转义，
+    # 仿不出来
+    if m.is_self:
+        who = f"**{who}**"
     tag = "（自己）" if m.is_self else ""
     gone = f" · {chat_text.SOURCE_DELETED_NOTE}" if m.source_deleted else ""
-    out = [f"## {_esc_md_inline(who)}{tag} · {chat_text.when(m.ts)} · {_t(m.kind)}{gone}", ""]
+    out = [f"## {who}{tag} · {chat_text.when(m.ts)} · {_t(m.kind)}{gone}", ""]
     # appmsg 的 `text` 是 `[appmsg: 标题]` 形态的提示，解析成功时与下面的结构化块逐字重复。
     # 位置/名片同理：`[location]` / `[type42]` 占位（`content` 契约不变）在结构化块出现时
     # 也是重复的一句，故一并收进同一个条件。

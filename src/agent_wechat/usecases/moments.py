@@ -56,6 +56,8 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         _resolve_out(out_dir) if out_dir else moments.export_root())
     # 账号根：页面与媒体都在 `{朋友圈根}/{ns}` 之下（ADR-0004），另一个账号的朋友圈页不会被覆盖
     out_root = artifacts.ensure_account_root(base_root, ctx.account)
+    # 在取件之前拒绝：别下载完几百 MB 再说这一页写不得
+    artifacts.refuse_other_page(artifacts.index_page_in(out_root), artifacts.MOMENTS_TITLE)
     report = moments.MomentsReport()
     if note := artifacts.legacy_moments_notice(base_root, ctx.account):
         report.degraded.append(note)

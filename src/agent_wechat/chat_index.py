@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from . import chat_text
+from . import artifacts, chat_text
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -95,7 +95,7 @@ def render(entries: Sequence[ChatIndexEntry]) -> str:
     return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
             f"{chat_text.CSP_META}"
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            "<title>会话导出索引</title><style>" + _CSS + "</style></head><body>"
+            f"<title>{artifacts.CHAT_INDEX_TITLE}</title><style>" + _CSS + "</style></head><body>"
             f'<div class="notice">共 <b>{len(rows)}</b> 个会话；'
             "链接都是相对路径，整棵产物目录可以搬走。</div>"
             f'<ul class="chats">{"".join(rows)}</ul></body></html>')

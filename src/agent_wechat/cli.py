@@ -805,7 +805,7 @@ def cmd_moments_export(args: argparse.Namespace) -> int:
         # `month_of(0)` 会得到「覆盖：1970-01 ~ 1970-01」——一个凭空造出来的日期。
         lo = media.month_of(r.window[0]) if r.window[0] else "?"
         hi = media.month_of(r.window[1]) if r.window[1] else "?"
-        print(f"覆盖：{lo} ~ {hi}（微信本地缓存窗口，非完整历史）")
+        print(f"覆盖：{lo} ~ {hi}（本次写进产物的动态；微信本地只缓存一部分，不是完整历史）")
     print(f"媒体：已下载 {r.media_downloaded} / 未下载 {r.media_not_downloaded}"
           f" / 失败 {r.media_failed}")
     print(f"评论表情/图片：已下载 {r.comment_media_downloaded}"

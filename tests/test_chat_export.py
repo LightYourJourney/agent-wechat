@@ -7,7 +7,7 @@ import pytest
 
 from agent_wechat import (errors, exclusions, keys, media, messages, private, purge, store,
                           tasks, usecases)
-from helpers import acct_root, patch_atomic_failure
+from helpers import acct_root, ext_buffer, member, mk_row, patch_atomic_failure
 from test_reader_export_pipeline import PW, build_shard, enc_db
 
 ACCT = "acct_ab12"
@@ -333,16 +333,16 @@ def test_chat_export_counts_unparsed_and_rejected_separately(con, chat_env):
 _TRANSFER_XML = (
     "<msg><appmsg><title>转账</title><type>2000</type><wcpayinfo>"
     "<feedesc>￥1.00</feedesc><pay_memo>合成备注</pay_memo>"
-    "<begintransfertime>99999999999999999999</begintransfertime>"
+    "<begintransfertime>999999999999999999</begintransfertime>"
     "<effectivedate>not-a-number</effectivedate>"
-    "<invalidtime>-99999999999999999999</invalidtime>"
+    "<invalidtime>-999999999999999999</invalidtime>"
     "</wcpayinfo></appmsg></msg>")
 
 
 def test_chat_export_survives_an_out_of_range_timestamp(con, chat_env):
     """**载荷对手可控**（任何人可以给你发一条 appmsg）：`<begintransfertime>` 只要求是数字，
-    `_to_int` 于是放行 `99999999999999999999`，而 `chat_text.when` 的
-    `datetime.fromtimestamp` 会抛裸 `OverflowError`。
+    `_to_int` 对 int64 以内的值一律放行（`999999999999999999`），而 `chat_text.when` 的
+    `datetime.fromtimestamp` 表示不了它。
 
     后果不是「少印一个日期」：它在 core 层无人接住（`chatview.write` 只接 `OSError`、
     `cli.py` 只接 `AgentWeChatError`），CLI 打的是 traceback（违反 USAGE.md §9 的
@@ -367,7 +367,7 @@ def test_chat_export_survives_an_out_of_range_timestamp(con, chat_env):
     assert sorted(pathlib.Path(f).name for f in res.files) == ["index.html", "index.md"]
     for f in res.files:
         out = pathlib.Path(f).read_text(encoding="utf-8")
-        assert "99999999999999999999" not in out, "超范围的时间戳原样进了产物"
+        assert "999999999999999999" not in out, "超范围的时间戳原样进了产物"
         assert "合成备注" in out, "整块转账信息被丢弃了 —— 要的是「印不出来就空着」"
         # 标签在、值是空串：`when` 返回 "" 而不是编一个日期，也不是把整行删掉。
         assert "发起时间：" in out
@@ -1017,3 +1017,60 @@ def test_chat_export_relays_media_degradations_once(con, chat_env, monkeypatch):
     voices = [d for d in res.degraded if d.capability == "msg_media"]
     assert len(voices) == 1
     assert "语音库读不到" in voices[0].effect
+
+
+# ---------------- 导出前刷新名册 ----------------
+
+_ROSTER_ACCT = "wxid_testacct01_ab12"
+_ROSTER_GROUP = "123456@chatroom"
+
+
+def _write_contact_db(wx, remark: str) -> None:
+    enc_db(wx / _ROSTER_ACCT / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)", [(_ROSTER_GROUP,)]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [("wxid_friend01", None, remark, "昵称", None),
+                     (_ROSTER_GROUP, None, None, "合成群", None)]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)",
+                      [(1, _ROSTER_GROUP, "wxid_friend01",
+                        ext_buffer(member("wxid_friend01")))])})
+
+
+@pytest.fixture()
+def roster_env(con, tmp_path, monkeypatch):
+    wx = tmp_path / "xwechat_files"
+    _write_contact_db(wx, "备注旧名")
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex("wxid_testacct01", PW.encode().hex())
+    store.upsert_batch(con, [mk_row(_ROSTER_ACCT, _ROSTER_GROUP, 1, "大家好",
+                                    sender_id="wxid_friend01", sender_name="wxid_friend01")])
+    return wx
+
+
+def _export_group(tmp_path):
+    res = usecases.chat_export(_ROSTER_GROUP, out_dir=str(tmp_path / "media"),
+                               account=_ROSTER_ACCT)
+    return res, _html(res)
+
+
+def test_chat_export_fills_an_empty_roster(roster_env, tmp_path):
+    """没跑过检索的机器上名册是空的：导出页不能把群成员印成裸 wxid。"""
+    _res, page = _export_group(tmp_path)
+    assert "备注旧名" in page and "wxid_friend01" not in page
+
+
+def test_chat_export_refreshes_a_stale_roster(roster_env, tmp_path, monkeypatch):
+    assert "备注旧名" in _export_group(tmp_path)[1]
+    _write_contact_db(roster_env, "备注新名")
+    monkeypatch.setattr("agent_wechat.usecases._core.ROSTER_TTL", -1)
+    page = _export_group(tmp_path)[1]
+    assert "备注新名" in page and "备注旧名" not in page
+
+
+def test_chat_export_survives_an_unreadable_contact_db(roster_env, tmp_path):
+    (roster_env / _ROSTER_ACCT / "db_storage" / "contact" / "contact.db").write_bytes(b"x" * 8192)
+    res, page = _export_group(tmp_path)
+    assert "大家好" in page
+    assert any(d.capability == "roster" for d in res.degraded), res.degraded

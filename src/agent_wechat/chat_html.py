@@ -148,6 +148,8 @@ def _appmsg_block(a: AppMsg, ref_anchor: str | None) -> str:
                              f'<span class="host">{_esc(chat_text.link_host(url))}</span></div>')
             else:
                 inner.append(f'<div>[链接：{_esc(url)}]</div>')
+        elif a.link.url_withheld:
+            inner.append(f"<div>{chat_text.URL_WITHHELD_NOTE}</div>")
         if a.link.des:
             inner.append(f"<div>{_esc(a.link.des)}</div>")
     if a.file is not None:

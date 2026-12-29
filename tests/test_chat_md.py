@@ -565,3 +565,16 @@ def test_obsidian_comment_and_math_markers_are_escaped():
 
     assert chat_md._esc_md("%%藏起来%%") == "\\%\\%藏起来\\%\\%"
     assert chat_md._esc_md("花了 $5 和 $6") == "花了 \\$5 和 \\$6"
+
+
+@pytest.mark.parametrize("nick", ["我（自己）", "**我**（自己）", "__我__（自己）"])
+def test_a_nickname_cannot_pose_as_the_self_heading(nick):
+    out = chat_md.render(_view(rows=[
+        {"msg_key": "k1", "ts": 1, "msg_type": 1, "content": "甲", "sender_name": "x",
+         "is_self": True},
+        {"msg_key": "k2", "ts": 1, "msg_type": 1, "content": "乙", "sender_name": nick,
+         "is_self": False}]))
+    mine, theirs = [ln for ln in out.splitlines() if ln.startswith("## ")]
+    assert mine.startswith("## **我**（自己） · ")
+    assert not theirs.startswith("## **我**") and not theirs.startswith("## __我__")
+    assert mine != theirs

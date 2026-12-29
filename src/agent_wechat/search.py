@@ -459,6 +459,8 @@ def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit
     结构不完整（极老的库、表被手工删）时降级、不报错；其余库侧失败与正文那一路同样翻成项目异常。
     `count_only`（`chat_hit_counts` 用）：只取 `_COUNT_COLUMNS`，不连名册、不排序。
     """
+    # 撤回改的是消息行本身，存量的辅助文本在自愈之前还在表里：这里不给出来
+    w = f"{w} AND m.msg_type NOT IN ({messages.SYSTEM_TYPES_SQL})"
     # CROSS JOIN 钉住连接顺序：先过辅助文本、再按 msg_key 回表。写成普通 JOIN 时 1–2 字（LIKE）
     # 那一支会被规划成「按时间索引扫整张 messages、逐行回查辅助表」（为了省掉排序），等于整表
     # 扫描——20 万行合成库实测每次 150–200 ms，比正文那一路还慢。

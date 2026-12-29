@@ -2,7 +2,9 @@
 """HTML 模板。断言守的都是「产物里必须看得到的东西」。"""
 import html as html_mod
 
-from agent_wechat import appmsg, chat_html, chatview
+import pytest
+
+from agent_wechat import appmsg, chat_html, chat_md, chatview, moments, moments_html
 
 
 def _view(**kw):
@@ -334,3 +336,60 @@ def test_both_html_outputs_carry_the_csp():
     assert chat_text.CSP_META in chat_html.render(_view(rows=[]))
     assert chat_text.CSP_META in moments_html.render([_mk()], _rep())
     assert "default-src 'none'" in chat_text.CSP_META and "script-src" not in chat_text.CSP_META
+
+
+# ---------- 双向控制符 ----------
+
+_BIDI = [chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))]
+
+
+def test_bidi_controls_never_reach_any_page():
+    """标题末尾一个 U+202E 就能把紧跟着的主机徽章倒着显示，伪造链接去向。"""
+    assert len(_BIDI) == 9
+    evil = "".join(_BIDI)
+    link = appmsg.AppMsg(
+        kind=appmsg.KIND_LINK, title=f"点开{evil}看看", fields=(("字段", f"值{evil}尾"),),
+        quote=None, file=None, transfer=None,
+        link=appmsg.Link(url=f"https://example.invalid/a{evil}b", title=f"点开{evil}看看",
+                         des=f"摘要{evil}完"))
+    view = chatview.build(
+        "c", title=f"会话{evil}名",
+        rows=[{"msg_key": "k1", "ts": 1, "msg_type": 49, "content": "",
+               "sender_name": f"张{evil}三", "is_self": False},
+              {"msg_key": "k2", "ts": 2, "msg_type": 1, "content": f"正{evil}文",
+               "sender_name": "张三", "is_self": False}],
+        parts={"k1": link}, media={}, out_dir="/tmp", truncated=False, unparsed=0, rejected=0,
+        degraded=())
+    post = moments.SnsPost(
+        tid="T", post_id="P", username="wxid_friend01", nickname=f"老{evil}王",
+        create_time=1735689600, text=f"正{evil}文", is_video_post=False, media=(), comments=(),
+        link=moments.SnsLink(url=f"https://example.invalid/a{evil}b", title=f"点开{evil}看看"),
+        finder=None)
+    report = moments.MomentsReport(posts=1)
+    pages = {"chat_html": chat_html.render(view), "chat_md": chat_md.render(view),
+             "moments_html": moments_html.render([post], report)}
+    for name, page in pages.items():
+        assert not set(_BIDI) & set(page), name
+        assert "点开看看" in page and "正文" in page, name
+    assert "张三" in pages["chat_md"] and "摘要完" in pages["chat_md"]
+
+
+# ---------- 链接带凭据被去掉时要说一声 ----------
+
+def _link_view(url: str):
+    a = appmsg.parse("<msg><appmsg><title>一篇文章</title><type>5</type>"
+                     f"<url>{url}</url></appmsg></msg>").appmsg
+    return chatview.build(
+        "c", title="t", rows=[{"msg_key": "k1", "ts": 1, "msg_type": 49, "content": "",
+                               "sender_name": "张三", "is_self": False}],
+        parts={"k1": a}, media={}, out_dir="/tmp", truncated=False, unparsed=0, rejected=0,
+        degraded=())
+
+
+@pytest.mark.parametrize("render", [chat_html.render, chat_md.render], ids=["html", "md"])
+def test_a_withheld_link_url_is_announced(render):
+    note = "链接带登录凭据，已略去"
+    withheld = render(_link_view("https://example.invalid/a?token=abc"))
+    assert note in withheld and "token" not in withheld
+    for url in ("https://example.invalid/a", ""):          # 正常链接 / 本来就没有链接
+        assert note not in render(_link_view(url)), url

@@ -36,11 +36,16 @@ EXTRA_NO_FIELDS = "（没有可读字段）"
 # `\\x0c` 会打断渲染、`\\x1b` 是终端转义序列、其余在 HTML 里是**非法字符**。
 # 放在两侧**共用的**转义入口之前，两个渲染器的口径才不会分叉（见本模块开篇）。
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# 双向嵌入 / 覆盖 / 隔离控制符（U+202A–U+202E、U+2066–U+2069）：能把它**后面**的文字倒着
+# 显示——标题末尾放一个，紧跟着的主机徽章 `moc.live` 就显示成 `evil.com`。它们本来就不可见，
+# 直接去掉、不换成 U+FFFD。U+200E / U+200F 不动：那两个只是方向标记，改不了拉丁字母的
+# 显示顺序，阿拉伯语 / 希伯来语的正常文字里会用到。
+_BIDI = re.compile("[\u202a-\u202e\u2066-\u2069]")
 
 
 def scrub_controls(v: str | None) -> str:
-    """把裸控制字符换成 U+FFFD（保留换行与制表）。"""
-    return _CTRL.sub("\ufffd", v or "")
+    """把裸控制字符换成 U+FFFD（保留换行与制表），双向控制符直接去掉。"""
+    return _CTRL.sub("\ufffd", _BIDI.sub("", v or ""))
 
 
 def whatwg_ipv4(host: str) -> bool:
@@ -121,6 +126,9 @@ if TYPE_CHECKING:
 
 # 媒体类型的中文名。未确认的 kind 兜底成 kind 本身（**不猜**，spec §2.9 的规矩）。
 KIND_LABEL = {"image": "图片", "voice": "语音", "video": "视频", "sticker": "贴纸"}
+
+# 链接本来有、因为带凭据参数被解析层去掉（`Link.url_withheld`）：只剩标题看起来像微信没给链接
+URL_WITHHELD_NOTE = "链接带登录凭据，已略去"
 
 # 引用块的两句措辞：displayname 为空是 0.81% 的常态——补一个**显式的**「未署名」，不猜
 # 名字，也不留空（留空渲染成「引用 ：」，看起来像坏了）；回指不到时说清楚原文从哪来。
@@ -214,8 +222,8 @@ def when(ts: int | None) -> str:
     """`ts == 0` 是「时间戳没解析出来」，不是 1970 年 —— 返回空串，不编一个日期。
 
     **超范围的时间戳同样返回空串，不抛**。载荷是**对手可控**的（任何人可以给你发一条
-    appmsg），而 `<begintransfertime>` 这类字段只要求是数字：`_to_int` 放行
-    `99999999999999999999`，`datetime.fromtimestamp` 随即抛 `OverflowError`。
+    appmsg），而 `<begintransfertime>` 这类字段只要求是数字：`_to_int` 放行 int64 以内的任意值
+    （如 `999999999999999999`），`datetime.fromtimestamp` 表示不了就抛。
     它在 core 层无人接住 —— 两个模板都直接调本函数，于是 CLI 打 traceback（违反
     USAGE.md §9 的「单行中文」）、MCP 返回「内部错误」。与 `_to_int` 对非数字字段的
     立场一致：**不可表示的时间就印空**，不编日期、也不崩掉整次导出。

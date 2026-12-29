@@ -178,3 +178,40 @@ def test_mcp_overflowing_keys_are_not_found_not_internal_errors(wx):
         parts = _call("get_message_parts", {"contact": "张三", "keys": f"{good},{bad}"})
         assert "error" not in parts, parts
         assert parts["unparsed"] == 1 and parts["unanswered"] == [bad], parts
+
+
+# ---------- 载荷里的整数超 int64 ----------
+
+@pytest.mark.parametrize("raw,want", [
+    (_MAX, 2 ** 63 - 1), (_BIG, None), (str(-2 ** 63), -2 ** 63), (str(-2 ** 63 - 1), None)])
+def test_payload_integers_are_bounded_to_int64(raw, want):
+    a = appmsg.parse("<msg><appmsg><type>57</type><refermsg><type>1</type>"
+                     f"<svrid>{raw}</svrid></refermsg></appmsg></msg>").appmsg
+    assert a is not None and a.quote is not None and a.quote.svrid == want
+
+
+def test_a_type_beyond_int64_is_unknown():
+    """`type` 也落库（`msg_parts.appmsg_type`）。"""
+    a = appmsg.parse(f"<msg><appmsg><type>{'9' * 30}</type></appmsg></msg>").appmsg
+    assert a is not None and a.kind == -1
+
+
+# ---------- 超长字段路径 ----------
+
+def test_huge_tag_names_do_not_blow_up_the_field_table():
+    """一个上万字的标签名套几千个叶子：逐叶拼完整路径是平方级的。"""
+    tag = "t" * 15_000
+    raw = (f"<msg><appmsg><type>8</type><ok>正常字段</ok><{tag}>{'<a/>' * 3000}</{tag}>"
+           "</appmsg></msg>")
+    t0 = time.perf_counter()
+    a = appmsg.parse(raw).appmsg
+    assert time.perf_counter() - t0 < 1.0
+    assert a is not None and a.fields == (("ok", "正常字段"),)
+
+
+def test_field_path_cap_is_200_characters():
+    kept, dropped = "a" * 198, "b" * 199                       # 再加 `.c` = 200 / 201
+    a = appmsg.parse(f"<msg><appmsg><type>8</type><{kept}><c>1</c></{kept}>"
+                     f"<{dropped}><c>2</c></{dropped}><{'d' * 201}>3</{'d' * 201}>"
+                     "</appmsg></msg>").appmsg
+    assert a is not None and a.fields == ((f"{kept}.c", "1"),)

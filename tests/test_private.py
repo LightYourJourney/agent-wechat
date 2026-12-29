@@ -831,3 +831,18 @@ def test_open_append_private_still_refuses_other_owner_under_sudo(tmp_path, monk
     _as_sudo_root(monkeypatch, os.getuid() + 1)
     with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
         private.open_append_private(p)
+
+
+def test_sweep_stale_tmp_does_not_build_a_path_per_directory_entry(tmp_path, monkeypatch):
+    """每次原子写都走这里：目录里几千个文件时，逐个建 `Path` 比写文件本身还贵。"""
+    dest = tmp_path / "f.bin"
+    dead, other = tmp_path / "f.bin.111.tmp", tmp_path / "g.bin.111.tmp"
+    for p in (dead, other):
+        p.write_text("x")
+    monkeypatch.setattr(private, "pid_alive", lambda pid: False)
+
+    def no_iterdir(self):
+        raise AssertionError("不该逐个建 Path")
+    monkeypatch.setattr(pathlib.Path, "iterdir", no_iterdir)
+    private.sweep_stale_tmp(dest)
+    assert not dead.exists() and other.exists()

@@ -8,7 +8,7 @@ from __future__ import annotations
 import html
 from typing import Iterable
 
-from . import chat_text, moments
+from . import artifacts, chat_text, moments
 
 _CSS = """body{font-family:-apple-system,"PingFang SC",sans-serif;max-width:720px;
 margin:0 auto;padding:16px;background:#f7f7f7;color:#1a1a1a;line-height:1.6}
@@ -137,7 +137,7 @@ def _notice(report: moments.MomentsReport, n: int) -> str:
             hi = _when(report.window[1])[:10]
     rows = [
         f"本产物覆盖 <b>{lo} ~ {hi}</b>，共 <b>{n}</b> 条动态。",
-        "<b>这是微信本地缓存窗口，不是完整历史</b>——更早的动态不在本机。",
+        "<b>微信本地只有一段缓存窗口，这不是完整历史</b>——缓存里没有的动态导不出来。",
         (f"媒体：已下载 {report.media_downloaded} · "
          f"未下载 {report.media_not_downloaded} · 失败 {report.media_failed}。"),
         f"互动：评论 {report.comments} · 点赞 {report.likes}。",
@@ -176,5 +176,5 @@ def render(posts: Iterable[moments.SnsPost], report: moments.MomentsReport) -> s
     return ("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
             f"{chat_text.CSP_META}"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            f"<title>朋友圈导出</title><style>{_CSS}</style></head><body>"
+            f"<title>{artifacts.MOMENTS_TITLE}</title><style>{_CSS}</style></head><body>"
             f"{_notice(report, len(items))}{''.join(body)}</body></html>")

@@ -711,7 +711,7 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
         contact, kinds=usecases.split_csv("kinds", kinds) or [],
         months=usecases.split_csv("months", months),
         # EA-028：out_dir 此前只在**描述**里承诺、签名里没有——SDK 静默丢弃未知实参，
-        # 「照描述行事」的调用落到默认根（与 export_chat 的 out_dir 组合即全死链，§12）。
+        # 「照描述行事」的调用落到默认根（与 export_chat 的 out_dir 不同根，媒体块全部退回占位，§12）。
         out_dir=out_dir,
         limit=limit, force=force, account=account, with_cdn=with_cdn)
     if isinstance(res, usecases.NeedConfirm):
@@ -796,8 +796,8 @@ def export_moments(contact: str | None = None, months: str | None = None,
                    out_dir: str | None = None,
                    account: str | None = None) -> dict:
     """导出本人可见朋友圈、评论和点赞到 out_dir/index.html，不列文件。contact 筛作者，默认含自己在内的全部作者。months 逗号分隔 YYYY-MM。
-    默认离线引用已有媒体（downloaded）。with_media=true 从微信 CDN 下载解密，可达数百 MB，表情明文 HTTP URL 含 filekey。
-    counts.media_failed 计失败次数，白名单外计 media_not_downloaded，comment_media_* 同理。counts.failed 接近 posts 时检查 XML 解析。window 仅本机缓存范围。truncated 时保留最新，较早未含数见 counts.remaining。"""
+    默认离线引用已有媒体（downloaded）。with_media=true 从微信 CDN 下载解密，可达 1 GB 以上，表情明文 HTTP URL 含 filekey。
+    counts.media_failed 计失败次数，白名单外计 media_not_downloaded，comment_media_* 同理。counts.failed 接近 posts 时检查 XML 解析。window 是写进产物的动态的起止时间，微信本地只缓存一部分。truncated 时保留最新，较早未含数见 counts.remaining。"""
     from . import moments    # 惰性：只为拒绝时 hint 里的默认根（与 usecases 同一来源）
     private.refuse_mcp_out(out_dir, default_root=moments.export_root())
     res = usecases.moments_export(
@@ -872,7 +872,9 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
              # tuple 在 JSON 里会变成 list：这里直接给 list，文档形态就是 [[路径, 值], …]
              "fields": [[path, value] for path, value in p.appmsg.fields],
              "quote": dataclasses.asdict(p.appmsg.quote) if p.appmsg.quote else None,
-             "link": dataclasses.asdict(p.appmsg.link) if p.appmsg.link else None,
+             # url_withheld 只在为真时出现
+             "link": ({k: v for k, v in dataclasses.asdict(p.appmsg.link).items()
+                       if k != "url_withheld" or v} if p.appmsg.link else None),
              "file": dataclasses.asdict(p.appmsg.file) if p.appmsg.file else None,
              "transfer": (dataclasses.asdict(p.appmsg.transfer)
                           if p.appmsg.transfer else None),

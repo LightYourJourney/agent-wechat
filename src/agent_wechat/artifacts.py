@@ -31,6 +31,10 @@ MOMENTS_MEDIA_DIR = "media"        # 朋友圈账号根下的媒体子目录（`
 _NS_DOMAIN = b"agent-wechat/artifact-account/v1\0"
 _NS_HEX = 16                      # 64 bit：同一台机器上的账号数远小于碰撞量级
 _NS_RE = re.compile(rf"{NS_PREFIX}[0-9a-f]{{{_NS_HEX}}}")
+# 账号根下两种 `index.html` 的页面标题：渲染与「别盖掉另一种」的检查共用
+CHAT_INDEX_TITLE = "会话导出索引"
+MOMENTS_TITLE = "朋友圈导出"
+_TITLE_PEEK = 4096                 # `<title>` 在页面开头，认页面只读这么多
 _LEGACY_CHAT_DIR = re.compile(r"[0-9a-f]{32}")  # 旧布局的会话目录名（会话 md5）；比 chat_index.is_chat_dir 严：`2024/`、`cafe/` 不算
 
 
@@ -73,6 +77,24 @@ def index_page(out_root: pathlib.Path, account: str) -> pathlib.Path:
 def index_page_in(root: pathlib.Path) -> pathlib.Path:
     """账号根 `root` 下的总目录页 / 朋友圈页 `index.html`（调用方手里已是账号根，例如 `ensure_account_root` 的返回值）。"""
     return pathlib.Path(root) / INDEX_PAGE
+
+
+def refuse_other_page(page: pathlib.Path, title: str) -> None:
+    """`page` 已经是**另一种**页面时拒绝覆盖（`title` 是这次要写的那种）。
+
+    会话总目录页与朋友圈页同名，两个导出用同一个 `--out` 时后跑的会无声盖掉先跑的。
+    文件不在、读不了、认不出来时照旧写。
+    """
+    try:
+        with open(page, "rb") as f:
+            head = f.read(_TITLE_PEEK)
+    except OSError:
+        return
+    for other in (CHAT_INDEX_TITLE, MOMENTS_TITLE):
+        if other != title and f"<title>{other}</title>".encode() in head:
+            raise errors.MediaOutputError(
+                f"这里已经有另一种页面（{other}），没有覆盖：{page}",
+                hint="换一个 --out；或确认不要那一页了，先删掉该文件再重跑")
 
 
 # ---------- 旧布局（只识别、不碰） ----------

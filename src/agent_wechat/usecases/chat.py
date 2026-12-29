@@ -411,7 +411,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
     即一个**没有任何信号的空产物**。
     `limit` 封顶的是范围内**最近的** N 条（spec §4.4）。
     **`--out` 必须与 `media export` 用同一个根**（spec 裁定 13）：媒体是以
-    `../image/…` 的相对引用指向**同级**的既有媒体树，换个根就全是死链。
+    `../image/…` 的相对引用指向**同级**的既有媒体树，换个根媒体块就全部退回占位。
 
     标题（`view.title`）走既有的 `_display_or_id` —— 与 `recent` / `search` 同一个来源，
     contact 表漂移时回落 `chat_id`（漂移随 degraded 出去）。
@@ -449,6 +449,8 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
                 "（或退化成空区间）的窗口——0 行、truncated 还报 False：两者都会静默产出空产物")
         after_ts, before_ts = bounds[0][0], bounds[-1][1]
     store.require_index()
+    # 发送者显示名取自名册，与检索三个用例同一步：没跑过检索的机器上名册是空的 / 过期的
+    _core._refresh_roster(ctx)
     # 读索引 → 写产物的整段在任务注册表里占一条 running 记录：`purge --chat` 的在飞闸门据此
     # 拒绝，不会在两段之间删掉会话、核查报 ✅ 之后又被这里写回正文（见 `tasks.claim`）。
     # 闸门是「先查后删」，claim 晚于闸门的那一窗由 `_discard_if_purged_meanwhile` 兜底。
@@ -945,6 +947,7 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
             has_md="index.md" in names,
             has_html="index.html" in names))
     target = artifacts.index_page_in(artifacts.ensure_account_root(out_root, acct))
+    artifacts.refuse_other_page(target, artifacts.CHAT_INDEX_TITLE)
     try:
         private.atomic_write(target, index_html.render(entries).encode("utf-8"))  # 不留半截页
     except OSError as exc:

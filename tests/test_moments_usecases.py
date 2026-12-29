@@ -7,7 +7,8 @@ import sqlite3
 
 import pytest
 
-from agent_wechat import errors, keys, media, moments, private, sns_media, usecases
+from agent_wechat import (artifacts, errors, keys, media, moments, private, sns_media,
+                          usecases)
 from moments_fixtures import ACCT, _passthrough, env  # noqa: F401  (EA-117 共享夹具)
 
 
@@ -628,3 +629,66 @@ def test_cover_save_failure_counts_failed(env, monkeypatch):
     assert res.report.media_failed == 1, res.report
     assert res.report.media_downloaded == 2      # 基线 + 本体
     assert not list(pathlib.Path(res.out_dir).rglob("*_thumb.jpg"))
+
+
+# ---------------- 与 `chat index` 共用一个 `--out`：两种页面同名，不许互相覆盖 ----------------
+
+def _fake_chat_dir(out: pathlib.Path) -> None:
+    d = artifacts.account_root(out, ACCT) / "aaaa" / "chat"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "index.html").write_text("会话页", encoding="utf-8")
+
+
+def _page(out: pathlib.Path) -> pathlib.Path:
+    return artifacts.index_page(out, ACCT)
+
+
+def test_chat_index_refuses_to_overwrite_a_moments_page(env, tmp_path):
+    out = tmp_path / "out"
+    usecases.moments_export(account=ACCT, out_dir=str(out))
+    before = _page(out).read_bytes()
+    _fake_chat_dir(out)
+    with pytest.raises(errors.MediaOutputError, match="另一种页面") as ei:
+        usecases.chat_index(out_dir=str(out), account=ACCT)
+    assert "--out" in ei.value.hint
+    assert _page(out).read_bytes() == before
+
+
+def test_moments_export_refuses_a_chat_index_page_before_fetching(env, tmp_path):
+    out = tmp_path / "out"
+    _fake_chat_dir(out)
+    usecases.chat_index(out_dir=str(out), account=ACCT)
+    before = _page(out).read_bytes()
+    fetched: list = []
+
+    def fetch(m):
+        fetched.append(m)
+        return _jpeg()
+
+    with pytest.raises(errors.MediaOutputError, match="另一种页面"):
+        usecases.moments_export(account=ACCT, out_dir=str(out), with_media=True, fetch=fetch)
+    assert fetched == [] and _page(out).read_bytes() == before
+    _page(out).unlink()                                   # 正对照：同一夹具去掉旧页就会取件
+    usecases.moments_export(account=ACCT, out_dir=str(out), with_media=True, fetch=fetch)
+    assert fetched
+
+
+def test_same_kind_of_page_is_overwritten(env, tmp_path):
+    out, other = tmp_path / "out", tmp_path / "other"
+    for _ in range(2):
+        usecases.moments_export(account=ACCT, out_dir=str(out))
+    _fake_chat_dir(other)
+    for _ in range(2):
+        assert usecases.chat_index(out_dir=str(other), account=ACCT).file == str(_page(other))
+
+
+@pytest.mark.parametrize("mode", [0o000, 0o600], ids=["unreadable", "unrecognized"])
+def test_a_page_that_cannot_be_identified_is_overwritten(env, tmp_path, mode):
+    out = tmp_path / "out"
+    usecases.moments_export(account=ACCT, out_dir=str(out))
+    if mode:
+        _page(out).write_text("别的东西", encoding="utf-8")
+    _page(out).chmod(mode)
+    _fake_chat_dir(out)
+    usecases.chat_index(out_dir=str(out), account=ACCT)
+    assert "会话导出索引" in _page(out).read_text(encoding="utf-8")

@@ -1523,6 +1523,29 @@ def _heal_degraded_chat_ids(con: sqlite3.Connection, rows: list[messages.Message
             con.executemany(f"UPDATE {c.table} SET chat_id=? WHERE account=? AND chat_id=?", pairs)
 
 
+def _drop_side_rows(con: sqlite3.Connection, keys: Sequence[str]) -> None:
+    """系统 / 撤回消息不该留着旁表内容：撤回之后的库 = 撤回之后才第一次导入的库。
+
+    判据取**库里那一行现在的类型**（退化会话名的守卫可能挡下了本批的更新）。每次读到都删、
+    不只在类型刚变的那一次：存量靠历史回看与全量导出自愈。**不按「本批没产出部件」删**——
+    读失败、载荷为空同样没有部件。`derived_text`（含人工校正）不在此列。
+    辅助检索文本由 `msg_parts_aux_ad` 触发器连带删。
+    """
+    for i in range(0, len(keys), KEYS_BATCH):
+        chunk = keys[i:i + KEYS_BATCH]
+        revoked = (f"SELECT msg_key FROM messages WHERE msg_key IN ({','.join('?' * len(chunk))}) "
+                   f"AND msg_type IN ({messages.SYSTEM_TYPES_SQL})")
+        for table in ("msg_parts", "msg_extras", "media_refs"):
+            con.execute(f"DELETE FROM {table} WHERE msg_key IN ({revoked})", chunk)
+
+
+def _not_revoked(table: str) -> str:
+    """旁表的读取条件：`messages` 里这一行已是系统 / 撤回的当作没有（存量自愈之前就不再给出）；
+    `messages` 里没有这一行的照给（只跑过回填命令的索引就是这样）。"""
+    return (f" AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.msg_key = {table}.msg_key "
+            f"AND m.msg_type IN ({messages.SYSTEM_TYPES_SQL}))")
+
+
 def upsert_batch(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> int:
     """批量幂等写入，返回**被排除而跳过的**行数。要「真正新插入多少行」用 `upsert_batch_counted`。"""
     return upsert_batch_counted(con, rows)[0]
@@ -1567,6 +1590,9 @@ def upsert_batch_counted(con: sqlite3.Connection,
                 " WHERE msg_key = ? AND source_gone_at IS NOT NULL",
                 [(r["msg_key"],) for r in keep])
             _heal_degraded_chat_ids(con, keep)
+            gone = [r["msg_key"] for r in keep if messages.is_system_type(r["msg_type"])]
+            if gone:
+                _drop_side_rows(con, gone)
     except (sqlite3.Error, OSError) as exc:
         raise index_unavailable(exc) from exc
     wm: dict[tuple[str, str, str], tuple[int, int]] = {}
@@ -2049,7 +2075,8 @@ def media_refs_by_chat(con: sqlite3.Connection, account: str,
         chat_sql, chat_args = readable.of_chat(con, account, chat_id)
         sql = ("SELECT m.msg_key, m.ts, r.file_key FROM media_refs r "
                "JOIN messages m ON m.msg_key = r.msg_key "
-               f"WHERE m.account = ? AND {chat_sql} AND r.file_key IS NOT NULL")
+               f"WHERE m.account = ? AND {chat_sql} AND r.file_key IS NOT NULL"
+               f" AND m.msg_type NOT IN ({messages.SYSTEM_TYPES_SQL})")
         args: list[object] = [account, *chat_args]
         if kind is not None:
             sql += " AND r.media_kind = ?"
@@ -2128,7 +2155,7 @@ def extras_by_keys(con: sqlite3.Connection,
     for i in range(0, len(keys), KEYS_BATCH):
         chunk = keys[i:i + KEYS_BATCH]
         sql = ("SELECT msg_key, msg_type, payload FROM msg_extras WHERE msg_key IN ("
-               + ",".join("?" * len(chunk)) + ")")
+               + ",".join("?" * len(chunk)) + ")" + _not_revoked("msg_extras"))
         out.update({k: (t, p_) for k, t, p_ in con.execute(sql, chunk)})
     return out
 
@@ -2366,7 +2393,7 @@ def msg_parts_by_keys(con: sqlite3.Connection, keys: Sequence[str]
     for i in range(0, len(uniq), batch):
         chunk = uniq[i:i + batch]
         sql = ("SELECT msg_key, appmsg_type, ref_svrid, ref_msg_key, raw_xml FROM msg_parts "
-               f"WHERE msg_key IN ({','.join('?' * len(chunk))})")
+               f"WHERE msg_key IN ({','.join('?' * len(chunk))})" + _not_revoked("msg_parts"))
         for k, kind, svrid, ref, blob in con.execute(sql, chunk):
             out[k] = (kind, svrid, ref, blob)
     return out

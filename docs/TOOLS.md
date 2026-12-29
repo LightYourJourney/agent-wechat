@@ -1236,7 +1236,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   `appmsg:<type>`——不猜**（如 4 / 62 / 87 / 36 / 2001）。
 - 四个具名块 **`quote` / `link` / `file` / `transfer` 按 `kind` 择一非空**，其余为 `null`：
   57 → `quote`，5 → `link`（`url` / `title` / `des`），6 → `file`（`title` / `fileext` / `totallen` / `md5`），
-  2000 → `transfer`，其它类型四者全 `null`（内容在 `fields` 里）。
+  2000 → `transfer`，其它类型四者全 `null`（内容在 `fields` 里）。`link.url` 因为带凭据被去掉时是 `null`，另带
+  `"url_withheld": true`（只在这时出现）；本来就没有链接的没有这个键。
 - `fields` 是未具名建模的叶子字段，`[[点分路径, 值], …]`，文档序（如 `[["sources.source",
   "weibo"]]`）。**密钥 / 凭据已剔除**，两道规则——**名字**（路径逐段命中
   `aeskey|passphrase|token|key|ticket|signature(s)|sig|session_?id|password|passwd|pwd|secret|_sign|cookie|authorization|credential(s)`，
@@ -1273,8 +1274,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   同族的载荷）**不是叶子值**——它是一整段**转义后嵌进来**的 XML 文本，实测中位 ~9.5 KB、
   最长 224,800 字符；`recorditem` / `refermsg` 在**任何嵌套深度**都不进字段表（包在几层容器里也一样）。
   同层的可读摘录（如 `<des>`）照常留在 `fields` 里；合并转发（19）的子消息列表在
-  上面的 `children` 里（其它 kind 上的 `recorditem` 仍只是跳过）。嵌套超过 **64 层**（相对 `<appmsg>`，直接子节点为 1）的子树**整棵跳过**，
-  不进字段表。
+  上面的 `children` 里（其它 kind 上的 `recorditem` 仍只是跳过）。嵌套超过 **64 层**（相对 `<appmsg>`，直接子节点为 1）或
+  路径超过 **200 字**的子树**整棵跳过**，不进字段表。
 - **转账（type 2000）照实返回**：金额 `amount_desc`、备注 `memo`、双方用户名 `payer` /
   `receiver`、交易号 `transaction_id`，另加 `paysubtype`（中文语义无权威映射，原样给数字）、
   `transfer_id`、三个时间戳与 `is_red_envelope`。`payer` 为空是常态（实测 61%），不是异常。
@@ -1291,7 +1292,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   发送方可控文字，命中凭据参数 / XML 形态时只留类型占位，超长截到 500 字），媒体类给
   与正文同款的 `[image]` / `[voice]` / `[sticker]`，未知类型 `[type<N>]`，没写类型的 `[unknown]`。会话导出页同此。
 - `unanswered` 恒存在：给了却**没有任何答案**的 key（原样、去重保序）——别的会话的、不是 appmsg /
-  位置 / 名片的、缺内容的 appmsg（见上「三种成因」第 3 种）、已被 `purge --chat` 立碑的（删除进行中或删行失败时行还在，也不返回）。
+  位置 / 名片的、缺内容的 appmsg（见上「三种成因」第 3 种）、已撤回的（微信把它改成了系统消息，原来的引用 / 转发 / 链接内容
+  不再给出）、已被 `purge --chat` 立碑的（删除进行中或删行失败时行还在，也不返回）。
   进了 `unparsed` / `rejected` 的不算没答（那是已入库的载荷后来坏了，少见）。
 - `unparsed` / `rejected` / `dropped_blobs` **三个都恒存在**。前两个口径与 §12 `export_chat`
   逐字同源（同一份解码）：`unparsed` 是「解压失败（半拷贝的 WAL / 手工改过的索引库）或 XML
