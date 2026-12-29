@@ -52,7 +52,7 @@
 解密、索引和嵌入推理在本机完成。**使用云端模型时，Agent 客户端可能把 MCP 返回的聊天内容
 发往云端**。本地 stdio 只覆盖客户端到 MCP 服务端这一段。使用前请确认客户端的数据处理设置。
 
-本工具有四类按需发起的下载请求。
+本工具有三类按需发起的下载请求（编号同 SECURITY.md §1「零网络例外」）。
 
 1. 首次构建向量索引时下载约 95MB 的模型文件（fastembed + `bge-small-zh-v1.5`）到
    `~/.agent-wechat/models`；模型就位后嵌入与检索完全离线（见 Q15）。
@@ -63,18 +63,15 @@
    （`MicroMessenger Client`）与 `Accept: */*`，**不含本机任何聊天 / 索引内容**，无请求体；
    **不使用代理**，一律直连。⚠️ 目标主机受白名单约束，端口也同样约束——**只放行缺省或 80/443**，
    其余端口与畸形端口写法一律不请求（首跳与每一跳重定向同一判据，见 SECURITY.md §1）。
+   **评论表情**由同一个开关控制，但走贴纸 CDN 的取件函数——允许后缀 `*.tc.qq.com` / `*.qpic.cn` / `*.wechat.com`，
+   端口同样只放行缺省或 80/443。它可能是**明文 HTTP**（URL 查询串携带 `filekey`，按凭据对待，
+   不进入产物/日志）；同一表情地址一次导出至多取一次件（含重试），不上传聊天 / 索引内容，不使用代理。
 
 3. **贴纸 CDN 取件**：只有显式指定 `--with-cdn`（CLI `media export`）/ `with_cdn=True`
    （MCP `export_chat_media`）时才把该贴纸的 `filekey` 发往腾讯 CDN——后缀 `*.tc.qq.com`
    / `*.qpic.cn` / `*.wechat.com`（`wxapp.tc.qq.com` 由第一个后缀覆盖，贴纸侧**没有**
    朋友圈那套「精确主机」机制）；不上传任何聊天 / 索引内容；端口同样**只放行缺省或 80/443**
    （见 SECURITY.md §1）。
-
-4. **朋友圈评论表情**：只有 `agent-wechat moments export --with-media`（MCP `export_moments(with_media=True)`）时才取件，
-   走贴纸 CDN 的同一个取件函数——允许后缀 `*.tc.qq.com` / `*.qpic.cn` / `*.wechat.com`，
-   端口同样只放行缺省或 80/443。它可能是**明文 HTTP**（URL 查询串携带 `filekey`，按凭据对待，
-   不进入产物/日志）；同一表情地址一次导出至多取一次件（含重试），不上传聊天 / 索引内容，不使用代理。
-   详见 SECURITY.md §1「零网络例外」第 2 条。
 
 请求携带的参数与网络限制详见 [SECURITY.md](SECURITY.md) §1。
 
