@@ -139,7 +139,7 @@ def _kvcomm_codes() -> list[str]:
     for base in (private.CONTAINER, private.CONTAINER.parent):
         for sub in _KVCOMM_SUBDIRS:
             d = base / sub
-            if not d.is_dir():
+            if not os.path.isdir(d):      # 读微信目录的判断一律用 os.path：进不去按「没有」，不抛
                 continue
             try:
                 entries = list(d.iterdir())      # 先落地：生成器迭代中途也可能抛 OSError
@@ -341,6 +341,7 @@ def month_bounds(months: list[str]) -> list[tuple[int, int]]:
 
 
 _SUFFIX_PRIORITY = ("_hd", "_h", "", "_b", "_t")
+_LOW_SUFFIXES = _SUFFIX_PRIORITY[_SUFFIX_PRIORITY.index("") + 1:]     # 低清 / 缩略图
 
 
 def resolve_image(account: str, chat_md5: str, ts: int, file_key: str) -> pathlib.Path | None:
@@ -348,11 +349,11 @@ def resolve_image(account: str, chat_md5: str, ts: int, file_key: str) -> pathli
     mon = month_of(ts)
     for m in (mon, _shift_month(mon, -1), _shift_month(mon, 1)):
         d = private.XWECHAT_FILES / account / "msg/attach" / chat_md5 / m / "Img"
-        if not d.is_dir():
+        if not os.path.isdir(d):
             continue
         for suf in _SUFFIX_PRIORITY:
             p = d / f"{file_key}{suf}.dat"
-            if p.exists():
+            if os.path.exists(p):
                 return p
     return None
 
@@ -403,17 +404,16 @@ def resolve_video(account: str, ts: int, file_key: str) -> tuple[pathlib.Path, b
 
     本体的顶层 box 链不完整（微信还没下完）按「本体不在」处理（`_mp4_incomplete`）：
     回退缩略图，导出侧不会把半截视频当本体、被 `already(accept_thumb=False)` 永久占位。"""
-    mon = month_of(ts)
-    for m in (mon, _shift_month(mon, -1), _shift_month(mon, 1)):
-        d = private.XWECHAT_FILES / account / "msg/video" / m
-        if not d.is_dir():
-            continue
+    dirs = [private.XWECHAT_FILES / account / "msg/video" / m for m in _month_window(ts)]
+    # 三个月里先找本体、再找缩略图（与产物侧 `_exported_in` 同序）：本体可能落在相邻月
+    for d in dirs:
         for name in (f"{file_key}.mp4", f"{file_key}_raw.mp4"):
             p = d / name
-            if p.exists() and not _mp4_incomplete(p):
+            if os.path.exists(p) and not _mp4_incomplete(p):
                 return (p, False)
+    for d in dirs:
         t = d / f"{file_key}_thumb.jpg"
-        if t.exists():
+        if os.path.exists(t):
             return (t, True)
     return None
 
@@ -434,10 +434,10 @@ def resolve_sticker(account: str, md5: str) -> tuple[pathlib.Path, bool] | None:
     """
     root = private.XWECHAT_FILES / account / "business/emoticon"
     p = root / "Persist" / md5[:2] / md5
-    if p.is_file():
+    if os.path.isfile(p):
         return (p, False)
     t = root / "Thumb" / md5[:2] / f"{md5}.thumb"
-    if t.is_file():
+    if os.path.isfile(t):
         return (t, True)
     return None
 
@@ -652,15 +652,17 @@ def _find_ffmpeg() -> str | None:
     报 degraded，`already()` 也把已存的 .wxgf 算作完成。"""
     global _ffmpeg_cache
     if _ffmpeg_cache is False:
-        _ffmpeg_cache = None
+        # 探完才写全局：探测要几百毫秒，期间并行的导出读到中间值会当成「没有 ffmpeg」
+        found = None
         for c in FFMPEG_CANDIDATES:
             try:
                 r = subprocess.run([c, "-version"], capture_output=True, timeout=10)
                 if r.returncode == 0 and not _lacks_hevc(c):
-                    _ffmpeg_cache = c
+                    found = c
                     break
             except (OSError, subprocess.TimeoutExpired):
                 continue
+        _ffmpeg_cache = found
     return _ffmpeg_cache
 
 
@@ -676,6 +678,8 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool | None:
     前置红线）。转不了（无 ffmpeg 或其不含 HEVC 解码器 / 找不到 HEVC 起始码 / 超时 / 落盘失败）→ False，调用方退回存
     .wxgf 原容器。**ffmpeg 报了解码错误**（退出码非 0，或 `-loglevel error` 下 stderr 有输出）→ None：
     调用方计 failed、不落盘、下次重试——流可能是半截的，产出的首帧不可信（第八轮用户选定照此处理）。
+    半截的流**不一定**报错（真 ffmpeg 对截断的首帧可以返回 0、stderr 为空），那时残图照样落盘、
+    计成功；靠 `_ExportState.already` 兜住：微信下完后 dat 比产物新，下一轮重导。
     第八轮实测的「约 1 成带 `missing picture in access unit`」来自从头部的假起始码起读，
     改从 VPS 起读后真机 317 张全部无报错（第十轮）。
     """
@@ -818,6 +822,21 @@ def _month_window(ts: int) -> tuple[str, str, str]:
     return (mon, _shift_month(mon, -1), _shift_month(mon, 1))
 
 
+def better_image_source(account: str, chat_md5: str, ts: int, file_key: str,
+                        artifact: pathlib.Path) -> bool:
+    """`artifact` 只是低清那份（`_b` / `_t`），而本机现在有更清晰的源 dat——原图后来才下到。
+
+    产物是裸名或更清晰的直接答 False、不探盘：一次导出可能上万张。
+    """
+    suffix = artifact.stem.removeprefix(file_key)
+    if suffix not in _LOW_SUFFIXES:
+        return False
+    better = _SUFFIX_PRIORITY[:_SUFFIX_PRIORITY.index(suffix)]
+    base = private.XWECHAT_FILES / account / "msg/attach" / chat_md5
+    return any(os.path.exists(base / m / "Img" / f"{file_key}{suf}.dat")
+               for m in _month_window(ts) for suf in better)
+
+
 def is_thumbnail(path: str | pathlib.Path) -> bool:
     """产物是不是**视频缩略图**（`{stem}_thumb.jpg`）——它不是视频本体（EA-036）。
 
@@ -850,7 +869,8 @@ def _exported_in(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
     布局与 `_dest` 同源：`{账号根}/{chat_md5}/{kind}/{YYYY-MM}/{stem}.{ext}`，
     而**月份窗口与候选名都按写盘方的原样**枚举（导出从不改名：写盘用的就是源文件的
     stem），月份外层、候选内层，首个命中即返回：
-    - image: 月份 `_month_window(ts)`；`file_key` + `_SUFFIX_PRIORITY`（与 `resolve_image` 同序），扩展名逐个试 `_EXPORT_EXTS`
+    - image: 月份 `_month_window(ts)`；`file_key` + `_SUFFIX_PRIORITY`，扩展名逐个试 `_EXPORT_EXTS`。
+      三个月里先找裸名及更清晰的，再依次找各低清后缀：当月的缩略图不盖住相邻月已导出的原图
     - video: 月份 `_month_window(ts)`；`{K}.mp4` > `{K}_raw.mp4`（真实语料里的变体）> `{K}_thumb.jpg`（无缝体时落的就是它）
     - voice: 月份恒 `month_of(ts)`（写盘用的就是它，与消息 ts 同源，**无 ±1**）；
       stem=f"{ts}_{local_id}"，.wav 优先（pilk 缺失时落的是 .slk）
@@ -866,22 +886,26 @@ def _exported_in(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
         if local_id is None:
             return None
         months = (month_of(ts),)          # 语音写盘用的就是 month_of(create_time)，无需 ±1
-        cands = _out_candidates(kind, f"{ts}_{local_id}")
+        groups = (_out_candidates(kind, f"{ts}_{local_id}"),)
     elif kind == "image":
         if file_key is None:
             return None
         months = _month_window(ts)
         # 与 resolve_image 的后缀优先级一致：写盘用的是**源文件**的 stem（`save_artifact(..., dat.stem, ...)`），
         # 而源文件可能是 K_hd.dat —— 只探裸 K 会漏掉真正存在的那份产物。
-        cands = [c for suf in _SUFFIX_PRIORITY
-                 for c in _out_candidates(kind, f"{file_key}{suf}")]
+        high = tuple(c for suf in _SUFFIX_PRIORITY if suf not in _LOW_SUFFIXES
+                     for c in _out_candidates(kind, f"{file_key}{suf}"))
+        groups = (high, *(_out_candidates(kind, f"{file_key}{suf}") for suf in _LOW_SUFFIXES))
     elif kind == "video":
         if file_key is None:
             return None
         months = _month_window(ts)
         # 与 resolve_video / 视频导出分支一致：mp4 优先，_raw 变体次之，
-        # 最后才是同一目录里的 _thumb.jpg（无缝体时导出写下的就是它）。
+        # 最后才是 _thumb.jpg（无缝体时导出写下的就是它）。先全月窗找本体，
+        # 避免当月 _thumb.jpg 盖住相邻月已导出本体。
         cands = _out_candidates(kind, file_key)
+        groups = (tuple(c for c in cands if not c[0].endswith("_thumb")),
+                  tuple(c for c in cands if c[0].endswith("_thumb")))
     elif kind == "sticker":
         if file_key is None:                 # file_key 就是 md5，没有它无从定位
             return None
@@ -890,31 +914,18 @@ def _exported_in(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
         # 贴纸的源不按月分区，写入月份就是我们自己的 `month_of(ts)`。
         # 套用窗口会让探测去相邻月找永不可能存在的文件。**voice 同此先例。**
         months = (month_of(ts),)
-        cands = _out_candidates(kind, file_key)
+        groups = (_out_candidates(kind, file_key),)
     else:
         return None
-    if kind == "video":
-        # 视频类优先全月窗找本体（.mp4 / _raw.mp4），避免当月 _thumb.jpg 盖住相邻月已导出本体
-        body_cands = tuple(c for c in cands if not c[0].endswith("_thumb"))
-        thumb_cands = tuple(c for c in cands if c[0].endswith("_thumb"))
-        for group in (body_cands, thumb_cands):
-            for mon in months:
-                for stem, ext in group:
-                    try:
-                        p = out_path(out_root, chat_md5, kind, mon, stem, ext)
-                    except errors.MediaOutputError:
-                        return None
-                    if p.exists():
-                        return p
-        return None
-    for mon in months:                     # 月份外层、候选内层 —— 与 resolve_* 的嵌套顺序一致
-        for stem, ext in cands:
-            try:
-                p = out_path(out_root, chat_md5, kind, mon, stem, ext)
-            except errors.MediaOutputError:
-                return None
-            if p.exists():
-                return p
+    for group in groups:
+        for mon in months:                 # 组内月份外层、候选内层
+            for stem, ext in group:
+                try:
+                    p = out_path(out_root, chat_md5, kind, mon, stem, ext)
+                except errors.MediaOutputError:
+                    return None
+                if p.exists():
+                    return p
     return None
 
 
@@ -1074,6 +1085,14 @@ def _discard_if_purged_meanwhile(account: str, chat_ids: list[str], out_root: pa
         hint="确需导出：先 `agent-wechat purge --chat <会话> --undo --yes` 解除墓碑")
 
 
+def _written_after(source: pathlib.Path, artifact: pathlib.Path) -> bool:
+    """源文件在产物落盘之后又被写过。任一方 stat 不到 → False（按「产物仍有效」处理）。"""
+    try:
+        return source.stat().st_mtime_ns > artifact.stat().st_mtime_ns
+    except OSError:
+        return False
+
+
 class _ExportState:
     """`export_media` 四条分支共用的状态与判据（拆那个 64 复杂度的函数时抽出来的）。
 
@@ -1094,13 +1113,15 @@ class _ExportState:
         self.produced = 0
 
     def already(self, cm: str, kind: str, mon: str, base: str, *,
-                accept_thumb: bool = True) -> bool:
+                accept_thumb: bool = True, source: pathlib.Path | None = None) -> bool:
         """目标文件已在 → 本轮跳过。**在解密之前判**——省掉的正是真正的开销。
 
         候选名与读侧 `exported_path` 同源（见 `_out_candidates`）：判定比读侧严格就会
         出现「读侧说已导出、写侧说没有」的漂移。
         `accept_thumb=False`：视频只认本体（mp4）——缩略图是本体不在时的**降级**产物，
         本体后来出现时必须能升级，不能被它永久占位。
+        `source`：给了就要求产物不比它旧。只有图片传——没下完的 wxgf 能转出残缺的 JPEG 而
+        不报任何错，微信把 dat 补完后只有时间戳看得出来。
         """
         if self.force:
             return False
@@ -1111,14 +1132,17 @@ class _ExportState:
             # pilk 在时 `.slk` 只是**解码失败**留下的回退产物，不算完成：每轮重试转 WAV
             # （pilk 升级后自动补回）。读侧（`exported_path`）照旧认 `.slk`——文件确实在那儿。
             cands = tuple(c for c in cands if c[1] != "slk")
-        hit = next((e for s, e in cands
-                    if out_path(self.out_root, cm, kind, mon, s, e).exists()), None)
+        hit, artifact = next(
+            ((e, p) for s, e in cands
+             if (p := out_path(self.out_root, cm, kind, mon, s, e)).exists()), (None, None))
         if hit == "wxgf" and _find_ffmpeg() is not None:
             # 与上面的 `.slk` 同一立场：`.wxgf` 是没转成 JPEG 时存的原容器（浏览器打不开），
             # 有 ffmpeg 时不算完成、每轮重试转码。没有 ffmpeg 时照旧算完成——重跑也只会再存
             # 一份同样的容器。`wxgf` 在候选里排最后（MAGICS 序），命中它说明没有别的产物。
             return False
-        return hit is not None
+        if artifact is None:
+            return False
+        return source is None or not _written_after(source, artifact)
 
     def full(self) -> bool:
         return self.produced >= self.max_files
@@ -1243,19 +1267,19 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
         for chat in chat_ids:
             cm = messages.chat_md5(chat)
             base = private.XWECHAT_FILES / st.account / "msg/attach" / cm
-            if not base.is_dir():
+            if not os.path.isdir(base):
                 continue
             for month_dir in _safe_iter(base):
-                if not month_dir.is_dir():
+                if not os.path.isdir(month_dir):
                     continue
                 mon = month_dir.name
                 if st.want is not None and mon not in st.want:
                     continue
                 img_dir = month_dir / "Img"
-                if not img_dir.is_dir():
+                if not os.path.isdir(img_dir):
                     continue
                 for dat in _safe_iter(img_dir, "*.dat"):
-                    if st.already(cm, "image", mon, dat.stem):
+                    if st.already(cm, "image", mon, dat.stem, source=dat):
                         st.report.image.skipped += 1
                         continue
                     if st.full():
@@ -1296,10 +1320,13 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                             st.report.degraded.append(
                                 "wxgf 图未转 JPEG（无 ffmpeg 或转码失败），存原容器")
                             wxgf_warned = True
-                        if (ext == "wxgf" and not st.force and out_path(
-                                st.out_root, cm, "image", mon, dat.stem, "wxgf").exists()):
+                        if (ext == "wxgf" and not st.force
+                                and (kept := out_path(st.out_root, cm, "image", mon,
+                                                      dat.stem, "wxgf")).exists()
+                                and not _written_after(dat, kept)):
                             # 上一轮已存过原容器、这次重试又没转成：不重写、**不占 limit**
-                            # （同语音 `.slk` 的重试，见 `_export_voice`）
+                            # （同语音 `.slk` 的重试，见 `_export_voice`）。dat 变新过的要重写：
+                            # 存下的那份可能是半截的。
                             st.report.image.skipped += 1
                             continue
                         if save_artifact(st.out_root, cm, "image", mon, dat.stem, ext, buf) is None:
@@ -1375,7 +1402,7 @@ class _ImageProbe:
             d, got = self._list(False, cm, m)
             for suf in _SUFFIX_PRIORITY:
                 name = f"{file_key}{suf}.dat"
-                if (got is None or f"{fk}{suf}.dat" in got[0]) and (d / name).exists():
+                if (got is None or f"{fk}{suf}.dat" in got[0]) and os.path.exists(d / name):
                     return True
         return False
 
@@ -1546,9 +1573,9 @@ def _export_videos_by_account_scan(st: _ExportState, chat_ids: list[str], *,
     # 不在入口判 full()：此刻只是「上限已到」，还没看见任何条目——真要有视频被跳过，
     # 下面两个循环里的逐项检查会如实置位 truncated（此处置位会把「一个视频都没剩」
     # 也说成「已提前收手」）。
-    if vbase.is_dir():
+    if os.path.isdir(vbase):
         for month_dir in _safe_iter(vbase):
-            if not month_dir.is_dir():
+            if not os.path.isdir(month_dir):
                 continue
             mon = month_dir.name
             if st.want is not None and mon not in st.want:

@@ -170,8 +170,8 @@ def build_env(tmp: pathlib.Path, chats: int, per_chat: int, groups: int = 0,
     keys.CACHE_FILE = home / "passphrase.json"
     store.DB_PATH = home / "index.db"
     keys.save_cached_hex(SELF, PW.encode().hex())
-    account.wechat_pid = lambda: 4242
-    account.current_account = lambda pid, known=None: ACCT
+    account.wechat_pids = lambda: (4242,)
+    account.current_account = lambda pids, known=None: ACCT
     return ACCT, friends
 
 

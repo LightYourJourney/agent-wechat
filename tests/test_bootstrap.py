@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import bootstrap
+from agent_wechat import account, bootstrap, private
 from agent_wechat.bootstrap import _parse_passphrases
-from agent_wechat.errors import CaptureError
+from agent_wechat.errors import CaptureError, PrivateArtifactRefused
 
 ACC = "wxid_testacct01_ab12"
 BARE = "wxid_testacct01"
@@ -19,11 +19,12 @@ HEX = "deadbeef" * 8          # 64 字符 = 32 字节
 
 @pytest.fixture(autouse=True)
 def _forbid_real_process(monkeypatch):
-    """红线：C8 测试不得真的起 lldb / pkill；which 默认视为缺失。"""
+    """红线：C8 测试不得真的起 lldb / pkill；which 默认视为缺失；pgrep 默认答「一个微信」。"""
     def _boom(*a, **k):
         raise AssertionError("C8 测试不得启动子进程（红线：绝不 attach 真实微信）")
     monkeypatch.setattr(bootstrap, "subprocess", SimpleNamespace(Popen=_boom, run=_boom))
     monkeypatch.setattr(bootstrap, "shutil", SimpleNamespace(which=lambda name: None))
+    monkeypatch.setattr(account, "_run", lambda *a, **k: SimpleNamespace(stdout="4242\n"))
 
 
 def _lldb_which(monkeypatch, path: str = "/usr/bin/lldb") -> None:
@@ -122,7 +123,7 @@ def test_capture_missing_lldb_error_text_unchanged():
 
 def test_capture_wechat_not_found_error_text_unchanged(monkeypatch):
     _lldb_which(monkeypatch)
-    monkeypatch.setattr(bootstrap.account, "wechat_pid", lambda: None)
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: ())
     with pytest.raises(CaptureError) as ei:
         bootstrap.capture_passphrase_lldb()
     assert str(ei.value) == "未找到微信进程，请先启动微信"
@@ -131,7 +132,7 @@ def test_capture_wechat_not_found_error_text_unchanged(monkeypatch):
 def test_capture_pid_zero_treated_as_not_running(monkeypatch):
     """`if not pid` 的现状：0 同样视为未运行（不得到处拼 lldb 脚本）。"""
     _lldb_which(monkeypatch)
-    monkeypatch.setattr(bootstrap.account, "wechat_pid", lambda: 0)
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (0,))
     with pytest.raises(CaptureError) as ei:
         bootstrap.capture_passphrase_lldb()
     assert str(ei.value) == "未找到微信进程，请先启动微信"
@@ -272,7 +273,7 @@ def test_capture_starts_its_own_session_so_cleanup_cannot_hit_the_caller(monkeyp
     这条与上一条是一对：一条钉「向谁发」，一条钉「组是不是自己的」。
     """
     _lldb_which(monkeypatch)
-    monkeypatch.setattr(bootstrap.account, "wechat_pid", lambda: 4242)
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (4242,))
     seen = {}
 
     import subprocess as _sub
@@ -303,7 +304,7 @@ def test_capture_script_path_survives_shell_metacharacters_in_tmpdir(monkeypatch
     odd.mkdir()
     monkeypatch.setattr(_tf, "tempdir", str(odd))
     _lldb_which(monkeypatch)
-    monkeypatch.setattr(bootstrap.account, "wechat_pid", lambda: 4242)
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (4242,))
     seen = {}
 
     def fake_popen(argv, **kw):
@@ -618,6 +619,50 @@ def test_bootstrap_not_logged_in_error_text_unchanged(monkeypatch):
     with pytest.raises(CaptureError) as ei:
         bootstrap.bootstrap()
     assert str(ei.value) == "无法确定当前登录账号，请先登录微信"
+
+
+@pytest.mark.parametrize("second_open", [["wxid_testcontact02_cd34"], []],
+                         ids=["两个都登录着", "一个停在登录界面"])
+def test_bootstrap_refuses_when_several_wechats_are_running(monkeypatch, second_open):
+    """不知道该接哪一个：直接拒绝，不起 lldb。两个账号都登录着时，理由要说进程数，
+    而不是笼统的「无法确定当前登录账号」。"""
+    procs = {4242: [ACC], 5555: second_open}
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "pgrep":
+            return SimpleNamespace(stdout="".join(f"{p}\n" for p in procs))
+        asked = [int(x) for x in argv[argv.index("-p") + 1].split(",")]
+        return SimpleNamespace(stdout="\n".join(
+            f"WeChat {p} u 12r REG 1,2 0 1 /x/xwechat_files/{a}/db_storage/m.db"
+            for p in asked for a in procs[p]))
+    monkeypatch.setattr(account, "_run", fake_run)
+    monkeypatch.setattr(private, "account_dirs", lambda: [ACC, "wxid_testcontact02_cd34"])
+    monkeypatch.setattr(private, "unrecognized_dirs", lambda: [])
+    captured: list[int] = []
+    monkeypatch.setattr(bootstrap, "capture_passphrase_lldb",
+                        lambda *a, **k: captured.append(1) or [])
+
+    with pytest.raises(CaptureError) as ei:
+        bootstrap.bootstrap(timeout=1)
+    assert "同时开着 2 个微信" in str(ei.value)
+    assert captured == []
+
+
+def test_bootstrap_refuses_an_unusable_data_home_before_capturing(monkeypatch, tmp_path):
+    """数据目录不可用要在用户退出登录之前就说，不是等口令验过、落缓存时才拒绝。"""
+    home = tmp_path / "not-ours"
+    home.mkdir()
+    (home / ".DS_Store").write_bytes(b"")
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    _stub_pipeline(monkeypatch, verify_result=[("m/a.db", True)], saved={})
+    captured: list[int] = []
+    monkeypatch.setattr(bootstrap, "capture_passphrase_lldb",
+                        lambda *a, **k: captured.append(1) or [])
+
+    with pytest.raises(PrivateArtifactRefused):
+        bootstrap.bootstrap(timeout=1)
+    assert captured == []
+    assert [p.name for p in home.iterdir()] == [".DS_Store"]
 
 
 # ---------- 负向断言：passphrase 明文字节不进错误信息与异常链 ----------

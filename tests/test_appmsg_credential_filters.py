@@ -143,7 +143,7 @@ def test_multiply_encoded_plain_url_is_not_caught():
         "https://a.example/?u=https%253A%252F%252Fb.com%252F%253Fpage%253D2")
 
 
-# ---------- wechat_pid：只认当前用户的微信 ----------
+# ---------- wechat_pids：只认当前用户的微信 ----------
 
 def _capture(monkeypatch):
     seen = {}
@@ -156,23 +156,23 @@ def _capture(monkeypatch):
     return seen
 
 
-def test_wechat_pid_is_scoped_to_current_uid(monkeypatch):
+def test_wechat_pids_is_scoped_to_current_uid(monkeypatch):
     monkeypatch.delenv("SUDO_UID", raising=False)
     seen = _capture(monkeypatch)
-    assert account.wechat_pid() == 1234
+    assert account.wechat_pids() == (1234,)
     assert seen["argv"] == ["pgrep", "-x", "-u", str(os.getuid()), "WeChat"]
 
 
-def test_wechat_pid_under_sudo_uses_the_invoking_user(monkeypatch):
+def test_wechat_pids_under_sudo_uses_the_invoking_user(monkeypatch):
     monkeypatch.setenv("SUDO_UID", "501")
     monkeypatch.setattr(account.os, "geteuid", lambda: 0)     # sudo 提权到 root 才认 SUDO_UID
     seen = _capture(monkeypatch)
-    account.wechat_pid()
+    account.wechat_pids()
     assert seen["argv"] == ["pgrep", "-x", "-u", "501", "WeChat"]
 
 
-def test_wechat_pid_ignores_a_malformed_sudo_uid(monkeypatch):
+def test_wechat_pids_ignores_a_malformed_sudo_uid(monkeypatch):
     monkeypatch.setenv("SUDO_UID", "root;x")
     seen = _capture(monkeypatch)
-    account.wechat_pid()
+    account.wechat_pids()
     assert seen["argv"] == ["pgrep", "-x", "-u", str(os.getuid()), "WeChat"]

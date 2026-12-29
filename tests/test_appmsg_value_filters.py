@@ -97,7 +97,7 @@ def test_md_and_html_show_the_same_text_for_entity_like_input():
 def test_lldb_runs_without_lldbinit_and_without_hardcoded_breakpoint_id(monkeypatch, tmp_path):
     seen = {}
     monkeypatch.setattr(bootstrap.shutil, "which", lambda _: "/usr/bin/lldb")
-    monkeypatch.setattr(bootstrap.account, "wechat_pid", lambda: 4242)
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (4242,))
 
     class Stop(Exception):
         pass

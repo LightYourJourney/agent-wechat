@@ -164,7 +164,7 @@ def file_summary(title: str | None, ext: str | None, totallen: int | None) -> st
 # （「本机有但你没导出」与「本机找不到」是两件事，前者可挽回、后者不能）。
 # video 的那一条不得让人以为 mp4 本体还在：丙实测 `resolve_video` 命中缩略图时也返回成功。
 EXPORTABLE = {
-    "image": "本机有原图，尚未导出（跑一次 agent-wechat media export 就能看）",
+    "image": "本机有图片文件（可能只是缩略图），尚未导出（跑一次 agent-wechat media export 就能看）",
     "voice": "本机有语音原文件，尚未导出（跑一次 agent-wechat media export 就能听）",
     "video": "本机有转码源，尚未导出成 mp4 —— 它可能只是缩略图，不等于 mp4 本体还在",
 }

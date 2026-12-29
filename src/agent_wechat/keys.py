@@ -117,7 +117,8 @@ def _cache_lock(lock_path: pathlib.Path) -> Iterator[None]:
 
 
 def _corrupt_raw() -> bytes | None:
-    """既有缓存**非空**却解析不出合法形状（`_load_cache` 会把它当空缓存）时返回原始字节，否则 None。"""
+    """既有缓存**非空**、且有内容会被 `_load_cache` 丢掉（整份当空缓存，或某个账号的条目不是对象）
+    时返回原始字节，否则 None。"""
     try:
         data = CACHE_FILE.read_bytes()
     except OSError:
@@ -129,7 +130,8 @@ def _corrupt_raw() -> bytes | None:
     except ValueError:        # JSONDecodeError 与 UnicodeDecodeError 都是它的子类
         return data
     accounts = raw.get("accounts") if isinstance(raw, dict) else None
-    return None if isinstance(accounts, dict) else data
+    intact = isinstance(accounts, dict) and all(isinstance(v, dict) for v in accounts.values())
+    return None if intact else data
 
 
 def save_cached_hex(bare: str, passphrase_hex: str) -> str | None:

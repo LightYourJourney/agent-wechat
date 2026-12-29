@@ -430,3 +430,26 @@ def test_out_of_order_close_in_one_thread_still_releases_the_slot(monkeypatch):
     assert decrypt._open_db_depth.n == 0
     with decrypt.open_db(pathlib.Path("c.db"), b"k"):
         assert decrypt._open_db_depth.n == 1
+
+
+@pytest.mark.skipif(shutil.which("sqlcipher") is None, reason="没装 sqlcipher 命令")
+def test_cli_backend_tells_a_damaged_page_apart_from_a_wrong_key(tmp_path):
+    """命令行后端同样先用第 1 页验钥匙：钥匙对、后面的页坏了，不许把人送去重新引导。"""
+    src = tmp_path / "src"
+    src.mkdir()
+    db, pp, _ = _raw_key_db(src, rows=[(i, "x" * 300) for i in range(2000)])
+    raw = bytearray(db.read_bytes())
+    raw[15 * keys.PAGE_SZ + 100] ^= 0xFF
+    db.write_bytes(bytes(raw))
+
+    with pytest.raises(errors.SourceUnreadable) as ei:
+        with decrypt.decrypted(db, pp):
+            pass
+    assert "磁盘" in ei.value.hint and "bootstrap" not in ei.value.hint
+    assert "密钥校验通过" in str(ei.value)
+
+    with pytest.raises(errors.DecryptError) as wrong:
+        with decrypt.decrypted(db, b"\x01" * 32):
+            pass
+    assert not isinstance(wrong.value, errors.SourceUnreadable)
+    assert "bootstrap" in wrong.value.hint

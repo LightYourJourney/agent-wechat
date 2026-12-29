@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import errors, private
+from agent_wechat import account, errors, private
 from helpers import patch_atomic_failure
 
 ACC = "wxid_testacct01_ab12"
@@ -846,3 +846,37 @@ def test_sweep_stale_tmp_does_not_build_a_path_per_directory_entry(tmp_path, mon
     monkeypatch.setattr(pathlib.Path, "iterdir", no_iterdir)
     private.sweep_stale_tmp(dest)
     assert not dead.exists() and other.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 无视权限位")
+def test_one_unsearchable_account_dir_does_not_take_the_others_down(tmp_path, monkeypatch):
+    """一个进不去的旧账号目录：它自己列进「未识别」（只给形状），健康账号照常可用。"""
+    root = tmp_path / "xwechat_files"
+    old = "wxid_testcontact02_cd34"
+    for name in (ACC, old):
+        (root / name / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    assert private.account_dirs() == [ACC, old]                 # 正对照
+    assert private.unrecognized_dirs() == []
+    (root / old).chmod(0o000)
+    try:
+        assert private.account_dirs() == [ACC]
+        assert private.unrecognized_dirs() == ["aaaa_aaaaaaaaaaa00_aa00"]
+        assert account.resolve_account(ACC) == ACC
+    finally:
+        (root / old).chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 无视权限位")
+def test_a_listable_but_unsearchable_data_root_is_still_unavailable(tmp_path, monkeypatch):
+    """根目录读得出清单却进不去（缺 x 权限）同样是读不了，不能答成「没有账号」。"""
+    root = tmp_path / "xwechat_files"
+    (root / ACC / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    root.chmod(0o600)
+    try:
+        for probe in (private.account_dirs, private.unrecognized_dirs):
+            with pytest.raises(errors.HomeUnavailable):
+                probe()
+    finally:
+        root.chmod(0o700)

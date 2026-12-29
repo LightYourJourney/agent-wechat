@@ -231,6 +231,7 @@ def test_cmd_bootstrap_renders_the_ownership_warning(monkeypatch, capsys):
     """
     from types import SimpleNamespace
 
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (999,))
     monkeypatch.setattr(
         bootstrap.account, "status",
         lambda: SimpleNamespace(logged_in=True, current="wxid_testacct01_ab12", pid=999))
@@ -249,6 +250,7 @@ def test_cmd_bootstrap_renders_the_ownership_warning(monkeypatch, capsys):
 
 def test_cmd_bootstrap_output_is_verbatim(monkeypatch, capsys):
     """跑真实 bootstrap 编排（仅桩掉账号/捕获/校验/落盘），断言 CLI 的完整 stdout。"""
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (999,))
     monkeypatch.setattr(
         bootstrap.account, "status",
         lambda: SimpleNamespace(logged_in=True, current="wxid_testacct01_ab12", pid=999))
@@ -2554,8 +2556,8 @@ def test_status_explains_why_no_account_was_found(tmp_path, monkeypatch, capsys)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(private, "HOME_DIR", home)
-    monkeypatch.setattr(account, "wechat_pid", lambda: 999)
-    monkeypatch.setattr(account, "current_account", lambda pid, known=None: None)
+    monkeypatch.setattr(account, "wechat_pids", lambda: (999,))
+    monkeypatch.setattr(account, "current_account", lambda pids, known=None: None)
 
     root = tmp_path / "xwechat_files"
     monkeypatch.setattr(private, "XWECHAT_FILES", root)

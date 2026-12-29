@@ -103,9 +103,9 @@ def test_parse_pids_multiple_and_junk():
     assert account._parse_pids("\n  ") == []
 
 
-# ---------- wechat_pid：注入 _run ----------
+# ---------- wechat_pids：注入 _run ----------
 
-def test_wechat_pid_uses_module_run_and_returns_first(monkeypatch):
+def test_wechat_pids_uses_module_run_and_returns_all(monkeypatch):
     seen = {}
 
     def fake_run(argv, **kwargs):
@@ -113,25 +113,25 @@ def test_wechat_pid_uses_module_run_and_returns_first(monkeypatch):
         return _stdout("1234\n5678\n")
 
     monkeypatch.setattr(account, "_run", fake_run)
-    assert account.wechat_pid() == 1234
+    assert account.wechat_pids() == (1234, 5678)
     assert seen["argv"] == ["pgrep", "-x", "-u", str(account._owner_uid()), "WeChat"]
 
 
-def test_wechat_pid_none_when_not_running(monkeypatch):
+def test_wechat_pids_empty_when_not_running(monkeypatch):
     monkeypatch.setattr(account, "_run", lambda *a, **k: _stdout(""))
-    assert account.wechat_pid() is None
+    assert account.wechat_pids() == ()
 
 
-def test_wechat_pid_ignores_abnormal_output(monkeypatch):
+def test_wechat_pids_ignores_abnormal_output(monkeypatch):
     """pgrep 报错文字落到 stdout 时，非数字 token 一律忽略。"""
     monkeypatch.setattr(account, "_run", lambda *a, **k: _stdout("pgrep: no matching processes\n"))
-    assert account.wechat_pid() is None
+    assert account.wechat_pids() == ()
 
 
-def test_wechat_pid_passes_a_timeout_and_degrades_to_none(monkeypatch):
+def test_wechat_pids_passes_a_timeout_and_degrades_to_empty(monkeypatch):
     """EA-052：pgrep 此前没有 `timeout=`（同文件的 lsof 是 15s）——系统卡顿时会一直挂住。
 
-    超时与「pgrep 报错」同义：判不出来的 pid 就是 None。`TimeoutExpired` 不加处理会穿透
+    超时与「pgrep 报错」同义：判不出来当没有。`TimeoutExpired` 不加处理会穿透
     两个适配层（CLI 一整个 traceback / MCP 落 generic_payload）。删掉 except 那条分支
     第二条断言必红；删掉 `timeout=` 第一条必红。
     """
@@ -142,14 +142,14 @@ def test_wechat_pid_passes_a_timeout_and_degrades_to_none(monkeypatch):
         return _stdout("1234\n")
 
     monkeypatch.setattr(account, "_run", fake_run)
-    assert account.wechat_pid() == 1234
+    assert account.wechat_pids() == (1234,)
     assert seen["timeout"] == 15
 
     def timed_out(argv, **kwargs):
         raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
 
     monkeypatch.setattr(account, "_run", timed_out)
-    assert account.wechat_pid() is None
+    assert account.wechat_pids() == ()
 
 
 # ---------- current_account：注入 _run ----------
@@ -163,8 +163,8 @@ def test_current_account_parses_stdout(monkeypatch):
         return _stdout(_lsof(f".../xwechat_files/{ACC}/db_storage/a.db"))
 
     monkeypatch.setattr(account, "_run", fake_run)
-    assert account.current_account(4321) == ACC
-    assert seen["argv"] == ["lsof", "-n", "-P", "-p", "4321"]
+    assert account.current_account((4321, 4322)) == ACC
+    assert seen["argv"] == ["lsof", "-n", "-P", "-p", "4321,4322"]
     assert seen["timeout"] == 15
 
 
@@ -176,5 +176,5 @@ def test_current_account_timeout_returns_none(monkeypatch):
         raise subprocess.TimeoutExpired(cmd="lsof", timeout=15)
 
     monkeypatch.setattr(account, "_run", fake_run)
-    assert account.current_account(4321) is None
+    assert account.current_account((4321,)) is None
     assert ran, "lsof 根本没被调用：None 可能来自别的原因，本用例没有测到超时"

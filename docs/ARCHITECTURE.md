@@ -21,7 +21,7 @@
 src/agent_wechat/
 ├── private.py      私有产物：数据目录产物的唯一清单（`HOME_ENTRIES` / `home_path`）与账号目录解析 + 容器/位置写闸门 + 私有文件族/目录树加固（0600/0700）+ 原子写 + 文件锁（`file_lock`）（安全/策略拒绝抛 `PrivateArtifactRefused`）
 ├── artifacts.py    导出产物的账号级定位规则（`{out}/acct-<哈希>/{chat_md5}/…`，**唯一来源**，ADR-0004）；旧布局只识别、提示，不读不改不删
-├── account.py      登录态检测：pgrep -x -u <当前用户> WeChat + lsof -n -P 判定当前账号
+├── account.py      登录态检测：pgrep -x -u <当前用户> WeChat（全部主进程）+ lsof -n -P 判定当前账号
 ├── keys.py         passphrase 缓存、PBKDF2 派生、page1 HMAC 自验证
 ├── bootstrap.py    lldb 断点捕获 passphrase（唯一 sudo 环节）
 ├── decrypt.py      db+wal+shm 三元组快照 → 进程内 SQLCipher 只读连接（`open_db`；CLI 导出为回退）
@@ -93,11 +93,11 @@ src/agent_wechat/
 ### 3.1 登录态检测（无侵入）
 
 ```
-pgrep -x -u <uid> WeChat → 主进程 PID（uid：root 下取 SUDO_UID，否则当前用户）
-lsof -n -P -p <PID> → 过滤 xwechat_files/<微信号>_<hex4> 目录 → 唯一命中 = 当前登录账号
+pgrep -x -u <uid> WeChat → 全部主进程 PID（uid：root 下取 SUDO_UID，否则当前用户）
+lsof -n -P -p <PID,…> → 过滤 xwechat_files/<微信号>_<hex4> 目录 → 唯一命中 = 当前登录账号
 ```
 
-未唯一命中（多开/启动瞬间）时返回"不确定"而不是猜。
+未唯一命中（几个微信各登录一个账号 / 启动瞬间）时返回"不确定"而不是猜；开着几个微信、只有一个登录着时就是它。
 
 ### 3.2 密钥引导（一次性）
 

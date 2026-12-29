@@ -573,7 +573,12 @@ def _listdir_or_project_error(root: pathlib.Path, *, what: str) -> list[pathlib.
     前者是权限问题（hint 指向完全磁盘访问权限），后者是正常形态。
     """
     try:
-        return list(root.iterdir())
+        entries = list(root.iterdir())
+        # 缺 x 权限时名字列得出、子项却一个都 stat 不了：调用方的 `os.path.isdir` 会把它们全答成
+        # 「没有」，同样属于读不了
+        if entries and not os.access(root, os.X_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(root))
+        return entries
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:
@@ -583,7 +588,8 @@ def _listdir_or_project_error(root: pathlib.Path, *, what: str) -> list[pathlib.
 
 
 def _is_account_dir(p: pathlib.Path) -> bool:
-    return bool(ACCOUNT_RE.match(p.name)) and (p / "db_storage").is_dir()
+    # `os.path.isdir`：进不去的目录按「不是」，让一个坏目录只丢它自己（`Path.is_dir` 会抛 EACCES）
+    return bool(ACCOUNT_RE.match(p.name)) and os.path.isdir(p / "db_storage")
 
 
 def account_dirs() -> list[str]:
@@ -591,7 +597,7 @@ def account_dirs() -> list[str]:
     entries = _listdir_or_project_error(XWECHAT_FILES, what="微信数据目录")
     if entries is None:
         return []
-    return sorted(p.name for p in entries if p.is_dir() and _is_account_dir(p))
+    return sorted(p.name for p in entries if os.path.isdir(p) and _is_account_dir(p))
 
 
 def _name_shape(name: str) -> str:
@@ -612,7 +618,7 @@ def unrecognized_dirs() -> list[str] | None:
         return None
     return sorted(p.name if p.name in KNOWN_NON_ACCOUNT_DIRS else _name_shape(p.name)
                   for p in entries
-                  if p.is_dir() and not p.name.startswith(".") and not _is_account_dir(p))
+                  if os.path.isdir(p) and not p.name.startswith(".") and not _is_account_dir(p))
 
 
 def bare_wxid(account: str) -> str:

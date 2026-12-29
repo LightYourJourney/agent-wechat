@@ -248,7 +248,10 @@ def _state_of(row: dict, ref: tuple[str, str | None] | None, *,
     local_id = row["local_id"]
     p = media.exported_path(out_root, account=account, chat_md5=row["chat_md5"], kind=kind,
                             ts=row["ts"], file_key=file_key, local_id=local_id)
-    if p is not None and not media.is_thumbnail(p):
+    # 只导出过低清图、原图后来才到的同样按「本体不在产物里」往下判（落到 `exportable`）
+    if (p is not None and not media.is_thumbnail(p)
+            and not (kind == "image" and file_key is not None and media.better_image_source(
+                account, row["chat_md5"], row["ts"], file_key, p))):
         # EA-036：命中的可能是**视频缩略图**（`{stem}_thumb.jpg`）——它不是本体，报
         # `exported` 会让渲染端产出指向 jpg 的 `<video>`（坏播放器）。四态契约**不加第五态**：
         # 缩略图命中时按「本体不在」继续往下判（`exportable` / `gone`）。

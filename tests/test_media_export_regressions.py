@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import contextlib
 import http.client
 import io
+import os
 import random
 import socket
 import threading
@@ -400,3 +402,88 @@ def test_sns_fetch_is_capped_and_not_retried(monkeypatch):
     got = sns_media.fetch(tsns._m(key="3"), opener=Op(enc))            # type: ignore[arg-type]
     assert got == plain
 
+
+
+# ---------------------------------------------------------------- 微信目录里一个进不去的目录
+
+_needs_perms = pytest.mark.skipif(os.geteuid() == 0, reason="root 无视权限位")
+
+
+@contextlib.contextmanager
+def _chmod(mode: int, *dirs):
+    try:
+        for d in dirs:
+            d.chmod(mode)
+        yield
+    finally:
+        for d in dirs:
+            d.chmod(0o700)
+
+
+@_needs_perms
+def test_an_unsearchable_month_and_kvcomm_parent_do_not_stop_the_export(tmp_path, monkeypatch):
+    root, account, cm = tm.make_media_tree(tmp_path, monkeypatch)
+    base = private.XWECHAT_FILES / account
+    bad_month = base / "msg/attach" / cm / "2026-08"
+    (bad_month / "Img").mkdir(parents=True)
+    ilink = private.CONTAINER / "app_data/ilink"            # kvcomm 的上级目录
+    (ilink / "kvcomm").mkdir(parents=True)
+    with _chmod(0o000, bad_month, ilink):
+        rep = media.export_media(account, ["chatA@chatroom"], kinds=["image", "video"],
+                                 months=["2026-08", "2026-09"], out_dir=root / "home" / "media")
+    assert (rep.image.ok, rep.image.failed) == (2, 0), (rep.image, rep.degraded)
+    assert (rep.video.ok, rep.video.thumb) == (1, 1), rep.video
+
+
+@_needs_perms
+def test_resolving_media_skips_unsearchable_directories(tmp_path, monkeypatch):
+    """相邻月回退会经过进不去的目录：按「没有」继续找，不抛。"""
+    root, account, cm = tm.make_media_tree(tmp_path, monkeypatch)
+    ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
+    base = private.XWECHAT_FILES / account
+    attach_bad, attach_next = (base / "msg/attach" / cm / m / "Img" for m in ("2026-08", "2026-10"))
+    video_bad, video_next = (base / "msg/video" / m for m in ("2026-08", "2026-10"))
+    for d in (attach_bad, attach_next, video_bad, video_next):
+        d.mkdir(parents=True)
+    (attach_next / "feed.dat").write_bytes(b"x")
+    (video_next / "feed.mp4").write_bytes(tm.mp4_like(b"v"))
+    md5 = "ab" * 16
+    persist = base / "business/emoticon/Persist" / md5[:2]
+    thumb = base / "business/emoticon/Thumb" / md5[:2]
+    persist.mkdir(parents=True)
+    thumb.mkdir(parents=True)
+    (thumb / f"{md5}.thumb").write_bytes(b"x")
+    probe = media._ImageProbe(account, root / "home" / "media")
+    with _chmod(0o000, attach_bad.parent, video_bad, persist):
+        assert media.resolve_image(account, cm, ts, "feed") == attach_next / "feed.dat"
+        assert media.resolve_image(account, cm, ts, "nope") is None
+        assert probe.has_source(cm, ts, "feed")
+        assert not probe.has_source(cm, ts, "nope")
+        assert media.resolve_video(account, ts, "feed") == (video_next / "feed.mp4", False)
+        assert media.resolve_video(account, ts, "nope") is None
+        assert media.resolve_sticker(account, md5) == (thumb / f"{md5}.thumb", True)
+
+
+@_needs_perms
+@pytest.mark.parametrize("locked,expect", [("msg/video", (2, 0)), ("msg/attach/{cm}", (0, 1))])
+def test_a_listable_but_unsearchable_media_tree_only_loses_itself(tmp_path, monkeypatch,
+                                                                   locked, expect):
+    """列得出名字、进不去（缺 x）：只少这一棵树，另一类照常导出。"""
+    root, account, cm = tm.make_media_tree(tmp_path, monkeypatch)
+    d = private.XWECHAT_FILES / account / locked.format(cm=cm)
+    with _chmod(0o600, d):
+        rep = media.export_media(account, ["chatA@chatroom"], kinds=["image", "video"],
+                                 months=["2026-09"], out_dir=root / "home" / "media")
+    assert (rep.image.ok, rep.video.ok) == expect, (rep.image, rep.video)
+
+
+def test_a_full_video_in_the_next_month_beats_a_thumbnail_in_the_current_one(tmp_path, monkeypatch):
+    _root, account = tm.make_tree(tmp_path, monkeypatch)
+    ts = int(datetime.datetime(2026, 9, 15, 12, 0).timestamp())
+    base = private.XWECHAT_FILES / account / "msg/video"
+    for month in ("2026-09", "2026-10"):
+        (base / month).mkdir(parents=True)
+    (base / "2026-09" / "abcd_thumb.jpg").write_bytes(b"t")
+    assert media.resolve_video(account, ts, "abcd") == (base / "2026-09" / "abcd_thumb.jpg", True)
+    (base / "2026-10" / "abcd.mp4").write_bytes(tm.mp4_like(b"v"))
+    assert media.resolve_video(account, ts, "abcd") == (base / "2026-10" / "abcd.mp4", False)

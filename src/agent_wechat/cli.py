@@ -49,7 +49,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if st.current:
         cur = st.current
     elif st.running:
-        cur = "未识别（微信在运行，但没找到它打开的账号目录：未登录、启动中，或目录名不是 <微信号>_<hex4> 形态）"
+        cur = "未识别（微信在运行，但没找到它打开的账号目录：未登录、启动中、同时开着几个微信登着不同的号，或目录名不是 <微信号>_<hex4> 形态）"
     else:
         cur = "未知（微信未运行）"
     print(f"当前登录: {cur}")

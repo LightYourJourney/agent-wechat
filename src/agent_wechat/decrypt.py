@@ -289,6 +289,13 @@ _KEY_MISMATCH_HINT = ("最常见的成因是密钥与库不匹配（微信重新
                       "`agent-wechat status --verify-keys` 核对，不通过就重新 `agent-wechat bootstrap`")
 
 
+def _key_opens_page1(snap: pathlib.Path, enc_key: bytes) -> bool:
+    """第 1 页的 HMAC 用这把钥匙验得过 → 钥匙是对的，读失败是库本身的问题（两个后端共用：
+    别为坏页把用户送去重新引导）。"""
+    page1 = keys.read_page1(snap)
+    return page1 is not None and len(page1) >= keys.PAGE_SZ and keys.page1_hmac_ok(enc_key, page1)
+
+
 @contextlib.contextmanager
 def decrypted(db: pathlib.Path, passphrase: bytes) -> Iterator[pathlib.Path]:
     """CLI 后端：yield **整库明文副本**的路径，退出时自动清理临时文件。
@@ -334,8 +341,13 @@ def decrypted(db: pathlib.Path, passphrase: bytes) -> Iterator[pathlib.Path]:
             # **折行**，第二处回显因此留下密钥的前缀（实测 62/64 位）——而 redact 只认「恰好
             # 64 位连续 hex」，残段会一路进对外信封。回显块正是藏残段的地方；首行
             # （`Parse error near line N: near "…"`）已带够定位信息。
-            raise DecryptError(f"sqlcipher 解密失败: {errors.redact(_first_line(r.stderr))}",
-                               hint=_KEY_MISMATCH_HINT)
+            detail = errors.redact(_first_line(r.stderr))
+            if _key_opens_page1(snap, enc_key):
+                raise errors.SourceUnreadable(
+                    f"{snap.name}: 整库导出失败（密钥校验通过）: {detail}",
+                    hint="多半是快照那一刻微信正在写入，或磁盘没有空间：重试一次；"
+                         "反复出现说明该库已损坏")
+            raise DecryptError(f"sqlcipher 解密失败: {detail}", hint=_KEY_MISMATCH_HINT)
         yield out
 
 
@@ -492,10 +504,9 @@ def _connect_encrypted(snap: pathlib.Path, enc_key: bytes) -> _CipherConnection:
         raw.execute("SELECT count(*) FROM sqlite_master").fetchone()
     except sqlcipher3.Error as exc:
         raw.close()
-        # sqlite_master 可能跨多页：第 1 页之后的页损坏 / 快照撕裂也会在这里失败。第 1 页的
-        # HMAC 用这把钥匙验得过，钥匙就是对的——报源不可读，不许把用户送去重新引导。
-        page1 = keys.read_page1(snap)
-        if page1 is not None and len(page1) >= keys.PAGE_SZ and keys.page1_hmac_ok(enc_key, page1):
+        # sqlite_master 可能跨多页：第 1 页之后的页损坏 / 快照撕裂也会在这里失败。钥匙验得过
+        # 就报源不可读。
+        if _key_opens_page1(snap, enc_key):
             raise errors.SourceUnreadable(
                 f"{snap.name}: 库结构页读不出来（{type(exc).__name__}；密钥校验通过）",
                 hint="多半是快照那一刻微信正在写入：重试一次即可；反复出现说明该库已损坏") from None

@@ -19,16 +19,19 @@ class FakeWeChat:
     def __init__(self):
         self.pid: int | None = 4321
         self.open: list[str] = [A]          # lsof 里出现的账号目录（0 个 = 登录态不确定）
+        self.extra: dict[int, list[str]] = {}       # 同时开着的其它主进程：pid → 它打开的账号目录
         self.calls: list[str] = []
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv[0])
+        procs = {self.pid: self.open, **self.extra} if self.pid else dict(self.extra)
         if argv[0] == "pgrep":
-            return SimpleNamespace(stdout=f"{self.pid}\n" if self.pid else "")
+            return SimpleNamespace(stdout="".join(f"{pid}\n" for pid in procs))
         assert argv[0] == "lsof"
+        asked = [int(x) for x in argv[argv.index("-p") + 1].split(",")]
         return SimpleNamespace(stdout="\n".join(
-            f"WeChat {self.pid} u 12r REG 1,2 0 1 /x/xwechat_files/{a}/db_storage/m.db"
-            for a in self.open))
+            f"WeChat {pid} u 12r REG 1,2 0 1 /x/xwechat_files/{a}/db_storage/m.db"
+            for pid in asked for a in procs.get(pid, [])))
 
 
 def fresh_status():
@@ -86,6 +89,45 @@ def test_uncertain_login_is_not_guessed(wx):
         account.resolve_account(None)             # 默认路径也不得翻出旧缓存里的 A
     wx.open = [B]
     assert account.resolve_account(None) == B
+
+
+# ---- 同时开着几个微信 ----
+
+def test_two_processes_with_two_accounts_are_not_guessed(wx):
+    wx.extra = {5555: [B]}
+    st = account.status()
+    assert (st.running, st.current, st.pid) == (True, None, 4321)
+    with pytest.raises(errors.AccountNotFound) as ei:
+        account.resolve_account(None)
+    assert str(ei.value).startswith("微信未运行或无法确定当前登录账号")
+    assert "几个微信" in str(ei.value)
+
+
+@pytest.mark.parametrize("first_open", [[], ["wxid_testcontact02_cd34"]],
+                         ids=["停在登录界面", "另一个容器里的副本微信"])
+def test_the_only_logged_in_process_wins_even_if_started_later(wx, first_open):
+    """先启动的那个没打开任何本机账号目录，后启动的登录着 B → 就是 B。"""
+    wx.open = first_open
+    wx.extra = {5555: [B]}
+    st = account.status()
+    assert (st.running, st.current) == (True, B)
+
+
+@pytest.mark.parametrize("change", ["多开一个", "关掉一个"])
+def test_a_change_in_the_set_of_processes_is_rejudged(wx, monkeypatch, change):
+    """账号结论仍在有效期内，进程组变了就得重判。"""
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(account.time, "monotonic", lambda: clock.now)
+    if change == "多开一个":
+        before, after = ({}, A), ({5555: [B]}, None)
+    else:
+        before, after = ({5555: [B]}, None), ({}, A)
+    wx.extra = before[0]
+    assert account.status().current == before[1]
+    wx.extra = after[0]
+    clock.now += account.PID_TTL
+    assert clock.now - 1000.0 < account.ACCOUNT_TTL
+    assert account.status().current == after[1]
 
 
 def test_explicit_account_never_probes(wx):

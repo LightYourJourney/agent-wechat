@@ -513,7 +513,7 @@ def test_account_status_rejects_an_unknown_explicit_account(monkeypatch):
 def test_account_status_reports_the_data_dir_diagnosis(tmp_path, monkeypatch):
     """issue #1：MCP 也要拿得到「数据目录在不在、哪些子目录没认成账号」（只给形状）。"""
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path)
-    monkeypatch.setattr(account, "wechat_pid", lambda: None)
+    monkeypatch.setattr(account, "wechat_pids", lambda: ())
     (tmp_path / "Zhang3_ab12").mkdir()
     (tmp_path / "WMPF").mkdir()
     res = usecases.account_status()

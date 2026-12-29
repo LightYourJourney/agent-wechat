@@ -178,9 +178,11 @@ killall WeChat
 sudo codesign --force --deep --sign - /Applications/WeChat.app
 open /Applications/WeChat.app        # 然后在微信中登录
 sudo PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/agent-wechat bootstrap   # 需先完成 §2.1 的全局安装
-# 命令启动后有 5 分钟窗口：在微信内 退出登录 → 重新登录
+# 命令启动后有 5 分钟窗口：在微信内 退出登录 → 重新登录（不要退出整个 App）
 # 成功标志：✅ HMAC 校验通过 N/N 个库
 ```
+
+开着不止一个微信（多开 / 副本）时先只留要引导的那个，否则命令会拒绝：不知道该接哪一个。
 
 原理与风险说明见 [SECURITY.md](SECURITY.md)（§2 密钥如何获取）；多账号见
 [FAQ.md](FAQ.md)（Q4）。

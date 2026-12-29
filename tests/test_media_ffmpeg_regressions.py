@@ -4,13 +4,18 @@
 """
 from __future__ import annotations
 
+import hashlib
+import os
+import subprocess
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 import test_media as tm
 import test_media_moments_regressions as r8
-from agent_wechat import media
+from agent_wechat import media, private
 from helpers import acct_root
 
 _REAL_FIND_FFMPEG = media._find_ffmpeg     # `make_media_tree` 会把它钉成 None，这里留一份原函数
@@ -205,3 +210,92 @@ def test_decoder_probe_failure_keeps_trying_conversion(monkeypatch):
     monkeypatch.setattr(media, "_ffmpeg_cache", False)
     monkeypatch.setattr(media.subprocess, "run", fake_run)
     assert media._find_ffmpeg() == media.FFMPEG_CANDIDATES[0]
+
+
+# ---------------------------------------------------------------- 没下完的 wxgf：dat 变新就重导
+
+def _wxgf_tree(tmp_path, monkeypatch):
+    """`make_media_tree` 里的 `c0de.dat` 换成半截的 wxgf；返回 (导出函数, dat, 产物目录, 补完函数)。"""
+    root, account, cm = tm.make_media_tree(tmp_path, monkeypatch)
+    dat = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img" / "c0de.dat"
+    aes = hashlib.md5(("999999" + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+
+    def write(stream: bytes) -> None:
+        dat.write_bytes(tm.build_v2_dat(b"wxgf\x00\x00\x00\x01" + stream, b"\x22" * 20,
+                                        aes, tm.FAKE_XOR))
+
+    write(b"\x11" * 16)
+    out = root / "home" / "media"
+
+    def export():
+        return media.export_media(account, ["chatA@chatroom"], kinds=["image"],
+                                  months=["2026-09"], out_dir=out).image
+
+    def complete(newer_than) -> None:
+        write(b"\x11" * 400)
+        t = newer_than.stat().st_mtime_ns + 10**9       # 显式给时间：不赌文件系统的时间粒度
+        os.utime(dat, ns=(t, t))
+
+    return export, acct_root(out, account) / cm / "image" / "2026-09", complete
+
+
+def _truncation_tolerant_ffmpeg(monkeypatch):
+    """像真 ffmpeg 一样：半截的 HEVC 流照样返回 0、stderr 为空，只是画面不全（这里用长度代表）。"""
+    def run(argv, **kw):
+        jpeg = b"\xff\xd8\xff" + str(len(kw["input"])).encode() + b"\xff\xd9"
+        return SimpleNamespace(returncode=0, stdout=jpeg, stderr=b"")
+    monkeypatch.setattr(media, "_find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(media, "subprocess", SimpleNamespace(
+        run=run, TimeoutExpired=subprocess.TimeoutExpired))
+
+
+def test_a_wxgf_exported_half_downloaded_is_redone_once_the_dat_is_newer(tmp_path, monkeypatch):
+    """残图会落盘并计成功；微信下完之后 dat 比产物新，不带 `--force` 重跑就得换成完整的。"""
+    export, images, complete = _wxgf_tree(tmp_path, monkeypatch)
+    _truncation_tolerant_ffmpeg(monkeypatch)
+    assert export().ok == 2
+    half = (images / "c0de.jpg").read_bytes()
+
+    rep = export()
+    assert (rep.ok, rep.skipped) == (0, 2), rep          # 正对照：没变过的 dat 照旧跳过
+
+    complete(images / "c0de.jpg")
+    rep = export()
+    assert (rep.ok, rep.skipped) == (1, 1), rep
+    assert (images / "c0de.jpg").read_bytes() != half
+
+
+def test_a_half_stored_wxgf_container_is_rewritten_once_the_dat_is_newer(tmp_path, monkeypatch):
+    """转不了 JPEG 时存的是原容器：它同样可能是半截的，dat 变新后要重写。"""
+    export, images, complete = _wxgf_tree(tmp_path, monkeypatch)     # 夹具钉成无 ffmpeg
+    assert export().ok == 2
+    half = (images / "c0de.wxgf").read_bytes()
+    assert export().skipped == 2
+
+    complete(images / "c0de.wxgf")
+    rep = export()
+    assert (rep.ok, rep.skipped) == (1, 1), rep
+    assert len((images / "c0de.wxgf").read_bytes()) > len(half)
+
+
+# ---------------------------------------------------------------- 探测进行中，别的线程不许读到「没有」
+
+def test_a_second_thread_never_sees_ffmpeg_missing_while_it_is_being_probed(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def run(argv, **kw):
+        if threading.current_thread().name == "first-probe":
+            entered.set()
+            release.wait(5)
+        return SimpleNamespace(returncode=0, stdout=b" V..... hevc", stderr=b"")
+    monkeypatch.setattr(media, "_ffmpeg_cache", False)
+    monkeypatch.setattr(media, "subprocess", SimpleNamespace(
+        run=run, TimeoutExpired=subprocess.TimeoutExpired))
+    first = threading.Thread(target=media._find_ffmpeg, name="first-probe")
+    first.start()
+    try:
+        assert entered.wait(5)
+        assert media._find_ffmpeg() == media.FFMPEG_CANDIDATES[0]
+    finally:
+        release.set()
+        first.join(5)

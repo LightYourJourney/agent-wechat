@@ -510,7 +510,7 @@ def test_purge_chat_targets_refuses_when_vec_tables_exist_but_extension_fails(
 
 def test_capture_mkstemp_oserror_becomes_capture_error(monkeypatch):
     monkeypatch.setattr(bootstrap, "shutil", SimpleNamespace(which=lambda name: "/usr/bin/lldb"))
-    monkeypatch.setattr(bootstrap.account, "wechat_pid", lambda: 4242)
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (4242,))
 
     def boom(*args, **kwargs):
         raise OSError(errno.ENOSPC, "No space left on device")

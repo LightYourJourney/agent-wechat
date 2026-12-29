@@ -359,17 +359,17 @@ def test_errors_redact_handles_truncated_key_and_url_tokens():
     assert "TOPSECRET" not in out
 
 
-def test_account_cached_pid_does_not_cache_none(monkeypatch):
+def test_account_cached_pids_does_not_cache_empty(monkeypatch):
     calls = {"n": 0}
 
     def fake_pid():
         calls["n"] += 1
-        return None if calls["n"] == 1 else 4321
+        return () if calls["n"] == 1 else (4321,)
 
     monkeypatch.setattr(account, "_pid_cache", None)
-    monkeypatch.setattr(account, "wechat_pid", fake_pid)
-    assert account._cached_pid() is None
-    assert account._cached_pid() == 4321
+    monkeypatch.setattr(account, "wechat_pids", fake_pid)
+    assert account._cached_pids() == ()
+    assert account._cached_pids() == (4321,)
     assert calls["n"] == 2
 
 

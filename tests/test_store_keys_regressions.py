@@ -1,7 +1,9 @@
 """第三轮审查在 store / exclusions / bootstrap / keys / private 上确认的修复，每条一个修前会红的用例。"""
 from __future__ import annotations
 
+import json
 import sqlite3
+import stat
 import threading
 import time
 
@@ -152,7 +154,7 @@ def test_capture_nonpositive_timeout_leaves_no_lldb_script(tmp_path, monkeypatch
         raise AssertionError("不得启动子进程")
     monkeypatch.setattr(bootstrap, "subprocess", SimpleNamespace(Popen=_boom, run=_boom))
     monkeypatch.setattr(bootstrap, "shutil", SimpleNamespace(which=lambda name: "/usr/bin/lldb"))
-    monkeypatch.setattr(bootstrap.account, "wechat_pid", lambda: 4242)
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (4242,))
     monkeypatch.setattr(bootstrap.tempfile, "tempdir", str(tmp_path))
     with pytest.raises(errors.CaptureError, match="timeout 必须为正整数"):
         bootstrap.capture_passphrase_lldb(0)
@@ -230,3 +232,18 @@ def test_sweep_stale_tmp_removes_tmp_whose_pid_was_reused_by_later_process(tmp_p
     monkeypatch.setattr(private, "pid_started_after", lambda pid, ts: True)
     private.sweep_stale_tmp(dest)
     assert not tmp.exists()
+
+
+@pytest.mark.parametrize("entry,kept", [("ab" * 32, True), ({"passphrase_hex": "ab" * 32}, False)],
+                         ids=["条目不是对象", "全部正常"])
+def test_saving_another_account_keeps_a_copy_of_an_entry_that_would_be_dropped(entry, kept):
+    keys.CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    original = json.dumps({"accounts": {"wxid_testacct02": entry}}).encode()
+    keys.CACHE_FILE.write_bytes(original)
+    keys.save_cached_hex("wxid_testacct01", "cd" * 32)
+    assert keys.load_cached_hex("wxid_testacct01") == "cd" * 32
+    copy = keys.corrupt_copy()
+    assert copy.exists() is kept
+    if kept:
+        assert copy.read_bytes() == original
+        assert stat.S_IMODE(copy.stat().st_mode) == 0o600

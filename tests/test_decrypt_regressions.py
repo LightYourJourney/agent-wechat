@@ -235,7 +235,7 @@ def test_capture_stops_as_soon_as_lldb_exits_early(monkeypatch, tmp_path):
     stub.write_text("#!/bin/sh\necho 'error: attach failed: (stub) not allowed to attach'\nexit 1\n")
     stub.chmod(0o755)
     monkeypatch.setattr(bootstrap, "shutil", SimpleNamespace(which=lambda name: "/usr/bin/lldb"))
-    monkeypatch.setattr(bootstrap.account, "wechat_pid", lambda: 4242)
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (4242,))
 
     def fake_popen(argv, **kw):
         assert "TERM=dumb lldb" in argv[2]
@@ -247,6 +247,67 @@ def test_capture_stops_as_soon_as_lldb_exits_early(monkeypatch, tmp_path):
     with pytest.raises(CaptureError, match="attach failed"):
         bootstrap.capture_passphrase_lldb(timeout=8)
     assert time.monotonic() - t0 < 6, "lldb 已退出却还在等 timeout"
+
+
+def _capture_with_hanging_lldb(monkeypatch, tmp_path, body: str) -> tuple[str, float]:
+    """桩 lldb 执行 `body` 后**不退出**（真 lldb attach 失败后继续等 stdin）；返回 (报错, 耗时秒)。"""
+    import subprocess as _sub
+    stub = tmp_path / "fake_lldb.sh"
+    stub.write_text(f"#!/bin/sh\n{body}\nexec sleep 30\n")
+    stub.chmod(0o755)
+    monkeypatch.setattr(bootstrap, "shutil", SimpleNamespace(which=lambda name: "/usr/bin/lldb"))
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (4242,))
+
+    def fake_popen(argv, **kw):
+        cmd = argv[2].replace("TERM=dumb lldb", f"TERM=dumb {shlex.quote(str(stub))}")
+        return _sub.Popen([argv[0], argv[1], cmd], **kw)
+    monkeypatch.setattr(bootstrap, "subprocess", SimpleNamespace(
+        Popen=fake_popen, PIPE=_sub.PIPE, STDOUT=_sub.STDOUT, TimeoutExpired=_sub.TimeoutExpired))
+    t0 = time.monotonic()
+    with pytest.raises(CaptureError) as ei:
+        bootstrap.capture_passphrase_lldb(timeout=8)
+    return str(ei.value), time.monotonic() - t0
+
+
+@pytest.mark.parametrize("body", [
+    "echo 'error: attach failed: (stub) not allowed to attach'",
+    # 一行分两次读到：原因在后半截，不许读到前半就收手
+    "printf 'error: atta'; sleep 0.3; printf 'ch failed: (stub) '; sleep 0.3; echo 'not allowed to attach'",
+], ids=["整行", "分两次"])
+def test_attach_failure_is_reported_without_waiting_for_lldb_to_exit(monkeypatch, tmp_path, body):
+    msg, elapsed = _capture_with_hanging_lldb(monkeypatch, tmp_path, body)
+    assert "lldb 在捕获完成前就退出了" in msg and "not allowed to attach" in msg, msg
+    assert elapsed < 6, f"attach 失败了还在等 timeout：{elapsed:.1f}s"
+
+
+@pytest.mark.parametrize("body", [
+    "echo 'Process 4242 exited with status = 0 (0x00000000) '",
+    "printf 'Process 42'; sleep 0.3; echo '42 exited with status = 0'",
+], ids=["整行", "分两次"])
+def test_wechat_quitting_during_capture_is_reported_at_once(monkeypatch, tmp_path, body):
+    msg, elapsed = _capture_with_hanging_lldb(monkeypatch, tmp_path, body)
+    assert "微信在捕获期间退出了" in msg and "不要退出整个 App" in msg, msg
+    assert elapsed < 6, f"微信都退出了还在等 timeout：{elapsed:.1f}s"
+
+
+@pytest.mark.parametrize("line", ["error: attach failed: (stub)",
+                                  "Process 4242 exited with status = 0"])
+def test_a_candidate_read_together_with_the_end_line_is_still_delivered(line):
+    """候选与收场行在同一批数据里：候选照样交给回调、照样返回。"""
+    r, w = os.pipe()
+    reader_end = os.fdopen(r, "r")
+    hexstr = "ab" * 32
+    dump = "0x1000: " + " ".join(["0xab"] * 32)
+    os.write(w, f"{dump}\n{line}\n".encode())
+    seen: list[str] = []
+    try:
+        hits, _buf = bootstrap._read_capture(
+            SimpleNamespace(stdout=reader_end, poll=lambda: None), time.time() + 5,
+            on_hit=lambda h: seen.append(h) or False)
+    finally:
+        reader_end.close()
+        os.close(w)
+    assert hits == seen == [hexstr]
 
 
 # ---------- 9. 缓存不是合法 UTF-8 = 空缓存 ----------
