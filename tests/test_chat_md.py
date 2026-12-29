@@ -1,4 +1,6 @@
 # tests/test_chat_md.py
+import time
+
 import pytest
 
 from agent_wechat import appmsg, chat_md, chatview
@@ -270,7 +272,7 @@ def test_user_content_is_hard_escaped_against_markdown_injection():
     assert r"张\*三" in out, "昵称里的 Markdown 元字符没被转义"
     assert "![](" not in out and "](javascript" not in out
     # 反向守卫：**我们的**措辞不转义（时间与标签由程序生成，转义只会让产物难读）
-    assert "1970-01-01" in out
+    assert time.strftime("%Y-%m-%d", time.localtime(1)) in out      # 本地日期，随本机时区
 
 
 # ---------- 修轮 2：目的地、块级结构与「每个用户内容点各有一条能红的用例」 ----------

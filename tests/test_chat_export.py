@@ -223,6 +223,11 @@ _MSG_SQL = ("INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, l
             " ts, msg_type, is_self, content, exported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
 
 
+# `_seed` 的 ts 是 101 秒起：它落在**本地**哪个月随时区变（UTC 以西是 1969-12），月份从这里推
+_SEED_MON = media.month_of(101)
+_NEXT_MON = media._shift_month(_SEED_MON, 1)
+
+
 def _seed(con, n=1):
     con.executemany(_MSG_SQL, [
         (f"acct_ab12|aaaa|message_0.db|{i}", "acct_ab12", "aaaa", "wxid_testacct02",
@@ -491,16 +496,16 @@ def test_chat_export_rejects_a_malformed_month(con, chat_env, bad):
 def test_chat_export_months_span_becomes_the_range_window(con, chat_env):
     """`--months` → `[min(lo), max(hi))` 的窗口（`media.month_bounds` 是 `[lo, hi)`，
     下界含、上界不含——衔接处不能开缝）。夹具的 ts 是 101/102/103 秒（1970 年），
-    故窗口取 1970-01 能带回全部三条、取 1970-02 一条都带不回。
+    故窗口取它们所在的那个月能带回全部三条、取下个月一条都带不回。
 
     把 `after_ts`/`before_ts` 传反（或漏传 `before_ts`）→ 第一条断言红；
     漏传 `after_ts` → 第二条断言红。
     """
     _seed(con, n=3)
-    jan = usecases.chat_export("wxid_testacct02", months=["1970-01"], out_dir=str(chat_env),
+    jan = usecases.chat_export("wxid_testacct02", months=[_SEED_MON], out_dir=str(chat_env),
                                account="acct_ab12")
     assert len(jan.files) == 2 and "第3条" in _html(jan)
-    feb = usecases.chat_export("wxid_testacct02", months=["1970-02"], out_dir=str(chat_env),
+    feb = usecases.chat_export("wxid_testacct02", months=[_NEXT_MON], out_dir=str(chat_env),
                                account="acct_ab12")
     assert "第1条" not in _html(feb) and "第3条" not in _html(feb)
 
@@ -565,7 +570,7 @@ def test_chat_export_rejects_non_contiguous_months(con, chat_env):
     with pytest.raises(errors.SearchInputError):
         usecases.chat_export("wxid_testacct02", months=["2026-08", "2026-10"],
                              out_dir=str(chat_env), account="acct_ab12")
-    ok = usecases.chat_export("wxid_testacct02", months=["1970-01", "1970-02"],
+    ok = usecases.chat_export("wxid_testacct02", months=[_SEED_MON, _NEXT_MON],
                               out_dir=str(chat_env), account="acct_ab12")
     assert "第3条" in _html(ok) and len(ok.files) == 2
 
@@ -831,7 +836,7 @@ def test_chat_export_cli_splits_months_and_format_and_prints_artifacts(con, chat
 
     `--format` 是**单数**属性名（`args.format`），`--months` 才是复数——写反了 argparse 会
     直接 AttributeError。两条参数都**带空白**，所以 `.strip()` 那一步是载荷的一部分：
-    去掉它，`MONTH_RE.fullmatch(" 1970-01 ")` 失配 → `SearchInputError` → 退出码 1，本用例红。
+    去掉它，`MONTH_RE.fullmatch(" YYYY-MM ")` 失配 → `SearchInputError` → 退出码 1，本用例红。
 
     产物逐条印出（`res.files` 的口径：**只印真正落盘的**）——`--format html` 时不能出现
     `index.md`。
@@ -840,7 +845,7 @@ def test_chat_export_cli_splits_months_and_format_and_prints_artifacts(con, chat
     _seed(con, n=3)
     with pytest.raises(SystemExit) as ei:
         cli.main(["chat", "export", "--chat", "wxid_testacct02",
-                  "--months", " 1970-01 , 1970-02 ", "--format", "html",
+                  "--months", f" {_SEED_MON} , {_NEXT_MON} ", "--format", "html",
                   "--out", str(chat_env), "--account", "acct_ab12"])
     assert ei.value.code == 0
     out = capsys.readouterr().out

@@ -293,13 +293,14 @@ def test_voice_null_create_time_is_normalized_to_zero(tmp_path, monkeypatch):
     tm._voice_fixture(account, [(1, None, 7, b"\x02#!SILK_V3" + b"\x00" * 16)])
     tm._passthrough_open_db(monkeypatch)
     monkeypatch.setattr(media, "_PILK", None)
-    assert media.month_of(None) == "1970-01"
+    mon = media.month_of(0)              # UTC 以西是 1969-12：月份随本机时区，不写死
+    assert media.month_of(None) == mon
     assert media.voice_body_keys(account) == frozenset({(cm, 7, 0)})
     out = tmp_path / "out"
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["voice"], out_dir=out,
-                             months=["1970-01"])
+                             months=[mon])
     assert rep.voice.raw_only == 1 and rep.voice.failed == 0
-    p = acct_root(out, account) / cm / "voice" / "1970-01" / "0_7.slk"
+    p = acct_root(out, account) / cm / "voice" / mon / "0_7.slk"
     assert p.exists()
     assert media.exported_path(out, account=account, chat_md5=cm, kind="voice", ts=None, local_id=7) == p
 

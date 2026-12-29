@@ -284,11 +284,12 @@ def derive_keys(account: str) -> MediaKeys:
 
 # ---------- 定位 ----------
 
-def month_of(ts: int) -> str:
+def month_of(ts: int | None) -> str:
     """时间戳 → 本地时区 YYYY-MM。微信按**本机本地月**建目录，用 UTC 会在月初/月末错位。
-    源表 `create_time` 可为 NULL（与消息 ts 归 0 同口径），None 也落 1970-01 而不是裸 TypeError。"""
+    源表 `create_time` 可为 NULL：与消息 ts 归 0 同口径，None 落在 0 那一刻的本地月份
+    （UTC 以西是 1969-12，写死 1970-01 就与写盘的目录对不上）。"""
     try:
-        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m")
+        return datetime.datetime.fromtimestamp(ts or 0).strftime("%Y-%m")
     except (TypeError, ValueError, OverflowError, OSError):
         return "1970-01"
 

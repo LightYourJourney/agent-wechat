@@ -130,14 +130,15 @@ def test_two_posts_with_same_md5_attr_do_not_share_a_file(env):
     tmu._add_post(tmu._md5_xml(_MD5).replace("/sns/u/9", "/sns/u/10"), tid=3)
     res = usecases.moments_export(account=ACCT, with_media=True, fetch=_jpeg_for)
     assert res.report.media_downloaded == 3 and res.report.media_failed == 0
-    d = pathlib.Path(res.out_dir) / "media" / "image" / _MON
-    got = {p.read_bytes() for p in d.iterdir()}
+    d = pathlib.Path(res.out_dir) / "media" / "image"
+    got = {p.read_bytes() for p in (d / _MON).iterdir()}
     want = {_jpeg_for(type("M", (), {"url": f"http://shmmsns.qpic.cn/sns/u/{n}"}))
             for n in (9, 10)}
     assert want <= got, "两条动态的图都要各自落盘"
     doc = (pathlib.Path(res.out_dir) / "index.html").read_text("utf-8")
-    srcs = {s.split('"')[0] for s in doc.split(f'src="media/image/{_MON}/')[1:]}
-    assert len(srcs) == 3, srcs                      # 夹具那条 + 两条动态，各引用各的文件
+    srcs = {s.split('"')[0] for s in doc.split('src="media/image/')[1:]}
+    # 夹具那条 + 两条动态，各引用各的文件（夹具的时间恰在 UTC 跨月处，月份目录随本机时区，不比它）
+    assert len(srcs) == 3 and all((d / s).is_file() for s in srcs), srcs
 
 
 def test_legacy_md5_named_artifact_is_still_reused(env):
