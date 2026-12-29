@@ -7,7 +7,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .. import (appmsg, artifacts, chatview, errors, exclusions, export, keys, media, messages,
-                migrations, moments, msgextra, private, reader, search, store, tasks)
+                migrations, moments, msgextra, private, readable, reader, search, store,
+                tasks)
 from .. import account as acc_mod
 from .. import chat_index as index_html
 from ..scope import ReadScope, from_env, or_env
@@ -938,8 +939,8 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
         try:
             with store.readonly_scope(), store.open() as con:
                 # 两阶段销毁中已立碑但尚未删行的消息不计入条数（与其它读路径同口径）。
-                tfilter = search.tombstone_filter(con, acct, alias="messages")
-                extra = (" AND " + " AND ".join(tfilter)) if tfilter else ""
+                tomb = readable.tombstones(con, acct, alias="messages")
+                extra = f" AND {tomb}" if tomb else ""
                 # 只为磁盘上实际存在的会话查名字与条数：把 chat_md5 分批发进 IN，避免对
                 # 全账号 messages 做无谓的 GROUP BY（只导出少量会话时尤其明显）。
                 md5s = sorted(found)

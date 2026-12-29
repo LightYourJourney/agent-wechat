@@ -11,13 +11,12 @@ from __future__ import annotations
 
 import functools
 import itertools
-import re
 import sqlite3
 import string
 
-from . import errors, messages, store
+from . import errors, messages, readable, store
 from .errors import SearchInputError
-from .scope import ReadScope, or_env
+from .scope import UNRESTRICTED, ReadScope, or_env
 
 # 命中行的列清单（fts / like 两条路径共用；两处 SQL 曾各抄一份）
 _HIT_COLUMNS = (
@@ -43,69 +42,6 @@ def fts_phrase(q: str) -> str:
     所以它是全项目唯一一份转义，而不只是本模块的内部函数。
     """
     return '"' + q.replace('"', '""') + '"'
-
-
-def chat_filter(con: sqlite3.Connection, account: str, chat_id: str,
-                alias: str = "m") -> tuple[str, list[str]]:
-    """「这个会话」的 WHERE 片段与参数：真名与退化 `md5:<hex>` 两种 `chat_id` 形态都算。
-
-    此前关键词 / 派生 / 上下文邻居各自写 `chat_id = ?`，语义路却按 `chat_md5`——同一会话两种
-    形态并存（自愈是尽力而为）时，带会话过滤的关键词只搜到与入参同形态的那一半。判据本身与
-    `messages.ChatIdentity` 一致（md5 或两种 id 之一）。
-
-    **不一律写 `chat_md5 = ? OR …`**：`chat_md5` 上没有索引，OR 一带上它就是整账号扫描
-    （60 万行合成库实测 30 ms → 2.3 s）。真名入参时全部形态就是「真名 + 退化 id」两种
-    （md5 由真名算出，不会有第三种名），按 `idx_msg_chat_ts` 走；退化形态只有真的存在时才带上。
-    入参本身是退化 id 时真名不可反推，只能靠 `chat_md5` 找（那条路径少见：会话名本就没解析出来）。
-    """
-    ident = messages.ChatIdentity.of(account, chat_id)
-    a = alias
-    if ident.md5 != messages.md5_of(chat_id):
-        return (f"({a}.chat_md5 = ? OR {a}.chat_id IN (?, ?))",
-                [ident.md5, chat_id, ident.degraded_id])
-    if con.execute("SELECT 1 FROM messages WHERE account=? AND chat_id=? LIMIT 1",
-                   (account, ident.degraded_id)).fetchone() is None:
-        return f"{a}.chat_id = ?", [chat_id]
-    return f"{a}.chat_id IN (?, ?)", [chat_id, ident.degraded_id]
-
-
-def not_tombstoned(alias: str = "m") -> str:
-    """WHERE 片段：消息**本身**不在排除清单里（`purge --chat` 的墓碑）。
-
-    `purge --chat` 是两段式（先单独提交墓碑、再开事务删行）：删行事务没提交的窗口里（或第二段
-    失败后），消息行还在——三路检索要自己认墓碑，不能指望行已经被删。**按消息判、不按会话判**：
-    `--undo` 会清掉整个会话的墓碑，而 purge 之后新到的消息照常进索引、应可检索。
-    与 `exclusions.count_unblocked` 同口径（新键 + v10 之前 4 段旧键），按主键查、只作用在候选行上。
-    """
-    return ("NOT EXISTS (SELECT 1 FROM exclusions.excluded x WHERE x.msg_key IN "
-            f"({alias}.msg_key, {messages.LEGACY_KEY_SQL.format(p=alias + '.')}))")
-
-
-def tombstone_filter(con: sqlite3.Connection, account: str, alias: str = "m") -> list[str]:
-    """该账号**有墓碑**时返回 `[not_tombstoned(alias)]`，没有返回 `[]`（直接 extend 进 WHERE）。
-
-    谓词要对每条候选行查一次排除清单：聚合/整会话这类读全行的查询会被它拖慢一个量级
-    （60 万行合成库 `chats_in_index` 实测 0.95 s → 9 s），而绝大多数账号一条墓碑都没有。
-    先按 `idx_excluded_chat` 探一下，没有就不加；有的话按会话预筛（见下）。探针与主查询不在同一快照：其间新提交的
-    墓碑对应的行在删行事务提交前仍可能返回——等同于这次读早一步发生，不是新的不一致。
-    """
-    md5s = [r[0] for r in con.execute(
-        "SELECT DISTINCT chat_md5 FROM exclusions.excluded WHERE account=? LIMIT ?",
-        (account, _PREFILTER_MAX + 1))]
-    if not md5s:
-        return []
-    if len(md5s) > _PREFILTER_MAX or not all(isinstance(h, str) and _MD5_RE.fullmatch(h)
-                                              for h in md5s):
-        return [not_tombstoned(alias)]
-    # 墓碑是永久的（挡重新导出）：只要清过一个会话，逐行查就会一直拖着整个账号。先按会话
-    # 预筛——不在任何被清过的会话里的行直接放行，只有那几个会话的行才查排除清单。
-    # md5 已校验为 32 位小写十六进制，内联成字面量（谓词不带占位符，见上）。
-    listed = ", ".join(f"'{h}'" for h in md5s)
-    return [f"({alias}.chat_md5 NOT IN ({listed}) OR {not_tombstoned(alias)})"]
-
-
-_PREFILTER_MAX = 500                     # 被清过的会话再多就不内联了，退回逐行查
-_MD5_RE = re.compile(r"[0-9a-f]{32}")
 
 
 def _is_structural(msg: str) -> bool:
@@ -157,11 +93,8 @@ def check_text(query: str) -> None:
             hint="去掉这个字符后重试；命令行请在 UTF-8 终端里输入") from exc
 
 
-def _check_and_where(query: str, account: str, after_ts: int | None,
-                     before_ts: int | None, scope: ReadScope
-                     ) -> tuple[list[str], list[object]]:
-    """入参闸 + 公共 WHERE 片段（账号、时间窗、读取范围）与参数。`search` 与 `chat_hit_counts` 共用，
-    两处的过滤口径不会漂开；墓碑与会话片段要查库，由各自在开库后追加。"""
+def _check_query(query: str, after_ts: int | None, before_ts: int | None) -> None:
+    """入参闸。`search` 与 `chat_hit_counts` 共用，两处的拒绝口径不会漂开。"""
     if not query.strip():
         # EA-073：空/全空白 query 曾退化成 LIKE '%%'（全表匹配）——在入口直接拒绝，
         # 别让一次手滑变成全表扫。
@@ -172,19 +105,6 @@ def _check_and_where(query: str, account: str, after_ts: int | None,
     check_text(query)
     check_ts("after_ts", after_ts)
     check_ts("before_ts", before_ts)
-    where: list[str] = ["m.account = ?"]
-    args: list[object] = [account]
-    if after_ts is not None:
-        where.append("m.ts >= ?")
-        args.append(int(after_ts))
-    if before_ts is not None:
-        where.append("m.ts < ?")
-        args.append(int(before_ts))
-    clause, denied = scope.sql("m.chat_md5")
-    if clause:
-        where.append(clause)
-        args.extend(denied)
-    return where, args
 
 
 def _fts_desynced(con: sqlite3.Connection) -> bool:
@@ -370,20 +290,16 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
     """
     if not account:
         raise SearchInputError("search 需要显式 account（多账号索引隔离）")
-    where, args = _check_and_where(query, account, after_ts, before_ts, or_env(scope))
+    _check_query(query, after_ts, before_ts)
 
     notes: list[dict] = []
     with store.open() as con:
-        try:   # 墓碑探针与会话片段都要查一次库：同样可能撞上损坏
-            where.extend(tombstone_filter(con, account))      # 无参数片段，位置不影响 args
-            if chat_id:
-                # 参数顺序要与片段在 WHERE 里的位置一致：会话片段紧跟 account 之后
-                chat_sql, chat_args = chat_filter(con, account, chat_id)
-                where.insert(1, chat_sql)
-                args[1:1] = chat_args
+        try:   # 墓碑探针与会话形态都要查一次库：同样可能撞上损坏
+            w, bound = readable.where(con, account, scope=or_env(scope), chat_id=chat_id or None,
+                                      after_ts=after_ts, before_ts=before_ts)
         except sqlite3.DatabaseError as exc:
             raise _runtime_failure(str(exc)) from exc
-        w = " AND ".join(where)
+        args = list(bound)
         # 完整命中路径带 snippet 与发送者名册；计数路径只取最小列（见 `_body_match_rows`）。
         rows, mode, _reliable = _body_route(
             con, query.strip(), w, args, limit,
@@ -614,7 +530,7 @@ def chat_hit_counts(query: str, *, account: str | None, after_ts: int | None = N
     """关键词命中**按会话**的条数，回答「哪些会话提到了 X」：不限会话、不受翻页与 `limit` 影响。
 
     命中口径与 `search` 完全一致——正文一路（`_body_match_rows`）加辅助文本一路（`_aux_rows`，
-    引用原文 / 合并转发子消息），同一组 WHERE（账号、时间窗、读取范围、墓碑，见 `_check_and_where`），
+    引用原文 / 合并转发子消息），同一组 WHERE（账号、时间窗、读取范围、墓碑，见 `readable.where`），
     按消息去重：正文与辅助文本同时命中的消息只算一次。
 
     会话按 `chat_md5` 归并（同一会话的真名与退化 `md5:<hex>` 两种 `chat_id` 合成一个），
@@ -629,14 +545,15 @@ def chat_hit_counts(query: str, *, account: str | None, after_ts: int | None = N
     max_chats = CHAT_HITS_MAX_CHATS if max_chats is None else max_chats
     if not account:
         raise SearchInputError("search 需要显式 account（多账号索引隔离）")
-    where, args = _check_and_where(query, account, after_ts, before_ts, or_env(scope))
+    _check_query(query, after_ts, before_ts)
     q = query.strip()
     with store.open() as con:
         try:
-            where.extend(tombstone_filter(con, account))
+            w, bound = readable.where(con, account, scope=or_env(scope),
+                                      after_ts=after_ts, before_ts=before_ts)
         except sqlite3.DatabaseError as exc:
             raise _runtime_failure(str(exc)) from exc
-        w = " AND ".join(where)
+        args = list(bound)
         body = _body_match_rows(con, q, w, args, max_rows + 1)
         # 两张表里同一条消息各自最多出现一次。正文已经超限时不再扫描辅助表；
         # 否则两路各取上限加一，合并去重后才能确定是否真的超限。
@@ -679,29 +596,21 @@ def messages_in_range(chat_id: str, *, account: str,
     已立碑的消息不返回（同三路检索）：读进来的话，`chat_export` 写完后按这批 key 查墓碑，
     会把旧墓碑误判成「导出期间被 purge」而作废产物——该会话永远导不出。
 
-    本函数**不做区间校验**：调用方负责限幅（`usecases.clamp_limit`）。
+    本函数**不做读取范围检查**（调用方先拒读），也**不做区间校验**：
+    调用方负责限幅（`usecases.clamp_limit`）。
     负的 `limit` 沿用 SQLite `LIMIT` 的语义：**不限量**（不是「一条都不要」），`truncated` 恒为
     `False`——那是「真的都进来了」；调用方仍该先限幅，不该依赖这一点。
     """
-    where: list[str] = ["m.account = ?"]
-    args: list[object] = [account]
-    if after_ts is not None:
-        where.append("m.ts >= ?")
-        args.append(after_ts)
-    if before_ts is not None:
-        where.append("m.ts < ?")
-        args.append(before_ts)
     if not store.DB_PATH.exists():
         raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
     with store.open() as con:
-        where.extend(tombstone_filter(con, account))
-        chat_sql, chat_args = chat_filter(con, account, chat_id)
-        where.insert(1, chat_sql)
-        args[1:1] = chat_args
+        # 读取范围：调用方已拒读
+        w, args = readable.where(con, account, scope=UNRESTRICTED, chat_id=chat_id,
+                                 after_ts=after_ts, before_ts=before_ts)
         rows = con.execute(
             f"SELECT {_RECENT_COLUMNS} FROM messages m {store.SENDER_JOIN} "
-            f"WHERE {' AND '.join(where)} "
-            "ORDER BY m.ts DESC, m.local_id DESC LIMIT ?",
+            f"WHERE {w} "
+            "ORDER BY m.ts DESC, m.local_id DESC, m.msg_key DESC LIMIT ?",
             (*args, limit + 1 if limit >= 0 else -1)).fetchall()   # 多取一条，只为判截断
     truncated = 0 <= limit < len(rows)
     return [messages.take_source_deleted(dict(r))

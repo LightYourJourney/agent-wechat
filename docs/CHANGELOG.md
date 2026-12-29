@@ -8,10 +8,15 @@
 - **修复**：
   - `status` / `get_account_status` 在 `exclusions.db` 缺失时照报索引规模，不再整段报 0；会话数按 `chat_md5` 去重，
     同一会话的真名行与退化 id 行不再算成两个。
-  - `sync` 的向量阶段遇到裸 sqlite 错误时，这一轮记 `partial_failed` 并给「向量不可用」的降级说明，不再把已完成的导出记成失败。
-- **架构**：读取范围（`AGENT_WECHAT_DENY`）收成一个值 `scope.ReadScope`，读取接口没传就按环境变量限制，只有显式传
-  `UNRESTRICTED` 才不限（[ADR-0007](adr/0007-read-scope-defaults-to-restricted.md)）。删除 `retrieval.denied_chat_ids` /
-  `ensure_allowed` 与 `deny=` / `exclude_chats=` 参数。命令行与 MCP 的行为、错误文案不变。
+  - `sync` 的向量阶段读索引出错时记 `vector_unavailable`（消息已同步完、向量没成），不再把整轮记成 `failed`。
+  - `chat export` 取「最近 N 条」时，两个分片里同一秒、同 `local_id` 的消息谁先谁后固定按 `msg_key` 定（ADR-0005 的全序），
+    不再随入库顺序变。
+- **架构**：
+  - 读取范围（`AGENT_WECHAT_DENY`）收成一个值 `scope.ReadScope`，读取接口没传就按环境变量限制，只有显式传
+    `UNRESTRICTED` 才不限（[ADR-0007](adr/0007-read-scope-defaults-to-restricted.md)）。删除 `retrieval.denied_chat_ids` /
+    `ensure_allowed` 与 `deny=` / `exclude_chats=` 参数。命令行与 MCP 的行为、错误文案不变。
+  - 「可读消息」的过滤条件（账号、会话两种 id、时间窗、读取范围、消息墓碑）只在 `readable.py` 拼一次，检索、时间线、上下文、
+    派生文本与会话导出都从它取；删除 `search.chat_filter` / `not_tombstoned` / `tombstone_filter`。
 - **测试**：6 条用例不再依赖本机时区。
 
 ### 0.7.0：全面质量提升（2026-12-21）

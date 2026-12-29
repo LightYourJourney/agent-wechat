@@ -27,6 +27,13 @@ _不要与排除清单混用_：读取范围只管返回什么，数据还在；
 （schema 迁移里的 `scope` 是另一回事：那是 `core` / `vector` 两组各自编号的迁移。）
 出处：`scope.py`、[ADR-0007](docs/adr/0007-read-scope-defaults-to-restricted.md)。
 
+## 墓碑（tombstone）
+本仓库有三种，互不相干：
+- **消息墓碑**：`exclusions.excluded` 的一行，记着「这条消息被 `purge --chat` 销毁过，不许再进索引」。整份叫**排除清单**
+  （`exclusions.db`）。读消息的查询一律不返回立了墓碑的行，即使它还没来得及从 `messages` 里删掉。出处：`exclusions.py`、`readable.py`。
+- **派生墓碑**：`derived_tombstone` 的一行，记着「这条 OCR/ASR 被人删过，重扫不要写回来」。出处：`derived.py`。
+- **近似索引里的墓碑**：主文件里作废的向量，见「近似索引」。
+
 ## 私有产物（private artifact）
 本工具在数据目录 / 导出目标里创建或持有的本地文件与目录：`index.db`、`exclusions.db`、
 `tasks.json`、`passphrase.json`、各类日志与锁、`tmp/`，以及 `media/` / `moments/` 等导出树。

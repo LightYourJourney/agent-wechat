@@ -21,8 +21,8 @@ import re
 import sqlite3
 import time
 
-from . import appmsg, derived, errors, exclusions, messages, private, search, store, vector
-from .scope import ReadScope, from_env
+from . import appmsg, derived, errors, exclusions, messages, private, readable, search, store, vector
+from .scope import UNRESTRICTED, ReadScope, from_env
 
 RRF_K = 60                     # RRF 常数：k 越大，头部排名差的影响越小
 DEFAULT_LIMIT = 20
@@ -506,10 +506,10 @@ def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) 
                     hint="它可能还没导出：先运行一次 export_full_history / export")
             from_env().ensure(row["chat_id"])
             # 同会话的真名 / 退化 id 一并算，邻居同样避开已立碑的消息。
-            chat_sql, chat_args = search.chat_filter(con, account, row["chat_id"])
-            base = select + f" WHERE m.account=? AND {chat_sql} AND {search.not_tombstoned()}"
+            # 读取范围：上面已拒读
+            cond, args = readable.where(con, account, scope=UNRESTRICTED, chat_id=row["chat_id"])
             prev_rows, next_rows = _neighbours(
-                con, base, (account, *chat_args), row, row, before, after)
+                con, f"{select} WHERE {cond}", args, row, row, before, after)
     except sqlite3.DatabaseError as exc:
         # 库损坏不许裸穿 core（MCP 会报「内部错误」）；走 store 的分类出口（锁与损坏分开给 hint）
         raise store.index_unavailable(exc) from exc
@@ -568,15 +568,15 @@ def get_context_at(chat_id: str, at: str, *, account: str,
     select = _context_select()
     try:
         with store.open() as con:
-            chat_sql, chat_args = search.chat_filter(con, account, chat_id)
-            alive = search.not_tombstoned()
-            base = f" WHERE m.account=? AND {chat_sql} AND {alive}"
+            # 读取范围：上面已拒读
+            cond, args = readable.where(con, account, scope=UNRESTRICTED, chat_id=chat_id)
+            base = f" WHERE {cond}"
             from_pos, from_args = (("", ()) if resume is None else
                                    (" AND (m.ts, m.local_id, m.msg_key) >= (?, ?, ?)", resume))
             anchors = con.execute(
                 select + base + " AND m.ts >= ? AND m.ts < ?" + from_pos +
                 " ORDER BY m.ts, m.local_id, m.msg_key LIMIT ?",
-                (account, *chat_args, t0, t0 + 60, *from_args, AT_MAX_ANCHORS + 1)).fetchall()
+                (*args, t0, t0 + 60, *from_args, AT_MAX_ANCHORS + 1)).fetchall()
             if not anchors:
                 raise errors.DataNotFound(
                     f"该会话在 {at.strip()} 这一分钟没有消息",
@@ -586,7 +586,7 @@ def get_context_at(chat_id: str, at: str, *, account: str,
             next_anchor = anchors[AT_MAX_ANCHORS] if capped else None
             anchors = anchors[:AT_MAX_ANCHORS]
             prev_rows, next_rows = _neighbours(
-                con, select + base, (account, *chat_args), anchors[0], anchors[-1],
+                con, select + base, args, anchors[0], anchors[-1],
                 0 if resume is not None else before, 0 if capped else after)
     except sqlite3.DatabaseError as exc:
         raise store.index_unavailable(exc) from exc

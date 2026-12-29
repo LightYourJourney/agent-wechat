@@ -20,8 +20,8 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
-from . import appmsg, errors, exclusions, messages, migrations, private
-from .scope import ReadScope, or_env
+from . import appmsg, errors, exclusions, messages, migrations, private, readable
+from .scope import UNRESTRICTED, ReadScope, or_env
 
 DB_PATH = private.HOME_DIR / "index.db"
 
@@ -1945,8 +1945,7 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
 def chat_md5_in_index(con: sqlite3.Connection, account: str) -> set[str]:
     """该账号在索引里**仍有存活消息**的 chat_md5 集合。
 
-    一次扫描（不是每个会话一次 NOT EXISTS）：`messages` 上没有 chat_md5 的索引，
-    逐个查会退化成 N 次全表扫，而这里是 O(一次扫)。
+    一次扫完（走覆盖索引 `idx_msg_chat_md5`），不是每个会话一次 NOT EXISTS。
     """
     return {r[0] for r in con.execute(
         "SELECT DISTINCT chat_md5 FROM messages WHERE account=?", (account,))}
@@ -1958,14 +1957,10 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
 
     计数只算未立碑的消息（`purge --chat` 两段式的中间态里行还在），全部立碑的会话不出现。
     """
-    from . import search      # 惰性：search 顶层依赖本模块（判据只在 search 一处）
     limit = max(1, min(int(limit), 100))
     needle = (query.strip().replace("\\", "\\\\")
               .replace("%", "\\%").replace("_", "\\_"))
-    # 账号没有墓碑就不带墓碑谓词：这条聚合读全行，逐行查排除清单慢一个量级（见 tombstone_filter）
-    tomb = "".join(f" AND {t}" for t in search.tombstone_filter(con, account))
-    clause, blocked = or_env(scope).sql("m.chat_md5")     # 省略 scope = 按 AGENT_WECHAT_DENY
-    in_scope = f" AND {clause}" if clause else ""
+    cond, args = readable.where(con, account, scope=or_env(scope))   # 省略 scope = 按 AGENT_WECHAT_DENY
     # 同一会话在索引里可能同时有真名与退化 `md5:<hex>` 两种 `chat_id`（见 `ChatIdentity`）；
     # 按 `chat_md5` 归并、优先取真名作 `chat_id`，否则会话选择器会出现两行、计数劈成两半。
     # 过滤里的 `m.chat_id LIKE` 仍按行判（查询词可能命中真名或退化形态），组级只输出一个规范 id。
@@ -1978,11 +1973,11 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
         " FROM messages m LEFT JOIN display_names dn"
         "   ON dn.account = m.account AND dn.chat_id = m.chat_id"
         "  AND dn.member_key = m.chat_id"
-        " WHERE m.account = ?" + tomb + in_scope +
+        " WHERE " + cond +
         " AND (m.chat_id LIKE ? ESCAPE '\\'"
         "   OR COALESCE(dn.display_name, '') LIKE ? ESCAPE '\\')"
         " GROUP BY m.chat_md5 ORDER BY last_ts DESC, chat_id LIMIT ?",
-        (account, *blocked, f"%{needle}%", f"%{needle}%", limit)).fetchall()
+        (*args, f"%{needle}%", f"%{needle}%", limit)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -1994,11 +1989,11 @@ def message_page(con: sqlite3.Connection, account: str, chat_id: str, *,
     不读微信库：工作台时间线只回索引里的行（purge 过的会话这里自然为空）。
     已立碑的消息不返回（删行事务未提交的窗口里行还在），口径同三路检索。
     """
-    from . import search      # 惰性：理由见 `chats_in_index`
     limit = max(1, min(int(limit), 100))
-    chat_sql, chat_args = search.chat_filter(con, account, chat_id)
-    where = ["m.account = ?", chat_sql, *search.tombstone_filter(con, account)]
-    args: list[object] = [account, *chat_args]
+    # 读取范围：调用方已拒读
+    cond, bound = readable.where(con, account, scope=UNRESTRICTED, chat_id=chat_id)
+    where = [cond]
+    args = list(bound)
     if before_ts is not None and before_local_id is not None:
         # 旧客户端的两段游标仍跳过整个并列组。新游标只跳过实际看过的行。
         where.append("(m.ts, m.local_id, m.msg_key) < (?, ?, ?)")
@@ -2116,19 +2111,18 @@ def media_refs_by_chat(con: sqlite3.Connection, account: str,
     所以「有 refs 但消息没进索引」的索引同样在这里返回空。要分清这两种空，用不 join 的
     `count_media_refs`（它按 msg_key 前缀计数）。
 
-    「这个会话」按 `search.chat_filter` 判：真名与退化 `md5:<hex>` 两种 `chat_id` 都算（与按
+    「这个会话」按 `readable.of_chat` 判：真名与退化 `md5:<hex>` 两种 `chat_id` 都算（与按
     md5 计数的 `count_media_refs` 同口径）；结果按**调用方传入的 id** 归组。此前只字面匹配
     `chat_id IN (…)`，退化形态的那批行静默少导。
     """
-    from . import search      # 惰性：理由见 `chats_in_index`
     out: dict[str, list[tuple[str, int, str]]] = {}
-    # 逐会话一条查询：`chat_filter` 的片段是按会话生成的，真名入参时走 `idx_msg_chat_ts`。
+    # 逐会话一条查询：`of_chat` 的片段是按会话生成的，真名入参时走 `idx_msg_chat_ts`。
     for chat_id in dict.fromkeys(chat_ids):
-        chat_sql, chat_args = search.chat_filter(con, account, chat_id)
+        chat_sql, chat_args = readable.of_chat(con, account, chat_id)
         sql = ("SELECT m.msg_key, m.ts, r.file_key FROM media_refs r "
                "JOIN messages m ON m.msg_key = r.msg_key "
                f"WHERE m.account = ? AND {chat_sql} AND r.file_key IS NOT NULL")
-        args: list[str] = [account, *chat_args]
+        args: list[object] = [account, *chat_args]
         if kind is not None:
             sql += " AND r.media_kind = ?"
             args.append(kind)

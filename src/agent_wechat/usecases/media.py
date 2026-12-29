@@ -11,7 +11,7 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .. import appmsg, artifacts, errors, media, messages, msgextra, private, search, store, tasks
+from .. import appmsg, artifacts, errors, media, messages, msgextra, private, readable, store, tasks
 from ..scope import ReadScope
 from . import _core
 from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, validate_months)
@@ -411,7 +411,8 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                 raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
             con = _con if _con is not None else stack.enter_context(store.open())
             # 两阶段销毁时已立碑的行可能尚未删除。两条查询都要先排除，再做分页和媒体探测。
-            live = "".join(f" AND {term}" for term in search.tombstone_filter(con, ctx.account))
+            tomb = readable.tombstones(con, ctx.account)
+            live = f" AND {tomb}" if tomb else ""
             if keys is not None:
                 # 分批查（与 store.media_refs_by_keys 同一批大小）：`keys` 是调用方给的，
                 # 一条 `IN (?,…)` 塞下几千个 key 时抛的 OperationalError 会以裸 sqlite3

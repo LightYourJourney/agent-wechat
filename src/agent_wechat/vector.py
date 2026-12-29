@@ -1571,7 +1571,7 @@ def _hits(con: sqlite3.Connection, rows: list[tuple[int, float]], *,
         msgs.update((m["id"], m) for m in con.execute(
             _SELECT_MSGS.format(ph=",".join("?" * len(chunk))), chunk))
     # 回表后剔掉已立碑的消息：purge 的删行事务未提交（或第二段失败）期间行还在、向量还在，
-    # 不剔就会返回 `get_context` 已报「已销毁」的消息。按消息判（同 `search.not_tombstoned`），
+    # 不剔就会返回 `get_context` 已报「已销毁」的消息。按消息判（同 `readable.not_tombstoned`），
     # 不按会话——purge 之后新到的消息照常可检索。被剔掉的空位由调用方加大 k 补取。
     tombstoned = exclusions.excluded_keys(con, [m["msg_key"] for m in msgs.values()])
     hits = []

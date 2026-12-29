@@ -27,7 +27,7 @@ import subprocess
 import time
 import uuid
 
-from . import errors, exclusions, media, messages, private, search, store, tasks
+from . import errors, exclusions, media, messages, private, readable, search, store, tasks
 from .scope import ReadScope, or_env
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -259,7 +259,7 @@ def _candidates(con: sqlite3.Connection, account: str, chat: str | None,
     where.append(f"m.msg_type IN ({','.join('?' * len(wanted_types))})")
     args.extend(wanted_types)
     if chat:
-        chat_sql, chat_args = search.chat_filter(con, account, chat)
+        chat_sql, chat_args = readable.of_chat(con, account, chat)
         where.append(chat_sql)
         args.extend(chat_args)
     if not force:
@@ -635,36 +635,21 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
     cols = ("SELECT d.derivation_id, d.msg_key, d.chat_id, d.kind, d.text, d.engine, d.status, m.ts,"
             f" {store.SENDER_EXPR} AS sender, m.is_self, m.sender_id, m.{messages.SOURCE_GONE_COLUMN}")
     joins = f" JOIN messages m ON m.msg_key = d.msg_key {store.SENDER_JOIN}"
-    filt = f" AND d.status != '{STATUS_DELETED}'"
-    args: list[object] = [account]
-    if after_ts is not None:
-        filt += " AND m.ts >= ?"
-        args.append(int(after_ts))
-    if before_ts is not None:
-        filt += " AND m.ts < ?"
-        args.append(int(before_ts))
-    clause, denied = or_env(scope).sql("m.chat_md5")
-    if clause:
-        filt += f" AND {clause}"
-        args.extend(denied)
     q_stripped = query.strip()
     with store.open() as con:
-        # 源消息已立碑（purge 两段式的中间态：墓碑已提交、删行未提交）也不返回，口径同 `search.search`；
-        # 该账号没有墓碑时不加谓词（`search.tombstone_filter`：逐行查排除清单会拖慢常见词检索）。
-        # 谓词不带占位符，接在 filt 中间不影响参数顺序。探针与会话片段都要查一次库（排除清单
-        # 被 purge 锁住 / 损坏）：同 `search.search` 翻成项目异常，不让裸 sqlite 错误穿出 core。
+        # 源消息已立碑（purge 两段式的中间态：墓碑已提交、删行未提交）也不返回，口径同 `search.search`。
+        # 账号条件钉在 `d.account` 上：再带一个 `m.account = ?`，规划器会改从整个账号的消息表按时间
+        # 倒扫。其余条件判**消息行**（派生表没有 chat_md5 列，它的 chat_id 还可能停在另一种形态）。
+        # 墓碑探针与会话形态都要查一次库（排除清单被 purge 锁住 / 损坏）：同 `search.search` 翻成
+        # 项目异常，不让裸 sqlite 错误穿出 core。
         try:
-            for cond in search.tombstone_filter(con, account):
-                filt += f" AND {cond}"
-            if chat_id:
-                # 按**消息行**的会话判（派生表没有 chat_md5 列，且它的 chat_id 可能停在另一种
-                # 形态），真名与退化 id 两种形态都算——同 `search.search`
-                chat_sql, chat_args = search.chat_filter(con, account, chat_id)
-                filt += f" AND {chat_sql}"
-                args.extend(chat_args)  # 片段接在 filt 末尾，参数也接在末尾（占位符顺序一致）
+            cond, args = readable.where(
+                con, account, scope=or_env(scope), chat_id=chat_id or None,
+                after_ts=after_ts, before_ts=before_ts, account_col="d.account")
         except sqlite3.DatabaseError as exc:
             raise search._runtime_failure(str(exc)) from exc
-        base = cols + " FROM derived_text d" + joins + " WHERE d.account = ?" + filt
+        filt = f"{cond} AND d.status != '{STATUS_DELETED}'"
+        base = cols + " FROM derived_text d" + joins + " WHERE " + filt
         rows: list[sqlite3.Row] = []
         fts_failed = False
         if len(q_stripped) >= 3:
@@ -672,7 +657,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                 rows = con.execute(
                     cols + " FROM derived_fts JOIN derived_text d"
                     " ON d.rowid = derived_fts.rowid" + joins
-                    + " WHERE derived_fts MATCH ? AND d.account = ?" + filt
+                    + " WHERE derived_fts MATCH ? AND " + filt
                     + " ORDER BY rank, d.rowid LIMIT ?",
                     (search.fts_phrase(q_stripped), *args, limit)).fetchall()
             except sqlite3.DatabaseError as exc:
@@ -799,7 +784,7 @@ def set_claim_status(claim_id: str, status: str, *, conflicts_with: str | None =
             # 两阶段销毁之间证据行尚在，只有同账号且未立碑的原始消息能支持主张。
             evidence = con.execute(
                 "SELECT 1 FROM fact_evidence e JOIN messages m ON m.msg_key=e.msg_key"
-                f" WHERE e.claim_id=? AND m.account=? AND {search.not_tombstoned()} LIMIT 1",
+                f" WHERE e.claim_id=? AND m.account=? AND {readable.not_tombstoned()} LIMIT 1",
                 (claim_id, row["account"])).fetchone()
             if evidence is None:
                 raise errors.DerivedInputError(

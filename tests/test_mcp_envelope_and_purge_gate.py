@@ -278,36 +278,39 @@ def _tomb_db(tmp_path):
 
 
 def test_tombstone_filter_prefilters_by_chat(tmp_path):
-    from agent_wechat import search
+    from agent_wechat import readable
     con = _tomb_db(tmp_path)
-    assert search.tombstone_filter(con, "acct") == []
+    assert readable.tombstones(con, "acct") == ""
     md5 = "0" * 31 + "a"
     con.execute("INSERT INTO exclusions.excluded VALUES ('k', 'acct', ?, 0)", (md5,))
-    [cond] = search.tombstone_filter(con, "acct")
+    cond = readable.tombstones(con, "acct")
     assert cond.startswith(f"(m.chat_md5 NOT IN ('{md5}') OR NOT EXISTS")
 
 
 def test_tombstone_filter_falls_back_for_odd_md5s(tmp_path):
-    from agent_wechat import search
+    from agent_wechat import readable
     con = _tomb_db(tmp_path)
     con.execute("INSERT INTO exclusions.excluded VALUES ('k', 'acct', 'x'' OR 1=1 --', 0)")
-    assert search.tombstone_filter(con, "acct") == [search.not_tombstoned("m")]
+    assert readable.tombstones(con, "acct") == readable.not_tombstoned("m")
 
 
 def test_derived_search_translates_a_broken_exclusions_probe(monkeypatch):
     import sqlite3
 
-    from agent_wechat import derived, search
+    from agent_wechat import derived, readable
     private.HOME_DIR.mkdir(parents=True)
     with store.open():
         pass
+    hit = []
 
     def boom(*_a, **_kw):
+        hit.append(True)
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(search, "tombstone_filter", boom)
+    monkeypatch.setattr(readable, "tombstones", boom)
     with pytest.raises(errors.IndexUnavailable):
         derived.search_derived("hello", account="acct")
+    assert hit
 
 
 def test_an_index_without_tables_is_index_missing():
