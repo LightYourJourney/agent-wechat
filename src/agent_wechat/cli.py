@@ -1447,11 +1447,11 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
             dirs = "、".join(str(p) for p in res.left)
             print(f"该会话的导出物仍在盘上：{dirs}——索引库不在，本命令不会动它；"
                   "要删它得先重跑 export 把索引建回来，或手工删除。", file=sys.stderr)
+        if res.unknown:
+            print(f"判不出导出物还在不在：{'、'.join(res.unknown)}", file=sys.stderr)
         if res.blocked:
             # `--yes` 要的是「删掉」，解密出的导出物原封不动时退 0 就是「stderr 一句 + 退 0」
             # 的缺陷形态（EA-029：部分失败退 1）。
-            if res.unknown:
-                print(f"判不出导出物还在不在：{'、'.join(res.unknown)}", file=sys.stderr)
             raise errors.PurgeRefused(
                 "未删除任何文件：该会话的导出物还在盘上（或判不出来，见上）",
                 hint="先重跑 export 把索引建回来再 purge --chat，或手工删除那个目录")

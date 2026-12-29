@@ -184,17 +184,19 @@ def test_purge_chat_without_index_does_not_vouch_for_an_unplugged_disk(tmp_path,
     shard_hints.path().write_text(json.dumps({"version": 1, "entries": [
         ["/x/message_0.db", md5, "d", 1]]}))
 
-    def run() -> int:
+    def run(*yes: str) -> int:
         with pytest.raises(SystemExit) as ei:
-            cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
+            cli.main(["purge", "--chat", "小李", "--account", ACCT, *yes])
         return ei.value.code
 
-    assert run() == 1
+    assert run() == 0                          # 预览不算失败，但也得说
+    assert "导出目录现在够不着" in capsys.readouterr().err
+    assert run("--yes") == 1
     assert "导出目录现在够不着" in capsys.readouterr().err
     assert md5 in shard_hints.path().read_text()
 
     disk.mkdir()                               # 接上（里面没有这个会话）：照常清痕迹、退 0
-    assert run() == 0
+    assert run("--yes") == 0
     assert md5 not in shard_hints.path().read_text()
 
 
