@@ -100,6 +100,48 @@ def test_search_renders_self_as_me(env, capsys):
         f"mode=fts total=1\n  [{T0}] {FRIEND} 我: 今晚一起吃饭吗\n")
 
 
+def test_cut_message_text_ends_with_an_ellipsis(monkeypatch, capsys):
+    """正文被截短时要看得出来：不带标记的话，半句话会被当成对方说完了的一整句。"""
+    from agent_wechat import usecases
+
+    def body(n: int) -> str:
+        return "长" * n
+
+    def hit(n: int) -> dict:
+        return {"ts": T0, "chat_id": FRIEND, "is_self": 1, "sender_name": None, "sender_id": None,
+                "sender": "我", "content": body(n), "distance": 0.1}
+
+    monkeypatch.setattr(usecases, "recent_messages", lambda *a, **k: SimpleNamespace(
+        messages=[SimpleNamespace(ts=T0, is_self=1, content=body(n), media_hint=None)
+                  for n in (200, 201)], degraded=()))
+    for name in ("search_history", "semantic_search"):
+        monkeypatch.setattr(usecases, name, lambda *a, **k: {
+            "mode": "x", "total": 2, "hits": [hit(120), hit(121)], "degraded": []})
+    for run, limit in (
+            (lambda: cli.cmd_recent(SimpleNamespace(account=None, contact="张三", n=2)), 200),
+            (lambda: cli.cmd_search(SimpleNamespace(account=None, contact=None, query="长", n=2)), 120),
+            (lambda: cli.cmd_semantic(SimpleNamespace(account=None, contact=None, query="长", n=2,
+                                                      max_distance=None)), 120)):
+        assert run() == 0
+        whole, cut = [ln for ln in capsys.readouterr().out.splitlines() if "长" in ln]
+        assert whole.count("长") == cut.count("长") == limit
+        assert "…" not in whole and body(limit) + "…" in cut
+
+
+def test_contacts_says_when_the_list_is_cut(monkeypatch, capsys):
+    from agent_wechat import usecases
+    people = [{"username": f"user_{i:03d}", "kind": "contact", "display": f"同事{i}"} for i in range(201)]
+    monkeypatch.setattr(usecases, "contacts", lambda limit=200, **k: people[:limit])
+    args = SimpleNamespace(query="同事", account=None)
+    assert cli.cmd_contacts(args) == 0
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 200 and "200" in err and "更具体" in err
+    people.pop()
+    assert cli.cmd_contacts(args) == 0
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 200 and err == "", "刚好 200 个不算截断"
+
+
 # ---------- C1：统一错误契约（core 抛项目异常，CLI 翻转成 stderr + 退出码 1） ----------
 
 def test_main_prints_project_error_to_stderr_and_exits_1(monkeypatch, capsys):

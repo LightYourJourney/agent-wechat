@@ -7,7 +7,7 @@
 配套的不变量（EA-027）：**core 任何模块都不抛 `SystemExit`**——它不是 `Exception`
 的子类，两个适配层的兜底（`except Exception`）都接不住，逃出去会直接杀死常驻 stdio
 server。这条由源码级护栏钉住（`tests/test_errors.py::test_core_never_raises_systemexit`
-按源码文本核对，全仓唯一一处抛出点在 CLI 的退出漏斗）；适配层**不**扩到 `except
+按语法树核对整个包，唯一一处抛出点在 CLI 的退出漏斗）；适配层**不**扩到 `except
 BaseException`，否则会把 Ctrl-C 的 `KeyboardInterrupt` 一起吞成一条工具结果。
 
 所以 core 层一律抛本模块的类型，适配层用 to_payload / to_text 翻回对外形状。
@@ -145,7 +145,7 @@ class SchemaDrift(AgentWeChatError):
                       else "表不存在")
         super().__init__(
             f"微信库结构与预期不符（{capability}）：{db} 的 {table} {detail}",
-            hint=hint or "微信升级可能改变了库结构；可用 `agent-wechat inspect` 对比结构")
+            hint=hint or f"微信升级可能改变了库结构；可用 `agent-wechat inspect {db}` 对比结构")
 
 
 class SchemaMigrationError(AgentWeChatError):

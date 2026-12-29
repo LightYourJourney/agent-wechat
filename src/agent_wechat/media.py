@@ -9,9 +9,9 @@
 红线：code/aesKey/xorKey 是推导材料，视同密钥——不进日志、错误消息、repr。
 依赖方向（单向，不得反向）：**media 可以 import store；store 不得 import media**；本模块**不在顶层** import reader（reader 顶层可以 import 本模块）；唯一的反向使用是
 贴纸回源里**函数内惰性** import `reader.MessageReader` 现取原始 XML（文档化的例外，
-理由见 `sticker_cdn_urls`）。唯一的 store 调用点是视频导出的 refs 驱动归属
-（`store.media_refs_by_chat` / `count_media_refs`）——视频树是账号级的，没有索引就无从知道
-某条视频属于哪个会话（spec §4.7）。
+理由见 `sticker_cdn_urls`）。对 store 只读 `media_refs`（`media_refs_by_chat` / `count_media_refs`）：
+视频与贴纸靠它判归属——视频树是账号级的，没有索引就无从知道某条视频属于哪个会话（spec §4.7）；
+图片只用它数「消息在、本体不在」的条数。
 """
 from __future__ import annotations
 
@@ -597,7 +597,7 @@ class Counts:
     raw_only: int = 0      # voice 专属：pilk 缺失时导出原始 .slk 的数量
     decode_failed: int = 0  # voice 专属：pilk 在、但解码失败而存成 .slk 的数量（下次导出重试）
     thumb: int = 0         # video 专属：回退缩略图数量
-    skipped: int = 0       # 本次因产物**已存在**或**本轮内重复**（EA-084：同一个贴纸 md5 只取一次件）而跳过的**文件**数（有本体的视频，其缩略图不再另写，故不另计）；不吃 --limit 预算
+    skipped: int = 0       # 本次因产物**已存在**或**本轮内重复**（EA-084：同一个贴纸 md5 只取一次件）而跳过的数量：图片、语音按文件，视频、贴纸按消息引用（三条消息引用同一个已导出的视频计 3）；有本体的视频，其缩略图不再另写，故不另计；不吃 --limit 预算
     remaining: int = 0     # 撞上 --limit 后本会导出的条数（只计数，不落盘）
 
 
@@ -609,7 +609,7 @@ class MediaReport:
     sticker: Counts = field(default_factory=Counts)
     degraded: list[str] = field(default_factory=list)
     truncated: bool = False
-    out_dir: str = ""      # 实际使用的输出根（export_media 赋值；CLI/MCP 信封从这取，不重算）
+    out_dir: str = ""      # 实际写入的账号目录 `{--out}/<账号目录>`（export_media 赋值；CLI/MCP 信封从这取，不重算）
 
     def to_dict(self) -> dict:
         return {"image": {"ok": self.image.ok, "failed": self.image.failed,
@@ -1446,8 +1446,8 @@ def _export_videos(st: _ExportState, chat_ids: list[str],
     #   `out_root/{chat_md5}/video/{月}/`。
     # - 没给（`con=None`）→ 退回**账号级枚举**（下面的实现，本任务之前唯一的路）：整个调用
     #   只枚举一次，恰好一个会话时才归属；多会话无从归属——按会话循环会把同一批文件重复
-    #   写进 N 个目录、计数翻 N 倍。用例层只在**索引打不开**时走到这里（并带一条 degraded
-    #   公告）；tests/test_media.py 的 15 处直接调用是这条路的回归网。
+    #   写进 N 个目录、计数翻 N 倍。用例层走不到这里（索引打不开时它把视频整个摘掉，并带一条
+    #   degraded 公告）；留给不带索引直接调 `export_media` 的场合，tests/test_media.py 是它的回归网。
     if con is not None:
         _export_videos_from_refs(st, chat_ids, con)
     else:

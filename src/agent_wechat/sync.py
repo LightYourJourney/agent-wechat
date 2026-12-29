@@ -143,7 +143,7 @@ def _sync_lock() -> Iterator[None]:
         except OSError as exc:
             raise errors.SyncBusy(
                 "另一个同步正在运行",
-                hint="等它结束后重试；终态可用 `agent-wechat doctor` 查看") from exc
+                hint="等它结束后重试；终态可用 `agent-wechat doctor --account <账号>` 查看") from exc
         try:
             yield
         finally:

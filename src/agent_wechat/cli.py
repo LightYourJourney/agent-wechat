@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 def _need_confirm(contact: str, nc: usecases.NeedConfirm) -> int:
     """消歧输出（recent/search/export/semantic 四处一致，策略见 usecases）：
 
-    候选列表（含 kind，与 MCP 的 need_confirm 同形）打到 stdout，一行说明打到
+    候选列表（含 kind，与 MCP 的 need_confirm 里每个候选同形）打到 stdout，一行说明打到
     stderr，退出码 1。stdout 保持可被脚本直接 json 解析。
     """
     print(json.dumps([c.to_dict() for c in nc.candidates], ensure_ascii=False))
@@ -266,10 +266,18 @@ def _shorten(v: object, limit: int = 80) -> str:
     return s[:limit] + "…" if len(s) > limit else s
 
 
+_CONTACTS_SHOWN = 200
+
+
 def cmd_contacts(args: argparse.Namespace) -> int:
     from . import usecases
-    for c in usecases.contacts(query=args.query, account=args.account, scope=UNRESTRICTED):
+    # 多取一个只为知道后面还有没有：列满了不说，会被当成「就这些」
+    found = usecases.contacts(query=args.query, limit=_CONTACTS_SHOWN + 1, account=args.account,
+                              scope=UNRESTRICTED)
+    for c in found[:_CONTACTS_SHOWN]:
         print(f"{c['username']:<32} {c['kind']:<9} {c['display']}")
+    if len(found) > _CONTACTS_SHOWN:
+        print(f"提示：只列了前 {_CONTACTS_SHOWN} 个，后面还有；换一个更具体的词再查", file=sys.stderr)
     return 0
 
 
@@ -282,7 +290,7 @@ def cmd_recent(args: argparse.Namespace) -> int:
     for m in res.messages:
         who = "我" if m.is_self else (m.sender_name or m.sender_id or "?")
         body = m.content or m.media_hint or ""
-        print(f"[{m.ts}] {who}: {body[:200]}")
+        print(f"[{m.ts}] {who}: {_shorten(body, 200)}")
     _render_degradations(res.degraded)
     return 0
 
@@ -357,7 +365,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     print(f"mode={res['mode']} total={res['total']}")
     for h in res["hits"]:
         who = "我" if h["is_self"] else (h["sender_name"] or h["sender_id"] or "?")
-        print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
+        print(f"  [{h['ts']}] {h['chat_id']} {who}: {_shorten(h['content'] or '', 120)}"
               f"{_matched_suffix(h)}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
     if not res["hits"]:
@@ -627,7 +635,7 @@ def cmd_semantic(args: argparse.Namespace) -> int:
     print(f"mode={res['mode']} total={res['total']}")
     for h in res["hits"]:
         who = "我" if h["is_self"] else h["sender"]
-        print(f"  [{h['ts']}] {h['chat_id']} {who}: {(h['content'] or '')[:120]}"
+        print(f"  [{h['ts']}] {h['chat_id']} {who}: {_shorten(h['content'] or '', 120)}"
               f"  distance={h['distance']:.4f}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
     if not res["hits"]:
@@ -728,8 +736,8 @@ def cmd_media_locate(args: argparse.Namespace) -> int:
     """按消息列出媒体归属。与 MCP get_message_media 同一个用例，只是渲染成人类可读。
 
     `--out` 只参与 `exported` 的判定（要与导出时用的那个一致）。**不写微信目录、不写
-    `--out`、不联网**；但语音本体的判定要解密 `media_*.db`，明文只在 `~/.agent-wechat/tmp/`
-    短暂存在（用后即焚，见 SECURITY.md）。
+    `--out`、不联网**；但语音本体的判定要解密 `media_*.db`，快照只在 `~/.agent-wechat/tmp/`
+    短暂存在（默认是密文，CLI 后端才有明文；用后即焚，见 SECURITY.md §4）。
     """
     from . import usecases
     keys = usecases.split_csv("--keys", args.keys)
@@ -848,20 +856,21 @@ def cmd_chat_export(args: argparse.Namespace) -> int:
 
 
 def cmd_chat_index(args: argparse.Namespace) -> int:
-    """列出已导出的会话，写 `{--out}/index.html`。
+    """列出已导出的会话，写 `{--out}/<账号目录>/index.html`。
 
     **一个产物都没有时不写空壳页面、也不是错误**：印一句提示、退出码 0 —— 用户只是还没
     导过任何会话。写一张 0 行的页面会把「还没导过」与「索引页坏了」弄得一模一样。
+    降级说明这时也要印：旧布局的产物可能还在盘上，不提就像是丢了。
     """
     from . import usecases
     res = usecases.chat_index(out_dir=args.out, account=args.account)
     if res.file is None:
         print("没有已导出的会话；先运行 `chat export`")
-        return 0
-    # 措辞刻意不用「已索引」：`chats` 数的是**磁盘上的产物**（含索引里查不到的那些，
-    # 页面那一行自己写着「索引里没有这个会话」）——同一屏两句话的「索引」不能是两个意思。
-    print(f"已导出的会话：{res.chats} 个")
-    print(f"产物：{res.file}")
+    else:
+        # 措辞刻意不用「已索引」：`chats` 数的是**磁盘上的产物**（含索引里查不到的那些，
+        # 页面那一行自己写着「索引里没有这个会话」）——同一屏两句话的「索引」不能是两个意思。
+        print(f"已导出的会话：{res.chats} 个")
+        print(f"产物：{res.file}")
     _render_degradations(res.degraded)
     return 0
 
@@ -1088,7 +1097,8 @@ def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
               f"{'未知':<4} 不属于任何已知产物")
     for q in plan.leftovers:
         print(f"  {'all':<7} {q}  {'—':>10}  {'敏感':<4} 上次 --all 中途被打断留下的改名目录")
-    # 排除清单是**唯一一个删了就不可重建**的产物，spec §4.1③ 要求计划表为它单列一句。
+    # 排除清单是**删了就不可重建**的独立文件，spec §4.1③ 要求计划表为它单列一句
+    # （`index.db` 里不可重建的人工记录见下面的 `plan.manual`）。
     # 判据是 `Artifact.unrebuildable`——「不可重建」这条事实的结构化出处
     # （`purge.known_artifacts` 声明它），不是这里的文案、也不是按路径现推：文案是本函数
     # 渲染出来的东西，拿它当判据等于自己给自己出题。含不含天然分开了两条路：`--all`
@@ -1740,7 +1750,7 @@ def build_parser() -> argparse.ArgumentParser:
     esp.add_argument("--account")
     esp.set_defaults(fn=cmd_chat_export)
 
-    isp = csp.add_parser("index", help="列出已导出的会话，生成 {--out}/index.html 索引页")
+    isp = csp.add_parser("index", help="列出已导出的会话，生成总目录页 {--out}/<账号目录>/index.html")
     # 与 `chat export` 同根：索引页链到的是**同一个 --out** 下的会话产物。
     isp.add_argument("--out", default=None,
                      help="输出根（默认 $AGENT_WECHAT_HOME/media，与 chat/media export 同根）；总目录页写在其下的 acct-<账号哈希>/ 里")

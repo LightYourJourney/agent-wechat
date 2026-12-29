@@ -33,7 +33,7 @@ _INSTRUCTIONS = "\n".join((
     "遇 need_confirm 让用户选候选，按 username 重试，勿猜。account 默认当前账号（build_vector_index 例外，默认全部）。",
     "error 按 hint 处理。degraded 列出受限能力及影响。空字段省略，source_deleted 表示微信已删、索引仍有。"
     "AGENT_WECHAT_DENY 会话不返回内容，点名拒读。",
-    "返回 truncated=true 表示没取全（体积预算或条数上限）：按 next_before_ts / next_offset / next_cursor（连同原参数）续取，或照 hint 缩小范围，不要当作已取全。",
+    "truncated=true，或带 next_before_ts / next_offset / next_cursor，都表示没取全（体积预算或条数上限）：把它连同原参数传回续取，或照 hint 缩小范围，不要当作已取全。",
     "检索、上下文和媒体依赖索引，空库需 export_full_history。仅查询时不要自行导出或重建。",
     "检索命中或非文字消息的 msg_key（<会话前缀>:<local_id>:<create_time> 或 | 分隔长键）原样交给上下文、媒体、解析工具。"
     "最近消息按天分组，里面的文字消息没有键，用 get_message_context(contact,at=组的 date + 空格 + 条目的 when)。"
@@ -356,7 +356,7 @@ def _cursor_at(msg_key: str, ts: int, offset: int = 0) -> str:
 def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = None,
                         account: str | None = None, cursor: str | None = None) -> dict:
     """读个人或群聊近况、拟回复，按时间正序。只问最后一句先取 5 条，简短概括先取 15 条，不足再往前翻。
-    messages 按天分组 [{date, messages}]，组内 when 为 HH:MM，另有 sender（我=自己；私聊对方的省略，即 display）、content。非文字另有 type、msg_key 和 [image] 等提示。
+    messages 按天分组 [{date, messages}]，组内 when 为 HH:MM，另有 sender（我=自己；私聊对方的省略，即 display）、content，群消息带 sender_id。非文字另有 type、msg_key 和 [image] 等提示。
     before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新。"""
     res = usecases.recent_messages(contact, limit=limit, account=account, before_ts=before_ts,
                                    cursor=cursor, whole_second=True)
@@ -444,7 +444,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
                    cursor: str | None = None) -> dict:
     """按精确子串搜完整原文（支持单字），从新到旧。只需片段、会话统计或语义用 search_messages。
     hits 含 msg_key、when、sender_name（我=自己）、content、snip 等。群消息可带 sender_id，系统与撤回带 msg_type。降级时名字可能是 wxid。
-    不限 contact 的首页另有 chats、chat_hits、chats_complete（含义同 search_messages）。仅引用或转发子消息命中带 matched_in。
+    不限 contact 时另有 chats，首页还有 chat_hits、chats_complete（含义同 search_messages）。仅引用或转发子消息命中带 matched_in。
     传 before_ts=next_before_ts 整秒续搜，不重不漏。"""
     res = usecases.search_history(query, contact=contact, limit=limit, account=account,
                                   before_ts=before_ts, cursor=cursor,
@@ -510,7 +510,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
                     offset: int = 0, account: str | None = None,
                     max_distance: float | None = None) -> dict:
     """按意思找完整原文。精确词用 search_history，片段用 search_messages(mode=semantic)。
-    需 uv sync --extra semantic 和 build_vector_index。hits 含 when、sender、content、msg_key、distance（余弦距离，越小越近），限定 contact 时 chat_id、display 在顶层。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
+    需 uv sync --extra semantic 和 build_vector_index。hits 含 when、sender、content、msg_key、distance（余弦距离，越小越近），群消息带 sender_id。限定 contact 且有命中时 chat_id、display 在顶层。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
     res = usecases.semantic_search(query, contact=contact, limit=limit, account=account,
                                    offset=offset,
                                    max_distance=max_distance)

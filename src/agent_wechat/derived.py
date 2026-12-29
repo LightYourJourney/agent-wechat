@@ -316,8 +316,8 @@ def _insert(con: sqlite3.Connection, *, row: sqlite3.Row, kind: str, text: str,
     """写一条派生文本；**源消息已不在或已被排除时不写**，返回是否写入。
 
     判据与写入是**同一条语句**（`INSERT … SELECT … WHERE`）：识别引擎单条最长跑 60s，
-    调引擎之前那次 `is_excluded` 管不到这段窗口——`purge --chat` 在窗口里完成的话
-    （本命令不登记任务，purge 的闸门看不见它），被删图片的 OCR 正文会被写回来。
+    调引擎之前那次 `is_excluded` 管不到这段窗口。`ingest` 登记了任务、`purge --chat` 会避开它，
+    但登记表可以被手工删掉（TROUBLESHOOTING §2.7），而漏判一次就是把已销毁图片的 OCR 正文写回来。
     """
     cur = con.execute(
         "INSERT INTO derived_text(derivation_id, msg_key, account, chat_id, kind,"
@@ -766,8 +766,9 @@ def set_claim_status(claim_id: str, status: str, *, conflicts_with: str | None =
         if status != current and status not in _TRANSITIONS.get(current, set()):
             raise errors.DerivedInputError(
                 f"不能从 {current} 迁到 {status}",
-                hint="允许：candidate→confirmed/retracted/disputed；"
-                     "confirmed→retracted/disputed；retracted/disputed→confirmed")
+                hint="允许：" + "；".join(
+                    f"{a}→{'/'.join(s for s in CLAIM_STATUSES if s in to)}"
+                    for a, to in _TRANSITIONS.items()))
         if status in ("confirmed", "disputed"):
             # 两阶段销毁之间证据行尚在，只有同账号且未立碑的原始消息能支持主张。
             evidence = con.execute(

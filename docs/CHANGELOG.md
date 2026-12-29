@@ -23,6 +23,12 @@
     「派生数据读写失败：…」「派生文本检索失败：…」都并进来，工作台的「索引库不存在」改成「本地索引还不存在」。写入失败仍各说各的事
     （「派生数据写不进去：…」「appmsg 回填写不进去：…」），提示同一份。
   - 派生文本与事实记忆写入失败、派生文本检索失败时，报错里密钥形态的长串同样遮掉，不再原样带出。
+  - 命令行 `recent` / `search` / `semantic` 的正文被截短时以 `…` 结尾；`contacts` 超过 200 个时在 stderr 说明只列了前 200 个。
+  - `chat index` 没有可列的会话时也提示旧布局产物还在盘上。
+  - 几处提示补全：微信库结构对不上时给出能照抄的 `agent-wechat inspect <库>`；事实主张不能迁移时列全允许的迁移；
+    同步被占用时的 `doctor` 带上 `--account`；会话导出缺 appmsg 内容时说清哪些回填也补不出来。
+  - MCP：server instructions 写明带 `next_*` 也表示没取全；`search_history` 的 `chats` 每页都有、`semantic_search` 没有命中时
+    顶层不带 `chat_id`、群消息带 `sender_id`，三处工具说明改成实际行为。
 - **架构**：
   - 读取范围（`AGENT_WECHAT_DENY`）收成一个值 `scope.ReadScope`，读取接口没传就按环境变量限制，只有显式传
     `UNRESTRICTED` 才不限（[ADR-0007](adr/0007-read-scope-defaults-to-restricted.md)）。删除 `retrieval.denied_chat_ids` /

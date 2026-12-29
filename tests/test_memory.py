@@ -47,8 +47,12 @@ def test_status_machine_distinguishes_confirmed_retracted_disputed(tmp_path, mon
 
     confirmed = derived.set_claim_status(a["claim_id"], "confirmed", now=10)
     assert confirmed["status"] == "confirmed"
-    with pytest.raises(errors.DerivedInputError):
+    with pytest.raises(errors.DerivedInputError) as ei:
         derived.set_claim_status(a["claim_id"], "candidate"), "确认后不能退回候选"
+    # hint 列出的迁移要与判据是同一份：漏掉的那几条会让人以为走不通
+    for src, dsts in derived._TRANSITIONS.items():
+        listed = next(p for p in ei.value.hint.removeprefix("允许：").split("；") if p.startswith(src + "→"))
+        assert set(listed.partition("→")[2].split("/")) == dsts, listed
 
     disputed = derived.set_claim_status(a["claim_id"], "disputed",
                                         conflicts_with=b["claim_id"], now=11)

@@ -7,8 +7,8 @@
 **单文件自包含**：CSS 内联在 `<style>` 里，不引任何外部资源（无 CDN、无字体、无脚本）。
 媒体以**相对路径**引用同级的既有媒体树，**不 base64 内联**——乙的实测理由：产物体积会爆。
 
-**相对路径的契约（T9 必须照此接线）**：`view.out_dir` 是**本会话的媒体树根**
-`{--out}/{chat_md5}`，其下并列 `image/` / `voice/` / `video/` 与甲新增的 `chat/`；
+**相对路径的契约**：`view.out_dir` 是**本会话的媒体树根**
+`{--out}/<账号目录>/{chat_md5}`，其下并列 `image/` / `voice/` / `video/` 与甲新增的 `chat/`；
 产物写在 `chat/` 子目录里，于是默认 `media_prefix=".."` 恰好从 `chat/` 回到那个根，
 得到 `../image/2026-09/x.jpg`。**传错层级不会报错，只会让所有媒体引用静默 404**，
 故 `test_media_src_is_relative_to_the_session_media_root` 把这个字符串钉住。

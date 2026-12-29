@@ -21,8 +21,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class MediaExportResult:
-    """media_export 的成功返回（CLI 与 MCP 共用，T7 消费）。out_dir 取自 report——
-    实际使用的输出根（--out 省略时是 HOME_DIR/media），由 export_media 赋值，不重算。"""
+    """media_export 的成功返回（CLI 与 MCP 共用）。out_dir 取自 report——实际写入的账号目录
+    `{--out}/<账号目录>`（--out 省略时是 HOME_DIR/media），由 export_media 赋值，不重算。"""
 
     chat_id: str
     out_dir: str

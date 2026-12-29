@@ -272,8 +272,8 @@ def transfer_fields(t: Transfer) -> list[str]:
 def media_src(path: str, out_dir: str, prefix: str) -> str:
     """媒体绝对路径 → 产物里的相对引用。契约见两个模板的模块头。
 
-    `out_dir` 是**本会话的媒体树根**（`{--out}/{chat_md5}`），产物写在它的 `chat/` 子目录里，
-    故缺省 `prefix=".."` 恰好解出 `../image/2026-09/x.jpg`；传成 `--out` 本身会**多一级**，
+    `out_dir` 是**本会话的媒体树根**（`{--out}/<账号目录>/{chat_md5}`），产物写在它的 `chat/` 子目录里，
+    故缺省 `prefix=".."` 恰好解出 `../image/2026-09/x.jpg`；传成它的上级会**多一级**，
     `<img>` 照常渲染但打不开（静默 404）。
 
     裁剪用 `os.path.relpath`（纯词法，**不解析符号链接**：媒体目录可能是软链，解析后算出来的

@@ -1,6 +1,7 @@
 """排除清单：被用户删掉的会话里那批消息的墓碑。**不可重建的独立文件**（`index.db` 里另有人工记录，见 retention.py）。
 
-四条复活路径的取舍见下方约定。
+会把已销毁内容写回来的路径有五条（导出、`media rebuild-refs`、`appmsg rebuild`、`extras rebuild`、名册重建），
+每一条都在写入的同一事务里查它。
 
 两条不可违反的约定：
 - 路径**调用时求值**（`path()`），绝不做模块常量——purge 的红线 fixture 靠 monkeypatch

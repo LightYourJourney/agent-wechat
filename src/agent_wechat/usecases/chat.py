@@ -156,7 +156,7 @@ def account_status(account: str | None = None) -> dict:
 def contacts(query: str = "", limit: int = 200,
              account: str | None = None, offset: int = 0,
              scope: ReadScope | None = None) -> list[dict]:
-    """联系人模糊搜索。limit 默认 200 是 reader 的默认值：MCP 传 20，CLI 不传。
+    """联系人模糊搜索。limit 默认 200 是 reader 的默认值：MCP 传 20，CLI 传「显示上限 + 1」。
     offset：跳过前面多少条（MCP 截断后续取用；负数按 0）。
 
     `scope`（读取范围，省略 = 按 `AGENT_WECHAT_DENY`）：排除不许读的联系人，在分页之前过滤
@@ -548,8 +548,8 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
         if missing:
             degraded.append(Degradation(
                 capability="msg_parts", db="index.db", table="msg_parts", missing_columns=(),
-                effect=f"{missing} 条 appmsg 没有 msg_parts（导出写入之前入库的历史，或载荷为空），"
-                       "会显示成 `[appmsg: 标题]`；运行 `agent-wechat appmsg rebuild` 补齐",
+                effect=f"{missing} 条 appmsg 没有 msg_parts，会显示成 `[appmsg: 标题]`；导出写入之前入库的历史"
+                       "运行 `agent-wechat appmsg rebuild` 补齐，跑过仍没有的是载荷为空、解不开或被拒的",
                 drift=False))
 
         view = chatview.build(
@@ -786,9 +786,8 @@ class ChatIndexResult:
     （用户还没导过），但**也不写一张空壳页面**——「共 0 个会话」的页面与「索引页坏了」
     在用户眼里一模一样，空产物比没有产物更难分辨。
 
-    `degraded` **今天没有生产者，恒为 `()`**：本用例没有任何降级来源（不构造 reader，索引
-    读不了是抛 `IndexUnavailable` 而不是降级；「索引里查不到某个会话」是逐行呈现）。保留它是
-    因为它是四个结果 dataclass 的**统一信封形状**——CLI/MCP 对所有结果一视同仁地读它。
+    `degraded` 只有一个来源：导出根下还有旧布局（没有账号目录那一层）的产物。索引读不了是抛
+    `IndexUnavailable` 而不是降级；「索引里查不到某个会话」是逐行呈现。
     """
 
     out_dir: str

@@ -24,7 +24,7 @@ appmsg 的链接过**两道**判据：`chat_text.url_is_safe`（与 HTML、朋�
 ——换行 / 空格 / `)` 这几种形态是修轮 2 才堵上的（见 `_md_dest_ok`）。
 
 **相对路径的契约（与 HTML 侧逐字一致）**：`view.out_dir` 是**本会话的媒体树根**
-`{--out}/{chat_md5}`，产物写在它的 `chat/` 子目录里，于是默认 `media_prefix=".."`
+`{--out}/<账号目录>/{chat_md5}`，产物写在它的 `chat/` 子目录里，于是默认 `media_prefix=".."`
 恰好回到那个根。传错层级不会报错，只会让引用静默断掉。
 
 **与 `chat_html` 共用的措辞与纯函数全在 `chat_text`**（时间格式化、媒体相对路径、四态文案、
@@ -95,13 +95,11 @@ def _md_dest_ok(url: str) -> bool:
     """这个 URL 能**原样**写进 `](…)` 吗——问的不是「它是不是一个安全的 URL」。
 
     安全与否是 `chat_text.url_is_safe` 的事（与 HTML 侧共用）；这里问的是「把它原样拼进
-    目的地之后，**目的地在哪结束**还由我们说了算吗」。两者会分叉，实测三条：
-      · `urlsplit` 会**静默删掉** `\\t` `\\r` `\\n` 再解析（CPython 的
-        `_UNSAFE_URL_BYTES_TO_REMOVE`），于是 `url_is_safe` 压根看不见它们，而产物里落的是
-        **带真换行**的字符串——`[点我](https://ok.example/promo<换行>![](http://evil/x))`，
-        pandoc 的 gfm 与 commonmark **都**渲染出 `<img src="http://evil/x" />`（实测）；
-      · `)` 直接终止目的地、空格亦然，其后的 `![](...)` 就落回正文（同上，两种 reader 都实测出图）；
-      · 载具是真的：appmsg 的 `<url>` 值经 `appmsg.parse` 原样带出（凭据过滤不拦它）。
+    目的地之后，**目的地在哪结束**还由我们说了算吗」。两者会分叉（载具是真的：appmsg 的 `<url>`
+    值经 `appmsg.parse` 原样带出，凭据过滤不拦它），实测两条：
+      · `)` 直接终止目的地，其后的 `![](http://evil/x)` 就落回正文，pandoc 的 gfm 与 commonmark
+        **都**渲染出图。换行与空格同样会终止它——那两类 `url_is_safe` 已经先拒了，这里仍列着，
+        本函数不靠调用次序成立；
       · CommonMark 会**解码**目的地里的 HTML 实体：`https://evil.example&sol;@mp.weixin.qq.com/s/abc`
         在 `url_is_safe` / `link_host` 眼里主机是 mp.weixin.qq.com，渲染后却是
         `https://evil.example/@…`（pandoc gfm / commonmark 实测）——含实体形态的一律判否。

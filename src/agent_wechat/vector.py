@@ -1905,7 +1905,7 @@ def ann_residue(con: sqlite3.Connection, account: str) -> list[pathlib.Path]:
 
 def _ann_note(why: str | AnnReason) -> dict:
     return {"capability": ANN_NOTE_CAPABILITY,
-            "effect": f"全局语义检索没用上近似索引（{why}）；本次改走精确扫描，结果不变、只是更慢"}
+            "effect": f"全局语义检索没用上近似索引（{why}）；本次改走精确扫描，结果完整、只是更慢"}
 
 
 def _with_last_error(con: sqlite3.Connection, account: str, why: AnnReason) -> str:

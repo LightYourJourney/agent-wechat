@@ -150,7 +150,8 @@ def known_artifacts() -> tuple[Artifact, ...]:
         # 翻页提示缓存读-改-写的跨进程锁（0 字节），同 tasks.lock_file 那条
         Artifact(None, reader.hints_lock_file(), "file", False, "无"),
     ]
-    # 唯一一个删了就不可重建的产物：它没了，被删的内容下次导出就全回来了（spec §4.1③）。
+    # 删了就不可重建的独立文件：它没了，被删的内容下次导出就全回来了（spec §4.1③）。
+    # `index.db` 里另有不可重建的人工记录，那一笔由 `retention.inventory` 数、计划表单独列。
     # 它也是 WAL（`store.exclusions_db_paths`）：`-wal` / `-shm` / `-journal` 列为已知产物
     # （`--all` 不把它们当来历不明的散落条目），同级敏感（`-wal` 里可能有还没 checkpoint 的
     # 墓碑）；「不可重建」这一句仍只挂在基库上——计划表据它单列一次，文件族是同一份清单。
@@ -1839,7 +1840,7 @@ def forget_chat_traces(chat_ids: Iterable[str], accounts: Iterable[str] | None =
     走 tasks 自己的锁与合并式落盘，只删已结束的——在飞的任务由 purge 的闸门挡掉。
     失败不抛（同总目录页）：核查会把还在的记录列进 leftover。
     翻页提示缓存里也有该会话的 md5（与 `media/<md5>/` 的目录名同级敏感）：剔掉它的条目。
-    `forget_hints` 自己不抛（读不出来时整个文件删掉）。
+    `forget_hints` 自己不抛（读不出来时写一张空表，写不回去时整个文件删掉）。
 
     `accounts`（01-C）：只剔这些账号的任务记录——单账号清理不动别的账号的导出记录；
     记录里没有账号字段的照旧剔。`None` = 不分账号。翻页提示缓存是纯缓存、不分账号，照剔。

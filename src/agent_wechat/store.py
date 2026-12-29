@@ -315,7 +315,7 @@ CREATE TABLE IF NOT EXISTS messages (
     ts          INTEGER NOT NULL,
     msg_type    INTEGER NOT NULL,          -- local_type & 0xffffffff
     sender_id   TEXT,                      -- 发送者 username（Name2Id 解析）
-    sender_name TEXT,                      -- 群聊时从 content 前缀解析的显示名
+    sender_name TEXT,                      -- 群聊时从 content 前缀解析的发送者 username（显示名在 display_names）
     is_self     INTEGER NOT NULL DEFAULT 0,
     content     TEXT,                      -- 展示用正文：文本是真文本，appmsg 是 "[appmsg: 标题]"（原始 XML 在 msg_parts.raw_xml）
     media_hint  TEXT,                      -- 非文本类型的简述
@@ -2154,7 +2154,7 @@ def upsert_msg_parts(con: sqlite3.Connection,
 
     `aux`（v13）：`{msg_key: (kind, text) 或 None}`——辅助检索文本，**与载荷同一事务**替换
     （None = 这条没有可索引的文字，旧的删掉）；被排除的 key 两样都不写。不给（None）时不碰
-    辅助文本（只有测试夹具这样调）。引用原文真的变了就投递重嵌（不看向量水位线：在飞的构建可能已读过旧文本，
+    辅助文本（只有测试夹具这样调）。引用原文真的变了（第一次写进来也算）就投递重嵌（不看向量水位线：在飞的构建可能已读过旧文本，
     与正文触发器同口径；`doc_text` 含引用原文，见 `vector.doc_text`）。
     """
     return _upsert_unexcluded(

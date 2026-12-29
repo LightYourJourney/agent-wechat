@@ -921,6 +921,19 @@ def test_chat_index_cli_on_empty_out_dir_is_not_an_error(tmp_path, capsys):
     assert "没有已导出的会话" in out and "chat export" in out
 
 
+def test_chat_index_cli_mentions_the_old_layout_when_it_lists_nothing(tmp_path, capsys):
+    """只剩旧布局产物时，光说「没有已导出的会话」会让人以为以前导出的东西丢了。"""
+    from agent_wechat import cli
+    old = tmp_path / "out" / ("a" * 32) / "chat"
+    old.mkdir(parents=True)
+    (old / "index.html").write_text("x", encoding="utf-8")
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["chat", "index", "--out", str(tmp_path / "out"), "--account", "acct_ab12"])
+    assert ei.value.code == 0
+    out, err = capsys.readouterr()
+    assert "没有已导出的会话" in out and "旧布局" in err
+
+
 def test_chat_index_cli_prints_the_artifact_path(con, chat_env, capsys):
     """成功路径：条数与产物路径都要印出来（用户照着打开）。
 

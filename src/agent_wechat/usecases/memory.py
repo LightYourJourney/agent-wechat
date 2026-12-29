@@ -196,11 +196,9 @@ def msgextra_rebuild(account: str | None = None,
     """全量重扫微信库回填 `msg_extras`（EA-041）。幂等；**只写 msg_extras**——
     不碰 messages / FTS / 向量 / 水位线 / msg_parts。
 
-    **为什么是一条独立命令而不是并进 `chat export`**：与 `appmsg rebuild` / `media
-    rebuild-refs` 同一个理由（`cli.py` 那张「谁写谁」的表）——导出链每多写一张表，
-    就多一个「导出到一半失败留下半张表」的形态；而这三张旁路表都是**可重算**的，
-    让它们各自有一条显式的、幂等的回填入口更省事。历史行也借此可补（原始 XML 只在
-    微信库里，导出时不解压 48/42）。
+    **为什么是一条独立命令**：导出不写 `msg_extras`（它解压得出 48/42 的原始 XML，但只留展示用的
+    一句话），新到的位置 / 名片与历史一样要跑本命令才有结构化载荷。这张表是**可重算**的，
+    一条显式的、幂等的回填入口就够，不必让每次导出多写一张表。
 
     计数的分母（与 `media_rebuild_refs` / `appmsg_rebuild_parts` 同款）：
       · `extras` = **实际落库**的条数（缓冲数 − 被排除清单挡下的）；被挡下的行一条都不落库
@@ -266,7 +264,7 @@ def appmsg_rebuild_parts(account: str | None = None,
                          ) -> dict:
     """全量重扫微信库回填 msg_parts（spec §4.1）。幂等；**只写 msg_parts 与它的辅助检索文本**
     （`msg_aux_text`，v13：引用原文 / 合并转发子消息正文）——不碰 messages / messages_fts / 水位线。
-    引用原文变了的、已嵌过向量的消息会进重嵌队列（`store.upsert_msg_parts`），向量本身不动。
+    引用原文变了（第一次写进来也算）的消息会进重嵌队列（`store.upsert_msg_parts`），向量本身不动。
 
     第十轮起**导出也写 msg_parts**（`export.run_export`，同一个 `appmsg.to_part`）：本命令留给
     存量历史（导出写 msg_parts 之前就进了索引的 appmsg），以及刷新引用回指（`ref_msg_key`）
