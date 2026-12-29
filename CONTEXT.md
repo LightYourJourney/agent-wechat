@@ -11,7 +11,7 @@
 ## 账号目录（artifact namespace）
 导出产物里的账号级目录名 `acct-<16 位 hex>`（账号名的哈希，稳定、不含 wxid 明文）：`media/<账号目录>/<会话md5>/…`、
 `moments/<账号目录>/…`。**与上面的「账号」（微信自己的数据目录名）不是一个东西。** 路径规则唯一来源 `artifacts.py`；
-ADR-0004 之前的 `media/<会话md5>/` 等布局叫**旧布局产物**——归属不明，导出与定位只识别与提示、不读不改；只有 `purge --media` / `--all` / `--all-accounts` 会删。
+ADR-0004 之前的 `media/<会话md5>/` 等布局叫**旧布局产物**——归属不明，导出与定位只识别与提示、不读不改；只有 `purge --media` / `--moments` / `--all` 与 `purge --chat … --all-accounts` 会删。
 出处：`artifacts.py`、[ADR-0004](docs/adr/0004-account-scoped-artifacts.md)。
 
 ## 索引状态（index_state）
@@ -124,7 +124,8 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 ## 复合游标（composite cursor）
 `search_history` / `get_message_context` / `get_recent_messages` 在同一秒、一整分钟的目标或单条消息正文超出篇幅预算时给的 `next_cursor`
 （`h2.` 前缀，末尾带校验和）：编码时间线全序键 `(ts, local_id, msg_key)` 与这条消息正文已给出的字符数，语义是「下一个要给的位置
-（含）」。页尾在秒边界时仍用 `next_before_ts`；游标只在页首整秒自己放不下时出现，页带 `over_budget: true`。
+（含）」。页尾在秒边界时仍用 `next_before_ts`；游标只在页首整秒自己放不下（页带 `over_budget: true`）、
+或 `get_message_context` 的 `at` 那一分钟多于 50 条时出现。
 出处：`usecases/retrieve.py`（`Position` / `encode_cursor` / `decode_cursor`）、
 [ADR-0005](docs/adr/0005-same-second-pagination.md)。
 
@@ -161,7 +162,7 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 ## 任务注册表（tasks）
 长任务与互斥任务的内存记录 + `~/.agent-wechat/tasks.json` 持久化（通过独立锁文件 `tasks.json.lock`
 每次操作跨进程重读合并写回，重启后 `get_task_status` 仍答得上来）。`rows` 有**两个写入方**：运行中
-`tasks.update(rows=)` 写进度（本轮已处理行数，单调递增；**尽力而为**——注册表写不进去只丢这一次上报，不中止 runner、不把已提交的任务记成失败），跑完由 runner 返回值覆盖为终值。`_harvest()`
+`tasks.update(rows=)` 写进度（导出是本轮新插入的行数，向量是已嵌入的行数；单调递增；**尽力而为**——注册表写不进去只丢这一次上报，不中止 runner、不把已提交的任务记成失败），跑完由 runner 返回值覆盖为终值。`_harvest()`
 按 PID 存活（`pid_alive`）、进程启动时刻（防 PID 复用）与 24 小时心跳过期把死掉的 `running` 收割为
 `failed`（无 `interrupted` 枚举值），不会误杀另一进程正在跑的任务。注册表文件读不出来（损坏 / 权限）时 `status()` 抛 `HomeUnavailable`，不答「空 / 未知任务」（文件缺失才是空表）。收尾写盘失败时终态（runner 成功就是 `done` 并保留 `rows`）先记在本进程内存里，
 本进程下一次 `status()` / `running()`（`get_task_status` 走这里）、任何注册表写入或（常驻 MCP 进程）任何一次工具调用时补写落盘。**登记分两处**：读取 / 导出类用例（`export` / `vector` / `media_export` / `chat_export` /
@@ -171,7 +172,7 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 `tasks.json` 的锁）同锁，并先于数据目录与索引库的首次触碰（「先登记、再碰」），放到入口层会在两者之间留出窗口，且 CLI / MCP / WebUI 各入口
 都要各登记一遍。同步执行的写盘工作（`media_export` / `chat_export` / `moments_export` / `chat_index` /
 `cli_export` / `cli_vector` / `rebuild` / `sync` / `derived_ingest` / `derived_edit` / `derived_delete` /
-`memory_add` / `memory_status` / `memory_delete`）经 `tasks.claim` 登记在飞记录，每 10 分钟自刷心跳（退出时删记录失败，就把 `done` / `failed` 终态记进上面那份内存待补写，不让常驻进程名下的 `running` 残留挡住销毁类 24 小时）；销毁类（`purge` /
+`memory_add` / `memory_status` / `memory_delete` / `manual_import`）经 `tasks.claim` 登记在飞记录，每 10 分钟自刷心跳（退出时删记录失败，就把 `done` / `failed` 终态记进上面那份内存待补写，不让常驻进程名下的 `running` 残留挡住销毁类 24 小时）；销毁类（`purge` /
 `purge_chat`）与它们**双向互斥**——一方在跑时另一方拒绝开始。出处：`tasks.py`、`usecases/chat.py`、`usecases/retrieve.py`、`usecases/foreground.py`（`cli_export` / `cli_vector`）、`usecases/memory.py`（`rebuild`）、`usecases/moments.py`（`moments_export`）。
 
 ## 源库删除标记（source_gone）

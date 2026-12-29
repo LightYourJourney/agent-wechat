@@ -258,7 +258,7 @@ def container_verdict(p: str | pathlib.Path) -> bool | None:
       再拼一段就能回到容器里；口径是「宁可错拒一个上级，也不留可达路径」。
 
     判据是**解析后**的路径：`Path.resolve(strict=False)` 展开 `..`、跟随符号链接，相对
-    路径按**进程 CWD** 展开（`resolve` 的默认语义）。`--out` 的四个入口（见
+    路径按**进程 CWD** 展开（`resolve` 的默认语义）。`--out` 的五个入口（见
     `refuse_container_out`）与 `AGENT_WECHAT_HOME`（见 `ensure_home_dirs`）共用，
     理由是 SECURITY.md §3 的只读宣称。
 

@@ -44,7 +44,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     if out_dir:
         private.refuse_container_out(out_dir)
     # F1 的同族入口（review-T9 复验条件 3）：默认产物根在 HOME 下（`HOME_DIR/moments`），
-    # 而本入口此前不过任何闸——相对 AGENT_WECHAT_HOME 下会经 `media.ensure_tree` 在 CWD 里
+    # 而本入口此前不过任何闸——相对 AGENT_WECHAT_HOME 下会经 `private.ensure_tree` 在 CWD 里
     # 建出整棵树（EA-003 的后果换了个入口）。同 `store.connect` / `keys.save_cached_hex` 的立场。
     private.ensure_home_dirs()
     from .. import moments, moments_html, sns_media

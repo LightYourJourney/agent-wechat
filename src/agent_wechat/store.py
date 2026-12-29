@@ -1019,7 +1019,7 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
             errors.PrivateArtifactRefused):
         # 迁移失败/库太新：**原样抛出**（它的文案已带 scope/version 与可执行动作），
         # 不翻成 IndexUnavailable——「库坏了」与「库太新/迁移没跑完」是两种病。
-        # IndexUnavailable 来自 `_heal_fts_bulk`（已是项目异常），同样只关连接、原样抛。
+        # IndexUnavailable 来自排除清单那几步与触发器补建（已是项目异常），同样只关连接、原样抛。
         if con is not None:
             con.close()
         raise
@@ -1680,7 +1680,7 @@ def _vec_exec(con: sqlite3.Connection, sql: str, args: tuple = ()) -> sqlite3.Cu
     """在 `vec_messages` 上执行一条语句，把「这条连接没加载 sqlite-vec」翻成项目异常。
 
     **为什么必须翻**：`store.connect()` 从不加载扩展——加载是 `vector.connect()` 的职责
-    （`vector.py:31` 的 docstring 写着「sqlite-vec 的知识只留在本模块」）。于是装了向量索引的
+    （它的 docstring 写着「sqlite-vec 的知识只留在本模块」）。于是装了向量索引的
     机器上（表在、扩展没加载），本模块任何一句真碰 `vec_messages` 的 SQL 都抛裸
     `sqlite3.OperationalError: no such module: vec0`，违反「core 层只抛 AgentWeChatError 子类」
     （`errors.py:1`）。`has_table` 只证明「表在」，不证明「这条连接能用它」——两个判据的差

@@ -402,7 +402,7 @@ class MessageReader:
             except errors.DecryptError:
                 # 分片源解不开也跳过并记降级（第十轮）：此前这里照抛，理由是「跳过会让时间线静默
                 # 出现空洞」——而读消息的路径各自还会打开这个分片：`iter_all` 跳过它并记一条
-                # `messages` 降级（全部分片都坏时照抛），`recent` 等照常抛。在这里抛只会让
+                # `message_shard` 降级（全部分片都坏时照抛），`recent` 等照常抛。在这里抛只会让
                 # 「一个分片坏了」连带其余分片的导出一起中止。
                 self._record_source_degrade("username_pool", rel)
                 continue

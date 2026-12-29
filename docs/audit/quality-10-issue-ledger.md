@@ -311,12 +311,12 @@
 
 | 编号 | 问题（一句话） | 严重度 | 处理状态 | 证据 / 回归测试 | 提交 |
 |---|---|---|---|---|---|
-| D-01 | `status` 每次查两次 `isexcluded`，可合并（phase-03 §4） | — | 延期处理 | 基线「未修」；后续阶段未触及 | 见阶段合并提交（无） |
+| D-01 | `status` 每次查两次 `isexcluded`，可合并（phase-03 §4） | — | 延期处理 | 基线「未修」；后续阶段未触及。0.8.0 复核：已合并（`private.time_machine_state`） | 见阶段合并提交（无） |
 | D-02 | 向量构建未按 token 长度分桶（全量约 2–3 小时，预计还能快 1.5–2 倍） | — | 延期处理 | 基线记录；后续阶段未触及 | 见阶段合并提交（无） |
 | D-03 | CI 缺基础安装矩阵项 | — | 已修复且原有实现已覆盖（待核） | 基线自注「现 ci.yml 已有无 `--all-extras` 的 job，需核实」；Phase 08 报告：原有 `gate` 与 `base-install` 一字未动 | 见阶段合并提交（无） |
 | D-04 | `sqlcipher3-wheels` 个人维护 fork 的供应链风险 | — | 延期处理 | 基线建议预备自建 wheel，后续阶段未触及 | 见阶段合并提交（无） |
-| D-05 | MCP 并发读 8 路峰值 RSS 234 MB、tmp 峰值 1.9 GB 快照，建议加小信号量 | — | 延期处理 | 基线记录；Phase 05 的 `mcp_bench` 补了 RSS 测量但未加信号量 | 见阶段合并提交（无） |
-| D-06 | `sync` 页校验失败可在本轮内自动重试一次 | — | 延期处理 | 基线记录；后续阶段未触及 | 见阶段合并提交（无） |
+| D-05 | MCP 并发读 8 路峰值 RSS 234 MB、tmp 峰值 1.9 GB 快照，建议加小信号量 | — | 延期处理 | 基线记录；Phase 05 的 `mcp_bench` 补了 RSS 测量但未加信号量。0.8.0 复核：已有（`decrypt.OPEN_DB_CONCURRENCY`） | 见阶段合并提交（无） |
+| D-06 | `sync` 页校验失败可在本轮内自动重试一次 | — | 延期处理 | 基线记录；后续阶段未触及。0.8.0 复核：已做（`sync.SOURCE_RETRIES`） | 见阶段合并提交（无） |
 | D-07 | `--full` 重扫不走批量 FTS（有意取舍）；缺 fastembed 报 `VectorError` 而非 `DependencyMissing`；损坏 `sns.db` 报 `DecryptError` 而非 `SchemaDrift` | — | 延期处理 | phase-03 §9「未改的」 | 见阶段合并提交（无） |
 | D-08 | 写闸门每次开库校验、`vector.connect` 单独开库使 hybrid 2 次开库、轮询 0.5 s、未做列式输出等 | — | 延期处理 | MCP_EFFICIENCY §15.5；写闸门部分见 05-C2 / 06-N7 评估后仍不做 | 见阶段合并提交（无） |
 | D-09 | ARCHITECTURE §7 已知边界（回看有界非实时、源库删除保守标记、换 `local_id` 双条、语义距离上限 0.45 经验值、5 万向量以下暴力扫描等） | — | 延期处理 | 基线记录；后续阶段未触及 | 见阶段合并提交（无） |
@@ -338,7 +338,7 @@
 | # | 条目 | 状态 | 出处 |
 |---|---|---|---|
 | A-1 | 升级后旧布局导出在新位置不可见，重导会再写一份（双倍磁盘），没有自动迁移命令（刻意：不猜归属）；INSTALL §8.2 的 `mv` 步骤未对真实旧布局演练 | 开放 | 01 汇总「遗留」；01bc #1；09 #6 |
-| A-2 | `purge --media / --moments / --all` 仍按整棵树清理（天然跨账号与旧布局），计划表文案未改；0.6.1 回退仍会整棵删除账号目录 | 开放 | 01 汇总「遗留」；01bc #3；`b284867` 发布说明更正 |
+| A-2 | `purge --media / --moments / --all` 仍按整棵树清理（天然跨账号与旧布局；计划表印「范围：全部账号（含旧布局产物）」）；0.6.1 回退仍会整棵删除账号目录 | 开放 | 01 汇总「遗留」；01bc #3；`b284867` 发布说明更正 |
 | A-3 | `MediaReport.out_dir` / `message_media.out_dir` / `export_moments.out_dir` 现在是账号目录而非 `--out` 本身，依赖旧语义的外部脚本需适配 | 开放 | 01bc #4 |
 | A-4 | `chat index` 在「有账号目录、微信未运行、索引无账号、未给 `--account`」时报错（以前按 md5 回落） | 开放 | 01bc #5 |
 | A-5 | 备份不含 `exclusions.db`；`purge --all` 之后恢复备份不恢复排除清单（有意） | 开放（设计取舍） | 01a #5 |
@@ -397,7 +397,7 @@
 | D-r3 | O(N) 状态调用：40 万行库 `store.counts` ≈208 ms、`count(*)` ≈355 ms、`index_snapshot` ≈105 ms、`diagnose` ≈320 ms；`get_account_status` 被高频调用会有感；可改读水位线 / 计数表，需加 schema | 开放 | 07 #5 |
 | D-r4 | `tasks.update` 只吞 `HomeUnavailable`；`PrivateArtifactRefused` 仍穿过 runner（安全闸，有意） | 开放（设计取舍） | 07 #6 |
 | D-r5 | 向量表首次创建并发绕过 `_build_lock` 会偶发 shadow table 错误（sqlite-vec 竞态）；现有入口不可达 | 开放（不可达） | 07 #7 |
-| D-r6 | 没有显式 `wal_checkpoint` / `journal_size_limit`；未观察到 WAL 滞留 | 开放 | 07 #8 |
+| D-r6 | 只有 `purge` 删行之后有显式 `wal_checkpoint`，没有 `journal_size_limit`；未观察到 WAL 滞留 | 开放 | 07 #8 |
 | D-r7 | `search.messages_in_range` 在只读作用域 + 0 字节 `index.db` 下抛裸 `sqlite3.OperationalError`；仅被读写作用域的 `chat_export` 调用，不可达 | 开放（不可达） | 07 #10 |
 | D-r8 | `export` / `cli_export` / `sync` 三者彼此不互斥（3 进程并发数据面无损，只是重复劳动）；读路径名册刷新在只读作用域内，未对每个读路径逐个证明不写 | 开放 | 07 T2 |
 | D-r9 | `purge` 在注册表读不出时静默的意图：仍有「写不动 `HomeUnavailable` 时没有互斥、照常删」的口径 | 开放（有意） | followups #4 |
@@ -411,9 +411,9 @@
 | # | 条目 | 状态 | 出处 |
 |---|---|---|---|
 | E-r1 | ANN 拆分、`store.connect` 搬家需与测试同批改动（95 / 241 处引用）；ADR-0006 | 开放 | 06 §6 |
-| E-r2 | 长函数 `_export_stickers`（212）、`retrieval.search_messages`（185）、`sync.run_sync`（184）仍在 | 开放 | 06 §6 |
+| E-r2 | 长函数 `_export_stickers`（212）、`retrieval.search_messages`（189）、`sync.run_sync`（172）仍在 | 开放 | 06 §6 |
 | E-r3 | `deny` 参数由各入口传入的隐含契约（MCP 9 个工具各自传，`search_messages` / `get_message_context` 在用例层自取，新工具漏传即绕过 `AGENT_WECHAT_DENY`）；建议另立变更 | 已闭环（0.8.0：读取范围收成 `scope.ReadScope`，没传就按环境变量限制；[ADR-0007](../adr/0007-read-scope-defaults-to-restricted.md)、`tests/test_scope.py`） | 06 §1.4 / §6；主代理任务清单 |
-| E-r4 | 测试专用生产接口 `key_info_dat` / `key_info_db` / `store.get_watermark` 仍在；`reader` → `private._write_gate_refuses` 等 14 处跨模块私有名 | 开放 | 06 §1.1 / §1.4 |
+| E-r4 | 测试专用生产接口 `key_info_dat` / `key_info_db` / `store.get_watermark` 仍在；`shard_hints` → `private._write_gate_refuses` 等 13 处跨模块私有名 | 开放 | 06 §1.1 / §1.4 |
 | E-r5 | `tests/test_cli_doc.py::_parser` 注释过时 | 开放 | 06 §1.4；主代理任务清单 |
 | E-r6 | usecases 锁冲突仍提示「库可能损坏」 | 已闭环 | 06 §1.4 → 06-N2（27c1ea2） |
 

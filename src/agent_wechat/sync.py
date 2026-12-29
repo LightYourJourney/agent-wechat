@@ -341,9 +341,9 @@ def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> di
                 interrupted = store.fts_bulk_interrupted(con)
                 bulk_live = bool(out["fts"]["bulk_pending"]) and not interrupted
                 if interrupted:
-                    # 只读诊断不修：下一次以读写方式打开索引（任何检索 / 导出）时自动补建
+                    # 只读诊断不修：下一次以读写方式打开索引（导出 / 同步，检索不算）时自动补建
                     out["problems"].append("首次导出的 FTS 批量重建被中断"
-                                           "（下次打开索引时自动补建，约每 10 万条 1 秒）")
+                                           "（下次导出或同步时自动补建，约每 10 万条 1 秒）")
             if has("messages_fts_docsize") and out["fts"]["messages"] is not None:
                 out["fts"]["indexed"] = con.execute(
                     "SELECT count(*) FROM messages_fts_docsize").fetchone()[0]

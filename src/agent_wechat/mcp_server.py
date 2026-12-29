@@ -139,11 +139,11 @@ def _envelope(payload: dict) -> CallToolResult:
 
 
 class _Server(MCPServer):
-    """只改**传输形态**、不改内容的两处覆写（工具定义与返回值的 token 开销，见
-    docs/MCP_EFFICIENCY.md）：
+    """两处覆写：工具定义与返回值只改**传输形态**、不改内容（token 开销，见
+    docs/MCP_EFFICIENCY.md），另把两类坏入参挡在 SDK 之前。
 
     - `list_tools`：描述去掉 docstring 的缩进；inputSchema 去掉自动生成的 title 与可选参数的 null 联合。
-    - `call_tool`：文本结果由 `indent=2` 改为紧凑 JSON，消息条目的 msg_key 换成短键并补
+    - `call_tool`：编码不了的入参与不认识的参数名直接答错误；文本结果由 `indent=2` 改为紧凑 JSON，消息条目的 msg_key 换成短键并补
       `when`（`mcp_budget.for_agent`）；其余键与值不变。所有工具都只发文本块、不带 structuredContent（`get_task_status` 用
       `structured_output=False`；校验错误的 `_envelope` 同理）。
     """

@@ -563,7 +563,7 @@ def flush_unsaved() -> None:
 
 
 def update(task_id: str, **fields: object) -> None:
-    """就地更新任务字段（供 runner 上报**进度**：rows = 本轮已处理行数，单调递增）。
+    """就地更新任务字段（供 runner 上报**进度**：rows = 导出新插入的行数 / 向量已嵌入的行数，单调递增）。
 
     未知 id 静默忽略：runner 可能在任务被清理后仍在跑（或记录属于别的注册表文件）。
 

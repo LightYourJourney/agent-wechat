@@ -71,7 +71,7 @@ src/agent_wechat/
 ├── derived.py     本地 OCR/ASR 派生文本与事实记忆（Phase 06）：只调用本机引擎、
 │                   只处理已导出媒体；派生文本按 msg_key 关联、删除留墓碑
 ├── scope.py        读取范围（`AGENT_WECHAT_DENY`）：一个值，没传就按环境变量限制（ADR-0007）
-├── readable.py     「可读消息」的 WHERE 只在这里拼：账号、会话（真名与退化 id）、时间窗、读取范围、消息墓碑
+├── readable.py     「可读消息」（`messages` 表）的 WHERE 只在这里拼：账号、会话（真名与退化 id）、时间窗、读取范围、消息墓碑
 ├── retrieval.py   统一检索与两阶段披露（Phase 05）：keyword/semantic/RRF 融合、
 │                   时间窗、片段预算与遮盖；全文由 context 二次读取
 ├── retrieval_modes.py 检索模式常量（`MODES`；轻量模块，避免 CLI 冷启动拉起重依赖）
@@ -282,7 +282,7 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
   → moments_html.render → 单文件 HTML 落 $AGENT_WECHAT_HOME/moments/<账号目录>/index.html（`--out` 可改；路径规则唯一来源 `artifacts.py`，ADR-0004）
 ```
 
-产物页首固定标注「这是微信本地缓存窗口，不是完整历史」——`createTime` 覆盖的只是
+产物页首固定标注「微信本地只有一段缓存窗口，这不是完整历史」——`createTime` 覆盖的只是
 微信滚动缓存的窗口。单条媒体失败只计入**计数行**（解密后不是已知图片格式的那一类另进
 降级区），不中断整次导出；单条动态解析失败同理（计入 `failed`），因为「XML 一条都读不懂」
 与「这个账号没有朋友圈」必须分得开。
@@ -300,11 +300,12 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
 | 用途 | 入口 | 行为 |
 |---|---|---|
 | 查询 | `store.reading()` | 只读作用域里的 `open()`：不建库、不迁移（仍可写名册缓存）；块内的裸 `sqlite3.Error` / `OSError` 翻成「本地检索库不可用：…」 |
-| 写入（导出、同步、派生与记忆写入）与 `chat export` | `store.open()` | 建库、自愈、迁移；成功提交、异常回滚。块内的裸错误由写入方按自己那件事翻译（`store.index_unavailable(exc, what=…)`） |
-| 诊断（`status` / `doctor` / `index_state`） | `store.open_readonly()` | SQLite 只读打开，不 ATTACH 排除清单；块内的错误原样给调用方，好分清「忙」与「坏」 |
+| 写入（导出、同步、派生与记忆写入、`manual import`、三条回填、带视频 / 贴纸的 `media export`、`purge --chat`）与 `chat export` | `store.open()` | 建库、自愈、迁移；成功提交、异常回滚。块内的裸错误由写入方按自己那件事翻译（`store.index_unavailable(exc, what=…)`） |
+| 诊断（`status` / `doctor` / `index_state` / `vector-status`）与几处旁路（只导图片的 `media export`、向量构建的账号预检、片段遮盖读名册） | `store.open_readonly()` | SQLite 只读打开，不 ATTACH 排除清单；块内的错误原样给调用方，好分清「忙」与「坏」 |
 | 语义检索 | `store.connect()`（经 `vector`，函数整体在只读作用域里） | 要往连接里装 sqlite-vec，装不上会关掉这条连接，所以不借用共用连接 |
 
-「索引还不存在」这一句由 `store.require_index()` 说（只看文件在不在，不打开）；它排在账号、联系人的错误之前。
+「索引还不存在」这一句由 `store.require_index()` 说（只看文件在不在，不打开）；六个读索引的查询里它排在账号、联系人的错误之前
+（`chat export` 先解析账号与联系人）。
 `store.shared_connection()` 期间按「库路径 + 是否只读作用域」共用连接，只读的那条不会被当成迁移过的可写连接用。
 
 **库文件只经 SQLite 打开。** 可写连接末尾要把文件族收紧到 0600，`private.harden_file_family` 只按路径 `lstat` / `chmod`：
@@ -328,7 +329,7 @@ POSIX 记录锁按进程计，本进程 `open` 再 `close` 一次库文件，SQL
 ```
 decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友圈的唯一入口
   → 快照 db+wal+shm 到 tmp/awdec-<pid>-*（0700；APFS clonefile 写时复制，跨卷/非 APFS 回退复制；
-     三个文件逐个拷，主库在拷贝前后变了——微信在中间 checkpoint 过——就整组重拍，最多 5 次）
+     三个文件逐个拷，主库或 -wal 在拷贝前后变了——微信在中间写过或 checkpoint 过——就整组重拍，最多 5 次）
   → 读 page1 的 salt → PBKDF2（进程内按 salt 缓存）
   → 默认：sqlcipher3 只读打开**加密快照**，查询只解密触及的页，明文不落盘
      回退：AGENT_WECHAT_DECRYPT=cli 或 sqlcipher3 不可用 → sqlcipher CLI 整库导出明文副本再只读打开
@@ -341,8 +342,8 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
 - **两个后端读出的内容逐字节一致**：真机 36 个库 / 1,763 张表 / 480 万行核对过
   （`tests/test_decrypt_real.py`，`-m real`）。
 - **异常口径不变**：sqlcipher3 的异常不是 `sqlite3.Error` 的子类，连接代理把它们翻成同名的
-  `sqlite3` 异常；页 HMAC 校验失败（快照撕裂）翻成 `DecryptError`——CLI 后端在整库导出那一步
-  就以同一个异常失败，进程内只是把它推迟到了查询中途。
+  `sqlite3` 异常；页 HMAC 校验失败（快照撕裂）翻成 `SourceUnreadable`（`DecryptError` 的子类，`sync` 据它本轮再试一次、
+  记 `source_unavailable` 而不是 `key_invalid`）——CLI 后端在整库导出那一步就以同一个异常失败，进程内只是把它推迟到了查询中途。
 - **不做运行期自动回退**：密钥不对时两个后端一样失败，静默重试只会多花一次整库导出、藏住真问题。
 - 只有 `decrypt --out` 仍固定走 CLI 后端（它要的就是一份明文库文件）；`decrypt`（不带 `--out`，
   只做 `quick_check`）与 `inspect` 走 `open_db`。`sqlcipher` CLI 从「必需」降为「`decrypt --out`
@@ -405,8 +406,9 @@ MCP 文本结果使用短键 `<chat_md5 前 8 位>:<local_id>:<create_time>`，�
 
 - 微信升级可能改变库结构/加密参数 → 运行时按 `schema.py` 的声明清单探测（读 `PRAGMA
   table_info`，实例级缓存），受影响的能力降级并在结果里说明；`inspect` 仍是人工对照工具
-- 读取期间微信重度使用时快照可能偶发不一致 → 主库在拷贝前后变了就整组重拍，最多 5 次
-  （`SNAPSHOT_TRIES`，见 §3.10），仍在变才报 `source_unavailable`；重跑即可
+- 读取期间微信重度使用时快照可能偶发不一致 → 主库或 `-wal` 在拷贝前后变了就整组重拍，最多 5 次
+  （`SNAPSHOT_TRIES`，见 §3.10）；仍在变的那个消息库本轮跳过、下一轮补上（`sync` 本轮内先再试一次，仍不行记 `partial`、
+  退出码 0），全部消息库都这样才报 `source_unavailable`。重跑即可
 - `key_info.db` 明文库的存在说明微信本地留存了被包裹的密钥材料；若未来微信改为
   更强的包裹算法，LLDB 路线不受影响（它读的是内存中已解出的 passphrase）
 - **增量嵌入的上下文前缀按会话回查**：增量运行从水位线续跑时，各会话本轮首条可嵌入消息会自动回查

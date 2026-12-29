@@ -266,7 +266,7 @@ def _media_of(m: ET.Element) -> SnsMedia:
         video_duration=_duration(_text(m, "videoDuration")),
         # 实况照片：本机不可下载（spec §8 的非目标）；密钥在 liveMedia/enc@key。
         # **理由不是「无 token」**——本期之后无 token 只意味着 `AUTH_READY`（可下）。
-        # 真正的原因是这两个字段**从不进 `build_url`/`_resolve_media` 的路径**：
+        # 真正的原因是这两个字段**从不进 `build_url` / `sns_media.resolve_post_media` 的路径**：
         # 除了 `__repr__`（`live_url is not None`）与 `tests/test_moments.py:174-175`
         # 的解析断言，没有任何消费点。将来若要把实况照片接进下载链路，
         # 得从引入消费点开始，而不是改 token 判定。

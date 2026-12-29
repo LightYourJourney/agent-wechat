@@ -173,9 +173,9 @@ sudo chown -R "$USER" ~/.agent-wechat
 
 快照默认走 APFS `clonefile`（写时复制，与文件大小无关，本机实测约 1 ms）；只有数据目录
 不在 APFS 卷上（跨卷或非 APFS）才回退成整份复制，那时才占用数百 MB 的磁盘带宽。导出期间
-正常使用微信即可。正常情况下快照是自洽的；微信重度写入的瞬间偶发不一致时，主库在拷贝
-前后变了就整组重拍，最多 5 次（`SNAPSHOT_TRIES`），仍在变才以 `source_unavailable` 报错
-——重跑即可（详见 ARCHITECTURE.md §3.10 / §7 已知边界）。
+正常使用微信即可。正常情况下快照是自洽的；微信重度写入的瞬间偶发不一致时，主库或 `-wal` 在拷贝
+前后变了就整组重拍，最多 5 次（`SNAPSHOT_TRIES`）。仍在变的那个消息库本轮跳过（`sync` 记 `partial`、点名是哪个库），下一轮补上；
+全部消息库都这样才以 `source_unavailable` 报错。重跑即可（详见 ARCHITECTURE.md §3.10 / §7 已知边界）。
 
 ### 2.6 `purge --chat --yes` 报「未删除任何文件：该会话的导出物还在盘上」（退出码 1）
 

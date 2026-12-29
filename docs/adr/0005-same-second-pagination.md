@@ -26,7 +26,7 @@
 - **位置**是时间线的全序键 `(ts, local_id, msg_key)`（与 `retrieval._neighbours` 已在用的排序一致：同秒
   同 local_id 的跨分片消息由完整键区分）。`search_history` 按位置**降序**读（新→旧），
   `get_message_context` 的目标按位置**升序**读（旧→新）。
-- **复合游标** `next_cursor` 编码 `[账号, ts, local_id, msg_key, offset]`（`h1.` + base64url(JSON)，
+- **复合游标** `next_cursor` 编码 `[ts, local_id, msg_key, offset]`（账号就是 `msg_key` 的第一段，解码时核对；`h1.` + base64url(JSON)，
   与 `get_message_media` 的 `m1.` 游标同一风格；0.8.0 起是 `h2.` / `m2.`，末尾带一段 crc32——游标要经模型原样
   抄回来，抄错一个字符多半仍解得出合法内容，只是换了位置）；语义是「**下一个要给的位置**（含）」，`offset` 是该条消息
   正文**已给出的字符数**（Unicode 码点，0 = 整条都还没给）。游标不是本工具编出来的形状、账号不符、
