@@ -168,9 +168,14 @@ def test_disk_low_stops_before_writing(tmp_path, monkeypatch, free):
     assert any("磁盘可用空间低于" in p for p in info["problems"])
 
 
-def test_unknown_free_space_lets_sync_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("probe", ["fails", "no_capacity"])
+def test_unknown_free_space_lets_sync_run(tmp_path, monkeypatch, probe):
     _env(tmp_path, monkeypatch)
-    _disk_free(monkeypatch, None)
+    if probe == "fails":
+        _disk_free(monkeypatch, None)
+    else:                       # 不报容量的卷（部分 FUSE / 网络盘）：总量、可用都是 0，不是满了
+        monkeypatch.setattr(shutil, "disk_usage",
+                            lambda _path: SimpleNamespace(total=0, used=0, free=0))
     assert sync.run_sync(ACCT).status == "ok"
     info = sync.diagnose(ACCT)
     assert info["disk"] == {"free_bytes": None}

@@ -627,6 +627,22 @@ def test_progress_without_a_reader_does_not_fail_the_task(monkeypatch, capsys, t
     assert "1 " in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("outcome,code", [(None, 0), (KeyboardInterrupt, 130)])
+def test_a_stream_closed_before_start_does_not_fail_the_command(monkeypatch, stream, outcome,
+                                                                code):
+    """`命令 >&-`：Python 把关着的标准流置成 None，print 对它是空操作，收尾的冲刷也不许炸——
+    命令做完了却退 1，`sync` 的调度方会当成失败。"""
+    def fake(args):
+        if outcome:
+            raise outcome
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_status", fake)
+    monkeypatch.setattr(sys, stream, None)
+    assert _exit_code("status") == code
+
+
 # ---------- 14. Ctrl-C ----------
 
 def test_keyboard_interrupt_is_one_line_and_exits_130(monkeypatch, capsys):

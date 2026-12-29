@@ -727,6 +727,20 @@ def test_export_does_not_keep_a_page_that_lost_nothing(env):
     assert res.report.degraded == []
 
 
+def test_posts_hidden_by_the_read_scope_do_not_keep_the_previous_page(env, monkeypatch):
+    """被读取范围滤掉的动态源里还在、随时能再导，不算缺：为它留下的旧页里正是被拒者的动态，
+    文件名还会经 MCP 告诉 Agent。"""
+    denied = SECOND_XML.replace("wxid_friend<", "wxid_friend02<")
+    _add_post(denied)
+    res = usecases.moments_export(account=ACCT)
+    assert ">第二条<" in _pages(res)["index.html"]               # 正对照：不限时两个人的都在
+    monkeypatch.setenv("AGENT_WECHAT_DENY", "wxid_friend02")
+    res = usecases.moments_export(account=ACCT)
+    [(name, page)] = _pages(res).items()
+    assert name == "index.html" and ">正文<" in page and ">第二条<" not in page
+    assert res.report.degraded == []
+
+
 def test_export_does_not_pile_up_pages_when_the_window_rolls(env):
     """被挤出去的动态已经在留下的某一页里，就不再多留一页。"""
     _add_post(SECOND_XML)

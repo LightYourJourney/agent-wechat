@@ -586,6 +586,13 @@ def test_a_thumbnail_only_export_is_offered_again_once_the_original_arrives(
     export()
     assert state() == ("exported", f"{fk}_t.jpg")
     dat(original_month, "", 1024)
-    assert state() == ("exportable", None)
+    original = (private.XWECHAT_FILES / account / "msg/attach" / cm / original_month / "Img"
+                / f"{fk}.dat")
+    whole = original.read_bytes()
+    original.write_bytes(whole[:10])                      # 微信还没下完：导不出来
+    export()
+    assert state() == ("exportable", f"{fk}_t.jpg")       # 手头这份照给，别让人两头落空
+    original.write_bytes(whole)
+    assert state() == ("exportable", f"{fk}_t.jpg")
     export()
     assert state() == ("exported", f"{fk}.jpg")

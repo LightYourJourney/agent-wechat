@@ -887,6 +887,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   文件清单**，明细用文件系统工具在 `out_dir` 下自行查看。
 - **每次整页重写 `index.html`**。旧页里有新页没有的动态时（换了 `contact` / `months`、`limit` 更小，或微信清掉了本地缓存），
   旧页先改名成同目录的 `index-<旧页写成的时间>.html` 再写新页，`degraded` 里说明少了几条、旧页叫什么；新页已包含旧页的全部动态时不留。
+  被 `AGENT_WECHAT_DENY` 滤掉、而源里还在的动态不算少，不为它们留旧页。
 - **受 `AGENT_WECHAT_DENY` 约束（动态作者与评论 / 点赞者都拦）**：`contact` 指向被拒会话时返回 error；
   不限作者时，被拒作者的动态被跳过（不进产物，也不计入 `posts` / `remaining`）；留下的动态里，被拒者的
   评论、点赞（连同其表情 / 图片评论，不去下载）一并去掉，不计入 `comments` / `likes`；「A 回复 X」里
@@ -993,7 +994,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 **说明**：
 - 已被 `purge --chat` 标记销毁的消息不参与分页，按键查询时列入 `unanswered`。
 - `messages` 每条只有 `msg_key`、`when`（本机时间到分钟；秒级时间在 `msg_key` 末段，所以没有 `time`）、
-  `kind`、`status`，`path` 仅在 `exported` 时出现（值为 null 的键不给；CLI `media locate` 照旧）。
+  `kind`、`status`，`path` 在 `exported` 时必有，`exportable` 时只在图片已导出过低清那份时有（值为 null 的键不给；CLI `media locate` 照旧）。
 - `status` 四态（判定顺序严格按此序）：
   - `none` —— 不属于本功能覆盖的媒体类型：类型由消息类型判定（不依赖引用表），文件、位置、
     appmsg 等都归这里。**它不是「这条消息没有媒体」**——索引自己也给位置 / appmsg 挂
@@ -1005,7 +1006,8 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
     一条文本或 appmsg 消息才会看到 `none`）——判定只看 `msg_type`，与那条消息是不是媒体
     无关
   - `exported` —— 产物已在 `out_dir` 下，`path` 是产物**绝对路径**。视频只导出过缩略图（`{K}_thumb.jpg`）时不算，
-    照常判 `exportable` / `gone`；图片只导出过低清那份（文件名带 `_b` / `_t`）、而微信里后来有了更清晰的，也不算，判 `exportable`
+    照常判 `exportable` / `gone`；图片只导出过低清那份（文件名带 `_b` / `_t`）、而微信里后来有了更清晰的，也不算，判 `exportable`，
+    `path` 照给低清那份（更清晰的可能还没下完，那时重导也换不上）
   - `exportable` —— 有媒体且**本体还在微信里**，但还没导出到 `out_dir`。**贴纸永远不产出
     这个状态**：它没有产物可拿，判成 `exportable` 会让用户以为有东西能导
   - `gone` —— 有媒体，但本机找不到（视频本体顶层 box 链不完整、又没有缩略图时也是它：按「还没下完」处理）。**贴纸的 `gone` 是另一回事，它说的是「取不出来」**：

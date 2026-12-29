@@ -173,7 +173,8 @@ class MediaRefState:
     ts: int
     kind: str | None
     status: str                # 'none' | 'exported' | 'exportable' | 'gone'
-    path: str | None           # 仅 'exported'：产物绝对路径
+    # 产物绝对路径：'exported' 必有；'exportable' 只在图片已导出过低清那份时有（就是那一份）
+    path: str | None
 
 
 @dataclass(frozen=True)
@@ -241,14 +242,17 @@ def _state_of(row: dict, ref: tuple[str, str | None] | None, *,
     local_id = row["local_id"]
     p = media.exported_path(out_root, account=account, chat_md5=row["chat_md5"], kind=kind,
                             ts=row["ts"], file_key=file_key, local_id=local_id)
-    # 只导出过低清图、原图后来才到的同样按「本体不在产物里」往下判（落到 `exportable`）
-    if (p is not None and not media.is_thumbnail(p)
-            and not (kind == "image" and file_key is not None and media.better_image_source(
-                account, row["chat_md5"], row["ts"], file_key, p))):
+    if p is not None and not media.is_thumbnail(p):
         # EA-036：命中的可能是**视频缩略图**（`{stem}_thumb.jpg`）——它不是本体，报
         # `exported` 会让渲染端产出指向 jpg 的 `<video>`（坏播放器）。四态契约**不加第五态**：
         # 缩略图命中时按「本体不在」继续往下判（`exportable` / `gone`）。
-        return MediaRefState(row["msg_key"], row["ts"], kind, "exported", str(p))
+        #
+        # 只导出过低清图、原图后来才到的是 `exportable`，手头这份的路径照给：原图可能还没下完、
+        # 或者解不开，那时重导也换不上。
+        sharper = kind == "image" and file_key is not None and media.better_image_source(
+            account, row["chat_md5"], row["ts"], file_key, p)
+        return MediaRefState(row["msg_key"], row["ts"], kind,
+                             "exportable" if sharper else "exported", str(p))
     if kind == "voice":
         # 语音库读不到（None）时不能当成空集合：那会把「读不到」谎报成「本机没有」。
         # 键带 ts：local_id 只在单个分片内唯一，跨分片同 local_id 的另一条不得借用本体

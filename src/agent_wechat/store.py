@@ -887,11 +887,13 @@ def _index_missing(hint: str = "请先运行一次导出") -> errors.IndexMissin
 
 
 def free_bytes() -> int | None:
-    """数据目录所在卷的可用字节数；探测失败返回 None——0 是真的满了，不能拿它当「未知」。"""
+    """数据目录所在卷的可用字节数；探测失败返回 None——0 是真的满了，不能拿它当「未知」。
+    连总量都报 0 的是不报容量的卷（部分 FUSE / 网络盘），也算探测失败。"""
     try:
-        return shutil.disk_usage(private.HOME_DIR).free
+        usage = shutil.disk_usage(private.HOME_DIR)
     except OSError:
         return None
+    return usage.free if usage.total else None
 
 
 def index_exists(path: pathlib.Path | None = None) -> bool:

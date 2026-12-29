@@ -161,6 +161,12 @@ def test_exportable_and_gone_placeholders_differ():
         msg_key="k1", ts=1, kind="image", status="gone", path=None)}, **common))
     assert "尚未导出" in ab and "尚未导出" not in go
     assert "本机找不到" in go and "本机找不到" not in ab
+    assert "![" not in ab
+    # 已导出过低清那份、本机又有了更清晰的：图照常嵌入，另说明还能导出更清晰的（同 HTML 侧）
+    low = chat_md.render(chatview.build(media={"k1": MediaRefState(
+        msg_key="k1", ts=1, kind="image", status="exportable",
+        path="/tmp/image/2026-09/x_t.jpg")}, **common))
+    assert "![图片](../image/2026-09/x_t.jpg)" in low and "更清晰" in low
 
 
 def test_quote_without_a_displayname_prints_an_explicit_placeholder():

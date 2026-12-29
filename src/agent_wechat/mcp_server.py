@@ -740,7 +740,7 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
                       limit: int = 200, cursor: str | None = None, out_dir: str | None = None,
                       account: str | None = None) -> dict:
     """查会话媒体是否存在、可否导出和本机路径。省略 keys 查全部图片、语音、视频、贴纸。也可逗号分隔≤500 个 msg_key，未答见 unanswered。out_dir 须与导出一致，避免误判。
-    按 by_kind 看状态。exported 有 path，exportable 本体可导（视频可能仅缩略图），gone 本机缺失（图片视频常见，贴纸可用 export_chat_media 加 sticker 和 with_cdn=true），none 类型不支持。
+    按 by_kind 看状态。exported 有 path，exportable 本体可导（视频可能仅缩略图；图片带 path 的是已导出的低清图），gone 本机缺失（图片视频常见，贴纸可用 export_chat_media 加 sticker 和 with_cdn=true），none 类型不支持。
     truncated 时 counts/by_kind 仅本页，传 cursor=next_cursor。查无记录且无截断时按当前索引回答，无需额外导出。"""
     private.refuse_mcp_out(out_dir)
     key_list = usecases.split_csv("keys", keys)

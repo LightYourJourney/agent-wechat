@@ -1875,6 +1875,8 @@ def _drop_closed_streams() -> bool:
     返回有没有这样的流。"""
     closed = False
     for stream in (sys.stdout, sys.stderr):
+        if stream is None:      # 启动时就关着（`>&-`）：print 对它是空操作
+            continue
         try:
             stream.flush()
         except OSError:
@@ -1900,7 +1902,8 @@ def main(argv: list[str] | None = None) -> None:
         # 免得它在 sqlite 绑定 / 打印处抛裸 UnicodeEncodeError（一整屏 traceback）
         errors.refuse_unencodable(vars(args))
         code = args.fn(args)
-        sys.stdout.flush()      # 在这里冲刷：读端已关时由下面接住，而不是解释器退出时抛
+        if sys.stdout is not None:      # 启动时就关着（`>&-`）时是 None
+            sys.stdout.flush()  # 在这里冲刷：读端已关时由下面接住，而不是解释器退出时抛
     except BrokenPipeError:     # `… | head` 读够就走：安静退出（141 = 128 + SIGPIPE）
         with contextlib.suppress(OSError):
             print()             # 大块输出失败后缓冲已空，光冲刷验不出读端关没关

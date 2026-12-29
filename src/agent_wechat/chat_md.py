@@ -187,15 +187,18 @@ def _media_block(m: MediaRefState, prefix: str, out_dir: str) -> str:
     """`MediaRefState` 四态 → Markdown。`none` 不印任何东西。"""
     kind = m.kind or ""
     label = chat_text.KIND_LABEL.get(kind, kind)
+    src = chat_text.media_src(m.path, out_dir, prefix) if m.path else ""
+    img = f"![{_t(label)}]({src})"
     if m.status == "exported":
         if not m.path:
             return "〔{}〕".format(_t(chat_text.INCONSISTENT_EXPORTED))
-        src = chat_text.media_src(m.path, out_dir, prefix)
         if kind in ("image", "sticker"):    # 贴纸导出的就是图片，按图嵌入
-            return f"![{_t(label)}]({src})"
+            return img
         # 音视频没有原生语法（模块头的固有损失 1）：给链接。
         return f"[{_t(label) or '媒体'}]({src})"
     if m.status == "exportable":
+        if m.path:                          # 图片已导出过低清那份
+            return "{}〔{} · {}〕".format(img, _t(label), _t(chat_text.EXPORTABLE_SHARPER))
         return "〔{} · {}〕".format(_t(label), _t(chat_text.EXPORTABLE.get(kind, chat_text.EXPORTABLE_OTHER)))
     if m.status == "gone":
         why = chat_text.STICKER_GONE if kind == "sticker" else chat_text.GONE

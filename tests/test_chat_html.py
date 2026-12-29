@@ -52,6 +52,20 @@ def test_media_exported_renders_an_element_others_render_distinct_placeholders()
     assert ab != go
 
 
+def test_a_low_quality_copy_is_shown_while_a_sharper_one_waits_to_be_exported():
+    """已导出过低清那份、本机又有了更清晰的：图照常显示，另说明还能导出更清晰的。"""
+    from agent_wechat.usecases import MediaRefState
+    out = chat_html.render(chatview.build(
+        "c", title="t", rows=[{"msg_key": "k1", "ts": 1, "msg_type": 3, "content": "",
+                               "sender_name": "我", "is_self": True}],
+        parts={}, out_dir="/out/aaaa", media={"k1": MediaRefState(
+            msg_key="k1", ts=1, kind="image", status="exportable",
+            path="/out/aaaa/image/2026-09/x_t.jpg")},
+        truncated=False, unparsed=0, rejected=0, degraded=()))
+    assert '<img loading="lazy" src="../image/2026-09/x_t.jpg"' in out
+    assert "更清晰" in out and "media export" in out
+
+
 def test_media_block_replaces_its_placeholder_text():
     """导出成功的媒体已有 <img> 块，不再另印 `[image]` 占位那一行。"""
     from agent_wechat.usecases import MediaRefState

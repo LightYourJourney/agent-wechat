@@ -1325,7 +1325,7 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                                                       dat.stem, "wxgf")).exists()
                                 and not _written_after(dat, kept)):
                             # 上一轮已存过原容器、这次重试又没转成：不重写、**不占 limit**
-                            # （同语音 `.slk` 的重试，见 `_export_voice`）。dat 变新过的要重写：
+                            # （同语音 `.slk` 的重试，见 `_export_voices_from`）。dat 变新过的要重写：
                             # 存下的那份可能是半截的。
                             st.report.image.skipped += 1
                             continue

@@ -66,11 +66,13 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         report.degraded.append(note)
     emoji_seen: dict[str, sns_media.EmojiOutcome] = {}   # 本次导出里各表情地址的取件结果（见 `sns_media`）
     kept: list[moments.SnsPost] = []
+    hidden: set[str] = set()                # 被读取范围滤掉的动态
     lo: int | None = None
     hi: int | None = None
     for p in moments.iter_posts(ctx.account, chat_filter=author, months=months,
                                 report=report):
         if not ctx.scope.allows(p.username):
+            hidden.add(p.tid)
             continue
         if ctx.scope.entries:
             p = _drop_denied_comments(p, ctx.scope)
@@ -105,7 +107,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     doc = moments_html.render(kept, report)
     index = artifacts.index_page_in(out_root)
     try:
-        kept_note = _keep_old_page(index, {p.tid for p in kept})
+        kept_note = _keep_old_page(index, {p.tid for p in kept} | hidden)
         private.atomic_write(index, doc.encode("utf-8"))   # 并发/中断不留半截页
     except OSError as exc:
         raise errors.MediaOutputError(f"写产物失败：{index}") from exc
@@ -126,6 +128,8 @@ def _keep_old_page(index: pathlib.Path, new_ids: set[str]) -> str | None:
     页面每次整页重写，而微信本地只缓存一段朋友圈：换个筛选条件重导，上一页里的旧动态可能再也
     导不回来。已经在别的留下的页里的不算缺，不然窗口每滚动一次就多一页。旧页读不了、或是没带
     动态主键的旧版本页面，比不出缺了什么，也留下。
+
+    `new_ids` 要连同被读取范围滤掉的那些：它们源里还在，为它们留下的旧页里正是被拒者的动态。
     """
     if not index.exists():
         return None

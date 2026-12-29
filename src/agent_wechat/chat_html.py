@@ -80,20 +80,23 @@ def _media_block(m: MediaRefState, prefix: str, out_dir: str) -> str:
     """`MediaRefState` 四态 → HTML。`none` 不印任何东西（那条消息本来就没有媒体）。"""
     kind = m.kind or ""
     label = chat_text.KIND_LABEL.get(kind, kind)
+    src = _esc(chat_text.media_src(m.path, out_dir, prefix)) if m.path else ""
+    img = f'<div class="media"><img loading="lazy" src="{src}" alt="{_esc(label)}"></div>'
     if m.status == "exported":
         if not m.path:
             # 状态说「导出了」却没有路径：这是上游的不一致，**不能静默成空白**
             # （空白看起来与「这条消息没有媒体」一模一样）。
             return f'<div class="ph">[{chat_text.INCONSISTENT_EXPORTED}]</div>'
-        src = _esc(chat_text.media_src(m.path, out_dir, prefix))
         if kind in ("image", "sticker"):    # 贴纸导出的就是图片（gif/png/jpg…），按图显示
-            return f'<div class="media"><img loading="lazy" src="{src}" alt="{_esc(label)}"></div>'
+            return img
         if kind == "voice":
             return f'<div class="media"><audio controls src="{src}"></audio></div>'
         if kind == "video":
             return f'<div class="media"><video controls src="{src}"></video></div>'
         return f'<div class="media"><a href="{src}">{_esc(label or "媒体")}</a></div>'
     if m.status == "exportable":
+        if m.path:                          # 图片已导出过低清那份
+            return f'{img}<div class="ph">[{_esc(label)} · {_esc(chat_text.EXPORTABLE_SHARPER)}]</div>'
         why = chat_text.EXPORTABLE.get(kind, chat_text.EXPORTABLE_OTHER)
         return f'<div class="ph">[{_esc(label)} · {_esc(why)}]</div>'
     if m.status == "gone":
