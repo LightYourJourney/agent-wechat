@@ -359,7 +359,7 @@ CREATE TABLE IF NOT EXISTS aux_backfill (id INTEGER PRIMARY KEY CHECK (id = 1),
 **排除清单表 `excluded`**——**它在另一个库文件里**（`exclusions.db`，不是 `index.db`），
 DDL 归 `exclusions.py` 的 `exclusions.SCHEMA`，由 `store.connect()` 把它 `ATTACH` 成
 `exclusions`，一条连接就能同时读写两个库。`purge --chat` 分两次提交：先单独提交墓碑，再在第二个事务里补一遍墓碑
-（盖住两次提交之间别人写进来的行）并删除，见 §9：
+（盖住两次提交之间别人写进来的行）并删除：
 
 ```sql
 CREATE TABLE IF NOT EXISTS exclusions.excluded (
