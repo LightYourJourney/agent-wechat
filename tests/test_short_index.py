@@ -329,7 +329,9 @@ def test_a_short_index_emptied_behind_our_back_falls_back_and_heals():
     with store.open() as con:
         con.execute(f"DROP TABLE {store.SHORT_FTS}")
         con.commit()
-    mode, hits, notes = _hits("乙")                     # 重连时 ensure 把表建回来（空的）
+    with store.open():                                  # 可写打开时 ensure 把表建回来（空的）
+        pass
+    mode, hits, notes = _hits("乙")
     assert mode == "like" and set(hits) == set(keys)
     assert notes and notes[0]["capability"] == "search_short" and "失同步" in notes[0]["effect"]
     with store.open() as con:

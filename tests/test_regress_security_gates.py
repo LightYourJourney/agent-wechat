@@ -236,7 +236,7 @@ def test_search_falls_back_to_like_on_broken_fts_for_long_query(tmp_path, monkey
     try:
         con.execute("DROP TABLE messages_fts")
         con.commit()
-        monkeypatch.setattr(store, "open", lambda: contextlib.nullcontext(con))
+        monkeypatch.setattr(store, "open", lambda *a: contextlib.nullcontext(con))
         res = search.search("会议纪要", account="acct")
         assert res["mode"] == "like"
         assert res["total"] == 1

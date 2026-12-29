@@ -2348,8 +2348,8 @@ def test_the_plaintext_watcher_does_catch_a_write_then_chmod_regression(tmp_path
 
 
 def test_core_index_hints_name_no_entry_specific_commands():
-    """F4（复审补强）：`usecases` 里的 IndexUnavailable hint 只给**中立动作**，
-    命令名由适配层追加——把任一条改回 `export_full_history`，本用例必红。
+    """F4（复审补强）：读索引失败的 hint 只给**中立动作**，命令名由适配层追加——
+    把任一条改回 `export_full_history`，本用例必红。
 
     （为什么不用端到端：今天没有 CLI 入口会真抛这条——`search`/`chat index` 在缺表时
     走 EA-013/EA-033 的降级返回 0；等 T6 修好 EA-013 后可把这条升级成端到端。）
@@ -2359,20 +2359,20 @@ def test_core_index_hints_name_no_entry_specific_commands():
     from agent_wechat import usecases
 
     # `usecases` 2026-11-21 拆成包：`getsource` 只读得到一个 `__init__.py`，得扫整个目录。
-    src = "\n".join(p.read_text(encoding="utf-8")
-                     for p in sorted(pathlib.Path(usecases.__file__).parent.glob("*.py")))
-    hints = re.findall(r'"索引库可能损坏；[^"]*"', src)
-    # Phase 06 把原先四处手写的构造收进 `_core.index_unavailable`：现在只有这一条字面量
-    assert len(hints) == 1, f"核心 hint 应只剩 `_core.index_unavailable` 一条，实际 {len(hints)}"
+    files = [*sorted(pathlib.Path(usecases.__file__).parent.glob("*.py")),
+             pathlib.Path(store.__file__)]
+    src = "\n".join(p.read_text(encoding="utf-8") for p in files)
+    hints = re.findall(r'"索引库可能损坏[^"]*"', src)
+    # 这句话只在 `store.index_unavailable` 一处拼，用例层不另写一份
+    assert len(hints) == 1, f"核心 hint 应只剩 `store.index_unavailable` 一条，实际 {len(hints)}"
     for h in hints:
         assert "export_full_history" not in h and "agent-wechat" not in h, h
     # 行为同测：锁 / 损坏两条分支的最终 hint 都不带入口专属命令名
     import sqlite3
 
-    from agent_wechat.usecases import _core
     for exc in (sqlite3.OperationalError("database is locked"),
                 sqlite3.DatabaseError("file is not a database")):
-        h = _core.index_unavailable(exc).hint
+        h = store.index_unavailable(exc).hint
         assert "export_full_history" not in h, h
 
 

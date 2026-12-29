@@ -292,7 +292,7 @@ def test_search_reports_a_damaged_index_instead_of_silently_zero(con, monkeypatc
     con.commit()
     # 注入这条连接：`store.open()` 会按 SCHEMA 把删掉的 FTS 表**重建**回来（IF NOT EXISTS），
     # 直接调它测不到损坏形态。
-    monkeypatch.setattr(store, "open", lambda: _Ctx(con))
+    monkeypatch.setattr(store, "open", lambda *a: _Ctx(con))
     res = search.search("爬山去", account="acct")     # ≥3 字才会走 trigram FTS
     assert res["mode"] == "like", res
     assert res["degraded"] and "索引库结构不完整" in res["degraded"][0]["effect"], res
@@ -320,7 +320,7 @@ def test_search_translates_runtime_sqlite_errors_and_rejects_nul(con, monkeypatc
         def execute(self, *a, **k):
             raise sqlite3.OperationalError("out of memory")
 
-    monkeypatch.setattr(store, "open", lambda: _Ctx(_Boom()))
+    monkeypatch.setattr(store, "open", lambda *a: _Ctx(_Boom()))
     with pytest.raises(errors.IndexUnavailable) as ei:
         search.search("爬山", account="acct")
     assert ei.value.hint, "库侧失败必须带可执行动作（重试/重建），否则用户只看到一句错"
@@ -360,7 +360,7 @@ def test_search_rejects_blank_query_and_escapes_like_wildcards(con, monkeypatch)
                           sender_id=None, sender_name=None, is_self=0, content="a%b",
                           media_hint=None)])
     con.commit()
-    monkeypatch.setattr(store, "open", lambda: _Ctx(con))
+    monkeypatch.setattr(store, "open", lambda *a: _Ctx(con))
     res = search.search("a%", account="acct")
     assert res["mode"] == "short", res               # v14：1–2 字走短词索引，元字符天然是字面量
     assert [h["content"] for h in res["hits"]] == ["a%b"], res
@@ -395,6 +395,8 @@ def test_search_distinguishes_a_stale_fts_index_from_a_genuine_miss(con):
 
     con.execute("DROP TABLE messages_fts")     # 真实管线里下一次 open 会把它重建为空
     con.commit()
+    with store.open():                         # 检索本身走只读打开、不补建：由这次可写打开重建
+        pass
     res = search.search("爬山去", account="acct")
     # 03-C：失同步不再返回空集（与「真的没搜到」不同、也与 LIKE / 短词路答案不同）：说出来，并退回逐行扫描
     assert res["mode"] == "like" and res["total"] == 1, res

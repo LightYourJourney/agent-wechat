@@ -254,7 +254,7 @@ XML 标记 / 长 Base64 块（≥128 字符）/ 超长值（>2000 字符）过�
   `semantic` / `media locate` / `derived list|search|show` / `memory list|show` / `chat index`）不改微信数据；
   依赖本地索引的入口在索引库不存在时直接答「本地索引还不存在」，**不建库**（不会在空数据目录下凭空建出
   `index.db` 与 `exclusions.db`）；`chat index` 例外：索引库不存在时不打开、不报错，按 `md5:<hex>`
-  标签回落（同样不建库）。只读入口进入 `store.readonly_scope()`：不跑 schema 自愈/迁移、不改文件权限，
+  标签回落（同样不建库）。查询一律经 `store.reading()` 打开索引（只读作用域）：不跑 schema 自愈/迁移、不改文件权限，
   `exclusions.db` 缺失时用内存空表，已有的以只读方式 ATTACH；旧 schema 库需先跑一次 export/sync 升级。
   它们会写的只有两处小缓存：检索前刷新的名册缓存（`display_names`，在索引库内）与翻页提示缓存
   `shard_hints.json`；解析联系人/语音时仍可能在 `tmp/` 产生短暂密文快照（见 §4）

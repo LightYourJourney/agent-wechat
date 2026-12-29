@@ -383,8 +383,8 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     if cursor is not None:
         _decode_cursor(cursor, "")               # 形状先验（在解析会话之前叫停）
     validate_months(months)         # 与 media_export / moments_export 同一口径
-    if _con is None and not store.DB_PATH.exists():
-        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+    if _con is None:
+        store.require_index()
     ctx = _ctx or _core.ChatContext(account, scope=scope)
     if _chat_id is not None:
         # 批量调用方（chat_export）已解析会话、并按它 `_ctx` 的读取范围校验过，直接复用，
@@ -407,9 +407,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
 
     with contextlib.ExitStack() as stack:
         try:
-            if _con is None and not store.DB_PATH.exists():
-                raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-            con = _con if _con is not None else stack.enter_context(store.open())
+            con = _con if _con is not None else stack.enter_context(store.reading())
             # 两阶段销毁时已立碑的行可能尚未删除。两条查询都要先排除，再做分页和媒体探测。
             tomb = readable.tombstones(con, ctx.account)
             live = f" AND {tomb}" if tomb else ""
@@ -475,7 +473,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
             # ——那条路降级成「本次不导视频」还有意义，这里没有索引就什么都答不了，一个零
             # 只会把「库坏了」谎报成「这个会话没有媒体」。重新抛成项目异常，让入口层按既有
             # 的翻译路径给出单行中文（CLI）/ 错误信封（MCP），而不是一整个 traceback。
-            raise _core.index_unavailable(exc) from exc
+            raise store.index_unavailable(exc) from exc
 
     # 语音本体集合**按需**取：这个会话一条语音都没有时，不值得去开 media_*.db
     voice_keys = None

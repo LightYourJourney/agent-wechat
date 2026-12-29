@@ -194,26 +194,26 @@ def _free_bytes() -> int:
         return 0
 
 
+_UNWRITTEN = "派生数据写不进去"      # 写入失败的文案开头（事务体与提交段同一句）
+
+
 def _commit(con: sqlite3.Connection) -> None:
     """提交派生/记忆写入；把裸 sqlite 错误翻成项目异常（core 契约）。"""
     try:
         con.commit()
     except (sqlite3.Error, OSError) as exc:
-        raise errors.IndexUnavailable(
-            f"派生数据写不进去：{exc}",
-            hint="检查索引库权限与磁盘空间") from exc
+        raise store.index_unavailable(exc, what=_UNWRITTEN) from exc
 
 
 @contextlib.contextmanager
-def _open_index() -> Iterator[sqlite3.Connection]:
-    """派生/记忆 CRUD 的索引连接：事务体内裸 sqlite/OSError 同样翻成项目异常（core 契约）。"""
+def _writing_index() -> Iterator[sqlite3.Connection]:
+    """派生/记忆**写入**的索引连接：事务体内裸 sqlite/OSError 同样翻成项目异常（core 契约）。
+    只读的那些走 `store.reading()`。"""
     try:
         with store.open() as con:
             yield con
     except (sqlite3.Error, OSError) as exc:
-        raise errors.IndexUnavailable(
-            f"派生数据读写失败：{errors.redact(str(exc))}",
-            hint="索引库可能被占用或损坏：等导出 / 构建结束后重试；持续失败请检查索引库") from exc
+        raise store.index_unavailable(exc, what=_UNWRITTEN) from exc
 
 
 def _probe_audio_seconds(path: pathlib.Path) -> float | None:
@@ -483,9 +483,7 @@ def ingest(account: str, chat: str | None = None, *,
                         skip(_unwritten_reason(con, row, kind))
 
         except (sqlite3.Error, OSError) as exc:
-            raise errors.IndexUnavailable(
-                f"派生识别读写索引失败：{errors.redact(str(exc))}",
-                hint="索引库可能被占用或损坏：等导出 / 构建结束后重试；持续失败请检查索引库") from exc
+            raise store.index_unavailable(exc, what="派生识别读写索引失败") from exc
 
     if result["skipped"].get("engine_unavailable"):
         result["degraded"].append(
@@ -525,7 +523,7 @@ def list_derived(account: str, *, chat: str | None = None, kind: str | None = No
         where.append("status = ?")
         args.append(status)
     args.append(limit)
-    with _open_index() as con:
+    with store.reading() as con:
         # purge 先立碑再删行。派生表可能只有孤儿行，直接从 msg_key 还原旧键，不依赖 messages。
         con.create_function("aw_legacy_key", 1, messages.legacy_key, deterministic=True)
         where.append("NOT EXISTS (SELECT 1 FROM exclusions.excluded x"
@@ -558,7 +556,7 @@ def _get(con: sqlite3.Connection, derivation_id: str) -> sqlite3.Row:
 
 def get_derived(derivation_id: str) -> dict:
     """单条派生文本（含 source/engine/quality，供 `derived show` 核对来源）。"""
-    with _open_index() as con:
+    with store.reading() as con:
         return dict(_get(con, derivation_id))
 
 
@@ -567,7 +565,7 @@ def edit_derived(derivation_id: str, text: str, *, now: int | None = None) -> di
         raise errors.DerivedInputError(
             "纠正后的文本不能为空", hint="要删除请用 `derived delete`")
     # 登记在飞记录：与 purge 双向互斥（销毁中途不许把派生文本写回来，反之有销毁在跑时拒绝写入）。
-    with tasks.claim("derived_edit"), _open_index() as con:
+    with tasks.claim("derived_edit"), _writing_index() as con:
         store.begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
         if row["status"] == STATUS_DELETED:
@@ -590,7 +588,7 @@ def delete_derived(derivation_id: str, *, now: int | None = None,
     还要求行属于该账号（工作台显式账号校验）。"""
     scope = or_env(scope)
     stamp = int(now if now is not None else time.time())
-    with tasks.claim("derived_delete"), _open_index() as con:
+    with tasks.claim("derived_delete"), _writing_index() as con:
         store.begin_immediate(con)  # 读状态和写入串行，避免并发删除后又写回旧内容
         row = _get(con, derivation_id)
         if account is not None and row["account"] != account:
@@ -636,18 +634,13 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
             f" {store.SENDER_EXPR} AS sender, m.is_self, m.sender_id, m.{messages.SOURCE_GONE_COLUMN}")
     joins = f" JOIN messages m ON m.msg_key = d.msg_key {store.SENDER_JOIN}"
     q_stripped = query.strip()
-    with store.open() as con:
+    with store.reading() as con:
         # 源消息已立碑（purge 两段式的中间态：墓碑已提交、删行未提交）也不返回，口径同 `search.search`。
         # 账号条件钉在 `d.account` 上：再带一个 `m.account = ?`，规划器会改从整个账号的消息表按时间
         # 倒扫。其余条件判**消息行**（派生表没有 chat_md5 列，它的 chat_id 还可能停在另一种形态）。
-        # 墓碑探针与会话形态都要查一次库（排除清单被 purge 锁住 / 损坏）：同 `search.search` 翻成
-        # 项目异常，不让裸 sqlite 错误穿出 core。
-        try:
-            cond, args = readable.where(
-                con, account, scope=or_env(scope), chat_id=chat_id or None,
-                after_ts=after_ts, before_ts=before_ts, account_col="d.account")
-        except sqlite3.DatabaseError as exc:
-            raise search._runtime_failure(str(exc)) from exc
+        cond, args = readable.where(
+            con, account, scope=or_env(scope), chat_id=chat_id or None,
+            after_ts=after_ts, before_ts=before_ts, account_col="d.account")
         filt = f"{cond} AND d.status != '{STATUS_DELETED}'"
         base = cols + " FROM derived_text d" + joins + " WHERE " + filt
         rows: list[sqlite3.Row] = []
@@ -665,26 +658,21 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                 # 运行时错误此前也被一并吞成「FTS 不可用」，真故障看起来像没搜到。接
                 # `DatabaseError`：损坏库（malformed / not a database）不是 OperationalError。
                 if not search._is_structural(str(exc)):
-                    raise search._runtime_failure(str(exc)) from exc
+                    raise
                 rows = []
                 fts_failed = True
         if not rows and (len(q_stripped) <= 2 or fts_failed):
-            try:
-                if len(q_stripped) >= 3:
-                    # FTS 用不了时的逐行兜底：大小写折叠与 trigram 一致（同 `search.search`）
-                    match, needle = search.folded_contains(con, "d.text"), search.fts_fold(q_stripped)
-                else:
-                    # 转义 `%`/`_`：与 search.py 同立场——查询里的通配符不该被当语法。
-                    match = "d.text LIKE ? ESCAPE '\\'"
-                    needle = "%" + (q_stripped.replace("\\", "\\\\")
-                                    .replace("%", "\\%").replace("_", "\\_")) + "%"
-                rows = con.execute(
-                    base + f" AND {match} ORDER BY m.ts DESC, d.rowid DESC LIMIT ?",
-                    (*args, needle, limit)).fetchall()
-            except (sqlite3.Error, OSError) as exc:
-                raise errors.IndexUnavailable(
-                    f"派生文本检索失败：{exc}",
-                    hint="检查索引库完整性；必要时重跑一次导出") from exc
+            if len(q_stripped) >= 3:
+                # FTS 用不了时的逐行兜底：大小写折叠与 trigram 一致（同 `search.search`）
+                match, needle = search.folded_contains(con, "d.text"), search.fts_fold(q_stripped)
+            else:
+                # 转义 `%`/`_`：与 search.py 同立场——查询里的通配符不该被当语法。
+                match = "d.text LIKE ? ESCAPE '\\'"
+                needle = "%" + (q_stripped.replace("\\", "\\\\")
+                                .replace("%", "\\%").replace("_", "\\_")) + "%"
+            rows = con.execute(
+                base + f" AND {match} ORDER BY m.ts DESC, d.rowid DESC LIMIT ?",
+                (*args, needle, limit)).fetchall()
     # 原消息在微信里已删除时带 `source_deleted`：hybrid 的命中可能只来自这一路
     return {"total": len(rows), "hits": [messages.take_source_deleted(
         {"derivation_id": r["derivation_id"], "msg_key": r["msg_key"],
@@ -708,7 +696,7 @@ def add_claim(account: str, claim: str, *, evidence: list[str],
         raise errors.DerivedInputError(
             "事实记忆必须有原始证据", hint="给至少一个 msg_key（来自检索结果）")
     stamp = int(now if now is not None else time.time())
-    with tasks.claim("memory_add"), _open_index() as con:
+    with tasks.claim("memory_add"), _writing_index() as con:
         # v10 前的 4 段旧键唯一时换成新键；重复 key 去重（PK 冲突会逃出项目异常）
         evidence = store.resolve_msg_keys(con, account, evidence)
         # 证据判据与写入同一把写锁（同 `store.upsert_batch` 的立场）：判完、写之前 `purge --chat`
@@ -749,7 +737,7 @@ _CLAIM_ID_HINT = "用 `agent-wechat memory list --account <账号>` 查看现有
 
 
 def get_claim(claim_id: str) -> dict:
-    with _open_index() as con:
+    with store.reading() as con:
         row = con.execute("SELECT * FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
         if row is None:
@@ -768,7 +756,7 @@ def set_claim_status(claim_id: str, status: str, *, conflicts_with: str | None =
         raise errors.DerivedInputError(
             f"未知状态：{status}", hint=f"可用：{', '.join(CLAIM_STATUSES)}")
     stamp = int(now if now is not None else time.time())
-    with tasks.claim("memory_status"), _open_index() as con:
+    with tasks.claim("memory_status"), _writing_index() as con:
         store.begin_immediate(con)  # 确认证据和迁移状态期间，purge 不能撤掉最后一条证据
         row = con.execute("SELECT status, account FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
@@ -816,7 +804,7 @@ def list_claims(account: str, *, status: str | None = None,
         where.append("status = ?")
         args.append(status)
     args.append(limit)
-    with _open_index() as con:
+    with store.reading() as con:
         rows = con.execute(
             "SELECT * FROM fact_claim WHERE " + " AND ".join(where)
             + " ORDER BY updated_at DESC LIMIT ?", args).fetchall()
@@ -832,7 +820,7 @@ def list_claims(account: str, *, status: str | None = None,
 
 
 def delete_claim(claim_id: str) -> bool:
-    with tasks.claim("memory_delete"), _open_index() as con:
+    with tasks.claim("memory_delete"), _writing_index() as con:
         row = con.execute("SELECT 1 FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
         if row is None:

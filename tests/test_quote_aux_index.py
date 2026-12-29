@@ -17,8 +17,8 @@ import zlib
 
 import pytest
 
-from agent_wechat import (appmsg, cli, exclusions, export, mcp_server, messages, migrations,
-                          purge, retrieval, search, store, usecases, vector)
+from agent_wechat import (appmsg, cli, errors, exclusions, export, mcp_server, messages,
+                          migrations, purge, retrieval, search, store, usecases, vector)
 from agent_wechat.scope import ReadScope
 
 from test_reader_export_pipeline import ACCT, FRIEND, T0, build_shard, md5
@@ -470,9 +470,9 @@ def test_aux_fts_sqlite_error_other_than_structural_is_translated(env, monkeypat
     class Boom:
         def execute(self, *a, **k):
             raise sqlite3.DatabaseError("database disk image is malformed")
-    with pytest.raises(Exception) as ei:
-        search._aux_rows(Boom(), "下午三点", "1", [], 5, [])
-    assert not isinstance(ei.value, sqlite3.Error)
+    with pytest.raises(errors.IndexUnavailable):
+        with store.reading():          # 检索的两个入口都在这个块里调它，翻译在块的出口
+            search._aux_rows(Boom(), "下午三点", "1", [], 5, [])
     notes: list = []
 
     class Missing:

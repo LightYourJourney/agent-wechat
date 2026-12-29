@@ -159,6 +159,8 @@ def test_semantic_search_survives_without_a_passphrase_cache(env, monkeypatch):
     try/except 删掉，第一条断言必红（`KeyNotFound` 穿出，而 `build_vector_index` 同样
     不需要密钥——「先 build 再 semantic」这条常规路径会在第二步炸）。
     """
+    with store.open():
+        pass
     monkeypatch.setattr(keys, "CACHE_FILE", env.home / "被-purge--keys-删掉的那份.json")
     monkeypatch.setattr(vector, "semantic_search", lambda *a, **k: {
         "mode": "semantic", "total": 1,
@@ -976,9 +978,7 @@ def test_usecase_index_unavailable_says_locked_not_corrupt_when_locked():
     """用例层翻译读索引故障：库只是被别的写者锁住时，提示不能说「可能损坏」并把人引向销毁类修复。"""
     import sqlite3
 
-    from agent_wechat.usecases import _core
-
-    locked = _core.index_unavailable(sqlite3.OperationalError("database is locked"))
+    locked = store.index_unavailable(sqlite3.OperationalError("database is locked"))
     assert "锁" in locked.hint and "损坏" not in locked.hint
-    broken = _core.index_unavailable(sqlite3.DatabaseError("file is not a database"))
+    broken = store.index_unavailable(sqlite3.DatabaseError("file is not a database"))
     assert "损坏" in broken.hint

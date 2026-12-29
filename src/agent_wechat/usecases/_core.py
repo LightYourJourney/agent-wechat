@@ -126,20 +126,6 @@ LIMIT_UNBOUNDED = (1, None)
 _UNBOUNDED_CEIL = (1 << 31) - 1
 
 
-def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
-    """读索引时的裸 `sqlite3.Error` / `OSError` → 项目异常（用例层四处共用）。
-
-    索引读不了就是什么都答不了：一个空产物 / 零计数只会把「库坏了」谎报成「这个会话没有消息 / 媒体」，
-    裸异常也不许逃出 core 层（CLI 印 traceback、MCP 落 generic_payload 兜底）。
-    **不是** `store.index_unavailable`（那条还管缺表 → IndexMissing）；但锁判据同源（`store.is_lock_error`）：
-    库只是被别的写者锁住时不能说「可能损坏」，那会把人引向销毁类修复。"""
-    if store.is_lock_error(exc):
-        hint = "数据库被锁住——稍后重试，或确认没有其它导出 / 向量构建在跑"
-    else:
-        hint = "索引库可能损坏；" + errors.INDEX_REPAIR_HINT
-    return errors.IndexUnavailable(f"本地检索库不可用：{errors.redact(str(exc))}", hint=hint)
-
-
 def clamp_limit(n: int, bounds: tuple[int, int | None] = LIMIT_UNBOUNDED) -> int:
     lo, hi = bounds
     return max(lo, min(n, _UNBOUNDED_CEIL if hi is None else hi))
@@ -382,16 +368,17 @@ def _refresh_roster(ctx: ChatContext) -> None:
     照写、不记刷新时间（下次查询再刷，降级说明不会在 TTL 内静默）。
 
     `contact.db` 读不到（没 bootstrap、权限坏了）不该让检索也查不了——那是两条独立的
-    能力（spec §7）。这里吞掉 `AgentWeChatError` 与裸 `sqlite3.Error`：名册旧总比查不了好。
+    能力（spec §7）。这里吞掉 `AgentWeChatError`：名册旧总比查不了好。
 
-    为什么连裸 sqlite 错误一起吞：`roster()` 自己没有宽 except（spec §5：自家 bug 与库损坏
+    块内的裸 `sqlite3.Error` / `OSError` 由 `store.reading()` 翻成项目异常，一并吞掉。
+    为什么连 sqlite 错误一起吞：`roster()` 自己没有宽 except（spec §5：自家 bug 与库损坏
     都不该被吞成「名册为空」），于是**探测覆盖不到**的失败会原样穿到这里——`name2id` 变成
     `WITHOUT ROWID` 时 `JOIN ... ON n.rowid` 抛 `OperationalError`（`rowid` 是隐式列，
     `PRAGMA table_info` 不列它，声明覆盖不到），半拷贝的 WAL 抛 `DatabaseError`。安全网该
     落在「尽力而为」这句承诺所在的那一层。
     """
     try:
-        with store.open() as con:
+        with store.reading() as con:
             if not store.roster_is_stale(con, ctx.account, ROSTER_TTL):
                 return
             rows = ctx.reader.roster()
@@ -408,7 +395,7 @@ def _refresh_roster(ctx: ChatContext) -> None:
                 # `_record_drift` 去重不再追加，条数不变。
                 drifted = any(d.capability == "roster" for d in ctx.reader._drift)
                 store.replace_roster(con, ctx.account, rows, stamp=not drifted)
-    except (errors.AgentWeChatError, sqlite3.Error):
+    except errors.AgentWeChatError:
         pass
 
 

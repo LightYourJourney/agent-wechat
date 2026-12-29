@@ -191,26 +191,20 @@ def timeline(chat_id: str, *, account: str | None = None,
     if not chat_id:
         raise errors.ContactNotFound("会话不能为空")
     or_env(scope).ensure(chat_id)
-    try:
-        with store.open() as con:
-            return store.message_page(con, acct, chat_id, before_ts=before_ts,
-                                      before_local_id=before_local_id,
-                                      before_msg_key=before_msg_key,
-                                      limit=_core.clamp_limit(limit, (1, 100)))
-    except sqlite3.DatabaseError as exc:      # 库损坏不许裸穿 core（MCP 会报「内部错误」）
-        raise store.index_unavailable(exc) from exc
+    with store.reading() as con:
+        return store.message_page(con, acct, chat_id, before_ts=before_ts,
+                                  before_local_id=before_local_id,
+                                  before_msg_key=before_msg_key,
+                                  limit=_core.clamp_limit(limit, (1, 100)))
 
 
 def chats(account: str | None = None, query: str = "", limit: int = 50, *,
           scope: ReadScope | None = None) -> list[dict]:
     """会话选择器：索引里出现过的会话（有界、不读微信库）。"""
     acct = _core.norm_text("account", account) or acc_mod.resolve_account(None)
-    try:
-        with store.open() as con:
-            return store.chats_in_index(con, acct, query=query, scope=scope,
-                                        limit=_core.clamp_limit(limit, (1, 100)))
-    except sqlite3.DatabaseError as exc:      # 同 timeline
-        raise store.index_unavailable(exc) from exc
+    with store.reading() as con:
+        return store.chats_in_index(con, acct, query=query, scope=scope,
+                                    limit=_core.clamp_limit(limit, (1, 100)))
 
 
 def warm_up(account: str | None = None) -> None:
@@ -454,14 +448,12 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
                 "；非连续月份只能取包络、会把中间的月份也静默带进来，而反序会得到倒置"
                 "（或退化成空区间）的窗口——0 行、truncated 还报 False：两者都会静默产出空产物")
         after_ts, before_ts = bounds[0][0], bounds[-1][1]
-    if not store.DB_PATH.exists():
-        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+    store.require_index()
     # 读索引 → 写产物的整段在任务注册表里占一条 running 记录：`purge --chat` 的在飞闸门据此
     # 拒绝，不会在两段之间删掉会话、核查报 ✅ 之后又被这里写回正文（见 `tasks.claim`）。
     # 闸门是「先查后删」，claim 晚于闸门的那一窗由 `_discard_if_purged_meanwhile` 兜底。
     with tasks.claim("chat_export", account=ctx.account, chat_id=chat_id):
-        if not store.DB_PATH.exists():
-            raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+        store.require_index()
         # 输出根绝对化：`--out 相对路径` 时 `view.out_dir` 是相对的，而媒体状态的路径是绝对的
         # （`message_media` 自己 resolve 过），`chat_text.media_src` 用 `os.path.relpath` 算
         # 相对引用时按 **cwd** 展开相对的那一侧 —— 产物的 `<img>` 照常渲染、打不开
@@ -480,7 +472,7 @@ def chat_export(contact: str, *, months: list[str] | None = None, limit: int = 5
         except (sqlite3.Error, OSError) as exc:
             # 裸 sqlite3/OSError 会穿透 core 层（CLI 印 traceback、MCP 落 generic_payload 兜底）。
             # 索引读不了就是什么都答不了：一个空产物只会把「库坏了」谎报成「这个会话没有消息」。
-            raise _core.index_unavailable(exc) from exc
+            raise store.index_unavailable(exc) from exc
 
         # 媒体：直接复用丙的 message_media，`states` 就是 `MediaRefState`。`_ctx=ctx` 复用刚解析
         # 好的会话（省一次 contact.db 解密），`contact` 仍按原样传（入口签名不变）。
@@ -717,8 +709,7 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     谎报成「这些消息没有可读内容」——与 `message_media` 同款翻译。
     """
     contact = _core.need_text("contact", contact)
-    if not store.DB_PATH.exists():
-        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+    store.require_index()
     ctx = _core.ChatContext(account, scope=scope)
     chat_id = ctx.resolve(contact)
     if isinstance(chat_id, NeedConfirm):
@@ -726,41 +717,36 @@ def message_parts(contact: str, *, keys: Sequence[str], account: str | None = No
     prefix = messages.msg_key_prefix(ctx.account, messages.chat_md5(chat_id))
     # 去重保序在**这里**做（与 `message_media` 的 `list(dict.fromkeys(keys))` 同位置）：
     # 入口只管把逗号串拆成 list，归属过滤与去重是入口策略。
-    # 再判一次索引库在不在：上面那次检查之后还要解析账号与会话（读 contact.db 快照，秒级），
-    # 这期间 `purge --index` 可能删掉索引；不判的话这里的 `store.open()` 会把空库建回来。
-    if not store.DB_PATH.exists():
-        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-    try:
-        with store.open() as con:
-            # MCP 短键与 v10 前的 4 段旧键先换成完整键（`store.resolve_msg_key`），再按会话前缀
-            # 过滤、去重保序——短键不带前缀，先过滤会把它们全滤掉
-            given = list(dict.fromkeys(keys))
-            full_of = store.resolve_msg_key_map(con, ctx.account, given)
-            wanted = [k for k in dict.fromkeys(full_of.values()) if k.startswith(prefix)]
-            # 已立碑的消息不答（`purge --chat` 的承诺，同 get_context）：滤掉后自然归进 unanswered
-            tombs = exclusions.excluded_keys(con, wanted, batch=store.KEYS_BATCH)
-            wanted = [k for k in wanted if k not in tombs]
-            got = store.msg_parts_by_keys(con, wanted)
-            # EA-041：与 parts 同一趟、同一个 wanted 集合读出原始载荷，解析在库外做。
-            extras_raw = store.extras_by_keys(con, wanted)
-            # 「回填过没有」只能由表的状态回答（`count_msg_parts` 不 join messages）：
-            # join 出来的条数会把「未回填」与「本来就没有可读内容」混成一种（丙 R23）。
-            # 存成**布尔**（不是条数）：入口要的是「回填过没有」这一个判断，条数没人用，
-            # 而一个叫 `backfilled` 的 int 字段读起来像布尔、用起来像计数（两边都骗）。
-            backfilled = store.count_msg_parts(con, ctx.account) > 0
-            # 「缺内容的 appmsg」与「本来就不是 appmsg」按**这条消息在索引里的类型**分：是 appmsg
-            # 却不在 msg_parts 里，就是导出写 msg_parts 之前入库的历史（或载荷为空），跑回填可补。
-            # 只问 `wanted` 里没答出的那些——它已按会话前缀与墓碑滤过，读取范围在解析会话时就拒了，
-            # 不会借这个信号泄露别的会话或已销毁消息的类型。
-            missing = [k for k in wanted if k not in got]
-            late: set[str] = set()
-            for i in range(0, len(missing), store.KEYS_BATCH):
-                chunk = missing[i:i + store.KEYS_BATCH]
-                late.update(k for (k,) in con.execute(
-                    f"SELECT msg_key FROM messages WHERE msg_key IN ({','.join('?' * len(chunk))}) "
-                    "AND msg_type = ?", (*chunk, messages.TYPE_APPMSG)))
-    except (sqlite3.Error, OSError) as exc:
-        raise _core.index_unavailable(exc) from exc
+    # 上面的存在检查之后还要读 contact.db（秒级），期间 `purge --index` 可能删掉索引；
+    # `reading()` 不建库，那种情形照样报 `IndexMissing`。
+    with store.reading() as con:
+        # MCP 短键与 v10 前的 4 段旧键先换成完整键（`store.resolve_msg_key`），再按会话前缀
+        # 过滤、去重保序——短键不带前缀，先过滤会把它们全滤掉
+        given = list(dict.fromkeys(keys))
+        full_of = store.resolve_msg_key_map(con, ctx.account, given)
+        wanted = [k for k in dict.fromkeys(full_of.values()) if k.startswith(prefix)]
+        # 已立碑的消息不答（`purge --chat` 的承诺，同 get_context）：滤掉后自然归进 unanswered
+        tombs = exclusions.excluded_keys(con, wanted, batch=store.KEYS_BATCH)
+        wanted = [k for k in wanted if k not in tombs]
+        got = store.msg_parts_by_keys(con, wanted)
+        # EA-041：与 parts 同一趟、同一个 wanted 集合读出原始载荷，解析在库外做。
+        extras_raw = store.extras_by_keys(con, wanted)
+        # 「回填过没有」只能由表的状态回答（`count_msg_parts` 不 join messages）：
+        # join 出来的条数会把「未回填」与「本来就没有可读内容」混成一种（丙 R23）。
+        # 存成**布尔**（不是条数）：入口要的是「回填过没有」这一个判断，条数没人用，
+        # 而一个叫 `backfilled` 的 int 字段读起来像布尔、用起来像计数（两边都骗）。
+        backfilled = store.count_msg_parts(con, ctx.account) > 0
+        # 「缺内容的 appmsg」与「本来就不是 appmsg」按**这条消息在索引里的类型**分：是 appmsg
+        # 却不在 msg_parts 里，就是导出写 msg_parts 之前入库的历史（或载荷为空），跑回填可补。
+        # 只问 `wanted` 里没答出的那些——它已按会话前缀与墓碑滤过，读取范围在解析会话时就拒了，
+        # 不会借这个信号泄露别的会话或已销毁消息的类型。
+        missing = [k for k in wanted if k not in got]
+        late: set[str] = set()
+        for i in range(0, len(missing), store.KEYS_BATCH):
+            chunk = missing[i:i + store.KEYS_BATCH]
+            late.update(k for (k,) in con.execute(
+                f"SELECT msg_key FROM messages WHERE msg_key IN ({','.join('?' * len(chunk))}) "
+                "AND msg_type = ?", (*chunk, messages.TYPE_APPMSG)))
     out: list[MessagePart] = []
     unparsed = rejected = dropped_blobs = 0
     answered: set[str] = set()
@@ -877,12 +863,9 @@ def _index_account(account: str | None) -> str | None:
             raise
     if not store.DB_PATH.exists():
         return None
-    try:
-        with store.readonly_scope(), store.open() as con:
-            accts = [r[0] for r in con.execute(
-                "SELECT DISTINCT account FROM messages ORDER BY account")]
-    except (sqlite3.Error, OSError) as exc:
-        raise _core.index_unavailable(exc) from exc
+    with store.reading() as con:
+        accts = [r[0] for r in con.execute(
+            "SELECT DISTINCT account FROM messages ORDER BY account")]
     if len(accts) <= 1:
         return accts[0] if accts else None
     raise errors.AccountNotFound(
@@ -931,32 +914,26 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
     if not found:
         return ChatIndexResult(out_dir=str(acct_root), file=None, chats=0, degraded=legacy_degraded)
     rows: list[tuple] = []
-    # 索引库不存在时**不打开**（`store.open()` 会把空 index.db / exclusions.db 建出来）：
-    # 按「索引里查不到」回落成 md5 形态——`purge --index` 之后重建索引页不该因此失败。
-    # 索引库存在时在只读作用域里打开它（不建库、不迁移）。
+    # 索引库不存在时**不打开**：按「索引里查不到」回落成 md5 形态——`purge --index` 之后重建
+    # 索引页不该因此失败。库在而读不了则报错：退回「没有已导出的会话」是谎报（产物明明在）。
     if store.DB_PATH.exists():
-        try:
-            with store.readonly_scope(), store.open() as con:
-                # 两阶段销毁中已立碑但尚未删行的消息不计入条数（与其它读路径同口径）。
-                tomb = readable.tombstones(con, acct, alias="messages")
-                extra = f" AND {tomb}" if tomb else ""
-                # 只为磁盘上实际存在的会话查名字与条数：把 chat_md5 分批发进 IN，避免对
-                # 全账号 messages 做无谓的 GROUP BY（只导出少量会话时尤其明显）。
-                md5s = sorted(found)
-                for i in range(0, len(md5s), store.KEYS_BATCH):
-                    chunk = md5s[i:i + store.KEYS_BATCH]
-                    rows += con.execute(
-                        "SELECT chat_md5,"
-                        f" COALESCE(MAX(CASE WHEN chat_id NOT LIKE '{messages.MD5_PREFIX}%'"
-                        " THEN chat_id END), MAX(chat_id)) AS chat_id,"
-                        " count(*) AS n FROM messages WHERE account=?"
-                        f" AND chat_md5 IN ({','.join('?' * len(chunk))})"
-                        f"{extra} GROUP BY chat_md5",
-                        (acct, *chunk)).fetchall()
-        except (sqlite3.Error, OSError) as exc:
-            # 与 chat_export 同一口径：索引读不了就什么都答不了，且裸异常不得逃出 core 层。
-            # 退回「没有已导出的会话」是**谎报**——产物明明在，用户会以为导出白做了。
-            raise _core.index_unavailable(exc) from exc
+        with store.reading() as con:
+            # 两阶段销毁中已立碑但尚未删行的消息不计入条数（与其它读路径同口径）。
+            tomb = readable.tombstones(con, acct, alias="messages")
+            extra = f" AND {tomb}" if tomb else ""
+            # 只为磁盘上实际存在的会话查名字与条数：把 chat_md5 分批发进 IN，避免对
+            # 全账号 messages 做无谓的 GROUP BY（只导出少量会话时尤其明显）。
+            md5s = sorted(found)
+            for i in range(0, len(md5s), store.KEYS_BATCH):
+                chunk = md5s[i:i + store.KEYS_BATCH]
+                rows += con.execute(
+                    "SELECT chat_md5,"
+                    f" COALESCE(MAX(CASE WHEN chat_id NOT LIKE '{messages.MD5_PREFIX}%'"
+                    " THEN chat_id END), MAX(chat_id)) AS chat_id,"
+                    " count(*) AS n FROM messages WHERE account=?"
+                    f" AND chat_md5 IN ({','.join('?' * len(chunk))})"
+                    f"{extra} GROUP BY chat_md5",
+                    (acct, *chunk)).fetchall()
     indexed = {r[0]: r for r in rows}
     entries = []
     for chat_md5, names in sorted(found.items()):   # {out}/{ns}/{chat_md5}/chat/index.*

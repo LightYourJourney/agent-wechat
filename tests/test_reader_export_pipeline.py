@@ -1067,6 +1067,8 @@ def test_iter_all_still_emits_raw_usernames(env):
 
 def test_search_refreshes_roster_when_stale(env):
     """第一次查询时名册为空 → 自动填充。用户不需要任何初始化仪式（spec §7）。"""
+    with store.open():
+        pass
     usecases.search_history("开会", contact=GROUP, account=ACCT)
     with store.open() as con:
         n = con.execute("SELECT COUNT(*) FROM display_names").fetchone()[0]
@@ -1074,6 +1076,8 @@ def test_search_refreshes_roster_when_stale(env):
 
 
 def test_search_does_not_refresh_within_ttl(env, monkeypatch):
+    with store.open():
+        pass
     usecases.search_history("开会", contact=GROUP, account=ACCT)
     calls = []
     real = reader.MessageReader.roster
@@ -1191,6 +1195,8 @@ def test_refresh_does_not_write_when_roster_is_empty(env, monkeypatch):
 
     monkeypatch.setattr(store, "replace_roster", spy)
     monkeypatch.setattr(reader.MessageReader, "roster", lambda self: [])
+    with store.open():
+        pass
     usecases.search_history("开会", contact=GROUP, account=ACCT)
     assert calls == [], f"空名册不该触发写库：{calls}"
 
@@ -1562,6 +1568,8 @@ def test_semantic_search_survives_contact_table_drift(env, tmp_path, monkeypatch
         "hits": [{"chat_id": FRIEND, "ts": T0, "sender": "wxid_a", "is_self": 0,
                   "content": "你好", "distance": 0.1}]})
 
+    with store.open():
+        pass
     res = usecases.semantic_search("你好", account=ACCT)
     assert res["total"] == 1 and res["hits"][0]["display"] == FRIEND
     assert "contacts" in [d["capability"] for d in res["degraded"]]

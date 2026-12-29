@@ -491,28 +491,24 @@ def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) 
             hint="msg_key 需来自本账号的检索结果（search_*，或 get_recent_messages 里非文字消息的键）")
     before, after = _clamp_context(before, after)
     select = _context_select()
-    try:
-        with store.open() as con:
-            # MCP 的短键与 v10 前的 4 段旧键：唯一时换成库里的完整键（短键找不到时下面答「找不到」）
-            msg_key = store.resolve_msg_key(con, account, msg_key)
-            if exclusions.is_excluded(con, msg_key):
-                raise errors.DataNotFound(
-                    "该消息已被销毁（排除清单里有墓碑），不会返回内容",
-                    hint="这是 purge --chat 的承诺；如需恢复该会话请用 --undo")
-            row = con.execute(select + " WHERE m.msg_key=?", (msg_key,)).fetchone()
-            if row is None:
-                raise errors.DataNotFound(
-                    f"找不到消息 {msg_key}",
-                    hint="它可能还没导出：先运行一次 export_full_history / export")
-            from_env().ensure(row["chat_id"])
-            # 同会话的真名 / 退化 id 一并算，邻居同样避开已立碑的消息。
-            # 读取范围：上面已拒读
-            cond, args = readable.where(con, account, scope=UNRESTRICTED, chat_id=row["chat_id"])
-            prev_rows, next_rows = _neighbours(
-                con, f"{select} WHERE {cond}", args, row, row, before, after)
-    except sqlite3.DatabaseError as exc:
-        # 库损坏不许裸穿 core（MCP 会报「内部错误」）；走 store 的分类出口（锁与损坏分开给 hint）
-        raise store.index_unavailable(exc) from exc
+    with store.reading() as con:
+        # MCP 的短键与 v10 前的 4 段旧键：唯一时换成库里的完整键（短键找不到时下面答「找不到」）
+        msg_key = store.resolve_msg_key(con, account, msg_key)
+        if exclusions.is_excluded(con, msg_key):
+            raise errors.DataNotFound(
+                "该消息已被销毁（排除清单里有墓碑），不会返回内容",
+                hint="这是 purge --chat 的承诺；如需恢复该会话请用 --undo")
+        row = con.execute(select + " WHERE m.msg_key=?", (msg_key,)).fetchone()
+        if row is None:
+            raise errors.DataNotFound(
+                f"找不到消息 {msg_key}",
+                hint="它可能还没导出：先运行一次 export_full_history / export")
+        from_env().ensure(row["chat_id"])
+        # 同会话的真名 / 退化 id 一并算，邻居同样避开已立碑的消息。
+        # 读取范围：上面已拒读
+        cond, args = readable.where(con, account, scope=UNRESTRICTED, chat_id=row["chat_id"])
+        prev_rows, next_rows = _neighbours(
+            con, f"{select} WHERE {cond}", args, row, row, before, after)
 
     return {
         "chat_id": row["chat_id"],
@@ -566,30 +562,27 @@ def get_context_at(chat_id: str, at: str, *, account: str,
             "cursor 不属于这个 at（位置不在那一分钟里）",
             hint="续取要带首次调用的同一个 at 和 contact，cursor 原样用上一页的 next_cursor")
     select = _context_select()
-    try:
-        with store.open() as con:
-            # 读取范围：上面已拒读
-            cond, args = readable.where(con, account, scope=UNRESTRICTED, chat_id=chat_id)
-            base = f" WHERE {cond}"
-            from_pos, from_args = (("", ()) if resume is None else
-                                   (" AND (m.ts, m.local_id, m.msg_key) >= (?, ?, ?)", resume))
-            anchors = con.execute(
-                select + base + " AND m.ts >= ? AND m.ts < ?" + from_pos +
-                " ORDER BY m.ts, m.local_id, m.msg_key LIMIT ?",
-                (*args, t0, t0 + 60, *from_args, AT_MAX_ANCHORS + 1)).fetchall()
-            if not anchors:
-                raise errors.DataNotFound(
-                    f"该会话在 {at.strip()} 这一分钟没有消息",
-                    hint="核对 at：when 是本机时间、精确到分钟，at = 组的 date + 空格 + 条目的 when；"
-                         "也可能是还没导出：先运行 export_full_history")
-            capped = len(anchors) > AT_MAX_ANCHORS
-            next_anchor = anchors[AT_MAX_ANCHORS] if capped else None
-            anchors = anchors[:AT_MAX_ANCHORS]
-            prev_rows, next_rows = _neighbours(
-                con, select + base, args, anchors[0], anchors[-1],
-                0 if resume is not None else before, 0 if capped else after)
-    except sqlite3.DatabaseError as exc:
-        raise store.index_unavailable(exc) from exc
+    with store.reading() as con:
+        # 读取范围：上面已拒读
+        cond, args = readable.where(con, account, scope=UNRESTRICTED, chat_id=chat_id)
+        base = f" WHERE {cond}"
+        from_pos, from_args = (("", ()) if resume is None else
+                               (" AND (m.ts, m.local_id, m.msg_key) >= (?, ?, ?)", resume))
+        anchors = con.execute(
+            select + base + " AND m.ts >= ? AND m.ts < ?" + from_pos +
+            " ORDER BY m.ts, m.local_id, m.msg_key LIMIT ?",
+            (*args, t0, t0 + 60, *from_args, AT_MAX_ANCHORS + 1)).fetchall()
+        if not anchors:
+            raise errors.DataNotFound(
+                f"该会话在 {at.strip()} 这一分钟没有消息",
+                hint="核对 at：when 是本机时间、精确到分钟，at = 组的 date + 空格 + 条目的 when；"
+                     "也可能是还没导出：先运行 export_full_history")
+        capped = len(anchors) > AT_MAX_ANCHORS
+        next_anchor = anchors[AT_MAX_ANCHORS] if capped else None
+        anchors = anchors[:AT_MAX_ANCHORS]
+        prev_rows, next_rows = _neighbours(
+            con, select + base, args, anchors[0], anchors[-1],
+            0 if resume is not None else before, 0 if capped else after)
 
     out: dict = {
         "chat_id": chat_id,

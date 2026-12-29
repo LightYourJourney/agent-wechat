@@ -26,9 +26,7 @@ def _open_rebuild_index() -> Iterator[sqlite3.Connection]:
         with store.open() as con:
             yield con
     except (sqlite3.Error, OSError) as exc:
-        raise errors.IndexUnavailable(
-            f"appmsg 回填写不进去：{errors.redact(str(exc))}",
-            hint="检查索引库权限与磁盘空间；索引可能被占用或损坏，等其它写入结束后重试") from exc
+        raise store.index_unavailable(exc, what="appmsg 回填写不进去") from exc
 
 
 def _report_degraded(ctx: ChatContext,

@@ -52,7 +52,7 @@ def _break(home, monkeypatch, table: str):
     con = store.connect(home / "index.db")
     con.execute(f"DROP TABLE {table}")
     con.commit()
-    monkeypatch.setattr(store, "open", lambda: contextlib.nullcontext(con))
+    monkeypatch.setattr(store, "open", lambda *a: contextlib.nullcontext(con))
     return con
 
 

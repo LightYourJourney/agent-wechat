@@ -121,6 +121,8 @@ def test_blank_account_never_becomes_all_accounts(guarded, blank):
 
 @pytest.mark.parametrize("blank", BLANKS)
 def test_blank_contact_in_other_scoped_usecases(guarded, blank):
+    with store.open():          # 索引得在：「索引不在」是第一个报出来的错
+        pass
     for call in (
         lambda: usecases.search_history("词", contact=blank),
         lambda: usecases.search_messages("词", contact=blank),

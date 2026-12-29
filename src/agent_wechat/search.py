@@ -14,7 +14,7 @@ import itertools
 import sqlite3
 import string
 
-from . import errors, messages, readable, store
+from . import messages, readable, store
 from .errors import SearchInputError
 from .scope import UNRESTRICTED, ReadScope, or_env
 
@@ -57,17 +57,6 @@ def _structural_degrade(notes: list[dict], msg: str) -> None:
                   "effect": f"索引库结构不完整（{msg}）——已退回 LIKE 兜底；"
                             "重跑一次导出会自动补齐索引结构（不要为此 purge --index："
                             "那是数据销毁，会删掉人工编辑的文本与事实记忆）"})
-
-
-def _runtime_failure(msg: str) -> errors.IndexUnavailable:
-    """非结构类的 sqlite 失败 = **库侧**运行时问题（写锁/损坏/内存）。
-
-    F6（T6 复审）：此前一律塞进 `SearchInputError`（语义是入参不合法），
-    「等写者结束再试 / 重建库」这条可执行动作到不了用户。
-    """
-    return errors.IndexUnavailable(
-        f"检索失败：{errors.redact(msg)}",
-        hint="索引库可能被占用或损坏：等导出/构建结束后重试；持续失败时：" + errors.INDEX_REPAIR_HINT)
 
 
 _INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
@@ -204,7 +193,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
                 failed = True            # 计数侧不能把这种结构缺失报成「完整」
                 _structural_degrade(notes, msg)
             else:
-                raise _runtime_failure(msg) from exc
+                raise
     if bulk:
         effect = ("首次导出被中断：全文索引尚未建好（需重跑一次导出修复），"
                   "此前逐行扫描检索（结果只含已入库的部分，较慢）"
@@ -224,7 +213,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
             desynced = _fts_desynced(con)
         except sqlite3.DatabaseError as exc:
             if not _is_structural(str(exc)):
-                raise _runtime_failure(str(exc)) from exc
+                raise
             _structural_degrade(notes, str(exc))
             desynced = False
         if desynced:
@@ -263,7 +252,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
                 failed = True
                 _structural_degrade(notes, msg)
             else:
-                raise _runtime_failure(msg) from exc
+                raise
     return rows, mode, not failed
 
 
@@ -293,12 +282,9 @@ def search(query: str, chat_id: str | None = None, limit: int = 20,
     _check_query(query, after_ts, before_ts)
 
     notes: list[dict] = []
-    with store.open() as con:
-        try:   # 墓碑探针与会话形态都要查一次库：同样可能撞上损坏
-            w, bound = readable.where(con, account, scope=or_env(scope), chat_id=chat_id or None,
-                                      after_ts=after_ts, before_ts=before_ts)
-        except sqlite3.DatabaseError as exc:
-            raise _runtime_failure(str(exc)) from exc
+    with store.reading() as con:
+        w, bound = readable.where(con, account, scope=or_env(scope), chat_id=chat_id or None,
+                                  after_ts=after_ts, before_ts=before_ts)
         args = list(bound)
         # 完整命中路径带 snippet 与发送者名册；计数路径只取最小列（见 `_body_match_rows`）。
         rows, mode, _reliable = _body_route(
@@ -454,7 +440,7 @@ def _short_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
     except sqlite3.DatabaseError as exc:
         msg = str(exc)
         if not _is_structural(msg):
-            raise _runtime_failure(msg) from exc
+            raise
         notes.append({"capability": "search_short",
                       "effect": f"索引库结构不完整（短词索引：{msg}）——这次 1–2 字检索已退回"
                                 "逐行扫描；重跑一次导出即可重建"})
@@ -499,7 +485,7 @@ def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit
     except sqlite3.DatabaseError as exc:
         msg = str(exc)
         if not _is_structural(msg):
-            raise _runtime_failure(msg) from exc
+            raise
         notes.append({"capability": "search_aux",
                       "effect": f"引用原文 / 转发记录的检索表不完整（{msg}）——这部分没有搜；"
                                 "重跑一次导出即可重建"})
@@ -547,12 +533,9 @@ def chat_hit_counts(query: str, *, account: str | None, after_ts: int | None = N
         raise SearchInputError("search 需要显式 account（多账号索引隔离）")
     _check_query(query, after_ts, before_ts)
     q = query.strip()
-    with store.open() as con:
-        try:
-            w, bound = readable.where(con, account, scope=or_env(scope),
-                                      after_ts=after_ts, before_ts=before_ts)
-        except sqlite3.DatabaseError as exc:
-            raise _runtime_failure(str(exc)) from exc
+    with store.reading() as con:
+        w, bound = readable.where(con, account, scope=or_env(scope),
+                                  after_ts=after_ts, before_ts=before_ts)
         args = list(bound)
         body = _body_match_rows(con, q, w, args, max_rows + 1)
         # 两张表里同一条消息各自最多出现一次。正文已经超限时不再扫描辅助表；
@@ -601,8 +584,7 @@ def messages_in_range(chat_id: str, *, account: str,
     负的 `limit` 沿用 SQLite `LIMIT` 的语义：**不限量**（不是「一条都不要」），`truncated` 恒为
     `False`——那是「真的都进来了」；调用方仍该先限幅，不该依赖这一点。
     """
-    if not store.DB_PATH.exists():
-        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+    store.require_index()
     with store.open() as con:
         # 读取范围：调用方已拒读
         w, args = readable.where(con, account, scope=UNRESTRICTED, chat_id=chat_id,

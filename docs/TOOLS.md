@@ -83,6 +83,11 @@
   `memory list|show`）同样走只读作用域，缺索引直接报错；`chat index` 也走只读作用域，但索引库不存在时
   不报错、按 `md5:<hex>` 标签回落。账号仍要能确定（微信未运行且省略 `--account` 时回落索引里已有账号，
   没有索引或有多个账号就报错）；只有导出根下还没有任何账号目录时才不解析账号（见 USAGE §7）。
+- **索引读不了时只有一种说法**：`{"error": "本地检索库不可用：…", "hint": …}`，冒号后是 SQLite / 系统给的原因
+  （密钥形态的长串已遮），不会用空结果代替——空结果会把「库坏了」说成「没有匹配」。`hint` 按原因分：被别的写入者
+  锁住 → 稍后重试；其余 → 先查磁盘空间与目录权限，仍失败再备份人工数据后重建。库文件在、主表还没有时与「还没导出过」
+  同一种成因，答「本地索引还没有建好：…」。向量那一路读到一半才出错时是「语义检索读取索引失败：…」
+  （`search_messages` 的 hybrid 据此退回关键词）。处理见 TROUBLESHOOTING §3.4。
 - **带会话过滤的检索**（`contact` / 会话限定）按该会话的**两种 id 形态**一起搜：真名与读不出名字时的退化形态
   `md5:<hex>`，不再只搜到与入参同形态的那一半。检索（关键词、语义、派生文本三路）与 `get_message_context` 的前后文
   都**不返回已立墓碑的消息**（`purge --chat` 先落墓碑再删行，两步之间或第二步失败时行还在；同一会话里墓碑之外的
@@ -1296,7 +1301,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
   解不开）…」），`hint` 为「请跑一次 CLI：agent-wechat appmsg rebuild（幂等）补齐历史；之后仍没有的是载荷
   为空或解不开的 appmsg」（表空时不叠加这条）。
 - 索引库打不开 / 读不了（损坏、半拷贝的 WAL、权限）→ `{"error": "本地检索库不可用：…",
-  "hint": "索引库可能损坏；先别删索引：…`agent-wechat purge --index` 是数据销毁而不是修复…先用 CLI 的 `agent-wechat manual export <文件>` 备份人工数据…"}`（全文见 `errors.INDEX_REPAIR_HINT`）（只有「索引还不存在」才追加 MCP 命令名后缀），**不是**一个空
+  "hint": "索引库可能损坏、数据目录不可写或正被另一个进程写锁住；确认磁盘空间与目录权限、且没有其它导出在跑。仍失败时：先别删索引：…`agent-wechat purge --index` 是数据销毁而不是修复…先用 CLI 的 `agent-wechat manual export <文件>` 备份人工数据…"}`（后半句全文见 `errors.INDEX_REPAIR_HINT`；被锁住时 `hint` 只说稍后重试）（只有「索引还不存在」才追加 MCP 命令名后缀），**不是**一个空
   `parts`——空答案会把「库坏了」谎报成「没有可读内容」。
 - 会话在 `AGENT_WECHAT_DENY` 里时返回 error（见「通用约定」）。
 - **不联网、不写微信目录、不写任何产物**：只读本地检索库；`contact` 的解析要读一次
@@ -1443,6 +1448,7 @@ rebuild 与否）各起一条。（F-D，T7 复验：与 §4 同款的合并语�
 | `{"error": "账号 … 尚无 passphrase 缓存。请运行一次性引导：…"}` | 该账号未 bootstrap | 按 INSTALL.md §5 引导（文案与 `keys.get_passphrase` 的 `KeyNotFound` 逐字一致） |
 | `{"error": "账号目录不存在: …"}` / `{"error": "微信未运行或无法确定当前登录账号…"}` | `account` 传错或微信未登录 | 用 `get_account_status` 看已知账号，或先登录微信 |
 | ``{"error": "本地索引还不存在", "hint": "请先运行一次导出（MCP：`export_full_history`）"}`` | 六个依赖本地索引的只读工具（`search_history` / `search_messages` / `semantic_search` / `get_message_context` / `get_message_media` / `get_message_parts`）在索引库不存在时的直接答复，**不建库** | 先 `export_full_history` |
+| `{"error": "本地检索库不可用：…", "hint": …}` | 索引库文件在，但打不开或读不了（被锁、损坏、权限、磁盘）；所有读索引的工具同一句 | 照 `hint`：被锁就稍后重试，其余见 TROUBLESHOOTING §3.4 |
 | `{"error": "正在销毁数据（purge…），本次操作没有开始", "hint": …}` | 有 `purge`（任一形态）在跑，导出 / 同步 / 向量构建 / 媒体与会话导出等拒绝开始（见 §5） | 等销毁结束后重试 |
 | `export_chat` 返回 `{"error": "产物没写成：index.html, index.md", "hint": …}` | 请求的格式一个都没写成（磁盘满 / 权限 / 只读挂载）；只写成一部分时照常返回并多带 `missing`（见 §12） | 检查输出目录的磁盘空间与权限后重试 |
 | `{"error": "内部错误: …"}` | 未预期的第三方异常（fastembed/sqlite3 等） | 多为环境问题；查看服务端日志 |

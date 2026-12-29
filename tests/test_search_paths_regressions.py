@@ -337,7 +337,7 @@ def test_hybrid_search_degrades_when_derived_route_is_unavailable(monkeypatch):
     _seed([_row(1, "爬山聚会甲")])
 
     def boom(*a, **kw):
-        raise errors.IndexUnavailable("派生文本检索失败：database is locked")
+        raise errors.IndexUnavailable("本地检索库不可用：database is locked")
 
     monkeypatch.setattr(derived, "search_derived", boom)
     res = retrieval.search_messages("爬山聚会", account=ACCT, mode="hybrid")

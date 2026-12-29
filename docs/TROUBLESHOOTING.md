@@ -211,6 +211,17 @@ CLI 的 `search` / `semantic` / `retrieve` 同样判定：0 命中且不是「�
 
 索引是导出时刻的快照。重跑 `agent-wechat export`（增量，秒级）后再检索。
 
+### 3.4 `本地检索库不可用：…`
+
+索引库（`index.db`）文件在，但打不开或读不了。命令行、MCP 与工作台都是这一句，按冒号后面的原因处理：
+
+- `database is locked` / `busy`：导出、同步或向量构建正在写，等它结束再试；
+- `No space left on device`、`Permission denied`、`unable to open database file`：查磁盘空间，以及 `~/.agent-wechat/` 的属主与权限；
+- `file is not a database`、`malformed`：库文件坏了。**先别删**：`agent-wechat manual export <文件>` 备份人工数据
+  （事实记忆、纠正过的 OCR/ASR 文本，重导恢复不了），再 `purge --index` → `export` → `manual import <文件>`。
+
+「本地索引还不存在」「本地索引还没有建好」是另一回事：还没导出过，跑一次 `agent-wechat export`。
+
 ## 4. 版本适配（微信升级后）
 
 **症状**：bootstrap HMAC 全失败 / `inspect` 报错 / 导出内容异常。

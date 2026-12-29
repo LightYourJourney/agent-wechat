@@ -284,7 +284,7 @@ def test_derived_crud_translates_raw_sqlite_errors(monkeypatch):
         yield _BadCon()
 
     monkeypatch.setattr(derived.store, "open", _open)
-    with pytest.raises(errors.IndexUnavailable, match="派生数据读写失败"):
+    with pytest.raises(errors.IndexUnavailable, match="本地检索库不可用"):
         derived.get_derived("x|ocr")
 
 

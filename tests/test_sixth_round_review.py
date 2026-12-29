@@ -114,11 +114,19 @@ def _wx_contacts(tmp_path, monkeypatch, contacts):
 def test_search_messages_denied_explicit_username_echoes_only_user_input(tmp_path, monkeypatch):
     _wx_contacts(tmp_path, monkeypatch, [("ZhangSan", "张三")])
     monkeypatch.setenv("AGENT_WECHAT_DENY", "ZhangSan")
+    with store.open():          # 索引得在：「索引不在」是第一个报出来的错
+        pass
+    opened: list = []
+    real_connect = store.connect
+    monkeypatch.setattr(store, "connect", lambda *a: opened.append(1) or real_connect(*a))
     with pytest.raises(errors.ScopeDenied) as ei:
         uc_retrieve.search_messages("x", contact="ZHANGSAN", account=ACCT)
     msg = str(ei.value)
     assert "ZHANGSAN" in msg and "ZhangSan" not in msg
-    assert not store.DB_PATH.exists(), "入口拒读后不得再刷新名册或查索引"
+    assert not opened, "入口拒读后不得再刷新名册或查索引"
+    monkeypatch.delenv("AGENT_WECHAT_DENY")
+    uc_retrieve.search_messages("x", contact="ZHANGSAN", account=ACCT)
+    assert opened, "正对照：放行时确实会开索引"
 
 
 def test_message_context_cross_denied_chat_does_not_leak_chat_id(tmp_path, monkeypatch):
@@ -396,7 +404,7 @@ def test_add_claim_batches_evidence_lookup(tmp_path, monkeypatch):
         store.upsert_batch(con, rows)
         con.commit()
     queries: list[int] = []
-    real_open = derived._open_index
+    real_open = derived._writing_index
 
     @contextlib.contextmanager
     def recording_open():
@@ -412,7 +420,7 @@ def test_add_claim_batches_evidence_lookup(tmp_path, monkeypatch):
 
             yield Proxy()
 
-    monkeypatch.setattr(derived, "_open_index", recording_open)
+    monkeypatch.setattr(derived, "_writing_index", recording_open)
     monkeypatch.setattr(store, "KEYS_BATCH", 2)
     claim = derived.add_claim(ACCT, "事实", evidence=[r["msg_key"] for r in rows])
     assert len(claim["evidence"]) == 4

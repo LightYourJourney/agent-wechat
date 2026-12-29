@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import pathlib
-import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
@@ -31,11 +30,8 @@ def export_now(plan: ExportPlan, *, progress: Callable[[int], None]) -> Foregrou
     不同，见 `tasks.claim`）：`purge` 的在飞闸门由此看得见它，有销毁在跑时这里拒绝入场。"""
     with tasks.claim("cli_export", account=plan.account, chat_id=plan.chat_id):
         res, degraded = uc_chat.run_export_plan(plan, progress=progress)
-        with store.open() as con:
-            try:
-                counts = store.counts(con)
-            except (sqlite3.Error, OSError) as exc:
-                raise store.index_unavailable(exc) from exc
+        with store.reading() as con:
+            counts = store.counts(con)
     return ForegroundExport(rows=res.rows, counts=counts, degraded=degraded,
                             skipped=res.skipped)
 
@@ -47,8 +43,8 @@ def build_vectors_now(account: str | None, rebuild: bool, *,
     account = _core.norm_text("account", account)      # 空串不是「全部账号」
     if account:
         ensure_indexed_account(account)
-    elif not store.DB_PATH.exists():
-        raise errors.IndexMissing("本地索引还不存在", hint="先导出聊天记录，再构建向量索引")
+    else:
+        store.require_index(hint="先导出聊天记录，再构建向量索引")
     with tasks.claim("cli_vector", account=account):
         return vector.build_index(accounts=to_accounts(account), rebuild=rebuild,
                                   progress=progress)

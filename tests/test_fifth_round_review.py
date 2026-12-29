@@ -424,7 +424,7 @@ def test_short_query_skips_trigram_fts_when_fts_table_missing(tmp_path, monkeypa
         con.commit()
         con.execute("DROP TABLE messages_fts")
         con.commit()
-        monkeypatch.setattr(store, "open", lambda: _OneCon(con))
+        monkeypatch.setattr(store, "open", lambda *a: _OneCon(con))
         res = search.search("乙", account=ACCT)
         assert res["mode"] == "short", res
         assert [h["content"] for h in res["hits"]] == ["甲乙"]

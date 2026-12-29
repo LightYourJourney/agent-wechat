@@ -214,6 +214,7 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     `with_chats`（MCP 用，CLI 不传）：不限会话时顶层补 `chats`（见 `_add_chat_names`）；第一页
     （`before_ts` 与 `cursor` 都为空）另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`），
     限定会话时补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
+    store.require_index()          # 「索引不在」先于账号、联系人的任何错误
     ctx = _core.ChatContext(account, scope=scope)
     pos = None
     cursor = cursor or None          # 空串当作没给（模型常把没用的参数填成 ""）
@@ -286,6 +287,7 @@ def search_messages(query: str, *, contact: str | None = None,
     `with_chats`（MCP 用，CLI 不传）：不限会话时顶层补 `chats`（见 `_add_chat_names`），`keyword` / `hybrid`
     另补 `chat_hits` / `chats_complete`（见 `_add_chat_hits`，按时间窗；`semantic` 没有「全部命中」的概念，
     不补）；限定会话时只补顶层 `chat_id`，入口据此不必在每条命中里重复它。"""
+    store.require_index()
     ctx = _core.ChatContext(account)
     # retrieval.search_messages 恒按 AGENT_WECHAT_DENY 过滤/拒读（本用例因此不收 scope）。解析会话
     # 时就拒：错误只回显用户输入，也不必为注定失败的调用去刷新名册（会解密 contact.db 并可能写缓存）。
@@ -335,8 +337,7 @@ def message_context(msg_key: str | None = None, *, contact: str | None = None,
         raise errors.SearchInputError(
             "contact 不能为空",
             hint="按 msg_key 查时 contact 用来校验归属；按 at 查时用来限定会话")
-    if not store.DB_PATH.exists():
-        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+    store.require_index()
     ctx = _core.ChatContext(account)
     pos = decode_cursor(cursor, ctx.account) if cursor is not None else None
     # retrieval.get_context / get_context_at 恒按 AGENT_WECHAT_DENY 拒读。点名被拒会话在解析时就拒，
@@ -388,6 +389,7 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
     """同 search_history：hits 的 `display` 也由名册富化（Ruling 13）；`scope` 同 search_history
     （不限会话时下推进 KNN）。`offset + limit` 的上限与 `max_distance` 的校验在
     `vector.semantic_search`（与 sqlite-vec 的 k 上限同处）。"""
+    store.require_index()
     ctx = _core.ChatContext(account, scope=scope)
     chat_id = ctx.resolve_optional(contact)
     if isinstance(chat_id, NeedConfirm):
@@ -441,8 +443,7 @@ def ensure_indexed_account(account: str) -> None:
     索引里的消息照样能嵌；反过来目录在、索引里一条都没有，构建什么都不嵌。MCP
     `build_vector_index` 与 CLI `vector-build --account` 共用这一份。只读，不建库。
     """
-    if not store.DB_PATH.exists():
-        raise errors.IndexMissing("本地索引还不存在", hint="先导出聊天记录，再构建向量索引")
+    store.require_index(hint="先导出聊天记录，再构建向量索引")
     try:
         with store.open_readonly() as con:
             found = con.execute("SELECT 1 FROM messages WHERE account=? LIMIT 1",
@@ -469,9 +470,9 @@ def build_vector_index(account: str | None = None, rebuild: bool = False) -> dic
         # 显式账号先校验（与其它工具一致：不存在就报错）——否则 `account="typo"` 会登记一条
         # 什么都不嵌的任务正常结束，调用方以为建好了。
         ensure_indexed_account(account)
-    elif not store.DB_PATH.exists():
+    else:
         # 省略账号同样不能静默登记一条建空库的任务（文档承诺「索引还不存在时报错」）。
-        raise errors.IndexMissing("本地索引还不存在", hint="先导出聊天记录，再构建向量索引")
+        store.require_index(hint="先导出聊天记录，再构建向量索引")
     return {"task_id": start_vector_build(to_accounts(account), rebuild),
             "status": "running"}
 

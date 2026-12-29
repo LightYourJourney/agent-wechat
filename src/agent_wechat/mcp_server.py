@@ -237,12 +237,12 @@ def _needs_index(fn: Callable[..., Any]) -> Callable[..., Any]:
     """依赖本地索引的**只读**工具：索引库不存在时直接答「还没有」，不进用例。
 
     这些工具标了 readOnlyHint，不该在空数据目录下凭空建出 index.db / -wal / -shm / -journal 与
-    exclusions.db（用例里的 `store.open()` 会建）。放在 `_guard` 之内：抛 `IndexMissing`，
+    exclusions.db。核心的读函数各自走 `store.reading()`；这里整个调用再套一层只读作用域，是兜住
+    将来哪个读函数直接用了 `store.open()`。放在 `_guard` 之内：抛 `IndexMissing`，
     导出工具名由 `_guard` 按类型追加。"""
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        if not store.DB_PATH.exists():
-            raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+        store.require_index()
         with store.readonly_scope():
             return fn(*args, **kwargs)
     return wrapper

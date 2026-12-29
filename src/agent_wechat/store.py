@@ -881,6 +881,16 @@ def in_readonly_scope() -> bool:
     return getattr(_readonly_state, "depth", 0) > 0
 
 
+def _index_missing(hint: str = "请先运行一次导出") -> errors.IndexMissing:
+    return errors.IndexMissing("本地索引还不存在", hint=hint)
+
+
+def require_index(*, hint: str = "请先运行一次导出") -> None:
+    """索引库文件不在 → `IndexMissing`。只看文件在不在，不打开、不建库。"""
+    if not DB_PATH.exists():
+        raise _index_missing(hint)
+
+
 def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     """打开索引库连接（行工厂统一为 sqlite3.Row）。不负责关闭：用 open() 或自行 close()。
 
@@ -918,7 +928,7 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     try:
         if readonly:
             if not db.exists():
-                raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+                raise _index_missing()
             con = sqlite3.connect(private.sqlite_rw_uri(db), uri=True)
         else:
             con = sqlite3.connect(db)
@@ -974,13 +984,18 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
         if con is not None:
             con.close()
         if readonly and not pathlib.Path(db).exists():
-            raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出") from exc
+            raise _index_missing() from exc
         raise index_unavailable(exc) from exc
     return con
 
 
-def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
-    """建立段 / 提交段的裸异常 → 项目异常（同一个出口，三处共用）。
+_UNREADABLE = "本地检索库不可用"
+
+
+def index_unavailable(exc: BaseException, *, what: str = _UNREADABLE) -> errors.IndexUnavailable:
+    """索引库的裸异常 → 项目异常（读、建立段、提交段同一个出口）。
+
+    `what` 只换文案开头，给写路径说清是哪件事没做成；类型与提示一律由这里挑。
 
     各模块散落的 `con.commit()` 是本根因类的高发点（A 矩阵实测 export / purge / vector 共 9 处
     ENOSPC / EACCES / EIO / locked / corrupt 裸异常）。**不要把它包成 `store.commit(con)` 之类
@@ -1000,9 +1015,9 @@ def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
     elif "no such table: messages" in msg:
         # index.db 在、但连主表都没有（空文件 / 还没导出过）：与「文件不在」同一种成因，
         # 报 IndexMissing，好让适配层追加导出命令名（errors.IndexMissing 的「不存在或为空」）
-        return errors.IndexMissing(f"本地索引还没有建好：{errors.redact(msg)}",
-                                   hint="请先运行一次导出")
-    return errors.IndexUnavailable(f"本地检索库不可用：{errors.redact(msg)}", hint=hint)
+        head = "本地索引还没有建好" if what == _UNREADABLE else what
+        return errors.IndexMissing(f"{head}：{errors.redact(msg)}", hint="请先运行一次导出")
+    return errors.IndexUnavailable(f"{what}：{errors.redact(msg)}", hint=hint)
 
 
 def is_lock_error(exc: BaseException) -> bool:
@@ -1041,7 +1056,9 @@ _session = threading.local()
 
 @contextlib.contextmanager
 def shared_connection() -> Iterator[None]:
-    """一次用例调用内，`open()` 对同一个库共用一条连接，退出时统一关闭。
+    """一次用例调用内，`open()` 对同一个库、同一种打开方式共用一条连接，退出时统一关闭。
+
+    只读作用域里开出的连接不建库、不迁移、排除清单只读，不能顶替可写连接，反过来也不行，故各一条。
 
     `connect()` 每次都跑 DDL 自愈、迁移检查与 ATTACH（约 1.2 ms），而一次检索要开 3–5 次
     （名册刷新、正文检索、派生文本、会话命中统计）。这里不改任何事务语义：每个 `open()` 块仍然
@@ -1052,7 +1069,7 @@ def shared_connection() -> Iterator[None]:
     if getattr(_session, "slot", None) is not None:      # 嵌套的 shared_connection：沿用外层
         yield
         return
-    slot: dict[str, list] = {}                           # 库路径 -> [连接, 正被某个 open() 块占用]
+    slot: dict[tuple[str, bool], list] = {}     # (库路径, 只读作用域) -> [连接, 正被某个 open() 块占用]
     _session.slot = slot
     try:
         yield
@@ -1089,7 +1106,7 @@ def open(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
     if slot is None:
         con = connect(db_path)
     else:
-        key = str(db_path or DB_PATH)
+        key = (str(db_path or DB_PATH), in_readonly_scope())
         entry = slot.get(key)
         if entry is None:
             entry = slot[key] = [connect(db_path), False]
@@ -1123,7 +1140,8 @@ def open(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
             _scrub_shared(slot, key, con)
 
 
-def _scrub_shared(slot: dict[str, list], key: str, con: sqlite3.Connection) -> None:
+def _scrub_shared(slot: dict[tuple[str, bool], list], key: tuple[str, bool],
+                  con: sqlite3.Connection) -> None:
     """共用连接出块时不许带着未结束的事务走：commit 失败后调用方吞掉异常（`_refresh_roster`）时，
     挂起的写入会漏进同一 `shared_connection` 里的下一个块。回滚；回滚本身也失败就关掉这条连接并
     从槽里摘掉，后面的块重新打开。"""
@@ -1136,6 +1154,21 @@ def _scrub_shared(slot: dict[str, list], key: str, con: sqlite3.Connection) -> N
             con.close()
         except sqlite3.Error:
             pass
+
+
+@contextlib.contextmanager
+def reading(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
+    """查询用的连接：只读作用域里的 `open()`（不建库、不迁移），块内与进出两端的裸
+    `sqlite3.Error` / `OSError` 一律翻成项目异常。
+
+    索引读不了就是什么都答不了：一个空结果只会把「库坏了」谎报成「没有匹配」。
+    `OSError` 也在翻译之列，所以读微信库、读媒体文件的语句不要放进块里。
+    """
+    try:
+        with readonly_scope(), open(db_path) as con:
+            yield con
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
 
 
 # INSERT 的列清单直接取自行契约（+ 本模块拥有的 exported_at），不再手抄一份

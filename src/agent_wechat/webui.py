@@ -482,7 +482,7 @@ class _Handler(BaseHTTPRequestHandler):
             _json(self, 404, {"error": "not found"})
             return
         if not store.DB_PATH.exists():
-            _json(self, 400, {"error": "索引库不存在"})
+            _json(self, 400, {"error": "本地索引还不存在"})
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -625,10 +625,8 @@ def _route_impl(path: str, qs: dict) -> dict:
     if path == "/api/status":
         return _status()
     acct = _account(qs)
-    if not store.DB_PATH.exists():
-        # 只读工作台不得顺手建库：没有索引就如实说，不制造一个空库。
-        raise errors.DataNotFound(
-            "索引库不存在", hint="先运行一次 `agent-wechat sync` 或导出")
+    # 只读工作台不得顺手建库：没有索引就如实说，不制造一个空库。
+    store.require_index(hint="先运行一次 `agent-wechat sync` 或导出")
     # 读取范围（AGENT_WECHAT_DENY）由被调函数按默认值执行
     if path == "/api/chats":
         limit = _limit(qs, 50)

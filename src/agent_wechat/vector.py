@@ -2559,6 +2559,9 @@ def ann_overview(con: sqlite3.Connection, account: str | None = None) -> dict:
     return out
 
 
+# 只读作用域（不建库、不迁移），但**不走** `store.reading()`：本函数要往连接里装扩展，`_attach_vec` 失败时
+# 会关掉它——这条连接得是本函数自己的，不能借一次检索里几路共用的那条（`store.shared_connection`）。
+@store.readonly_scope()
 def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
                     account: str = "", embedder: FastEmbedEmbedder | None = None, *,
                     after_ts: int | None = None,

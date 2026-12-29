@@ -375,7 +375,7 @@ def test_index_unavailable_hint_does_not_advise_plain_purge(home):
 
 
 def test_search_hints_do_not_advise_plain_purge():
-    exc = search._runtime_failure("disk image is malformed")
+    exc = store.index_unavailable(sqlite3.DatabaseError("disk image is malformed"))
     assert "manual export" in (exc.hint or "")
     notes: list[dict] = []
     search._structural_degrade(notes, "no such table: messages_fts")
