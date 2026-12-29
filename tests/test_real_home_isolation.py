@@ -123,6 +123,8 @@ json.dump(seen, open(out, "w"))
 
 @pytest.mark.parametrize("script,args", _SCRIPTS, ids=[s for s, _ in _SCRIPTS])
 def test_bench_script_does_not_touch_real_default_dir(script, args, tmp_path):
+    if script == "ann_bench.py":
+        pytest.importorskip("numpy", reason="要 [semantic] 的依赖；基础安装里没有")
     fake_home = tmp_path / "fakehome"
     fake_home.mkdir()
     out = tmp_path / "probe.json"
