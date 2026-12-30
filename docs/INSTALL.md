@@ -374,6 +374,42 @@ agent-wechat doctor                             # 看 schema / 问题清单
 | 导出类返回的 `out_dir` 是账号目录；`get_account_status` 有旧布局产物时多出 `artifact_notes` | 见上 ② |
 | CLI `search` / `semantic` / `retrieve` 在 0 命中时按账号往 stderr 打印索引状态说明（stdout 不变） | 解析 stdout 的脚本不受影响 |
 
+### 8.3 0.7.x → 0.8.0
+
+按 §8.1 升级即可：依赖没有变化，`--editable` 安装在 `git pull` 之后重连 MCP 就是新代码。
+
+**① 不需要重建索引，也不需要重新引导。** 三个 schema 版本都没动（`main` v14、`vector` v4、`exclusions` v1），密钥缓存与导出产物的位置照旧。
+
+**② 查一次索引。** 0.3.0 到 0.7.0 里，两个进程同时用索引（一边导出或同步、一边用 MCP 检索）时可能丢掉已提交的行、
+甚至写坏库文件，写的那一方照样报成功。先查库文件：
+
+```bash
+sqlite3 ~/.agent-wechat/index.db 'PRAGMA integrity_check;'
+```
+
+结果是 `ok` 就往下走；不是的，先按 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §3.4 重建。
+
+**③ 用过 `purge --chat` 的，在全量重扫之前看看排除记录还在不在。** 排除清单 `exclusions.db` 受同一个缺陷影响，也照 ② 查一次；再对每个销毁过的会话
+预览一次 `agent-wechat purge --chat <会话>`：印着「上次销毁于 …」、没说索引里有更早的消息就没事，否则加 `--yes` 再销毁一次（之后的新消息会一起清掉）。
+用 `purge --chat md5:<hex>` 销毁过会话的也重跑一次同样的命令：此前按真名存的群成员显示名与事实主张会留下，核查却报干净。
+
+**④ 全量重扫一遍**（幂等：少的补齐，已有的不重复写）：
+
+```bash
+agent-wechat export --full
+```
+
+这一遍还会顺带清掉升级前就撤回的消息原来的内容，并把微信里已删掉的最新几条标上「微信里已删除」。
+
+**⑤ `purge --chat` 换了挡法**：从 0.8.0 起挡的是销毁那一刻之前的全部消息，不再只认消息编号。以前销毁过的会话同样适用：销毁之前的旧消息，
+哪怕当时没导出过，以后也不会再进来（[ADR-0008](adr/0008-purge-blocks-by-time.md)）。
+
+**⑥ 脚本与 Agent 要留意的变化**（全表见 [RELEASE_NOTES_0.8.0.md](RELEASE_NOTES_0.8.0.md)）：读取与检索时索引读不了，一律说「本地检索库不可用：…」；
+`purge` 的计划表多两行、先后有调整；`derived list` / `memory list` 的 `total` 是符合条件的总数；MCP 工具收到不认识的参数名会报错；
+翻页游标换了格式，升级前拿到的要从第一页重新翻；`decrypt <库>` 完整性检查没过时退 1，输出接到 `head` 上是 141，Ctrl-C 是 130。
+
+**回退**：`git checkout 3ddd6a1` 后重连 MCP 即可。索引格式没有变，0.7.0 能直接读，不用走 §8.1 的「降级 / 回滚」。
+
 ## 9. 卸载
 
 按这个顺序，数据最后删：
