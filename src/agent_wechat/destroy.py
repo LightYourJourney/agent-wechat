@@ -1,6 +1,6 @@
 """带闸门的目录销毁：删之前认出「删不干净」的条目，删的时候不跟随链接，删完确认名字不在了。
 
-只认文件系统（**只 import 标准库**）：删哪些产物、拒绝时怎么说、索引里删哪些行，由 `purge` 决定。
+只认文件系统（**只 import 标准库与 `strictfs`**）：删哪些产物、拒绝时怎么说、索引里删哪些行，由 `purge` 决定。
 
 两条共同的口径：
 - 删名字不等于删字节：逃出删除面的符号链接、还有第二个名字的文件，都会造成「已清干净」的假象；
@@ -16,6 +16,8 @@ import stat
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+
+from . import strictfs
 
 _PURGING_INFIX = ".purging-"
 
@@ -57,8 +59,8 @@ def _escapes_roots(link: pathlib.Path, roots: Sequence[pathlib.Path]) -> bool:
         外置盘没插时链接就是断的，插回来东西还在。
     """
     try:
-        rs = [r.resolve(strict=False) for r in roots if not r.is_symlink()]
-        target = link.resolve(strict=False)
+        rs = [strictfs.resolve(r) for r in roots if not strictfs.is_symlink(r)]
+        target = strictfs.resolve(link)
     except (OSError, RuntimeError):
         return True
     return not any(target.is_relative_to(r) for r in rs)
@@ -115,7 +117,7 @@ def _scan(entries: Iterable[pathlib.Path], roots: Sequence[pathlib.Path],
     """树内条目逐个判。两项互不排斥：树内链接放行的是「目标会一并删掉」，它自己有没有
     第二个名字另算。"""
     for p in entries:
-        if p.is_symlink() and _escapes_roots(p, roots):
+        if strictfs.is_symlink(p) and _escapes_roots(p, roots):
             links.append(p)
         if _has_another_name(p):
             hard.append(p)
@@ -138,12 +140,12 @@ def blockers(dirs: Sequence[pathlib.Path], files: Sequence[pathlib.Path] = ()) -
     links: list[pathlib.Path] = []
     hard: list[pathlib.Path] = []
     for f in files:
-        if f.is_symlink():
+        if strictfs.is_symlink(f):
             links.append(f)
         if _has_another_name(f):
             hard.append(f)
     for d in dirs:
-        if d.is_symlink():
+        if strictfs.is_symlink(d):
             if _escapes_roots(d, dirs):
                 links.append(d)
             continue
@@ -158,10 +160,10 @@ def blockers_in_tree(root: pathlib.Path, *, first: Sequence[pathlib.Path] = ()) 
     `first` 是调用方单独点名的路径：其中指到树外的链接排在最前（报错只印第一条，先说点得出
     名字的那个），不在树里的也照查。读不了的子目录同 `blockers`，抛 OSError。
     """
-    links = [p for p in first if p.is_symlink() and _escapes_home(p, root)]
+    links = [p for p in first if strictfs.is_symlink(p) and _escapes_home(p, root)]
     hard: list[pathlib.Path] = []
     _scan(_tree_entries(root), (root,), links, hard)
-    if root.is_symlink():
+    if strictfs.is_symlink(root):
         links.append(root)
     return _blockers(links, hard)
 

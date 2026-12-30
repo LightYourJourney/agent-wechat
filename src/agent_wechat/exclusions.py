@@ -19,7 +19,7 @@ import sqlite3
 import time
 from collections.abc import Iterator, Sequence
 
-from . import chat_copies, errors, messages, private
+from . import chat_copies, errors, messages, private, strictfs
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS exclusions.excluded (
@@ -105,17 +105,17 @@ def standalone(db_path: pathlib.Path | None = None, *,
     con: sqlite3.Connection | None = None
     try:
         for f in family:
-            if f.is_symlink():
+            if strictfs.is_symlink(f):
                 raise errors.PrivateArtifactRefused(
                     f"排除清单路径是符号链接，拒绝使用：{f}",
                     hint="把该符号链接换回普通文件或删掉；数据目录下的数据库文件不能是符号链接")
         private.refuse_container_write(p, what="排除清单")
         for f in family[1:]:
-            if f.exists():
+            if strictfs.exists(f):
                 private.refuse_container_write(f, what="排除清单")
         # uri=True：Python 3.12 下 ATTACH 的 `file:…?mode=ro` 只有在连接启用 URI 解析时生效。
         con = sqlite3.connect(":memory:", uri=True)
-        if p.exists() or create:
+        if strictfs.exists(p) or create:
             target = (private.sqlite_ro_uri(p) if readonly else str(p))
             con.execute("ATTACH DATABASE ? AS exclusions", (target,))
             if create:

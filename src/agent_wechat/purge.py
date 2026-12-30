@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 
 from . import artifacts as layout
 from . import (bootstrap, decrypt, destroy, errors, exclusions, keys, media, messages, migrations,
-               moments, private, retention, shard_hints, store, tasks, vector)
+               moments, private, retention, shard_hints, store, strictfs, tasks, vector)
 
 _run = subprocess.run          # 模块级替换点（同 account._run）：测试注入桩
 
@@ -70,7 +70,7 @@ def _holders(path: pathlib.Path) -> list[int]:
     `tmp/awdec-*/` 里的快照，CLI 后端下还有 `plain.db`），照样会删掉那个目录。要覆盖得换 `lsof +D`：它逐个文件递归，
     在 --all 那种整树规模上代价不可接受。
     """
-    if not path.exists():
+    if not strictfs.exists(path):
         return []
     try:
         r = _run(["lsof", "-n", "-P", str(path)],
@@ -278,7 +278,7 @@ def _item(a: Artifact) -> PlanItem:
         # 而这个命令的全部价值就在于让用户在动手前看清将发生什么。
         raise errors.PurgeRefused(f"无法读取待删路径：{a.path}",
                                   hint=f"{exc}；请先修正权限再重试") from exc
-    is_link = a.path.is_symlink()
+    is_link = strictfs.is_symlink(a.path)
     # 目录量整树。此前目录一律由渲染器印「—」来回避这件事（inode 大小与整树体积差几个数量级），
     # 代价是**最大的一项看不到体积**——media/ 有 10 GB，印成「—」等于让用户在据以说 --yes 的
     # 那张表上看不见自己要删掉多少东西。而 execute 汇总行用的正是 destroy.tree_size，两个数字本来就
@@ -299,7 +299,7 @@ def _loose_entry(p: pathlib.Path) -> LooseEntry:
     会被当成目录量整树，而 --all 下它只会被 rmtree 当作普通条目 unlink，目标留在盘上。
     """
     try:
-        if p.is_dir() and not p.is_symlink():
+        if strictfs.is_dir(p) and not strictfs.is_symlink(p):
             return LooseEntry(p, destroy.tree_size(p))
         return LooseEntry(p, p.lstat().st_size)
     except OSError:
@@ -342,7 +342,7 @@ def _user_homes() -> tuple[pathlib.Path, ...]:
     out = []
     for h in raw:
         try:
-            out.append(h.resolve(strict=False))
+            out.append(strictfs.resolve(h))
         except (OSError, RuntimeError):
             continue        # 单个候选解析不出来就跳过它，不让一个坏候选拖垮整道闸门
     return tuple(out)
@@ -442,7 +442,7 @@ def _check_target_is_sane(a: Artifact, homes: Sequence[pathlib.Path]) -> None:
         raise errors.PurgeRefused(f"无法读取待删路径：{a.path}",
                                   hint=f"{exc}；请先修正权限再重试") from exc
     try:
-        resolved = a.path.parent.resolve(strict=False) / a.path.name
+        resolved = strictfs.resolve(a.path.parent) / a.path.name
     except (OSError, RuntimeError) as exc:
         raise errors.PurgeRefused(f"无法解析待删路径，拒绝执行销毁：{a.path}{note}",
                                   hint=f"{exc}；请检查该路径是否为符号链接环") from exc
@@ -468,11 +468,11 @@ def _check_home_is_sane(home: pathlib.Path) -> None:
             f"拒绝在相对路径上执行销毁：{home!r}",
             hint="AGENT_WECHAT_HOME 被设成了相对路径？它会按当前工作目录解析；请改成绝对路径")
     try:
-        resolved = home.resolve(strict=False)
+        resolved = strictfs.resolve(home)
     except (OSError, RuntimeError) as exc:
-        # 符号链接环：3.12 的 Path.resolve 抛 RuntimeError（3.13 才改成 OSError）。
-        # 不接住的话它会以裸异常穿透 CLI，**dry-run 也会崩**——而这个命令的全部价值就在于
-        # 让用户在动手前看清将发生什么。判不出来就不删。
+        # 符号链接环抛 RuntimeError（见 `strictfs`）。不接住的话它会以裸异常穿透 CLI，
+        # **dry-run 也会崩**——而这个命令的全部价值就在于让用户在动手前看清将发生什么。
+        # 判不出来就不删。
         raise errors.PurgeRefused(
             f"无法解析待销毁目录，拒绝执行销毁：{home}",
             hint=f"{exc}；请检查该路径是否为符号链接环") from exc
@@ -529,7 +529,7 @@ def _looks_like_ours(d: pathlib.Path) -> bool:
     位置平移到 `d` 下）：上次 `--all` 中途被打断留下的改名目录也走这一套。读不了目录抛 OSError。
 
     只认真实普通文件（`lstat` + `S_ISREG`）：同名目录或符号链接不能冒充数据目录标记。"""
-    entries = list(d.iterdir()) if d.is_dir() else []
+    entries = list(d.iterdir()) if strictfs.is_dir(d) else []
     if not entries:
         return True
     known: dict[pathlib.Path, str] = {}
@@ -580,10 +580,9 @@ def plan(scopes: frozenset[str], all_: bool = False) -> PurgePlan:
     # 发生在任何 unlink 之前。此前这种情况会被 _item() 吞成「不存在」，于是 dry-run 对一堆
     # 活着的文件打「（不存在）」，而 --yes 会在 is_symlink() 上抛裸 PermissionError。
     # 用 os.access 取值而不是 try-stat：它对「不存在」返回 False（幂等路径要靠 exists 区分），
-    # 而 exists() 在**父目录不可搜索**时会抛 EACCES 而非返回 False（3.12 的 _IGNORED_ERRNOS
-    # 不含 EACCES），那种输入与「不可读」同归一类：判不出来就不删。
+    # 而 `strictfs.exists` 在**父目录不可搜索**时抛 EACCES，那种输入与「不可读」同归一类：判不出来就不删。
     try:
-        unreadable = home.exists() and not os.access(home, os.R_OK | os.X_OK)
+        unreadable = strictfs.exists(home) and not os.access(home, os.R_OK | os.X_OK)
     except OSError:
         unreadable = True
     if unreadable:
@@ -649,7 +648,7 @@ def execute(plan: PurgePlan) -> PurgeReport:
     # 跳过 claim，避免空目录幂等删除凭空造出目录与 tasks.json。数据目录是符号链接时只有 `--all`
     # 跳过（它本就拒绝链接目录，见 `_execute_locked`）：具名范围照常删链接目标里的产物，
     # 写入者也照常经这条链接登记——不登记的话，期间启动的导出 / 同步会被放行。
-    if private.HOME_DIR.exists() and not (plan.all_ and private.HOME_DIR.is_symlink()):
+    if strictfs.exists(private.HOME_DIR) and not (plan.all_ and strictfs.is_symlink(private.HOME_DIR)):
         # 记录进 claim 前的整树体积（供 --all 计算 freed，不把本次 claim 临时写入的 tasks.json 算进去）
         pre_size = destroy.tree_size(private.HOME_DIR) if plan.all_ else 0
         with contextlib.ExitStack() as stack:
@@ -774,7 +773,7 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
         # 删除期间一直在，否则别的进程读到空注册表就被放行，往半删的目录里写。
         last = [p.name for p in (tasks.TASKS_FILE, tasks.lock_file())
                 if p.parent == private.HOME_DIR]
-        if private.HOME_DIR.exists():
+        if strictfs.exists(private.HOME_DIR):
             freed = pre_size if pre_size is not None else destroy.tree_size(private.HOME_DIR)
             shown = ([i.artifact.path for i in plan.items if i.exists]
                      + [e.path for e in plan.loose])
@@ -786,7 +785,7 @@ def _execute_locked(plan: PurgePlan, own_task: str | None, *,
                     return root / p.relative_to(private.HOME_DIR)
                 except ValueError:
                     return p
-            if root.exists():
+            if strictfs.exists(root):
                 freed = max(0, freed - destroy.tree_size(root))
             failed_paths = {p for p, _ in failed}
             removed = []
@@ -1077,7 +1076,7 @@ def legacy_export_dirs(chat_ids: Iterable[str]) -> tuple[pathlib.Path, ...]:
 
 def _page_listing(page: pathlib.Path, chat_ids: Iterable[str]) -> pathlib.Path | None:
     """`page` 这一页若列着这些会话，返回它（读不出来 fail-closed，理由见 `index_page_listing`）。"""
-    if not page.is_file():
+    if not strictfs.is_file(page):
         return None
     try:
         text = page.read_text(encoding="utf-8", errors="replace")
@@ -1160,7 +1159,7 @@ def check_export_root() -> None:
             f"无法确认导出目录是否落在微信容器内，拒绝销毁：{root}",
             hint="请先修正父目录权限后重试")
     try:
-        reachable = root.exists() or not destroy.name_there(root)
+        reachable = strictfs.exists(root) or not destroy.name_there(root)
     except OSError:
         reachable = False
     if not reachable:
@@ -1187,7 +1186,7 @@ def _check_export_dir_is_sane(d: pathlib.Path) -> None:
         raise errors.PurgeRefused(
             f"无法确认导出目录是否落在微信容器内，拒绝销毁：{d}",
             hint="请先修正父目录权限后重试")
-    if d.parent != media.export_root() and d.parent.is_symlink():
+    if d.parent != media.export_root() and strictfs.is_symlink(d.parent):
         raise errors.PurgeRefused(
             f"拒绝销毁账号目录是符号链接的导出目录：{d.parent} → {_link_target(d.parent)}",
             hint="`media/` 里的账号目录应是真目录；链接会让删除落到本工具范围之外，请手工处理该链接后重试")
@@ -1263,10 +1262,10 @@ def plan_chat(resolved: list[dict], *, cross_account: bool = False) -> ChatPlan:
                         (*ident.messages_args, last)).fetchone()[0]
             d = chat_export_dir(item["account"], item["chat_id"])   # 与 CLI 那条路同一个出处（见本函数）
             _check_export_dir_is_sane(d)
-            exists = d.exists()
+            exists = strictfs.exists(d)
             entries.append(ChatEntry(
                 item["account"], item["chat_id"], md5, counts, counts["messages"],
-                d, exists, destroy.tree_size(d) if exists and not d.is_symlink() else 0,
+                d, exists, destroy.tree_size(d) if exists and not strictfs.is_symlink(d) else 0,
                 last, older))
         chat_ids = [e.chat_id for e in entries]
         other_ns = (unlisted_namespace_dirs(chat_ids, (e.export_dir for e in entries))
@@ -1385,7 +1384,7 @@ def forget_chat_traces_gated(chat_ids: Iterable[str],
     记下 `targets`（`{account, chat_id}`）的销毁时刻，再清 `forget_chat_traces` 那两处痕迹。
     数据目录不在就没有痕迹可清，也不建它、不记销毁时刻。"""
     ids = list(chat_ids)
-    if not private.HOME_DIR.is_dir():
+    if not strictfs.is_dir(private.HOME_DIR):
         return
     _check_home_is_sane(private.HOME_DIR)
     with tasks.claim("purge_chat") as own:
@@ -1598,10 +1597,10 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
         for d in (*plan.legacy_dirs, *plan.other_namespace_dirs):
             _remove_export_dir(d)
     for index_page in index_pages:
-        if not index_page.is_symlink():
-            # 失败不抛（同导出目录的「部分失败继续」）：核查会把还在的那一页列进 leftover。
-            # 符号链接**不删**：删名字不删内容（见 `index_page_listing`），留给核查去报。
-            with contextlib.suppress(FileNotFoundError, OSError):
+        # 失败不抛（同导出目录的「部分失败继续」）：核查会把还在的那一页列进 leftover。
+        # 符号链接**不删**：删名字不删内容（见 `index_page_listing`），留给核查去报。
+        with contextlib.suppress(OSError):
+            if not strictfs.is_symlink(index_page):
                 index_page.unlink()
     forget_chat_traces((e.chat_id for e in plan.entries), {e.account for e in plan.entries})
     return tuple(out)
@@ -1803,7 +1802,7 @@ def undo_chat(targets: list[dict], *, apply: bool = False) -> tuple[UndoEntry, .
 
     # 预览不动盘也不占任务记录；真正写墓碑时与 `purge --chat` 同一把互斥：
     # 先占 `purge_chat`，再拒绝其它在飞长任务（避免与导出 / 构建交错）。
-    if apply and private.HOME_DIR.is_dir() and ex_path.exists():
+    if apply and strictfs.is_dir(private.HOME_DIR) and strictfs.exists(ex_path):
         with tasks.claim("purge_chat") as own:
             _refuse_if_running(own)
             return _apply()

@@ -29,7 +29,8 @@ from collections.abc import Iterator, Mapping
 from typing import Any
 
 from . import account as account_mod
-from . import decrypt, errors, exclusions, export, keys, migrations, private, store, tasks, vector
+from . import (decrypt, errors, exclusions, export, keys, migrations, private, store, strictfs, tasks,
+               vector)
 
 MIN_FREE_BYTES = 200 * 1024 * 1024        # 同步前至少留 200 MB
 MAX_INTERVAL_MINUTES = 525600             # 一年：再大多半是写错了单位，天文数字还会让 plist 序列化溢出
@@ -644,7 +645,7 @@ def clean_logs(*, yes: bool) -> dict:
     private.refuse_unsafe_home_location()
     paths_ = [log_path(), *(private.home_path(n) for n in LAUNCHD_LOGS)]
     try:
-        existing = [p for p in paths_ if p.exists()]
+        existing = [p for p in paths_ if strictfs.exists(p)]
         size = sum(p.stat().st_size for p in existing)
         if not yes:
             return {"would_remove": len(existing), "bytes": size,
@@ -745,7 +746,7 @@ def schedule_uninstall() -> bool:
     # 卸载只删名字，但父目录若是指向容器的符号链接，unlink 仍会删到容器里的同名文件。
     private.refuse_container_write(private.launch_agents_dir(), what="LaunchAgents 目录")
     try:
-        if dest.is_symlink() or dest.exists():
+        if strictfs.is_symlink(dest) or strictfs.exists(dest):
             dest.unlink()
             return True
     except OSError as exc:

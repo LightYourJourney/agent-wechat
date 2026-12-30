@@ -9,7 +9,8 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .. import appmsg, artifacts, errors, media, messages, msgextra, private, readable, store, tasks
+from .. import (appmsg, artifacts, errors, media, messages, msgextra, private, readable, store,
+                strictfs, tasks)
 from ..scope import ReadScope
 from . import _core
 from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, validate_months)
@@ -309,7 +310,7 @@ def _month_clause(months: list[str] | None) -> tuple[str, list[int]]:
 def _resolve_out(out_dir: str | None) -> pathlib.Path:
     """`--out` 的绝对化。**解析期的两类失败都必须在这里接住。**
 
-    - 符号链接环：`Path.resolve()` 在 3.12 抛的是 `RuntimeError`（**不是** `OSError`）；
+    - 符号链接环：抛的是 `RuntimeError`（**不是** `OSError`，见 `strictfs`）；
     - 单段名超过文件系统上限（255 字节）：抛 `OSError` / `ENAMETOOLONG`（errno 63）。
 
     两种都会一路穿到 CLI，印一整屏 traceback，破坏「项目错误 → 单行中文 + 退出码 1」；
@@ -322,7 +323,7 @@ def _resolve_out(out_dir: str | None) -> pathlib.Path:
     走下面同一条翻译。
     """
     try:
-        root = (pathlib.Path(out_dir).expanduser() if out_dir else media.export_root()).resolve()
+        root = strictfs.resolve(pathlib.Path(out_dir).expanduser() if out_dir else media.export_root())
     except (RuntimeError, ValueError) as exc:
         # ValueError：路径含 NUL（`UnicodeEncodeError` 是它的子类）。不接的话 MCP 上成了
         # 不可操作的「内部错误」。

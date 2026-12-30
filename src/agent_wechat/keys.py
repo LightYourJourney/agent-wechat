@@ -106,7 +106,10 @@ def leftover_tmp_files() -> list[pathlib.Path]:
     """`atomic_write` 写缓存或 `.corrupt` 副本时被 SIGKILL 留下的半成品（`passphrase.json.<pid>.<tid>.tmp`
     / `passphrase.json.corrupt.<pid>.<tid>.tmp`）。**装着全部账号的密钥**，`purge --keys` 要一并删。
     调用时求值（同 `lock_file`）；目录读不了按「没有」答，删不删得掉由 purge 的核查去报。"""
-    return sorted(CACHE_FILE.parent.glob(CACHE_FILE.name + ".*.tmp"))
+    try:
+        return sorted(CACHE_FILE.parent.glob(CACHE_FILE.name + ".*.tmp"))
+    except OSError:
+        return []
 
 
 @contextlib.contextmanager

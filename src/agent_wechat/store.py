@@ -21,7 +21,8 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
-from . import appmsg, chat_copies, errors, exclusions, messages, migrations, private, readable
+from . import (appmsg, chat_copies, errors, exclusions, messages, migrations, private, readable,
+               strictfs)
 from .scope import UNRESTRICTED, ReadScope, or_env
 
 DB_PATH = private.home_path("index.db")
@@ -848,13 +849,13 @@ def _refuse_unsafe_db_paths(db: pathlib.Path, ex_path: pathlib.Path | None = Non
         family = [base, pathlib.Path(f"{base}-wal"), pathlib.Path(f"{base}-shm"),
                   pathlib.Path(f"{base}-journal")]
         for f in family:
-            if f.is_symlink():
+            if strictfs.is_symlink(f):
                 raise errors.PrivateArtifactRefused(
                     f"{what}路径是符号链接，拒绝使用：{f}",
                     hint="把该符号链接换回普通文件或删掉；数据目录下的数据库文件不能是符号链接")
         private.refuse_container_write(base, what=what)
         for f in family[1:]:
-            if f.exists():
+            if strictfs.exists(f):
                 private.refuse_container_write(f, what=what)
 
 
@@ -972,14 +973,14 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     con = None
     try:
         if readonly:
-            if not db.exists():
+            if not strictfs.exists(db):
                 raise _index_missing()
             con = sqlite3.connect(private.sqlite_rw_uri(db), uri=True)
         else:
             con = sqlite3.connect(db)
         con.row_factory = sqlite3.Row
         if readonly:
-            if ex_path.exists():
+            if strictfs.exists(ex_path):
                 _attach_exclusions(con, private.sqlite_ro_uri(ex_path))
             else:
                 con.execute("ATTACH DATABASE ':memory:' AS exclusions")
@@ -1029,7 +1030,7 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
         # 错误都会裸穿到 CLI（A 矩阵 26 格实测：`PermissionError`/`OSError`/`DatabaseError`）。
         if con is not None:
             con.close()
-        if readonly and not pathlib.Path(db).exists():
+        if readonly and not strictfs.exists(pathlib.Path(db)):
             raise _index_missing() from exc
         raise index_unavailable(exc) from exc
     return con

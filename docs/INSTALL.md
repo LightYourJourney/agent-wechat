@@ -14,7 +14,7 @@
 |---|---|---|
 | 操作系统 | macOS（Apple Silicon 实测） | **最低支持版本与 Intel 未验证**：此前文档写的「macOS 11+」没有测试依据；实际验证过什么见 §4.1 兼容性矩阵 |
 | 微信 | **macOS 4.1.x**（实测版本 4.1.13.63） | 4.1+ 是硬性要求：该版本起密钥只以 passphrase 形式存在内存中，本项目按此路线实现。**其他 4.x 小版本路径/结构可能不同，需自行验证**（见 §4） |
-| Python | ≥ 3.12（经 `uv` 自动管理）；**只有 3.12 经过 CI 测试** | 无需手动装 Python。解释器必须支持 SQLite 扩展加载（`sqlite-vec` 要用）：uv 管理的 CPython 满足，macOS 自带的 Python 不满足（CI 为此钉 `UV_PYTHON_PREFERENCE=only-managed`）。3.13 / 3.14 / 3.15+ 见 §4.1 |
+| Python | ≥ 3.12（经 `uv` 自动管理）；CI 测 3.12 与 3.14 | 无需手动装 Python。解释器必须支持 SQLite 扩展加载（`sqlite-vec` 要用）：uv 管理的 CPython 满足，macOS 自带的 Python 不满足（CI 为此钉 `UV_PYTHON_PREFERENCE=only-managed`）。各版的验证情况见 §4.1 |
 | uv | 较新版本（本轮文档核对用 0.13.12） | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
 | sqlcipher CLI | 4.x（`brew install sqlcipher`）——**可选** | 日常读取走进程内 SQLCipher（`sqlcipher3-wheels`，随 `uv sync` 安装，无需 brew）。只有 `decrypt --out`（导出整库明文）、`AGENT_WECHAT_DECRYPT=cli` 回退，以及 Python ≥ 3.15（该依赖尚无 wheel，自动回退）时才需要它；开发者跑测试也需要 |
 | Xcode Command Line Tools | 提供 lldb | `xcode-select --install` |
@@ -165,7 +165,8 @@ open /Applications/WeChat.app   # 重启微信并登录
 | macOS | CI：`macos-15`（合成数据测试，**不含**真实微信、lldb attach、bootstrap） | ✅ 自动化测试通过 | `.github/workflows/ci.yml` |
 | macOS | 11 – 14 及其他版本 | **未验证**（此前文档写的「macOS 11+」没有测试依据） | — |
 | Python | 3.12 | ✅ CI（`.python-version`、`uv.lock`）与 `scripts/check_package.py` 的隔离安装冒烟 | `.github/workflows/ci.yml` |
-| Python | 3.13 / 3.14 | **未验证**（`pyproject` 允许 `>=3.12`，但分类器只列 3.12，CI 不跑；`sqlcipher3-wheels` 有 cp314 wheel） | `pyproject.toml` |
+| Python | 3.14 | ✅ CI 用同一份 `uv.lock` 跑全部用例（0.8.0 起） | `.github/workflows/ci.yml` |
+| Python | 3.13 | ⚠️ 不在 CI 里；0.8.0 发布前在作者本机跑过一遍全部用例 | — |
 | Python | 3.15+ | **未验证**；`sqlcipher3-wheels` 不再安装，解密自动回退 `sqlcipher` CLI（需 `brew install sqlcipher`） | `pyproject.toml` 依赖注释 |
 | 解密后端 | 进程内 `sqlcipher3-wheels`（默认） / `sqlcipher` CLI（回退，`AGENT_WECHAT_DECRYPT=cli`） | ✅ CI 两条路径都跑全部用例 | `.github/workflows/ci.yml` |
 | 语义检索 | `[semantic]`（fastembed + usearch） | ✅ CI `gate` 装了；基础安装（不带它）由 `base-install` 任务单独验证 | `.github/workflows/ci.yml` |

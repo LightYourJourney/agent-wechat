@@ -121,8 +121,8 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
 
 ### 3.2 CI 与本地门禁
 
-`.github/workflows/ci.yml` 三个 job：`gate`（`scripts/check.sh` 全量门禁 + 回退后端 `AGENT_WECHAT_DECRYPT=cli` 重跑全部用例）、
-`base-install`（不装 `[semantic]` 的基础安装跑全部用例）、`package`（`python scripts/check_package.py`）。
+`.github/workflows/ci.yml` 四个 job：`gate`（`scripts/check.sh` 全量门禁 + 回退后端 `AGENT_WECHAT_DECRYPT=cli` 重跑全部用例）、
+`base-install`（不装 `[semantic]` 的基础安装跑全部用例）、`python-3-14`（同一份 `uv.lock`，用 Python 3.14 跑全部用例）、`package`（`python scripts/check_package.py`）。
 
 `scripts/check_package.py` 本地同一入口，四步：① pyproject / `__version__` / `uv.lock` 版本一致且 `uv lock --check`；
 ② `uv build`（sdist → wheel）；③ 包内容（`src/agent_wechat/**/*.py` 一个不缺且与源码逐字节相同，没有 tests / docs / 数据库 /
@@ -173,5 +173,7 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
 - 注释密度向现有代码看齐：解释"为什么"，不复述"是什么"
 - 读会话内容的新接口收 `scope: ReadScope | None = None`，没传就按 `AGENT_WECHAT_DENY` 限制
   （[ADR-0007](adr/0007-read-scope-defaults-to-restricted.md)）；用例层漏了这个参数，`tests/test_scope.py` 会红
+- 销毁与写入闸门（`destroy` / `exclusions` / `private` / `purge` / `store`）问路径只用 `strictfs`（判不出来就抛）；别处「进不去算没有」用 `os.path`。
+  `Path.exists()` 一族与 `Path.resolve()` 对进不去的目录、成环的链接，答案随 Python 版本变
 - 错误信息一律中文并带下一步指引；用户可见输出不经由 print 散落在核心层
   （核心层抛异常/返回数据，展示归 CLI/MCP 层）

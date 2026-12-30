@@ -968,9 +968,9 @@ def _exclusion_count() -> tuple[tuple[int, int] | None, str | None]:
     「排除清单保留：N 条」判的是 `ex_count is not None`，把哨兵丢了就会对着一份不存在的
     清单说「保留 0 条、重建索引后仍生效」。
     """
-    from . import exclusions, store
+    from . import exclusions, store, strictfs
     try:
-        if not exclusions.path_for(store.DB_PATH).exists():   # 哨兵：缺失不是 0 条（见 docstring 末段）
+        if not strictfs.exists(exclusions.path_for(store.DB_PATH)):   # 哨兵：缺失不是 0 条（见 docstring 末段）
             return None, None
         with exclusions.standalone(store.DB_PATH, readonly=True) as con:
             return (exclusions.count(con), exclusions.count_chats(con)), None
@@ -1067,6 +1067,7 @@ def cmd_purge(args: argparse.Namespace) -> int:
         # 这两条是刻意响亮的：排除清单要么活过索引重建（--index），要么随全清一起没
         # ——后者意味着被删内容下次导出会回来，用户必须当场知道（spec §4.1③）。
         from . import exclusions as _ex
+        from . import strictfs
         if args.all:
             # 两个前提，缺一个这句话就是假的：
             # · 条数不为 0——`store.connect()` 每次都会把清单文件建出来，所以「空清单」是
@@ -1074,10 +1075,9 @@ def cmd_purge(args: argparse.Namespace) -> int:
             # · 它**真的**没了——部分失败时清单可能活着，那时说「已随之删除」也是假话
             #   （它活着的话下面的残留核查会点名它）。
             # 计数只能是删之前那份，见 ex_count。
-            # exists() 在父目录不可搜索时抛 EACCES 而不是返回 False（purge.py 记过这件事），
-            # 判不出来就当它还在：状态提示绝不能把销毁本身弄成失败。
+            # 父目录不可搜索时问不出在不在，就当它还在：状态提示绝不能把销毁本身弄成失败。
             try:
-                gone = not _ex.path().exists()
+                gone = not strictfs.exists(_ex.path())
             except OSError:
                 gone = False
             if ex_count and ex_count[1] and gone:
@@ -1847,7 +1847,7 @@ def _check_purge_args(p: argparse.ArgumentParser, args: argparse.Namespace) -> N
     # 「范围名」在本模块此前有三处枚举（purge 那张表、cmd_purge 的 scopes 元组、这里），
     # 三份要手工同步的东西就是漂移的温床；现在只剩那张表一处。
     from . import purge as _purge
-    names = [a.scope for a in _purge.artifacts() if a.scope]
+    names = list(dict.fromkeys(a.scope for a in _purge.artifacts() if a.scope))
     flags = " / ".join(f"--{s}" for s in names)
     named = any(getattr(args, s) for s in names)     # 开关缺失就是 AttributeError，响亮
     # 三条轴各自独立：`--excluded` 是全局查询、`--chat` 问「删哪个会话」、具名范围与

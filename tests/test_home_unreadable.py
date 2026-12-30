@@ -143,6 +143,69 @@ def test_mcp_calls_get_an_envelope_while_a_task_state_is_unsaved(locked_home, mo
     assert unsaved, "写不进去的终态要留着下次再补"
 
 
+# ---------- 数据目录的上级目录进不去 ----------
+
+@pytest.fixture(params=[False, True], ids=["no-wechat", "wechat-installed"])
+def locked_parent(request, locked_home, tmp_path, monkeypatch):
+    """数据目录本身没问题，是它的**上级**进不去（例如指到了别人的目录下面）。装没装微信各跑一遍：
+    容器在的时候，位置闸门会先一步判不出来。"""
+    locked_home.chmod(0o700)
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    home = outer / "home"
+    locked_home.rename(home)
+    bundle = tmp_path / "containers" / "com.tencent.xinWeChat"
+    if request.param:
+        (bundle / "Data").mkdir(parents=True)
+    monkeypatch.setattr(private, "CONTAINER_DATA", bundle / "Data")
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(store, "DB_PATH", home / "index.db")
+    monkeypatch.setattr(tasks, "TASKS_FILE", home / "tasks.json")
+    monkeypatch.setattr(keys, "CACHE_FILE", home / "passphrase.json")
+    monkeypatch.setattr(vector, "MODEL_CACHE_DIR", home / "models")
+    outer.chmod(0o000)
+    try:
+        yield home
+    finally:
+        outer.chmod(0o700)
+        home.rename(locked_home)
+
+
+@pytest.mark.parametrize("argv", [
+    ["status"],
+    ["schedule", "print"],
+    ["moments", "export", "--account", ACCT],
+    ["purge", "--all"],
+    ["purge", "--index", "--yes"],
+    ["purge", "--excluded"],
+    ["purge", "--chat", CHAT, "--account", ACCT],
+], ids=lambda a: "-".join(x.strip("-") for x in a[:2]))
+def test_a_locked_parent_is_named_as_a_permission_problem(locked_parent, capsys, argv):
+    code, _out, err = _cli(argv, capsys)
+    assert code == 1
+    assert len(err.strip().splitlines()) == 1 and ("权限" in err or "Permission denied" in err), err
+    assert "拒绝把数据目录指向微信容器目录" not in err, "是进不去，不是指错了地方"
+
+
+def test_a_locked_parent_leaves_the_probes_without_an_answer(locked_parent):
+    assert keys.leftover_tmp_files() == []
+    assert private.time_machine_excluded() is None
+
+
+@pytest.mark.parametrize("gate", [
+    lambda p: private.refuse_container_out(p),
+    lambda p: private.refuse_container_write(p, what="索引库"),
+], ids=["out", "write"])
+def test_write_gates_say_they_cannot_tell(locked_parent, gate, request):
+    """判不出来照样拒，但不能说成「在微信容器里」。没装微信时没有东西可写进去，放行。"""
+    if "no-wechat" in request.node.name:
+        gate(locked_parent / "x")
+        return
+    with pytest.raises(errors.PrivateArtifactRefused, match="无法确认") as ei:
+        gate(locked_parent / "x")
+    assert "权限" in ei.value.hint
+
+
 # ---------- 微信那一侧的目录进不去 ----------
 
 @pytest.fixture()

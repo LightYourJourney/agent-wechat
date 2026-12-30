@@ -680,6 +680,16 @@ def test_purge_all_refuses_on_empty_home_env(tmp_path, monkeypatch, capsys):
     assert "相对路径" in err and "Traceback" not in err
 
 
+def test_bare_purge_lists_each_scope_once(capsys):
+    """范围名从产物表来，一个范围好几样产物：报用法错时每个开关只列一次。"""
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["purge"])
+    assert ei.value.code == 2
+    flags = capsys.readouterr().err.split("必须指定至少一个范围：")[1].split()
+    flags = [f for f in flags if f != "/"]
+    assert len(flags) == len(set(flags)) and {"--keys", "--index", "--media", "--all"} <= set(flags)
+
+
 def test_purge_dry_run_refuses_symlink_loop_without_traceback(tmp_path, monkeypatch, capsys):
     """指向符号链接环的 AGENT_WECHAT_HOME 让裸 RuntimeError 穿透 CLI——而这条是 **dry-run**：
     用户只是想看看会删什么，拿到的是一整个 traceback。核心修复在 purge._check_home_is_sane，

@@ -32,6 +32,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import BinaryIO, Literal, TextIO
 
+from . import strictfs
 from .errors import HomeUnavailable, MediaOutputError, PrivateArtifactRefused, redact
 
 CONTAINER = pathlib.Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Documents"
@@ -159,7 +160,7 @@ def _user_home_dirs() -> tuple[pathlib.Path, ...]:
     out = []
     for h in raw:
         try:
-            out.append(h.resolve(strict=False))
+            out.append(strictfs.resolve(h))
         except (OSError, RuntimeError, ValueError):
             continue
     return tuple(out)
@@ -169,7 +170,7 @@ def protected_system_dirs() -> frozenset[pathlib.Path]:
     """系统 / 共享顶层目录（含 `$TMPDIR` 根）；只按精确相等拦截，不影响其下独立子目录。
     purge 的销毁闸门与数据目录闸门共用这一份名单。"""
     return frozenset(
-        pathlib.Path(d).resolve(strict=False)
+        strictfs.resolve(pathlib.Path(d))
         for d in ("/tmp", "/private/tmp", "/var", "/private/var", "/etc", "/private/etc",
                   "/Library", "/System", "/Applications", "/usr", "/bin", "/sbin",
                   tempfile.gettempdir())
@@ -181,7 +182,7 @@ def _same_dir_identity(a: pathlib.Path, b: pathlib.Path) -> bool:
     if a == b:
         return True
     try:
-        return a.exists() and b.exists() and os.path.samefile(a, b)
+        return strictfs.exists(a) and strictfs.exists(b) and os.path.samefile(a, b)
     except OSError:
         return False
 
@@ -194,14 +195,12 @@ def refuse_unsafe_home_location() -> None:
             f"AGENT_WECHAT_HOME 必须是绝对路径：{HOME_DIR}",
             hint="设为绝对路径，或删掉该变量用默认 ~/.agent-wechat")
     _require_guard_resolvable()
-    if _write_gate_refuses(HOME_DIR):
-        raise PrivateArtifactRefused(
-            f"拒绝把数据目录指向微信容器目录（{container_bundle()} 及其所有上级目录）："
-            f"{HOME_DIR}",
-            hint="把 AGENT_WECHAT_HOME 指到容器之外（例如 ~/.agent-wechat），"
-                 "或删掉该变量使用默认目录")
+    _refuse_gated(
+        HOME_DIR, what="数据目录",
+        inside=f"拒绝把数据目录指向微信容器目录（{container_bundle()} 及其所有上级目录）：{HOME_DIR}",
+        hint="把 AGENT_WECHAT_HOME 指到容器之外（例如 ~/.agent-wechat），或删掉该变量使用默认目录")
     try:
-        resolved = HOME_DIR.resolve(strict=False)
+        resolved = strictfs.resolve(HOME_DIR)
     except (OSError, RuntimeError, ValueError) as exc:
         raise PrivateArtifactRefused(
             f"数据目录不可用：{HOME_DIR}",
@@ -219,22 +218,23 @@ def refuse_unsafe_home_location() -> None:
             raise PrivateArtifactRefused(
                 f"拒绝把数据目录指向用户主目录或其祖先：{resolved}",
                 hint="AGENT_WECHAT_HOME 必须指向独立的数据子目录（如 ~/.agent-wechat）")
-    if resolved.exists():
-        try:
-            if not resolved.is_dir():
-                raise PrivateArtifactRefused(
-                    f"数据目录不可用：{HOME_DIR}（不是目录）",
-                    hint="删掉该文件或把 AGENT_WECHAT_HOME 指向一个目录")
-            entries = list(resolved.iterdir())
-        except OSError as exc:
+    try:
+        if not strictfs.exists(resolved):
+            return
+        if not strictfs.is_dir(resolved):
             raise PrivateArtifactRefused(
-                f"数据目录不可读：{HOME_DIR}",
-                hint=f"{exc}；请检查该目录的权限") from exc
-        if entries and not any(_is_home_marker_entry(e) for e in entries):
-            raise PrivateArtifactRefused(
-                f"拒绝把已有目录用作数据目录（看起来不是本工具的数据目录）：{HOME_DIR}",
-                hint="AGENT_WECHAT_HOME 指向空目录，或已含 index.db / passphrase.json / "
-                     "tasks.json 等本工具文件型产物的目录；本次不会改动该目录")
+                f"数据目录不可用：{HOME_DIR}（不是目录）",
+                hint="删掉该文件或把 AGENT_WECHAT_HOME 指向一个目录")
+        entries = list(resolved.iterdir())
+    except OSError as exc:
+        raise PrivateArtifactRefused(
+            f"数据目录不可读：{HOME_DIR}",
+            hint=f"{exc}；请检查该目录的权限") from exc
+    if entries and not any(_is_home_marker_entry(e) for e in entries):
+        raise PrivateArtifactRefused(
+            f"拒绝把已有目录用作数据目录（看起来不是本工具的数据目录）：{HOME_DIR}",
+            hint="AGENT_WECHAT_HOME 指向空目录，或已含 index.db / passphrase.json / "
+                 "tasks.json 等本工具文件型产物的目录；本次不会改动该目录")
 
 
 def in_wechat_container(p: str | pathlib.Path) -> bool:
@@ -257,8 +257,8 @@ def container_verdict(p: str | pathlib.Path) -> bool | None:
     - 它的**全部祖先**，一路到 `/`（含 `/` 本身）——写在祖先上等于写进 bundle 的上级，
       再拼一段就能回到容器里；口径是「宁可错拒一个上级，也不留可达路径」。
 
-    判据是**解析后**的路径：`Path.resolve(strict=False)` 展开 `..`、跟随符号链接，相对
-    路径按**进程 CWD** 展开（`resolve` 的默认语义）。`--out` 的五个入口（见
+    判据是**解析后**的路径：`strictfs.resolve` 展开 `..`、跟随符号链接，相对
+    路径按**进程 CWD** 展开。`--out` 的五个入口（见
     `refuse_container_out`）与 `AGENT_WECHAT_HOME`（见 `ensure_home_dirs`）共用，
     理由是 SECURITY.md §3 的只读宣称。
 
@@ -275,8 +275,8 @@ def container_verdict(p: str | pathlib.Path) -> bool | None:
     里」是错诊断；写闸门按 `is not False` 判，判不出来即拒绝（R2-A-008，P1）。
     """
     try:
-        resolved = pathlib.Path(p).resolve(strict=False)
-        guard = container_bundle().resolve(strict=False)
+        resolved = strictfs.resolve(pathlib.Path(p))
+        guard = strictfs.resolve(container_bundle())
     except (OSError, RuntimeError, ValueError):
         # `ValueError` 也要接：`Path.resolve()` 对含**代理对**的路径会抛
         # `UnicodeEncodeError`（它是 ValueError 子类），而代理对被 `os.fsdecode` 解出来的
@@ -289,7 +289,7 @@ def container_verdict(p: str | pathlib.Path) -> bool | None:
     import errno as _errno
     _ABSENT_ERRNOS = (_errno.ENOENT, _errno.ENOTDIR, _errno.ENAMETOOLONG)
     try:
-        if not guard.exists():
+        if not strictfs.exists(guard):
             return False                      # 容器不在 ⇒ 没有可写进去的东西
     except OSError as exc:
         if exc.errno in _ABSENT_ERRNOS:
@@ -297,7 +297,7 @@ def container_verdict(p: str | pathlib.Path) -> bool | None:
         return None                           # 判不出来（权限/IO 错误）：写闸门按 fail-closed 拒绝
     for anc in (resolved, *resolved.parents):
         try:
-            if anc.exists() and os.path.samefile(anc, guard):
+            if strictfs.exists(anc) and os.path.samefile(anc, guard):
                 return True
         except OSError as exc:
             if exc.errno in _ABSENT_ERRNOS:
@@ -305,7 +305,7 @@ def container_verdict(p: str | pathlib.Path) -> bool | None:
             return None
     for node in (guard, *guard.parents):
         try:
-            if node.exists() and os.path.samefile(node, resolved):
+            if strictfs.exists(node) and os.path.samefile(node, resolved):
                 return True
         except OSError as exc:
             if exc.errno in _ABSENT_ERRNOS:
@@ -314,29 +314,39 @@ def container_verdict(p: str | pathlib.Path) -> bool | None:
     return False
 
 
-def _write_gate_refuses(p: str | pathlib.Path) -> bool:
-    """写闸门要不要拒绝。**True ＝ 拒绝**。
+def _write_gate(p: str | pathlib.Path) -> bool | None:
+    """写闸门的三态：**只有 False 放行**；True＝在微信容器内，None＝判不出来（照样拒，说法不同）。
 
-    · 候选路径**自己**解析不出来 ⇒ 不在这里拒：交给随后的 `mkdir` 走既有的
-      `HomeUnavailable` 文案（符号链接环就是这条，不能改成「在容器里」的误诊断）；
-    · 候选能解析、但三态判定是 `True` 或 `None` ⇒ 拒绝。`None` 只来自 resolve 阶段的
-      失败（R2-A-008 的注入点），那正是「判不出来就别写」要挡的形态。
+    候选路径**自己**成环时放行：路径形态就不可用，随后的 `mkdir` 会给既有的 `HomeUnavailable` 文案
+    （`is_dir()` 对环返回 False，exist_ok 挡不住），在这里拒会变成「在容器里」的误诊断。
     """
     try:
-        pathlib.Path(p).resolve(strict=False)
+        strictfs.resolve(pathlib.Path(p))
     except RuntimeError:
-        # 符号链接环：路径**形态**就不可用，mkdir 会给既有的 `HomeUnavailable` 文案
-        # （`is_dir()` 对环返回 False，exist_ok 挡不住）——不在这里改成「在容器里」。
         return False
     except (OSError, ValueError):
         # 解析失败但形态本身没毛病（权限、EIO、代理对编码失败…）：**判不出来就别写**
         # （R2-A-008；代理对那条见 R2-C-002）。
-        return True
-    # **只求值一次**：`container_verdict` 内部会 resolve。求值两次（先前经
-    # `in_wechat_container` 再直接调一次）会让按「第 1 次命中」注入的桩在第二次调用时
-    # 已经消耗掉，判据随之落回 False —— 闸门又放行（实测就是这条让 P1 的 8 格反复红）。
-    verdict = container_verdict(p)
-    return verdict is True or verdict is None
+        return None
+    return container_verdict(p)
+
+
+def _write_gate_refuses(p: str | pathlib.Path) -> bool:
+    """写闸门要不要拒绝。**True ＝ 拒绝**（在容器内，或判不出来）。"""
+    return _write_gate(p) is not False
+
+
+def _refuse_gated(p: pathlib.Path, *, what: str, inside: str, hint: str) -> None:
+    """`p` 过不了写闸门就拒绝：在容器内用 `inside` / `hint` 的文案；判不出来（多半是上级目录进不去）
+    照实说判不出来，不说成「在容器里」。"""
+    gate = _write_gate(p)
+    if gate is False:
+        return
+    if gate is None:
+        raise PrivateArtifactRefused(
+            f"无法确认{what}是否落在微信容器内，拒绝写入：{p}",
+            hint="请先修正它各级上级目录的权限（需要进入权限），或换一个位置")
+    raise PrivateArtifactRefused(inside, hint=hint)
 
 
 def _require_guard_resolvable() -> None:
@@ -348,7 +358,7 @@ def _require_guard_resolvable() -> None:
     写闸门要求一个**肯定**的答案。
     """
     try:
-        container_bundle().resolve(strict=False)
+        strictfs.resolve(container_bundle())
     except (OSError, RuntimeError, ValueError) as exc:
         raise PrivateArtifactRefused(
             f"无法确认容器目录的位置：{container_bundle()}",
@@ -379,12 +389,12 @@ def refuse_container_out(p: str | pathlib.Path) -> None:
         p = pathlib.Path(p).expanduser()
     except RuntimeError:
         return
-    if _write_gate_refuses(p):
-        raise PrivateArtifactRefused(
-            f"拒绝把输出写进微信容器目录（{container_bundle()} 及其所有上级目录）：{p}",
-            hint="换一个容器之外的目录（CLI 的 --out / MCP 的 out_dir），"
-                 "例如 ~/Desktop/wechat-export（MCP 的 out_dir 另须在放行范围内，"
-                 f"见 {MCP_OUT_ROOTS_ENV}）")
+    _refuse_gated(
+        p, what="输出目录",
+        inside=f"拒绝把输出写进微信容器目录（{container_bundle()} 及其所有上级目录）：{p}",
+        hint="换一个容器之外的目录（CLI 的 --out / MCP 的 out_dir），"
+             "例如 ~/Desktop/wechat-export（MCP 的 out_dir 另须在放行范围内，"
+             f"见 {MCP_OUT_ROOTS_ENV}）")
 
 
 def refuse_home_entry_out(p: pathlib.Path) -> None:
@@ -394,11 +404,11 @@ def refuse_home_entry_out(p: pathlib.Path) -> None:
     它整份换掉，里面的人工记录重导不回来。名字不分大小写（APFS 默认大小写不敏感）。
     """
     names = {n.casefold() for n in _HOME_NAMES}
-    home = HOME_DIR.resolve()
+    home = strictfs.resolve(HOME_DIR)
     # 登记项本身可能是指到数据目录外面的链接（例如 media 挪到了外置盘）
-    real = [(HOME_DIR / n).resolve() for n in _HOME_NAMES]
+    real = [strictfs.resolve(HOME_DIR / n) for n in _HOME_NAMES]
     # 两个落点都比：写入替换的是这个名字本身（链接不写穿），链接指向的文件也不许是产物
-    for spot in (p.parent.resolve() / p.name, p.resolve()):
+    for spot in (strictfs.resolve(p.parent) / p.name, strictfs.resolve(p)):
         for c in (spot, *spot.parents):
             if ((c.name.casefold() in names and _same_dir_identity(c.parent, home))
                     or any(_same_dir_identity(c, r) for r in real)):
@@ -442,7 +452,7 @@ def mcp_out_roots() -> tuple[pathlib.Path, ...]:
 def refuse_container_write(p: str | pathlib.Path, *, what: str = "数据") -> None:
     """写侧子路径闸门：`p` 解析后落在微信容器（或其祖先）内、或判不出来时拒绝写入。
 
-    与 `refuse_container_out` 共用同一份 `_write_gate_refuses` 判据；用于数据目录下的
+    与 `refuse_container_out` 共用同一份 `_write_gate` 判据；用于数据目录下的
     已知写入点（索引库文件族、排除清单、`tmp/`、同步锁与日志）——它们各自都可能是符号链接，
     不能只靠 `AGENT_WECHAT_HOME` 本体的闸门。调用方应在打开/创建/写入之前调用。
     """
@@ -451,11 +461,11 @@ def refuse_container_write(p: str | pathlib.Path, *, what: str = "数据") -> No
         target = pathlib.Path(p).expanduser()
     except RuntimeError:
         target = pathlib.Path(p)
-    if _write_gate_refuses(target):
-        raise PrivateArtifactRefused(
-            f"拒绝把{what}写入微信容器目录（{container_bundle()} 及其所有上级目录）：{p}",
-            hint="检查 AGENT_WECHAT_HOME 下的路径是否被符号链接指向容器，"
-                 "或把数据目录指向容器之外（例如 ~/.agent-wechat）")
+    _refuse_gated(
+        target, what=what,
+        inside=f"拒绝把{what}写入微信容器目录（{container_bundle()} 及其所有上级目录）：{p}",
+        hint="检查 AGENT_WECHAT_HOME 下的路径是否被符号链接指向容器，"
+             "或把数据目录指向容器之外（例如 ~/.agent-wechat）")
 
 
 def refuse_mcp_out(out_dir: str | None, default_root: pathlib.Path | None = None) -> None:
@@ -476,12 +486,12 @@ def refuse_mcp_out(out_dir: str | None, default_root: pathlib.Path | None = None
     if not out_dir:
         return
     try:
-        target = pathlib.Path(out_dir).expanduser().resolve()
+        target = strictfs.resolve(pathlib.Path(out_dir).expanduser())
     except (RuntimeError, OSError, ValueError):
         return
     for root in mcp_out_roots():
         try:
-            if target.is_relative_to(root.resolve()):
+            if target.is_relative_to(strictfs.resolve(root)):
                 return
         except (RuntimeError, OSError, ValueError):
             continue
@@ -530,7 +540,7 @@ def _tighten_home_mode() -> None:
         raise PrivateArtifactRefused(
             f"数据目录不归当前用户（sudo 下为发起者）所有：{HOME_DIR}",
             hint="AGENT_WECHAT_HOME 必须指向当前用户（sudo 下为发起者）拥有的独立目录（如 ~/.agent-wechat）")
-    if HOME_DIR.is_symlink():
+    if strictfs.is_symlink(HOME_DIR):
         return
     if st.st_mode & 0o077 == 0:
         return
@@ -716,7 +726,7 @@ def all_dbs(account: str) -> list[pathlib.Path]:
         return []
     out: list[pathlib.Path] = []
     for sub in subs:
-        if not sub.is_dir():
+        if not strictfs.is_dir(sub):
             continue
         files = _listdir_or_project_error(sub, what=f"库目录（{sub.name}）")
         if files is None:
@@ -960,7 +970,7 @@ def ensure_tree(root: pathlib.Path, *parts: str) -> pathlib.Path:
     # 之前拒绝（否则会经由链接在容器里建目录、改权限、写明文——只读红线）。
     refuse_container_out(root)
     try:
-        resolved = pathlib.Path(root).expanduser().resolve(strict=False)
+        resolved = strictfs.resolve(pathlib.Path(root).expanduser())
     except (RuntimeError, ValueError) as exc:
         raise MediaOutputError(
             f"输出路径解析不了（符号链接环？含 NUL？）：{root}",
@@ -1156,8 +1166,8 @@ def time_machine_excluded() -> str | None:
     即便拿到，本机形态也是假 ✗。改成查真实状态：回答的是「现在排没排除」，与 purge 的
     `tmutil isexcluded` 核查同源同口径。**判不出来与没排除是两件事**，前者返回 None。
     """
-    if not HOME_DIR.is_dir() or shutil.which("tmutil") is None:
-        return None                    # 没建过目录谈不上排除；无 tmutil 就判不出来
+    if not os.path.isdir(HOME_DIR) or shutil.which("tmutil") is None:
+        return None                    # 没建过、进不去的目录谈不上排除；无 tmutil 就判不出来
     try:
         r = subprocess.run(["tmutil", "isexcluded", str(HOME_DIR)],
                            capture_output=True, text=True, timeout=10)

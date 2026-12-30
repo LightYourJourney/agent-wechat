@@ -65,6 +65,7 @@
 - `schedule print` / `install` 先核对账号，间隔至多一年。
 - `chat index` 与 `moments export` 的 `--out` 指到同一处时，后跑的那个拒绝，不再互相覆盖总页。
 - `purge` 的具名范围与 `--all` 遇到自己还有第二个名字的符号链接时也拒绝，与 `--chat` 一致。
+- 在 Python 3.13 / 3.14 上，`purge` 等碰到进不去的目录或成环的链接时照 3.12 的规矩拒绝并说对原因；CI 从本版起也用 3.14 跑全部用例。
 - `derived ingest --force` 从最久没重做的开始，重跑接着往下；`inspect` 遇到读不了的表只跳过那一张。
 - 命令行的列表没给全时，stderr 多一行「后面还有」之类的提示，stdout 不变。
 - Markdown 会话导出里，本人的「我」加粗。

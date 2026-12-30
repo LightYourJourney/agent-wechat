@@ -464,7 +464,7 @@ def test_execute_all_allows_intra_tree_symlink(tmp_path, monkeypatch):
 
 
 def test_execute_all_refuses_symlink_loop(tmp_path, monkeypatch):
-    """符号链接环：3.12 的 Path.resolve 抛 RuntimeError（3.13 才改成 OSError）。
+    """符号链接环抛 RuntimeError（见 `strictfs`）。
     接不住的话它会以裸异常穿透 execute()，违反「core 层只抛 AgentWeChatError 子类」。
     环本身不留东西，但属病态配置，拒绝比放行更容易解释——且与「判不出来就别删」一致。"""
     home = tmp_path / "home"; home.mkdir(parents=True)
@@ -710,8 +710,8 @@ def test_plan_refuses_when_home_unreadable(tmp_path):
 
 def test_plan_refuses_when_home_parent_unsearchable(tmp_path, monkeypatch):
     """闸门里那个 `except OSError: unreadable = True` 分支（为堵裸 OSError 而加）此前无测试。
-    HOME_DIR 的**父目录**不可搜索时，`home.exists()` 抛 EACCES 而不是返回 False（3.12 的
-    _IGNORED_ERRNOS 不含 EACCES，实测确认）——「在不在」都判不出来，与「不可读」同归一类。"""
+    HOME_DIR 的**父目录**不可搜索时，`strictfs.exists` 抛 EACCES 而不是返回 False
+    ——「在不在」都判不出来，与「不可读」同归一类。"""
     parent = tmp_path / "sealed"; parent.mkdir()
     home = parent / "home"; home.mkdir()
     monkeypatch.setattr(private, "HOME_DIR", home)
@@ -742,7 +742,7 @@ def test_plan_refuses_home_with_symlinked_ancestor(tmp_path, monkeypatch):
 
 def test_plan_refuses_symlink_loop_home(tmp_path, monkeypatch):
     """指向符号链接环的 AGENT_WECHAT_HOME 让 **dry-run 也崩**：3.12 的 Path.resolve 对环抛
-    RuntimeError（3.13 才改成 OSError），而 `resolved = home.resolve()` 不在 try 内——
+    RuntimeError，而 `resolved = home.resolve()` 不在 try 内——
     用户只是想看看会删什么，拿到的是一整个 traceback。实测（修前）：
     `RuntimeError: Symlink loop from '/private/tmp/purgeloop/a'`。
     这也是「core 层一律抛 AgentWeChatError 子类」那条约定的违反。"""

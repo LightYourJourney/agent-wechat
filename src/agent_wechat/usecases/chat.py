@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from .. import (appmsg, artifacts, chatview, errors, exclusions, export, keys, media, messages,
                 migrations, moments, msgextra, private, readable, reader, search, store,
-                tasks)
+                strictfs, tasks)
 from .. import account as acc_mod
 from .. import chat_index as index_html
 from ..scope import ReadScope, from_env, or_env
@@ -832,7 +832,7 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
     # 也能与 `chat export` 对齐的路径。
     out_root = _resolve_out(out_dir)
     try:
-        home_root = private.HOME_DIR.resolve()
+        home_root = strictfs.resolve(private.HOME_DIR)
     except (OSError, RuntimeError, ValueError) as exc:
         # 符号链接环 / 权限 / 超长路径：判不出导出根是否在 HOME 的销毁面里就 fail-closed，
         # 不让裸 RuntimeError / OSError 穿出 core（CLI 会印 traceback、MCP 报内部错误）。
@@ -877,7 +877,8 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
     """`chat_index` 的读—渲染—写三段（互斥已由调用方处理）。"""
     # 没有任何账号目录 = 没有要列的东西：不解析账号、不碰索引库（零依赖）。旧布局只提示。
     try:
-        has_ns = any(artifacts.is_namespace_dir(p.name) and p.is_dir() for p in out_root.iterdir())
+        has_ns = any(artifacts.is_namespace_dir(p.name) and strictfs.is_dir(p)
+                     for p in out_root.iterdir())
     except FileNotFoundError:
         has_ns = False
     except OSError as exc:

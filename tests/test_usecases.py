@@ -928,9 +928,9 @@ def test_message_context_usecase_checks_chat_ownership(stub, monkeypatch):
 def test_out_symlink_loop_is_a_project_error_not_a_traceback(tmp_path):
     """`--out` 指向符号链接环时必须是项目异常，不是裸 `RuntimeError`。
 
-    `Path.resolve()` 在 3.12 对 ELOOP 抛的是 `RuntimeError`（**不是** `OSError`），所以
-    `except OSError` 接不住。此前三条 `--out` 入口（`chat_export` / `moments_export` /
-    `message_media`）都会让整屏 traceback 穿到 CLI，MCP 侧则落到 `generic_payload`。
+    成环时抛的是 `RuntimeError`（**不是** `OSError`，见 `strictfs`），所以 `except OSError`
+    接不住。此前三条 `--out` 入口（`chat_export` / `moments_export` / `message_media`）都会让
+    整屏 traceback 穿到 CLI，MCP 侧则落到 `generic_payload`。
     `errors.py` 把「导出目标」归 `MediaOutputError`（不是 `HomeUnavailable`——后者是数据目录）。
     """
     a, b = tmp_path / "a", tmp_path / "b"
