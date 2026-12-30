@@ -87,6 +87,19 @@ def not_tombstoned(alias: str = "m") -> str:
             f"({alias}.msg_key, {messages.LEGACY_KEY_SQL.format(p=alias + '.')}))")
 
 
+def not_revoked(alias: str = "m") -> str:
+    """WHERE 片段：消息没被撤回（微信把那一行就地改成系统消息）。从旁表 JOIN 到 `messages` 取内容时用：
+    撤回改的只是消息行，旁表里的原文、识别文字要靠这一条才不给出来。"""
+    return f"{alias}.msg_type NOT IN ({messages.SYSTEM_TYPES_SQL})"
+
+
+def source_not_revoked(table: str) -> str:
+    """同 `not_revoked`，给不 JOIN `messages` 的旁表查询用。`messages` 里没有这一行的照给
+    （只跑过回填命令的索引就是这样）。"""
+    return (f"NOT EXISTS (SELECT 1 FROM messages m WHERE m.msg_key = {table}.msg_key "
+            f"AND m.msg_type IN ({messages.SYSTEM_TYPES_SQL}))")
+
+
 def tombstones(con: sqlite3.Connection, account: str, alias: str = "m") -> str:
     """该账号**有墓碑**时返回一条不带占位符的条件（不带前导 `AND`），没有返回 `""`。
 

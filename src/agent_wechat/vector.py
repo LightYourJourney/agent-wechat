@@ -376,6 +376,12 @@ def semantic_installed() -> bool:
     return importlib.util.find_spec("fastembed") is not None
 
 
+def _refetch_model_hint() -> str:
+    """模型缓存坏了时的修法。用户自己放的语音识别模型也在这个目录里，不能让人整个删掉。"""
+    return (f"删除 {MODEL_CACHE_DIR} 里除 ggml-*.bin（自己放的语音识别模型）以外的内容，"
+            "联网重跑一次 vector-build 重新下载模型")
+
+
 class FastEmbedEmbedder:
     """fastembed 懒加载封装：模型只在首次使用时载入（首次会下载 ~95MB 公共资产）。
 
@@ -433,9 +439,7 @@ class FastEmbedEmbedder:
                         # 坏文件，此前原样穿出、CLI 打 traceback。
                         raise VectorError(
                             f"嵌入模型加载失败（模型缓存可能已损坏）：{redact(str(exc))}",
-                            hint=f"删除 {MODEL_CACHE_DIR} 里除 ggml-*.bin（自己放的语音识别模型）"
-                                 "以外的内容，联网重跑一次 vector-build 重新下载模型",
-                        ) from exc
+                            hint=_refetch_model_hint()) from exc
                     pass                       # 目录不存在或读得了 → 按「缓存缺失」回退下载
             # 显式 local_files_only=True 的调用方要求「失败即报错」，不做下载回退。
             # 兜住 fastembed 的裸 ValueError：同步的向量阶段要把它翻成「向量不可用」，
@@ -444,7 +448,7 @@ class FastEmbedEmbedder:
                 self._model = TextEmbedding(local_files_only=self._local_only, **kwargs)
             except Exception as exc:                    # noqa: BLE001 — 第三方异常统一翻译
                 raise VectorError(
-                    f"嵌入模型不可用：{exc}",
+                    f"嵌入模型不可用：{redact(str(exc))}",
                     hint=f"模型缓存缺失或损坏；联网环境可先跑一次 vector-build 下载模型，"
                          f"离线环境请准备 {private.home_path('models')}") from exc
         return self._model
@@ -469,7 +473,7 @@ class FastEmbedEmbedder:
             except Exception as exc:                # noqa: BLE001 — onnx 推理异常统一翻译
                 raise VectorError(
                     f"嵌入推理失败：{redact(str(exc))}",
-                    hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+                    hint="重试仍失败，多半是模型缓存坏了：" + _refetch_model_hint()
                 ) from exc
 
     def embed_query(self, text: str) -> Sequence[float]:
@@ -481,7 +485,7 @@ class FastEmbedEmbedder:
             except Exception as exc:                # noqa: BLE001 — onnx 推理异常统一翻译
                 raise VectorError(
                     f"查询嵌入失败：{redact(str(exc))}",
-                    hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+                    hint="重试仍失败，多半是模型缓存坏了：" + _refetch_model_hint()
                 ) from exc
 
 
@@ -510,13 +514,10 @@ def warm_up_if_ready() -> bool:
     try:
         if not any(MODEL_CACHE_DIR.iterdir()):
             return False
-        con = sqlite3.connect(private.sqlite_ro_uri(store.DB_PATH), uri=True)
-        try:
+        with store.open_readonly() as con:
             row = con.execute("SELECT embedded FROM vector_meta WHERE model_id=?",
                               (MODEL_ID,)).fetchone()
-        finally:
-            con.close()
-    except (OSError, sqlite3.Error):        # 没有模型目录 / 没有 vector_meta 表 / 库读不了
+    except (OSError, sqlite3.Error, errors.AgentWeChatError):   # 没有模型目录 / 没有 vector_meta 表 / 库读不了
         return False
     if not (row and int(row[0]) > 0):
         return False
@@ -679,7 +680,7 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
         except Exception as exc:                    # noqa: BLE001 — 嵌入器（含注入的）统一翻译
             raise VectorError(
                 f"嵌入推理失败：{redact(str(exc))}",
-                hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+                hint="重试仍失败，多半是模型缓存坏了：" + _refetch_model_hint()
             ) from exc
         # EA-123：**维度自检**并在这里——嵌入模型与 `store.VECTOR_DIM`（DDL 用它建 vec0 表）
         # 是两个必须同步的常量，此前没有任何校验：换模型时失败面是循环中途的裸
@@ -2689,7 +2690,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         except Exception as exc:                    # noqa: BLE001 — 查询嵌入失败按项目异常报
             raise VectorError(
                 f"查询嵌入失败：{redact(str(exc))}",
-                hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+                hint="重试仍失败，多半是模型缓存坏了：" + _refetch_model_hint()
             ) from exc
         if len(vec) != store.VECTOR_DIM:
             raise VectorError(
@@ -2763,6 +2764,8 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             out["capped_hint"] = _capped_hint() if stop == "k_max" else _budget_hint()
         return out
     except sqlite3.Error as exc:
+        if exclusions.damaged(store.DB_PATH):
+            raise exclusions.unavailable(exc) from exc
         raise VectorError(
             f"语义检索读取索引失败：{redact(str(exc))}",
             hint="索引库可能被占用或损坏：等写任务结束后重试；持续失败可重建向量索引"

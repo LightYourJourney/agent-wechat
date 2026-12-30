@@ -941,13 +941,12 @@ def _human_size(n: int) -> str:
 def _exclusion_count() -> tuple[tuple[int, int] | None, str | None]:
     """排除清单（`exclusions.db`）的（消息条数，会话个数），以及**它到底读没读成**。**绝不抛**。
 
-    返回 `(计数, 读不出来的原因)`，三种组合各有各的含义、**不许合并**（M-6）：
-    · `(None, None)` —— 清单文件不在。这是**常态**：`store.connect()` 每次都会把它建出来，
-      所以「空清单」与「没清单」对用户是同一件事——没有任何东西失效，不必出声；
-    · `((n, m), None)` —— 读到 n 条消息、m 个会话（只记了销毁时刻的会话 n 里没有、m 里有）；
-    · `(None, 原因)` —— **判不出来**（损坏 / 权限 / 被占）。它与上面那条正相反：用户此刻
-      最需要知道的是「**无法确认排除还在不在生效**」——不说，`--index`/`--all` 两条路都会
-      静默给出一个「看起来没问题」的输出。
+    返回 `(计数, 读不出来的原因)`，两种含义正相反、**不许合并**（M-6）：
+    · `((n, m), None)` —— 读到 n 条消息、m 个会话（只记了销毁时刻的会话 n 里没有、m 里有）。
+      没有清单与空清单都是 `(0, 0)`：没有任何东西失效，不必出声；
+    · `(None, 原因)` —— **判不出来**（损坏 / 权限 / 被占）：用户此刻最需要知道的是
+      「**无法确认排除还在不在生效**」——不说，`--index`/`--all` 两条路都会静默给出一个
+      「看起来没问题」的输出。
 
     **刻意不走 `store.open()`**：那条路会 `private.ensure_home_dirs()` 再把整个索引 schema
     建出来，于是 `purge --index` 刚删掉的 index.db、`purge --all` 刚删掉的整个数据目录都会被
@@ -960,16 +959,9 @@ def _exclusion_count() -> tuple[tuple[int, int] | None, str | None]:
     `cli._cmd_purge_excluded`（`--excluded`）、`purge.undo_chat`（`--undo`）、
     `usecases.purge_chat_targets`——同一条配方写两遍，迟早会漂成两种。
     （`purge.plan_chat` **不**在其中：它走 `purge._open_index()`，即 `store.open()`。）
-
-    **「文件不在」仍先判一次**：`standalone()` 对缺失文件给的是空表，读出来是 0 条，于是
-    `(None, None)` 会塌进 `((0, 0), None)`。两者在 `--index` 那条路上**不同义**——执行末尾
-    「排除清单保留：N 条」判的是 `ex_count is not None`，把哨兵丢了就会对着一份不存在的
-    清单说「保留 0 条、重建索引后仍生效」。
     """
-    from . import exclusions, store, strictfs
+    from . import exclusions, store
     try:
-        if not strictfs.exists(exclusions.path_for(store.DB_PATH)):   # 哨兵：缺失不是 0 条（见 docstring 末段）
-            return None, None
         with exclusions.standalone(store.DB_PATH, readonly=True) as con:
             return (exclusions.count(con), exclusions.count_chats(con)), None
     except Exception as exc:
@@ -1086,7 +1078,7 @@ def cmd_purge(args: argparse.Namespace) -> int:
                 # 条数缺了，但「它没了 ⇒ 被删内容会回来」这条后果照样成立，不能因为数不出
                 # 条数就不说（M-6）。
                 print("排除清单已随之删除（条数读不出来）——被删内容下次导出会回来。")
-        elif ex_count is not None:
+        elif ex_count and ex_count[1]:
             print(f"排除清单保留：{ex_count[0]} 条、{ex_count[1]} 个会话（exclusions.db），"
                   "重建索引后仍生效。")
     # EA-029：退出码**读核查**，与会话轴（`_cmd_purge_chat` 的

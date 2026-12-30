@@ -15,6 +15,7 @@ from agent_wechat.usecases import _core, foreground
 from agent_wechat.usecases import chat as uc_chat
 from helpers import mk_row
 from test_chat_export import _MSG_SQL, build_chat_wx
+from test_exclusions import _corrupt_exclusions
 from test_migrations import _legacy_db
 from test_retrieval import TopicEmbedder
 
@@ -270,6 +271,16 @@ def test_semantic_search_keeps_its_vector_error(home, monkeypatch):
     assert hits
 
 
+def test_semantic_search_names_a_corrupt_exclusions_db(home, monkeypatch):
+    """语义一路也读排除清单：它坏了时重建向量索引没有用。"""
+    _seed()
+    _corrupt_exclusions("data_pages")                 # 打开时看不出来的那种坏法
+    hits = _break(monkeypatch)
+    with pytest.raises(errors.IndexUnavailable, match="排除清单不可用") as ei:
+        vector.semantic_search("爬山", account=ACCT)
+    assert hits and "先别删它" in ei.value.hint
+
+
 def test_semantic_search_never_creates_the_index(home):
     with pytest.raises(errors.IndexMissing):
         vector.semantic_search("爬山", account=ACCT)
@@ -378,6 +389,8 @@ def test_cli_read_commands_never_migrate(home, monkeypatch, capsys, name):
     monkeypatch.setattr(_core.ChatContext, "resolve", lambda self, contact, **k: CHAT)
     code, err = _run_cli(name, ACCT, capsys)
     assert code in (0, 1) and "Traceback" not in err and "本地索引还不存在" not in err, err
+    if "no such " in err:                             # 旧结构读不了：跑一次导出就好，不是索引坏了
+        assert "重跑一次导出会自动补齐索引结构" in err and "确认要重建索引" not in err, err
     assert _version(store.DB_PATH) == 1 and "source_gone_at" not in _columns(store.DB_PATH)
 
 

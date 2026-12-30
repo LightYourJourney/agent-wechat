@@ -85,9 +85,7 @@ def custom_id_pattern(account: str) -> re.Pattern[str] | None:
             ids.update(r[0] for r in con.execute(
                 "SELECT DISTINCT member_key FROM display_names WHERE account=?", (account,)))
     except sqlite3.Error as exc:
-        raise errors.IndexUnavailable(
-            f"读不出名册，无法遮盖自定义微信号：{errors.redact(str(exc))}",
-            hint="确认 index.db 可读、没有别的进程长时间占用；" + errors.INDEX_REPAIR_HINT) from exc
+        raise store.index_unavailable(exc, what="读不出名册，无法遮盖自定义微信号") from exc
     keep = sorted((i for i in ids
                    if _ID_TOKEN_RE.fullmatch(i) and not i.startswith(("wxid_", "gh_"))
                    and i.lower() not in _SYSTEM_USERNAMES), key=len, reverse=True)

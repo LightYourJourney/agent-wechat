@@ -1037,6 +1037,8 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
 
 
 _UNREADABLE = "本地检索库不可用"
+STRUCTURE_HINT = ("重跑一次导出会自动补齐索引结构（不要为此 purge --index："
+                  "那是数据销毁，会删掉人工编辑的文本与事实记忆）")
 
 
 def index_unavailable(exc: BaseException, *, what: str = _UNREADABLE) -> errors.IndexUnavailable:
@@ -1064,6 +1066,10 @@ def index_unavailable(exc: BaseException, *, what: str = _UNREADABLE) -> errors.
         # 报 IndexMissing，好让适配层追加导出命令名（errors.IndexMissing 的「不存在或为空」）
         head = "本地索引还没有建好" if what == _UNREADABLE else what
         return errors.IndexMissing(f"{head}：{errors.redact(msg)}", hint="请先运行一次导出")
+    elif isinstance(exc, sqlite3.Error) and exclusions.damaged(DB_PATH):
+        return exclusions.unavailable(exc)
+    elif is_structural_error(exc):
+        hint = STRUCTURE_HINT
     return errors.IndexUnavailable(f"{what}：{errors.redact(msg)}", hint=hint)
 
 
@@ -1074,6 +1080,11 @@ def is_lock_error(exc: BaseException) -> bool:
     ——后者此前自己拼 `" database is locked"` / `"database is busy"` 两个字面量。
     """
     return "locked" in str(exc) or "busy" in str(exc)
+
+
+def is_structural_error(exc: BaseException) -> bool:
+    """索引结构不完整或比本程序旧（缺表 / 缺列）：能降级就降级，要报错就叫人重跑一次导出。"""
+    return "no such table" in str(exc) or "no such column" in str(exc)
 
 
 @contextlib.contextmanager
@@ -1584,13 +1595,6 @@ def _drop_side_rows(con: sqlite3.Connection, keys: Sequence[str]) -> None:
                    f"AND msg_type IN ({messages.SYSTEM_TYPES_SQL})")
         for table in ("msg_parts", "msg_extras", "media_refs"):
             con.execute(f"DELETE FROM {table} WHERE msg_key IN ({revoked})", chunk)
-
-
-def not_revoked(table: str) -> str:
-    """旁表的读取条件：`messages` 里这一行已是系统 / 撤回的当作没有（存量自愈之前就不再给出）；
-    `messages` 里没有这一行的照给（只跑过回填命令的索引就是这样）。"""
-    return (f" AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.msg_key = {table}.msg_key "
-            f"AND m.msg_type IN ({messages.SYSTEM_TYPES_SQL}))")
 
 
 def upsert_batch(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> int:
@@ -2127,7 +2131,7 @@ def media_refs_by_chat(con: sqlite3.Connection, account: str,
         sql = ("SELECT m.msg_key, m.ts, r.file_key FROM media_refs r "
                "JOIN messages m ON m.msg_key = r.msg_key "
                f"WHERE m.account = ? AND {chat_sql} AND r.file_key IS NOT NULL"
-               f" AND m.msg_type NOT IN ({messages.SYSTEM_TYPES_SQL})")
+               f" AND {readable.not_revoked()}")
         args: list[object] = [account, *chat_args]
         if kind is not None:
             sql += " AND r.media_kind = ?"
@@ -2206,7 +2210,7 @@ def extras_by_keys(con: sqlite3.Connection,
     for i in range(0, len(keys), KEYS_BATCH):
         chunk = keys[i:i + KEYS_BATCH]
         sql = ("SELECT msg_key, msg_type, payload FROM msg_extras WHERE msg_key IN ("
-               + ",".join("?" * len(chunk)) + ")" + not_revoked("msg_extras"))
+               + ",".join("?" * len(chunk)) + ") AND " + readable.source_not_revoked("msg_extras"))
         out.update({k: (t, p_) for k, t, p_ in con.execute(sql, chunk)})
     return out
 
@@ -2490,7 +2494,8 @@ def msg_parts_by_keys(con: sqlite3.Connection, keys: Sequence[str]
     for i in range(0, len(uniq), batch):
         chunk = uniq[i:i + batch]
         sql = ("SELECT msg_key, appmsg_type, ref_svrid, ref_msg_key, raw_xml FROM msg_parts "
-               f"WHERE msg_key IN ({','.join('?' * len(chunk))})" + not_revoked("msg_parts"))
+               f"WHERE msg_key IN ({','.join('?' * len(chunk))}) AND "
+               + readable.source_not_revoked("msg_parts"))
         for k, kind, svrid, ref, blob in con.execute(sql, chunk):
             out[k] = (kind, svrid, ref, blob)
     return out

@@ -72,6 +72,25 @@ def unavailable(exc: BaseException) -> errors.IndexUnavailable:
              "删掉后被 purge --chat 销毁的内容下次导出会回来（可先复制留底，`purge --excluded` 看规模）")
 
 
+# 清单文件坏了（或是个空壳）时 SQLite 的说法；占用、权限不算
+_DAMAGE = ("malformed", "not a database", "disk I/O error", "no such table")
+
+
+def damaged(db_path: pathlib.Path) -> bool:
+    """索引库 `db_path` 旁边的清单是不是坏了。不在、被占用、判不出来都答「没坏」。
+
+    同一条查询既读索引又读清单时，SQLite 的报错不说坏的是哪个库：说「索引库坏了」之前先问这一句，
+    免得人照提示去删好端端的 index.db（见 `unavailable`）。"""
+    try:
+        with standalone(db_path, readonly=True) as con:
+            con.execute("SELECT 1 FROM exclusions.excluded LIMIT 1")
+            return con.execute("PRAGMA exclusions.quick_check(1)").fetchone()[0] != "ok"
+    except (sqlite3.Error, errors.IndexUnavailable) as exc:
+        return any(s in str(exc) for s in _DAMAGE)
+    except (OSError, errors.AgentWeChatError):
+        return False
+
+
 @contextlib.contextmanager
 def standalone(db_path: pathlib.Path | None = None, *,
                readonly: bool = False, create: bool = False) -> Iterator[sqlite3.Connection]:
@@ -97,7 +116,7 @@ def standalone(db_path: pathlib.Path | None = None, *,
     **安全边界**：文件族（基库 / `-wal` / `-shm` / `-journal`）任何一项是符号链接即拒绝；
     解析后落在微信容器（或判不出来）时 fail-closed。`readonly=True` 时用 `mode=ro`（缺失时是
     内存空表 + `PRAGMA query_only`）打开，纯读调用不会修改外部 SQLite 文件；只有显式写入口
-    （`purge --chat --undo --yes`）走可写连接。
+    （`purge --chat --undo --yes`，以及索引库不在时记销毁时刻）走可写连接。
     """
     p = path_for(db_path) if db_path is not None else path()
     family = (p, pathlib.Path(f"{p}-wal"), pathlib.Path(f"{p}-shm"),

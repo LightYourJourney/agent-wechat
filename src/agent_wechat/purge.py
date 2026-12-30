@@ -1294,11 +1294,7 @@ def plan_chat(resolved: list[dict], *, cross_account: bool = False) -> ChatPlan:
         # ——那也是「读不了」，在同一处一并翻（`__cause__` 保持最深那层病因）。
         # `exists()` / `destroy.tree_size()` 也在 try 里：`media/` 父目录不可搜索时 pathlib 抛 EACCES
         # （EACCES 不在它忽略的 errno 里），同样不许裸穿。
-        raise errors.PurgeRefused(
-            f"读取索引失败，未生成销毁计划：{exc}",
-            hint="确认 index.db 可读、且没有别的进程正在写它（导出任务 / MCP server）；"
-                 "库损坏（file is not a database 等）时：" + errors.INDEX_REPAIR_HINT
-        ) from _root_cause(exc)
+        raise _unreadable("读取索引失败，未生成销毁计划", exc) from _root_cause(exc)
     return replace(base, index_pages=pages)
 
 
@@ -1371,6 +1367,16 @@ def execute_chat(plan: ChatPlan, *, own_task: str | None = None) -> tuple[ChatRe
     省略 = 只为这次执行占一次，不接着核查时用。"""
     with (chat_claim() if own_task is None else contextlib.nullcontext(own_task)) as own:
         return _execute_chat_locked(plan, own)
+
+
+def _unreadable(what: str, exc: BaseException) -> errors.PurgeRefused:
+    """读不了库或目录时的拒绝。坏的是索引库还是排除清单、该怎么办，由 `store.index_unavailable` 分：
+    在这里另写一份「库损坏就重建索引」，排除清单坏了的人会照着把好端端的索引删掉。"""
+    if isinstance(exc, sqlite3.Error):
+        exc = store.index_unavailable(exc)
+    hint = (exc.hint if isinstance(exc, errors.AgentWeChatError)
+            else "确认数据目录和导出目录读得了，再重试")
+    return errors.PurgeRefused(f"{what}：{exc}", hint=hint)
 
 
 def _refuse_if_running(own_task: str) -> None:
@@ -1725,11 +1731,7 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
     except (sqlite3.Error, OSError, errors.IndexUnavailable, errors.SchemaMigrationError) as exc:   # EA-074：connect 段已翻过一次
         # 同 plan_chat：读不了库时不许裸 sqlite3.Error 逃到 CLI。而且**「核查不了」必须与
         # 「核查通过」区分开**——静默返回一个空 leftover 就是对着未知状态报 ✅。
-        raise errors.PurgeRefused(
-            f"核查失败，本次结果不可信：{exc}",
-            hint="确认 index.db / exclusions.db 可读且没有别的进程正在写索引"
-                 "（导出任务 / MCP server）；库损坏时：" + errors.INDEX_REPAIR_HINT
-        ) from _root_cause(exc)
+        raise _unreadable("核查失败，本次结果不可信", exc) from _root_cause(exc)
     return ChatResidue(tuple(leftover), written, sum(e.tombstone for e in plan.entries),
                        surviving, untouched, _earliest(times))
 

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import fcntl
+import pathlib
 import time
 
 import pytest
@@ -152,6 +153,29 @@ def test_offline_first_try_non_value_error_becomes_vector_error(monkeypatch):
     assert "删除" in (ei.value.hint or "") and str(vector.MODEL_CACHE_DIR) in ei.value.hint
     assert "ggml-*.bin" in ei.value.hint, "用户自己放的语音识别模型也在这个目录里，不能让人整个删掉"
     assert [c["local_files_only"] for c in calls] == [True], "损坏不是缺失：不该回退下载"
+
+
+class _BrokenModel:
+    def embed(self, texts, **k):
+        raise RuntimeError("onnxruntime 推理出错")
+
+    query_embed = embed
+
+
+@pytest.mark.parametrize("call", [
+    lambda e: e.embed(["x"]), lambda e: e.embed_query("x"),
+], ids=["embed", "embed_query"])
+def test_inference_failure_does_not_tell_the_user_to_delete_the_whole_model_dir(call):
+    e = vector.FastEmbedEmbedder()
+    e._model = _BrokenModel()
+    with pytest.raises(errors.VectorError, match="推理出错") as ei:
+        call(e)
+    assert "ggml-*.bin" in ei.value.hint and str(vector.MODEL_CACHE_DIR) in ei.value.hint
+
+
+def test_no_hint_tells_the_user_to_delete_the_whole_model_dir():
+    src = pathlib.Path(vector.__file__).read_text("utf-8")
+    assert "ggml-*.bin" in src and "删除模型缓存目录" not in src
 
 
 # ---------------------------------------------------------------- 4. 后继查询走 idx_msg_chat_ts

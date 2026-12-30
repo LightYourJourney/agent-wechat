@@ -465,10 +465,26 @@ def _healthy_index(tmp_path, monkeypatch):
     export.run_export(ACCT)
 
 
-def _corrupt_exclusions():
+def _corrupt_exclusions(how: str = "whole_file"):
+    """把清单弄坏。`data_pages`：文件头、结构与各表的根页都好，只有数据页是零——打开那几步
+    看不出来，查到它才报错；`empty`：0 字节（建到一半被杀），只读入口不建表。"""
+    p = exclusions.path()
+    if how == "data_pages":
+        with exclusions.standalone(create=True) as con:
+            exclusions.add(con, [(f"{ACCT}|{i:032x}|message_0.db|1|1", ACCT, f"{i:032x}")
+                                 for i in range(3000)])
+            con.commit()
+            size = con.execute("PRAGMA exclusions.page_size").fetchone()[0]
+            keep = {1, *(r[0] for r in con.execute("SELECT rootpage FROM exclusions.sqlite_master"))}
+            con.execute("PRAGMA exclusions.wal_checkpoint(TRUNCATE)")
+        raw = p.read_bytes()
+        broken = b"".join(raw[i:i + size] if i // size + 1 in keep else bytes(size)
+                          for i in range(0, len(raw), size))
+    else:
+        broken = b"" if how == "empty" else b"not a database" * 200
     for suf in ("-wal", "-shm", "-journal"):
-        exclusions.path().with_name("exclusions.db" + suf).unlink(missing_ok=True)
-    exclusions.path().write_bytes(b"not a database" * 200)
+        p.with_name("exclusions.db" + suf).unlink(missing_ok=True)
+    p.write_bytes(broken)
 
 
 def _doctor_problems(monkeypatch) -> list[str]:
@@ -491,20 +507,59 @@ def _uses_of_the_index():
             pass
 
     return {"writable": writable, "readonly": readonly,
-            "export": lambda: export.run_export(ACCT),
+            "export": lambda: export.run_export(ACCT, full=True),
             "search": lambda: search.search("分享", account=ACCT)}
 
 
-@pytest.mark.parametrize("use", ["writable", "readonly", "export", "search"])
+@pytest.mark.parametrize("use,how", [
+    ("writable", "whole_file"), ("readonly", "whole_file"),
+    ("export", "whole_file"), ("export", "data_pages"),
+    ("search", "whole_file"), ("search", "data_pages"), ("search", "empty"),
+])
 def test_a_corrupt_exclusions_db_is_named_and_never_blamed_on_the_index(tmp_path, monkeypatch,
-                                                                        use):
+                                                                        use, how):
     from agent_wechat import errors
     _healthy_index(tmp_path, monkeypatch)
-    _corrupt_exclusions()
+    _corrupt_exclusions(how)
     with pytest.raises(errors.IndexUnavailable) as ei:
         _uses_of_the_index()[use]()
     assert str(ei.value).startswith("排除清单不可用：")
     assert "purge --index" not in ei.value.hint and "先别删它" in ei.value.hint
+
+
+@pytest.mark.parametrize("how", ["whole_file", "data_pages"])
+@pytest.mark.parametrize("index_there", [True, False], ids=["with_index", "without_index"])
+@pytest.mark.parametrize("extra", [[], ["--yes"], ["--undo"], ["--undo", "--yes"]],
+                         ids=["preview", "yes", "undo", "undo_yes"])
+def test_purge_chat_names_the_corrupt_exclusions_db(tmp_path, monkeypatch, capsys, how, index_there,
+                                                    extra):
+    """用过销毁的人最先在 `purge --chat` 上撞见它：不许叫人查 index.db、更不许引到 `purge --index`。"""
+    from agent_wechat import cli, store
+    from agent_wechat.usecases import _core
+    _healthy_index(tmp_path, monkeypatch)
+    monkeypatch.setattr(_core.ChatContext, "resolve", lambda self, contact, **k: CHAT)
+    _corrupt_exclusions(how)
+    if not index_there:
+        store.DB_PATH.unlink()
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["purge", "--chat", CHAT, "--account", ACCT, *extra])
+    err = capsys.readouterr().err
+    assert ei.value.code == 1 and "排除清单" in err and "先别删它" in err, err
+    assert "purge --index" not in err and "index.db" not in err, err
+
+
+def test_purge_chat_steps_name_the_corrupt_exclusions_db(tmp_path, monkeypatch):
+    """目标解析之后清单才坏：出计划与核查两步说的也是它。"""
+    from agent_wechat import errors, purge
+    _healthy_index(tmp_path, monkeypatch)
+    targets = [{"account": ACCT, "chat_id": CHAT}]
+    plan = purge.plan_chat(targets)
+    _corrupt_exclusions("data_pages")
+    for step in (lambda: purge.plan_chat(targets), lambda: purge.execute_chat(plan),
+                 lambda: purge.verify_chat(plan)):
+        with pytest.raises(errors.PurgeRefused) as ei:
+            step()
+        assert "排除清单" in str(ei.value) and "purge --index" not in ei.value.hint, ei.value
 
 
 def test_a_corrupt_index_is_not_blamed_on_the_exclusions(tmp_path, monkeypatch):
@@ -516,7 +571,7 @@ def test_a_corrupt_index_is_not_blamed_on_the_exclusions(tmp_path, monkeypatch):
     for use in ("writable", "readonly"):
         with pytest.raises(errors.IndexUnavailable) as ei:
             _uses_of_the_index()[use]()
-        assert "排除清单" not in str(ei.value), use
+        assert "排除清单" not in str(ei.value) and "purge --index" in ei.value.hint, use
 
 
 def test_a_locked_exclusions_db_says_retry_not_corrupt(tmp_path, monkeypatch):
