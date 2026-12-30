@@ -150,6 +150,7 @@ def test_offline_first_try_non_value_error_becomes_vector_error(monkeypatch):
     with pytest.raises(errors.VectorError) as ei:
         vector.FastEmbedEmbedder().embed(["x"])
     assert "删除" in (ei.value.hint or "") and str(vector.MODEL_CACHE_DIR) in ei.value.hint
+    assert "ggml-*.bin" in ei.value.hint, "用户自己放的语音识别模型也在这个目录里，不能让人整个删掉"
     assert [c["local_files_only"] for c in calls] == [True], "损坏不是缺失：不该回退下载"
 
 

@@ -422,7 +422,7 @@ class FastEmbedEmbedder:
                         # 坏文件，此前原样穿出、CLI 打 traceback。
                         raise VectorError(
                             f"嵌入模型加载失败（模型缓存可能已损坏）：{redact(str(exc))}",
-                            hint=f"删掉 {MODEL_CACHE_DIR} 里除 ggml-*.bin（自己放的语音识别模型）"
+                            hint=f"删除 {MODEL_CACHE_DIR} 里除 ggml-*.bin（自己放的语音识别模型）"
                                  "以外的内容，联网重跑一次 vector-build 重新下载模型",
                         ) from exc
                     pass                       # 目录不存在或读得了 → 按「缓存缺失」回退下载
