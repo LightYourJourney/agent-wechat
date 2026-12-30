@@ -20,6 +20,7 @@ import pytest
 from agent_wechat import account as account_mod
 from agent_wechat import errors, keys, messages, private, store, sync, tasks, vector
 
+from helpers import disk_free
 from test_reader_export_pipeline import ACCT, FRIEND, PW, SELF, T0, build_shard, enc_db
 from test_vector import FakeEmbedder
 
@@ -147,19 +148,10 @@ def test_source_unavailable_is_distinct(tmp_path, monkeypatch):
     assert res.status == "source_unavailable"
 
 
-def _disk_free(monkeypatch, free: int | None) -> None:
-    """桩磁盘可用空间；None = 探测本身失败。"""
-    def usage(_path):
-        if free is None:
-            raise OSError("statvfs failed")
-        return SimpleNamespace(total=1 << 40, used=0, free=free)
-    monkeypatch.setattr(shutil, "disk_usage", usage)
-
-
 @pytest.mark.parametrize("free", [0, 4096])
 def test_disk_low_stops_before_writing(tmp_path, monkeypatch, free):
     _env(tmp_path, monkeypatch)
-    _disk_free(monkeypatch, free)
+    disk_free(monkeypatch, free)
     res = sync.run_sync(ACCT)
     assert res.status == "disk_low"
     assert not store.DB_PATH.exists()
@@ -172,7 +164,7 @@ def test_disk_low_stops_before_writing(tmp_path, monkeypatch, free):
 def test_unknown_free_space_lets_sync_run(tmp_path, monkeypatch, probe):
     _env(tmp_path, monkeypatch)
     if probe == "fails":
-        _disk_free(monkeypatch, None)
+        disk_free(monkeypatch, None)
     else:                       # 不报容量的卷（部分 FUSE / 网络盘）：总量、可用都是 0，不是满了
         monkeypatch.setattr(shutil, "disk_usage",
                             lambda _path: SimpleNamespace(total=0, used=0, free=0))

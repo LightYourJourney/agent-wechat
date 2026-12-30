@@ -7,13 +7,13 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import sqlite3
-from types import SimpleNamespace
 
 import pytest
 
 from agent_wechat import (cli, errors, exclusions, export, mcp_server, messages, private,
                           retrieval, search, store, usecases)
 
+from helpers import destroy_clock
 from test_mcp_server import LINK_XML, FILE_XML, _backfill  # noqa: F401  （夹具）
 
 ACCT = "wxid_testacct01_ab12"
@@ -241,7 +241,7 @@ def test_incremental_count_unchanged_and_excludes_tombstoned(monkeypatch):
     assert _export(old) == 2
     new = [_row(3, "三"), _row(4, "四")]
     # 销毁时刻定在被立碑那条上：晚它一秒的那条是销毁之后的新消息
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: T0 + 3))
+    destroy_clock(monkeypatch, T0 + 3)
     _tomb(new[0])
     assert _export(new) == 1
 

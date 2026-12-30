@@ -8,15 +8,13 @@ import datetime as dt
 import fcntl
 import hashlib
 import pathlib
-import shutil
-from types import SimpleNamespace
 
 import pytest
 
 from agent_wechat import (derived, errors, exclusions, media, messages, private, retention,
                           retrieval, store)
 from agent_wechat.scope import ReadScope
-from helpers import acct_root
+from helpers import acct_root, disk_free
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -354,19 +352,10 @@ def test_ingest_requires_an_explicit_chat_or_all(tmp_path, monkeypatch):
                           asr=FakeAsr())["counts"] == {"ocr": 1, "asr": 1}
 
 
-def _disk_free(monkeypatch, free: int | None) -> None:
-    """桩磁盘可用空间；None = 探测本身失败。"""
-    def usage(_path):
-        if free is None:
-            raise OSError("statvfs failed")
-        return SimpleNamespace(total=1 << 40, used=0, free=free)
-    monkeypatch.setattr(shutil, "disk_usage", usage)
-
-
 @pytest.mark.parametrize("free", [0, 4096])
 def test_disk_low_stops_ingest(tmp_path, monkeypatch, free):
     _env(tmp_path, monkeypatch)
-    _disk_free(monkeypatch, free)
+    disk_free(monkeypatch, free)
     with pytest.raises(errors.HomeUnavailable, match="磁盘可用空间不足"):
         derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr())
 
@@ -374,7 +363,7 @@ def test_disk_low_stops_ingest(tmp_path, monkeypatch, free):
 def test_unknown_free_space_is_not_reported_as_disk_full(tmp_path, monkeypatch):
     """探测失败是「未知」：与 sync 同口径放行，不报「不足 50 MB」。"""
     _env(tmp_path, monkeypatch)
-    _disk_free(monkeypatch, None)
+    disk_free(monkeypatch, None)
     assert derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr())["counts"]
 
 

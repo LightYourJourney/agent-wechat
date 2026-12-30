@@ -8,11 +8,10 @@ import os
 import pathlib
 import sqlite3
 import uuid
-from types import SimpleNamespace
 
 import pytest
 import sqlite_vec
-from helpers import acct_root
+from helpers import acct_root, destroy_clock
 
 from agent_wechat import (cli, decrypt, destroy, errors, exclusions, keys, messages, private, purge,
                           store, tasks, vector)
@@ -1018,7 +1017,7 @@ def test_execute_chat_blocks_a_row_that_lands_between_the_two_phases(tmp_path, m
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1), _victim_row(2)])
     # 销毁时刻定在前两条之后；窗口里落进来的那条是这一刻之后的新消息（更早的根本写不进来）
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 102))
+    destroy_clock(monkeypatch, 102)
     late = {**_victim_row(3), "msg_key": f"a|{VICTIM_MD5}|message_0.db|3|103"}
     real = purge._write_tombstone
     calls = []
@@ -1074,7 +1073,7 @@ def test_execute_chat_refuses_when_history_tombstones_mask_new_unblocked_rows(tm
     plan_of = lambda: purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1), _victim_row(2)])
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 102))   # 销毁时刻
+    destroy_clock(monkeypatch, 102)   # 销毁时刻
     purge.execute_chat(plan_of())
     with store.open() as con:
         assert exclusions.count_chat(con, "a", VICTIM_MD5) == 2, "前提：历史墓碑 2 条在"
@@ -2058,6 +2057,7 @@ def test_loose_entry_reports_zero_when_the_size_cannot_be_read(tmp_path, monkeyp
     monkeypatch.setattr(destroy, "tree_size", lambda _p: (_ for _ in ()).throw(OSError("e")))
     d = tmp_path / "dir"
     d.mkdir()
+    (d / "f").write_bytes(b"z")                  # 空目录的真实大小本来就是 0，看不出故障有没有打到
     assert purge._loose_entry(d).size == 0
 
 

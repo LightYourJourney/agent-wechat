@@ -299,7 +299,7 @@ def _shard(tmp_path: pathlib.Path) -> pathlib.Path:
 
 
 def _learn(hints, shard, md5: str, below: float) -> None:
-    """记一条提示而不读盘（`before=inf` 不读）。"""
+    """记一条提示（`before=inf`：看最近消息那种，没有时间上界）。"""
     hints.learn(hints.look(shard, md5, float("inf")), below)
 
 

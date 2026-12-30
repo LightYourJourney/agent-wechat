@@ -14,7 +14,6 @@ import os
 import sqlite3
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -25,7 +24,7 @@ from agent_wechat.usecases import _core
 from test_cli import _isolate
 from test_reader_export_pipeline import ACCT, FRIEND, PW, T0, enc_db
 from test_sync_ops import _env
-from helpers import acct_root
+from helpers import acct_root, destroy_clock
 
 CHAT = "victim@chatroom"
 
@@ -221,7 +220,7 @@ def _tear_after_first_batch(monkeypatch):
 
 def _exclude_first_message(monkeypatch) -> None:
     # 销毁时刻定在第一条上：其余几条是销毁之后的新消息
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: T0 + 1))
+    destroy_clock(monkeypatch, T0 + 1)
     md5 = messages.chat_md5(FRIEND)
     with store.open() as con:
         exclusions.add(con, [(messages.row_key(ACCT, md5, "message_0.db", 1, T0 + 1), ACCT, md5)])

@@ -143,6 +143,49 @@ def test_both_purge_paths_refuse_the_same_blockers(tmp_path, home, blocker, path
         assert _db_rows()[0] == []
 
 
+@pytest.mark.parametrize("path,order", [
+    ("media", ["link", "hard", "task", "holder"]),
+    ("chat", ["task", "link", "hard"]),                      # 按会话删不查 lsof：常驻的 MCP server 也开着索引
+])
+def test_each_purge_path_reports_its_blockers_in_a_fixed_order(tmp_path, home, monkeypatch, path, order):
+    """几处毛病同时在时先报哪个。`lsof` 会顺着链接报出不相干的进程：它要是排到前面，用户先去停的就是那个。"""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("树外明文")
+    with store.open() as con:
+        store.upsert_batch(con, [mk_row(ACCT, CHAT, 1, "一条消息")])
+    d = purge.chat_export_dir(ACCT, CHAT)
+    d.mkdir(parents=True)
+    (d / "index.html").write_text("导出物")
+    held, busy = [4242], [{"id": "t1", "kind": "export", "status": "running"}]
+    real_running = tasks.running
+    monkeypatch.setattr(tasks, "running", lambda **k: [*real_running(**k), *busy])
+
+    def holders(_p):
+        assert path == "media", "按会话删不该查占用"
+        return list(held)
+
+    monkeypatch.setattr(purge, "_holders", holders)
+    undo = {"link": _escaping_link(d, outside), "hard": _hard_link(d, outside),
+            "task": busy.clear, "holder": held.clear}
+    says = {"link": BLOCKERS["escaping_link"], "hard": BLOCKERS["hard_link"],
+            "task": (None, "有长任务正在运行（export），拒绝销毁", "有长任务正在运行（export），拒绝按会话销毁"),
+            "holder": (None, "被 pid 4242 持有", "")}
+
+    def run():
+        if path == "media":
+            return purge.execute(purge.plan(frozenset({"media"})))
+        return purge.execute_chat(purge.plan_chat([{"account": ACCT, "chat_id": CHAT}]))
+
+    for name in order:
+        with pytest.raises(errors.PurgeRefused) as ei:
+            run()
+        assert says[name][1 if path == "media" else 2] in str(ei.value), name
+        undo[name]()
+    run()                                                      # 正对照：全撤掉就能删
+    assert not d.exists()
+
+
 # ---------- 整个 media/ 在外置盘上 ----------
 
 def test_no_purge_vouches_for_exports_on_an_unplugged_disk(tmp_path, home):
@@ -354,8 +397,8 @@ def test_remove_tree_deletes_the_named_entries_last(tmp_path, monkeypatch):
         real_unlink(p, *a, **kw)
         done.append(str(p))
 
-    monkeypatch.setattr(os, "unlink", stop_after_two)
-    with pytest.raises(_Stop):
+    with monkeypatch.context() as m, pytest.raises(_Stop):      # 桩只在这一步生效：pytest 收尾也要用 unlink
+        m.setattr(os, "unlink", stop_after_two)
         destroy.remove_tree(root, [], last=["0-registry"])
     (moved,) = destroy.leftovers(root)
     assert done == ["a.bin", "z.bin"]

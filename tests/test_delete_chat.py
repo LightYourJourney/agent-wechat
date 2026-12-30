@@ -1,11 +1,11 @@
 """delete_chat 的单元测试。红线：本文件每个测试都不得指向真实 ~/.agent-wechat。"""
 import sqlite3
-from types import SimpleNamespace
 
 import pytest
 import sqlite_vec
 
 from agent_wechat import errors, exclusions, messages, private, store, vector
+from helpers import destroy_clock
 
 # 会话 id 的两种形态都要过一遍（`messages.chat_md5` 就这两条分支）：
 # - victim 用**退化形态** `md5:<hex>`：它是 `chat_md5` 与 `md5_of` 唯一分道扬镳的地方
@@ -367,11 +367,11 @@ def test_roster_skips_deleted_chat_but_not_others(_temp_index):
 def test_roster_self_heals_once_new_messages_arrive(_temp_index, monkeypatch):
     """**自愈**：那个会话一旦有新消息入库，名册就照常给出它的名字。
 
-    没有这一条，「只清当时已有的」会偷偷变成「把这个会话弄瘸」——私聊的 sender_name 是 NULL，
+    没有这一条，销毁之后的新消息照常进索引，这个会话却永远没有名字——私聊的 sender_name 是 NULL，
     新消息会显示成裸 wxid（spec §5.4 第 4 条）。
     """
     con = _temp_index
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 500))   # 销毁时刻
+    destroy_clock(monkeypatch, 500)   # 销毁时刻
     exclusions.add(con, [(f"a|{VICTIM_MD5}|message_0.db|1", "a", VICTIM_MD5)])
     con.commit()
     store.delete_chat(con, account="a", chat_id=VICTIM)

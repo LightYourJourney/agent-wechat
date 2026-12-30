@@ -2,8 +2,6 @@
 
 红线：本文件每个测试都不得指向真实 ~/.agent-wechat。
 """
-from types import SimpleNamespace
-
 import pytest
 import sqlite_vec
 
@@ -20,6 +18,7 @@ from agent_wechat import (
     usecases,
     vector,
 )
+from helpers import destroy_clock
 
 ACCT = "wxid_testacct01_ab12"
 OTHER_ACCT = "wxid_testcontact02_cd34"
@@ -308,7 +307,7 @@ def test_only_excluded_counts(con, fresh, monkeypatch):
     con.execute("INSERT INTO audit_cursor(account, shard, chat_md5, audited_local_id, updated_at)"
                 " VALUES (?,?,?,1,1)", (ACCT, SHARD, messages.md5_of(CHAT)))
     # 销毁时刻定在第一条上：第二条是销毁之后的新消息
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 1001))
+    destroy_clock(monkeypatch, 1001)
     exclusions.add(con, [(mine, ACCT, messages.md5_of(CHAT))])
     if fresh:
         store.upsert_batch(con, [_msg(ACCT, CHAT, 2)])

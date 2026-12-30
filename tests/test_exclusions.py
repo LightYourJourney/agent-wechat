@@ -1,19 +1,13 @@
 """exclusions 模块的单元测试。**不得指向真实 ~/.agent-wechat**（红线同 test_purge.py）。"""
-from types import SimpleNamespace
 
 import pytest
 
 from agent_wechat import exclusions, keys, messages, private, usecases
+from helpers import destroy_clock
 from test_reader_export_pipeline import PW, build_shard
 
 ACCT = "acct_ab12"
 CHAT = "c"
-
-
-def _destroy_clock(monkeypatch, at: int) -> None:
-    """把 `exclusions` 看到的时钟拨到夹具的时间轴上：`add` 立的碑就在 `at` 时刻销毁，
-    `create_time` 晚于它的键是销毁之后的新消息。"""
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: at))
 
 
 def _wx_appmsg(tmp_path, monkeypatch, rows):
@@ -133,7 +127,7 @@ def test_excluded_rows_are_never_written_but_watermark_still_advances(tmp_path, 
     """两条一起钉：① 被排除的行不写库；② **水位线照常推进**——跳过写、不跳过水位线，
     否则该会话的增量导出会卡在被排除的那一段反复重扫（spec §5.4 第 1 条）。"""
     from agent_wechat import store
-    _destroy_clock(monkeypatch, 50)
+    destroy_clock(monkeypatch, 50)
     con = store.connect()                      # 走 patch 过的 DB_PATH，不另开路径
     exclusions.add(con, [("a|aaaa|message_0.db|1|100", "a", "aaaa")])
     con.commit()
@@ -190,7 +184,7 @@ def test_watermark_advances_when_the_excluded_row_is_the_batch_max(tmp_path, mon
     （spec §5.4 第 1 条）。
     """
     from agent_wechat import store
-    _destroy_clock(monkeypatch, 50)
+    destroy_clock(monkeypatch, 50)
     con = store.connect()
     exclusions.add(con, [("a|aaaa|message_0.db|2|200", "a", "aaaa")])
     con.commit()
@@ -251,7 +245,7 @@ def test_msg_parts_and_media_refs_intercepts(tmp_path, monkeypatch):
     与 `upsert_batch` 分开钉：三处各写各的 `keep`，改坏一处不会连带另两处变红。
     """
     from agent_wechat import store
-    _destroy_clock(monkeypatch, 101)
+    destroy_clock(monkeypatch, 101)
     con = store.connect()
     exclusions.add(con, [("a|aaaa|message_0.db|1|101", "a", "aaaa")])
     con.commit()
@@ -385,7 +379,7 @@ def test_appmsg_rebuild_progress_reports_written_rows(tmp_path, monkeypatch):
     **判别性**：`progress(parts)` → `[2, 4]`；改成增量 → `[1, 2]`。两者都红。
     """
     from agent_wechat import store
-    _destroy_clock(monkeypatch, 101)    # 第一条的 create_time
+    destroy_clock(monkeypatch, 101)    # 第一条的 create_time
     monkeypatch.setattr(store, "BATCH", 2)          # 攒满 2 条即 flush，好让回调跑起来
     rows = [(i, 100 + i, f"<msg><appmsg><title>t{i}</title><type>5</type></appmsg></msg>")
             for i in (1, 2, 3, 4, 5)]

@@ -165,7 +165,7 @@ _SHARD = pathlib.Path("/x/message_0.db")      # 不存在的分片：签名稳�
 
 
 def _learn(hints, md5: str, below: float) -> None:
-    """记一条提示而不读盘（`before=inf` 不读）。"""
+    """记一条提示（`before=inf`：看最近消息那种，没有时间上界）。"""
     hints.learn(hints.look(_SHARD, md5, float("inf")), below)
 
 
