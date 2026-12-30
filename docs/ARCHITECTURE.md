@@ -72,7 +72,8 @@ src/agent_wechat/
 ├── derived.py     本地 OCR/ASR 派生文本与事实记忆（Phase 06）：只调用本机引擎、
 │                   只处理已导出媒体；派生文本按 msg_key 关联、删除留墓碑
 ├── scope.py        读取范围（`AGENT_WECHAT_DENY`）：一个值，没传就按环境变量限制（ADR-0007）
-├── readable.py     「可读消息」（`messages` 表）的 WHERE 只在这里拼：账号、会话（真名与退化 id）、时间窗、读取范围、消息墓碑
+├── readable.py     「可读消息」（`messages` 表）的 WHERE 只在这里拼：账号、会话（真名与退化 id）、时间窗、读取范围、消息墓碑，
+│                   以及旁表（引用原文、识别文字、媒体引用…）取内容时「撤回了的不给」
 ├── retrieval.py   统一检索与两阶段披露（Phase 05）：keyword/semantic/RRF 融合、
 │                   时间窗、片段预算与遮盖；全文由 context 二次读取
 ├── retrieval_modes.py 检索模式常量（`MODES`；轻量模块，避免 CLI 冷启动拉起重依赖）
@@ -294,14 +295,14 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
 先跑整套 `CREATE … IF NOT EXISTS`（缺对象就补建的自愈），再按 scope 跑版本化迁移——后者只处理
 `IF NOT EXISTS` **表达不了**的变更（改触发器体、加列、重建表），每条只执行一次。
 只读入口（MCP 只读工具、工作台 GET、CLI 只读查询）在 `readonly_scope()` 里打开：跳过 ensure 自愈与迁移，
-只校验版本不过新，旧 schema 库需先跑一次 `export` / `sync` 升级。
+只校验版本不过新，旧 schema 库需先跑一次 `export` / `sync` 升级（撞上缺表缺列时报错就这么说，不把人引去 `purge --index`）。
 
 打开索引**按用途选入口**，要不要建库、迁移、怎么翻译错误由入口决定，调用方不自己拼：
 
 | 用途 | 入口 | 行为 |
 |---|---|---|
 | 查询 | `store.reading()` | 只读作用域里的 `open()`：不建库、不迁移（仍可写名册缓存）；块内的裸 `sqlite3.Error` / `OSError` 翻成「本地检索库不可用：…」 |
-| 写入（导出、同步、派生与记忆写入、`manual import`、三条回填、带视频 / 贴纸的 `media export`、`purge --chat`）与 `chat export` | `store.open()` | 建库、自愈、迁移；成功提交、异常回滚。块内的裸错误由写入方按自己那件事翻译（`store.index_unavailable(exc, what=…)`） |
+| 写入（导出、同步、派生与记忆写入、`manual import`、三条回填、带视频 / 贴纸的 `media export`、`purge --chat`）与 `chat export` | `store.open()` | 建库、自愈、迁移；成功提交、异常回滚。块内的裸错误由写入方翻译：默认与读取同一句，派生与记忆的写入、`appmsg` 回填另起开头（`store.index_unavailable(exc, what=…)`） |
 | 诊断（`status` / `doctor` / `index_state` / `vector-status`）与几处旁路（只导图片的 `media export`、向量构建的账号预检、片段遮盖读名册） | `store.open_readonly()` | SQLite 只读打开，不 ATTACH 排除清单；块内的错误原样给调用方，好分清「忙」与「坏」 |
 | 语义检索 | `store.connect()`（经 `vector`，函数整体在只读作用域里） | 要往连接里装 sqlite-vec，装不上会关掉这条连接，所以不借用共用连接 |
 
