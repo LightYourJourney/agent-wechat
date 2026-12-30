@@ -504,7 +504,7 @@ def cmd_derived(args: argparse.Namespace) -> int:
                                      chat_id=args.chat, limit=args.limit,
                                      scope=UNRESTRICTED)
     elif args.derived_cmd == "show":
-        res = derived.get_derived(args.derivation_id)
+        res = derived.get_derived(args.derivation_id, scope=UNRESTRICTED)
     elif args.derived_cmd == "edit":
         res = derived.edit_derived(args.derivation_id, args.text)
     else:
@@ -522,9 +522,10 @@ def cmd_memory(args: argparse.Namespace) -> int:
                                 evidence=[k.strip() for k in args.evidence.split(",") if k.strip()],
                                 chat_id=args.chat, note=args.note)
     elif args.memory_cmd == "list":
-        res = derived.list_claims(args.account, status=args.status, limit=args.limit)
+        res = derived.list_claims(args.account, status=args.status, limit=args.limit,
+                                  scope=UNRESTRICTED)
     elif args.memory_cmd == "show":
-        res = derived.get_claim(args.claim_id)
+        res = derived.get_claim(args.claim_id, scope=UNRESTRICTED)
     elif args.memory_cmd == "delete":
         # 与 show / confirm 同一口径：找不到就是错误（exit 1），不回 `{"deleted": false}` + 退 0
         # ——这是硬删除，id 打错时用户必须知道什么都没删。
