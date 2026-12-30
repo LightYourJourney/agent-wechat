@@ -6,6 +6,7 @@ pre-v1，存在已知崩溃/内存泄漏 bug），便于回归测试与将来整
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -19,7 +20,7 @@ import time
 from collections.abc import Collection, Iterator
 from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
-from . import appmsg, errors, exclusions, messages, migrations, private, search, store
+from . import appmsg, errors, exclusions, messages, migrations, private, search, store, strictfs
 from .errors import SearchInputError, VectorError, VectorIndexEmpty, redact
 from .scope import ReadScope, or_env
 
@@ -1710,9 +1711,17 @@ def ann_delta_files(account: str) -> tuple[pathlib.Path, pathlib.Path]:
 
 
 def _ann_all_files(account: str) -> list[pathlib.Path]:
-    """该账号名下的全部 ANN 文件（主文件、增量），含写到一半被打断留下的临时文件。"""
+    """该账号名下的全部 ANN 文件（主文件、增量），含写到一半被打断留下的临时文件。目录进不去、或它是断开的
+    链接（外置盘没插）时抛 `OSError`：那时答「一个都没有」，销毁后的核查会当成已经删干净。"""
     idx, _ = ann_files(account)
-    return sorted(ann_dir().glob(f"{idx.stem}.*"))
+    try:
+        names = os.listdir(ann_dir())
+    except (FileNotFoundError, NotADirectoryError):
+        link = strictfs.broken_link(ann_dir())
+        if link is None:
+            return []
+        raise OSError(errno.ENOENT, "近似索引目录现在够不着（断开的链接，外置盘没插？）", str(link)) from None
+    return sorted(ann_dir() / n for n in names if n.startswith(f"{idx.stem}."))
 
 
 def drop_ann(account: str) -> None:

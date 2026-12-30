@@ -1431,8 +1431,9 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
         if res.destroyed_at is not None:
             tail = (f"；{'已记下销毁时刻' if done else '上次销毁于'} {exclusions.when_text(res.destroyed_at)}，"
                     "那之前的消息不会再被导入（要解除请加 --undo）。")
-        elif done:
-            tail = "。没有建立排除：数据目录还不存在。"
+        elif res.no_home:
+            tail = (("。没有建立排除" if done else "；加 --yes 也不会建立排除")
+                    + "：数据目录还不存在，先运行一次 `agent-wechat bootstrap`。")
         elif res.left or res.unknown:
             tail = "。"                       # 导出物还在，`--yes` 会被挡住：不说它会记下什么
         else:
@@ -1455,7 +1456,8 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
             # 的缺陷形态（EA-029：部分失败退 1）。
             raise errors.PurgeRefused(
                 "未删除任何文件：该会话的导出物还在盘上（或判不出来，见上）",
-                hint="先重跑 export 把索引建回来再 purge --chat，或手工删除那个目录")
+                hint=("先重跑 export 把索引建回来再 purge --chat，或手工删除那个目录" if res.left
+                      else "按上面说的处理好，再重跑同一条命令"))
         if res.residue:
             print("核查：仍有指名该会话的痕迹：" + "；".join(res.residue), file=sys.stderr)
         return 0 if res.ok else 1

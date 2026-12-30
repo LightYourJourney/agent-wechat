@@ -55,3 +55,14 @@ def is_file(p: pathlib.Path) -> bool:
 
 def is_symlink(p: pathlib.Path) -> bool:
     return stat.S_ISLNK(_mode(p, follow=False))
+
+
+def broken_link(p: pathlib.Path) -> pathlib.Path | None:
+    """`p` 或它的某级上级是断开的链接（外置盘没插、目标挪走了）→ 交回那条链接，否则 None。
+    这时 `p` 和它下面的东西看起来都「不存在」，盘插回来又全在：要说「没有 / 已清空」之前先问这一句。"""
+    for node in (p, *p.parents):
+        if is_symlink(node):
+            return None if exists(node) else node
+        if exists(node):
+            return None
+    return None

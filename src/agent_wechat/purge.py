@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import glob
 import os
 import pathlib
@@ -348,9 +347,6 @@ def _user_homes() -> tuple[pathlib.Path, ...]:
     return tuple(out)
 
 
-_ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG)
-
-
 def _same_dir(a: pathlib.Path, b: pathlib.Path) -> bool:
     """待判路径 `a` 是不是**就是**目录 `b`（比 st_dev + st_ino）。任一方不存在 → False
     （不存在的路径不可能是某个现存目录）；判不出来（权限 / IO）→ 原样抛 OSError，调用方拒绝。
@@ -361,7 +357,7 @@ def _same_dir(a: pathlib.Path, b: pathlib.Path) -> bool:
         sa, sb = os.lstat(a), os.stat(b)
         return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
     except OSError as exc:
-        if exc.errno in _ABSENT_ERRNOS:
+        if exc.errno in private.ABSENT_ERRNOS:
             return False
         raise
 
@@ -389,7 +385,7 @@ def _crosses_symlink(root: pathlib.Path, path: pathlib.Path) -> bool:
             if stat.S_ISLNK(os.lstat(p).st_mode):
                 return True
         except OSError as exc:
-            if exc.errno in _ABSENT_ERRNOS:
+            if exc.errno in private.ABSENT_ERRNOS:
                 return True
             raise
     return False
@@ -496,6 +492,22 @@ def _check_home_is_sane(home: pathlib.Path) -> None:
         raise errors.PurgeRefused(
             f"数据目录或其父路径不可读，无法确认是否落在微信容器内，拒绝销毁：{resolved}",
             hint="请先修正父目录权限后重试")
+    refuse_broken_link(home, "数据目录")
+
+
+def refuse_broken_link(p: pathlib.Path, what: str) -> None:
+    """`p` 或它的上级是断开的链接（外置盘没插）就拒绝：那时下面的东西看起来都「不存在」，照走会报
+    「已清空」「没有被销毁过」，插回来全都在。"""
+    try:
+        link = strictfs.broken_link(p)
+    except OSError as exc:
+        raise errors.PurgeRefused(f"{what}进不去，没法确认里面还有什么：{p}",
+                                  hint=f"{exc}；请先修正权限（需要读 + 进入权限），再重试") from exc
+    if link is not None:
+        raise errors.PurgeRefused(
+            f"{what}现在够不着，没法确认里面还有什么：{link} → {_link_target(link)}",
+            hint="它是符号链接，目标不在：在外置盘上就先接上再重试；确定不要了就先手工删掉这个链接"
+                 "（只删链接，盘上的内容还在）")
 
 
 def _check_home_looks_like_ours(home: pathlib.Path) -> None:
@@ -1145,8 +1157,7 @@ def check_export_root() -> None:
 
     - 不得经符号链接解析进微信容器：rmtree 会跟随父级链接删掉容器里的同名目录。判不出来（None）
       同样拒绝（fail-closed）。
-    - 它可以是指到外置盘的链接，但目标得够得着：盘没插时每个会话目录看起来都「不存在」，照走就会
-      报「已删除」，插回来明文还在。
+    - 它可以是指到外置盘的链接，但目标得够得着（见 `refuse_broken_link`）。
     """
     root = media.export_root()
     verdict = private.container_verdict(root)
@@ -1158,14 +1169,7 @@ def check_export_root() -> None:
         raise errors.PurgeRefused(
             f"无法确认导出目录是否落在微信容器内，拒绝销毁：{root}",
             hint="请先修正父目录权限后重试")
-    try:
-        reachable = strictfs.exists(root) or not destroy.name_there(root)
-    except OSError:
-        reachable = False
-    if not reachable:
-        raise errors.PurgeRefused(
-            f"导出目录现在够不着，没法确认里面还有没有这个会话：{root} → {_link_target(root)}",
-            hint="它是符号链接，目标不在或进不去：在外置盘上就先接上再重试；确定不要了就先手工删掉这个链接")
+    refuse_broken_link(root, "导出目录")
 
 
 def _check_export_dir_is_sane(d: pathlib.Path) -> None:
@@ -1189,14 +1193,16 @@ def _check_export_dir_is_sane(d: pathlib.Path) -> None:
     if d.parent != media.export_root() and strictfs.is_symlink(d.parent):
         raise errors.PurgeRefused(
             f"拒绝销毁账号目录是符号链接的导出目录：{d.parent} → {_link_target(d.parent)}",
-            hint="`media/` 里的账号目录应是真目录；链接会让删除落到本工具范围之外，请手工处理该链接后重试")
+            hint="`media/` 里的账号目录应是真目录；链接会让删除落到本工具范围之外，请手工处理该链接后重试"
+                 "（只删链接，它指向的内容还在）")
 
 
 def unlisted_namespace_dirs(chat_ids: Iterable[str],
                             known: Iterable[pathlib.Path]) -> tuple[pathlib.Path, ...]:
     """`media/acct-*/<md5>/` 里这些会话的目录中、**不在 `known`** 的那些（名字还在的，含符号链接）。
     账号已不在微信目录、索引与排除清单里也没有它时，只有磁盘上的这些目录还指名该会话；
-    `--all-accounts` 要把它们并进删除面与核查。导出根不存在 → 空；读不了目录 → 抛 OSError。"""
+    `--all-accounts` 要把它们并进删除面与核查。导出根不存在 → 空；读不了目录 → 抛 OSError；
+    账号目录自己是断开的链接、判不出里面有没有 → `PurgeRefused`。"""
     root = media.export_root()
     try:
         names = sorted(os.listdir(root))
@@ -1208,6 +1214,7 @@ def unlisted_namespace_dirs(chat_ids: Iterable[str],
     for name in names:
         if not layout.is_namespace_dir(name):
             continue
+        refuse_broken_link(root / name, "账号的导出目录")
         for md5 in md5s:
             d = root / name / private.safe_part(md5)
             if d not in skip and destroy.name_there(d):
@@ -1262,7 +1269,7 @@ def plan_chat(resolved: list[dict], *, cross_account: bool = False) -> ChatPlan:
                         (*ident.messages_args, last)).fetchone()[0]
             d = chat_export_dir(item["account"], item["chat_id"])   # 与 CLI 那条路同一个出处（见本函数）
             _check_export_dir_is_sane(d)
-            exists = strictfs.exists(d)
+            exists = destroy.name_there(d)       # 断开的链接也算在：执行时会拒绝，计划表不能说「不存在」
             entries.append(ChatEntry(
                 item["account"], item["chat_id"], md5, counts, counts["messages"],
                 d, exists, destroy.tree_size(d) if exists and not strictfs.is_symlink(d) else 0,
@@ -1377,20 +1384,17 @@ def _refuse_if_running(own_task: str) -> None:
             hint="等任务结束后重试（进度可用 MCP 的 `get_task_status` 查）")
 
 
-def forget_chat_traces_gated(chat_ids: Iterable[str],
-                             accounts: Iterable[str] | None = None, *,
-                             targets: Iterable[dict] = ()) -> None:
+def destroy_chat_without_index(targets: Sequence[dict]) -> None:
     """索引库不在时的 `purge --chat --yes`：与 `execute_chat` 同一道 claim + 在飞任务闸门，
     记下 `targets`（`{account, chat_id}`）的销毁时刻，再清 `forget_chat_traces` 那两处痕迹。
     数据目录不在就没有痕迹可清，也不建它、不记销毁时刻。"""
-    ids = list(chat_ids)
+    _check_home_is_sane(private.HOME_DIR)
     if not strictfs.is_dir(private.HOME_DIR):
         return
-    _check_home_is_sane(private.HOME_DIR)
     with tasks.claim("purge_chat") as own:
         _refuse_if_running(own)
         _mark_destroyed(targets)
-        forget_chat_traces(ids, accounts)
+        forget_chat_traces([t["chat_id"] for t in targets], {t["account"] for t in targets})
 
 
 def _mark_destroyed(targets: Iterable[dict]) -> None:

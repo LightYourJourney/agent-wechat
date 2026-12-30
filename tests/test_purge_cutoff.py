@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import os
+import sqlite3
 import time
 import zlib
 from types import SimpleNamespace
@@ -284,9 +286,42 @@ def test_without_a_data_dir_nothing_is_created(tmp_path, monkeypatch, clock, cap
     assert not home.exists()
 
     monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **k: [target])
+    assert _purge() == 0
+    err = capsys.readouterr().err
+    assert "加 --yes 也不会建立排除：数据目录还不存在" in err and "会记下销毁时刻" not in err
     assert _purge("--yes") == 0
-    assert "没有活消息可删。没有建立排除：数据目录还不存在。" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "没有活消息可删。没有建立排除：数据目录还不存在" in err and "agent-wechat bootstrap" in err
     assert not home.exists()
+
+
+def test_an_account_whose_wechat_directory_is_locked_is_still_covered(world, clock, capsys):
+    """B 的微信目录进不去（权限），但它导出过这个会话。只删它的导出物、不给它记销毁时刻的话，权限修好之后旧消息
+    会导回来，而核查刚说过「不可逆性已建立」。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    export.run_export(A)
+    d = purge.chat_export_dir(B, FRIEND)
+    d.mkdir(parents=True)
+    (d / "index.html").write_text("B 的导出物", encoding="utf-8")
+    wechat_dir = private.XWECHAT_FILES / B
+    wechat_dir.chmod(0)
+    try:
+        assert _purge() == 0
+        out = capsys.readouterr().out
+        assert "另外 1 个账号里也有数据" in out and B in out, "只销毁 A 时要说 B 也有"
+        assert _purge(acct=B) == 1
+        err = capsys.readouterr().err
+        assert "进不去" in err and "不存在" not in err, err
+        assert _purge("--all-accounts", "--yes") == 0
+    finally:
+        wechat_dir.chmod(0o700)
+    assert not d.exists() and _destroyed_at(B) == CUT
+    export.run_export(B, full=True)
+    assert _lids(B) == [], "权限修好之后，销毁过的旧消息不许导回来"
+    assert _purge("--undo", "--yes", acct=B) == 0
+    export.run_export(B, full=True)
+    assert _lids(B) == [1, 2, 3], "正对照：撤销之后能进"
 
 
 # ---------- G：--undo ----------

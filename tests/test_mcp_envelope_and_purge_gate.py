@@ -92,18 +92,21 @@ def test_mcp_call_flushes_unsaved_task_states(monkeypatch):
 
 # ---------- 无索引的 purge --chat：在飞任务闸门 ----------
 
-def test_gated_forget_does_nothing_without_a_home(tmp_path, monkeypatch):
+SOMEONE = {"account": "wxid_testacct01_ab12", "chat_id": "someone"}
+
+
+def test_purge_without_index_does_nothing_without_a_home(tmp_path, monkeypatch):
     home = _redirect(tmp_path / "home", monkeypatch)
-    purge.forget_chat_traces_gated(["someone"])
+    purge.destroy_chat_without_index([SOMEONE])
     assert not home.exists(), "数据目录不在时不许把它建出来"
 
 
-def test_gated_forget_refuses_while_a_writer_runs(tmp_path, monkeypatch):
+def test_purge_without_index_refuses_while_a_writer_runs(tmp_path, monkeypatch):
     home = _redirect(tmp_path / "home", monkeypatch)
     home.mkdir()
     with tasks.claim("sync", account="x"):
         with pytest.raises(errors.PurgeRefused, match="有长任务正在运行"):
-            purge.forget_chat_traces_gated(["someone"])
+            purge.destroy_chat_without_index([SOMEONE])
 
 
 # ---------- bootstrap：打印密钥绝对路径，sudo 下不在调用者 home 时提醒 ----------

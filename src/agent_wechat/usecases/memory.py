@@ -136,7 +136,8 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
     held = {r[0] for r in rows}
     export_root = media.export_root()
     try:
-        for a in private.account_dirs():
+        # 微信目录进不去的账号也算：销毁只用得到它的名字，漏掉它就是删了导出物、却没给它记销毁时刻
+        for a in (*private.account_dirs(), *private.locked_account_dirs()):
             # 存活判据与删除 / 核查同一个（`name_there`）：悬空链接也算「在」，EACCES 不吞成「不在」
             if a not in held and destroy.name_there(artifacts.chat_dir(export_root, a, md5)):
                 held.add(a)

@@ -419,6 +419,7 @@ def test_decrypt_out_never_replaces_a_name_inside_the_container(tmp_path, monkey
     outside = tmp_path / "Downloads"
     outside.mkdir()
     (data / "Downloads").symlink_to(outside)
+    (data / "Downloads.tmp").symlink_to(outside)      # 同名的 `.tmp` 也是链接：不许拿它当「名字在哪」的凭据
     (data / "loop").symlink_to(data / "loop")
     (tmp_path / "into.db").symlink_to(data / "x.db")
     monkeypatch.setattr(private, "CONTAINER_DATA", data)
