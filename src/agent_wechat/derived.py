@@ -26,8 +26,9 @@ import subprocess
 import time
 import uuid
 
-from . import errors, exclusions, media, messages, private, readable, search, store, tasks
-from .scope import ReadScope, or_env
+from . import (chat_copies, errors, exclusions, media, messages, private, readable, search, store,
+               tasks)
+from .scope import UNRESTRICTED, ReadScope, or_env
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MIN_FREE_BYTES = 50 * 1024 * 1024
@@ -528,7 +529,7 @@ def list_derived(account: str, *, chat: str | None = None, kind: str | None = No
         con.create_function("aw_legacy_key", 1, messages.legacy_key, deterministic=True)
         where.append("NOT EXISTS (SELECT 1 FROM exclusions.excluded x"
                      " WHERE x.msg_key IN (d.msg_key, aw_legacy_key(d.msg_key)))")
-        cond = f" FROM derived_text d WHERE {' AND '.join(where)}" + store.not_revoked("d")
+        cond = f" FROM derived_text d WHERE {' AND '.join(where)} AND {readable.source_not_revoked('d')}"
         total = con.execute("SELECT count(*)" + cond, args).fetchone()[0]
         rows = con.execute(
             "SELECT derivation_id, msg_key, chat_id, kind, text, engine,"
@@ -563,10 +564,22 @@ def _get(con: sqlite3.Connection, derivation_id: str) -> sqlite3.Row:
     return row
 
 
-def get_derived(derivation_id: str) -> dict:
-    """单条派生文本（含 source/engine/quality，供 `derived show` 核对来源）。"""
+def _refuse_denied(scope: ReadScope, chat_id: str | None, what: str) -> None:
+    """按编号取一条时的拒读。不用 `scope.ensure`：文案不回显 chat_id。"""
+    if not scope.allows(chat_id):
+        raise errors.ScopeDenied(
+            f"该{what}所属会话不在读取范围内（AGENT_WECHAT_DENY）",
+            hint="从 AGENT_WECHAT_DENY 里去掉它，或改用其它会话")
+
+
+def get_derived(derivation_id: str, *, scope: ReadScope | None = None) -> dict:
+    """单条派生文本（含 source/engine/quality，供 `derived show` 核对来源）。
+    `scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`。"""
+    scope = or_env(scope)
     with store.reading() as con:
-        return dict(_get(con, derivation_id))
+        row = _get(con, derivation_id)
+    _refuse_denied(scope, row["chat_id"], "派生文本")
+    return dict(row)
 
 
 def edit_derived(derivation_id: str, text: str, *, now: int | None = None) -> dict:
@@ -604,10 +617,7 @@ def delete_derived(derivation_id: str, *, now: int | None = None,
             raise errors.DataNotFound(
                 f"找不到派生文本 {derivation_id}",
                 hint="用 `agent-wechat derived list` 查看现有 derivation_id")
-        if not scope.allows(row["chat_id"]):     # 不用 `ensure`：文案不回显 chat_id
-            raise errors.ScopeDenied(
-                "该派生文本所属会话不在读取范围内（AGENT_WECHAT_DENY）",
-                hint="从 AGENT_WECHAT_DENY 里去掉它，或改用其它会话")
+        _refuse_denied(scope, row["chat_id"], "派生文本")
         con.execute(
             f"UPDATE derived_text SET text='', status='{STATUS_DELETED}', edited_at=?"
             " WHERE derivation_id=?", (stamp, row["derivation_id"]))
@@ -629,7 +639,8 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                    limit: int = 20, scope: ReadScope | None = None) -> dict:
     """在派生文本里检索，返回带 `msg_key` 的证据片段（供 retrieve 融合与 CLI 使用）。
 
-    `scope` 同 `search.search`：省略 = 按 `AGENT_WECHAT_DENY`，在 SQL 里排除。"""
+    `scope` 同 `search.search`：省略 = 按 `AGENT_WECHAT_DENY`，在 SQL 里排除。
+    `total` 是这次给出的条数；后面还有时带 `truncated`（多取一条探出来的）。"""
     if not query or not query.strip():
         raise errors.DerivedInputError("检索串不能为空")
     if "\x00" in query:
@@ -652,7 +663,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
             after_ts=after_ts, before_ts=before_ts, account_col="d.account")
         # 撤回的图片 / 语音（那一行已被微信改成系统消息）识别出的文字不再搜得到，数据本身留着
         filt = (f"{cond} AND d.status != '{STATUS_DELETED}'"
-                f" AND m.msg_type NOT IN ({messages.SYSTEM_TYPES_SQL})")
+                f" AND {readable.not_revoked()}")
         base = cols + " FROM derived_text d" + joins + " WHERE " + filt
         rows: list[sqlite3.Row] = []
         fts_failed = False
@@ -663,12 +674,12 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                     " ON d.rowid = derived_fts.rowid" + joins
                     + " WHERE derived_fts MATCH ? AND " + filt
                     + " ORDER BY rank, d.rowid LIMIT ?",
-                    (search.fts_phrase(q_stripped), *args, limit)).fetchall()
+                    (search.fts_phrase(q_stripped), *args, limit + 1)).fetchall()
             except sqlite3.DatabaseError as exc:
                 # 只有「结构不完整」才是 FTS 不可用、可退 LIKE；`database is locked` 这类库侧
                 # 运行时错误此前也被一并吞成「FTS 不可用」，真故障看起来像没搜到。接
                 # `DatabaseError`：损坏库（malformed / not a database）不是 OperationalError。
-                if not search._is_structural(str(exc)):
+                if not store.is_structural_error(exc):
                     raise
                 rows = []
                 fts_failed = True
@@ -683,9 +694,11 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                                 .replace("%", "\\%").replace("_", "\\_")) + "%"
             rows = con.execute(
                 base + f" AND {match} ORDER BY m.ts DESC, d.rowid DESC LIMIT ?",
-                (*args, needle, limit)).fetchall()
+                (*args, needle, limit + 1)).fetchall()
+    more, rows = len(rows) > limit, rows[:limit]
     # 原消息在微信里已删除时带 `source_deleted`：hybrid 的命中可能只来自这一路
-    return {"total": len(rows), "hits": [messages.take_source_deleted(
+    return {"total": len(rows), **({"truncated": True} if more else {}),
+            "hits": [messages.take_source_deleted(
         {"derivation_id": r["derivation_id"], "msg_key": r["msg_key"],
          "chat_id": r["chat_id"], "ts": r["ts"], "sender": r["sender"] or "?",
          **messages.group_sender(r["chat_id"], r["sender_id"]),
@@ -761,18 +774,21 @@ def add_claim(account: str, claim: str, *, evidence: list[str],
             " VALUES(?,?, 'support', ?)",
             [(claim_id, k, stamp) for k in evidence])
         _commit(con)
-    return get_claim(claim_id)
+    return get_claim(claim_id, scope=UNRESTRICTED)      # 回显刚写下的这一条
 
 
 _CLAIM_ID_HINT = "用 `agent-wechat memory list --account <账号>` 查看现有主张的 id"
 
 
-def get_claim(claim_id: str) -> dict:
+def get_claim(claim_id: str, *, scope: ReadScope | None = None) -> dict:
+    """`scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`。"""
+    scope = or_env(scope)
     with store.reading() as con:
         row = con.execute("SELECT * FROM fact_claim WHERE claim_id=?",
                           (claim_id,)).fetchone()
         if row is None:
             raise errors.DataNotFound(f"找不到主张 {claim_id}", hint=_CLAIM_ID_HINT)
+        _refuse_denied(scope, row["chat_id"], "主张")
         ev = con.execute(
             "SELECT msg_key, role FROM fact_evidence WHERE claim_id=?"
             " ORDER BY created_at", (claim_id,)).fetchall()
@@ -821,14 +837,19 @@ def set_claim_status(claim_id: str, status: str, *, conflicts_with: str | None =
             " note=COALESCE(?, note), updated_at=? WHERE claim_id=?",
             (status, conflicts_with, note, stamp, claim_id))
         _commit(con)
-    return get_claim(claim_id)
+    return get_claim(claim_id, scope=UNRESTRICTED)      # 回显刚写下的这一条
 
 
 def list_claims(account: str, *, status: str | None = None,
-                limit: int = 50) -> dict:
+                limit: int = 50, scope: ReadScope | None = None) -> dict:
+    """`scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`；不许读的会话的主张不列、也不计入 `total`。"""
     limit = max(1, min(int(limit), 200))
     where = ["account = ?"]
     args: list[object] = [account]
+    clause, denied = or_env(scope).sql("coalesce(aw_chat_md5(chat_id), '')")   # 没归到会话的照列
+    if clause:
+        where.append(clause)
+        args.extend(denied)
     if status:
         if status not in CLAIM_STATUSES:
             raise errors.DerivedInputError(
@@ -837,6 +858,7 @@ def list_claims(account: str, *, status: str | None = None,
         args.append(status)
     cond = " FROM fact_claim WHERE " + " AND ".join(where)
     with store.reading() as con:
+        chat_copies.register(con)                       # aw_chat_md5
         total = con.execute("SELECT count(*)" + cond, args).fetchone()[0]
         rows = con.execute("SELECT *" + cond + " ORDER BY updated_at DESC LIMIT ?",
                            (*args, limit)).fetchall()

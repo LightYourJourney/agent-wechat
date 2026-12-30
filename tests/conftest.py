@@ -65,7 +65,11 @@ teardown 还原值、子进程的默认值全部落在里面。`IMPORT_TIME_PATH
 **第十一个闸（2026-12-30 补）**：从链接的 worktree 里 `git push`，git 给钩子设 `GIT_DIR`，门禁里的 pytest 跟着继承。
 `test_scan.py` 在临时目录里跑的 `git init` / `git config` / `git add` 于是全落到真仓库上：实测 `core.bare` 变成 true
 （主检出从此报「must be run in a work tree」）、写进假身份与 `diff.external`、worktree 的索引被换成两个测试文件，而那些用例
-照样绿。现在会话一开始就清掉所有 `GIT_` 开头的环境变量，用例里的 git 只认自己的工作目录。
+照样绿。现在会话一开始就清掉所有 `GIT_` 开头的环境变量，用例里的 git 只认自己的工作目录；全局与系统的 git 配置也不读：
+开着提交签名或装着全局钩子的机器上，用例里的 `git commit` 会跟着失败。
+
+**第十二个闸（2026-12-30 补）**：读取接口没传范围就按 `AGENT_WECHAT_DENY` 限制（ADR-0007），shell 里设了它的人跑门禁，
+用例会跟着红。会话一开始就清掉它；要测它的用例自己 `monkeypatch.setenv`。
 """
 import atexit
 import os
@@ -82,6 +86,8 @@ atexit.register(shutil.rmtree, _SESSION_HOME, ignore_errors=True)
 os.environ["ORT_DISABLE_TELEMETRY"] = "1"       # 见「第十个闸」；要在任何 fastembed import 之前
 for _name in [n for n in os.environ if n.startswith("GIT_")]:      # 见「第十一个闸」
     del os.environ[_name]
+os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+os.environ.pop("AGENT_WECHAT_DENY", None)       # 见「第十二个闸」
 
 import pytest  # noqa: E402
 

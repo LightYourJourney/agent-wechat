@@ -154,7 +154,7 @@ def test_offset_plus_limit_beyond_the_sqlite_vec_cap_is_rejected(env):
         vector.semantic_search("问", account=ACCT, limit=10, offset=vector.K_MAX - 5,
                                embedder=emb)
     assert str(vector.K_MAX) in str(ei.value) + (ei.value.hint or "")
-    assert "sqlite-vec" in (ei.value.hint or "")
+    assert "sqlite-vec" in (ei.value.hint or "") and "时间窗" not in (ei.value.hint or "")
     # 恰好到上限可以
     vector.semantic_search("问", account=ACCT, limit=10, offset=vector.K_MAX - 10, embedder=emb)
 
@@ -166,7 +166,8 @@ def test_cap_reached_with_filtered_short_page_says_so(env, monkeypatch):
     assert res["hits"] == []
     assert res["candidates_capped"] is True
     hint = res["capped_hint"]
-    assert "8" in hint and "会话" in hint and "时间" in hint
+    assert "8" in hint and "限定会话" in hint and "关键词检索" in hint
+    assert "收窄时间窗" not in hint                  # 时间窗在取回候选之后才滤：收窄只会更少
 
 
 def test_not_capped_when_the_index_ran_out(env, monkeypatch):

@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import glob
 import os
 import pathlib
@@ -348,9 +347,6 @@ def _user_homes() -> tuple[pathlib.Path, ...]:
     return tuple(out)
 
 
-_ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG)
-
-
 def _same_dir(a: pathlib.Path, b: pathlib.Path) -> bool:
     """待判路径 `a` 是不是**就是**目录 `b`（比 st_dev + st_ino）。任一方不存在 → False
     （不存在的路径不可能是某个现存目录）；判不出来（权限 / IO）→ 原样抛 OSError，调用方拒绝。
@@ -361,7 +357,7 @@ def _same_dir(a: pathlib.Path, b: pathlib.Path) -> bool:
         sa, sb = os.lstat(a), os.stat(b)
         return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
     except OSError as exc:
-        if exc.errno in _ABSENT_ERRNOS:
+        if exc.errno in private.ABSENT_ERRNOS:
             return False
         raise
 
@@ -389,7 +385,7 @@ def _crosses_symlink(root: pathlib.Path, path: pathlib.Path) -> bool:
             if stat.S_ISLNK(os.lstat(p).st_mode):
                 return True
         except OSError as exc:
-            if exc.errno in _ABSENT_ERRNOS:
+            if exc.errno in private.ABSENT_ERRNOS:
                 return True
             raise
     return False
@@ -496,6 +492,22 @@ def _check_home_is_sane(home: pathlib.Path) -> None:
         raise errors.PurgeRefused(
             f"数据目录或其父路径不可读，无法确认是否落在微信容器内，拒绝销毁：{resolved}",
             hint="请先修正父目录权限后重试")
+    refuse_broken_link(home, "数据目录")
+
+
+def refuse_broken_link(p: pathlib.Path, what: str) -> None:
+    """`p` 或它的上级是断开的链接（外置盘没插）就拒绝：那时下面的东西看起来都「不存在」，照走会报
+    「已清空」「没有被销毁过」，插回来全都在。"""
+    try:
+        link = strictfs.broken_link(p)
+    except OSError as exc:
+        raise errors.PurgeRefused(f"{what}进不去，没法确认里面还有什么：{p}",
+                                  hint=f"{exc}；请先修正权限（需要读 + 进入权限），再重试") from exc
+    if link is not None:
+        raise errors.PurgeRefused(
+            f"{what}现在够不着，没法确认里面还有什么：{link} → {_link_target(link)}",
+            hint="它是符号链接，目标不在：在外置盘上就先接上再重试；确定不要了就先手工删掉这个链接"
+                 "（只删链接，盘上的内容还在）")
 
 
 def _check_home_looks_like_ours(home: pathlib.Path) -> None:
@@ -1145,8 +1157,7 @@ def check_export_root() -> None:
 
     - 不得经符号链接解析进微信容器：rmtree 会跟随父级链接删掉容器里的同名目录。判不出来（None）
       同样拒绝（fail-closed）。
-    - 它可以是指到外置盘的链接，但目标得够得着：盘没插时每个会话目录看起来都「不存在」，照走就会
-      报「已删除」，插回来明文还在。
+    - 它可以是指到外置盘的链接，但目标得够得着（见 `refuse_broken_link`）。
     """
     root = media.export_root()
     verdict = private.container_verdict(root)
@@ -1158,14 +1169,7 @@ def check_export_root() -> None:
         raise errors.PurgeRefused(
             f"无法确认导出目录是否落在微信容器内，拒绝销毁：{root}",
             hint="请先修正父目录权限后重试")
-    try:
-        reachable = strictfs.exists(root) or not destroy.name_there(root)
-    except OSError:
-        reachable = False
-    if not reachable:
-        raise errors.PurgeRefused(
-            f"导出目录现在够不着，没法确认里面还有没有这个会话：{root} → {_link_target(root)}",
-            hint="它是符号链接，目标不在或进不去：在外置盘上就先接上再重试；确定不要了就先手工删掉这个链接")
+    refuse_broken_link(root, "导出目录")
 
 
 def _check_export_dir_is_sane(d: pathlib.Path) -> None:
@@ -1189,14 +1193,16 @@ def _check_export_dir_is_sane(d: pathlib.Path) -> None:
     if d.parent != media.export_root() and strictfs.is_symlink(d.parent):
         raise errors.PurgeRefused(
             f"拒绝销毁账号目录是符号链接的导出目录：{d.parent} → {_link_target(d.parent)}",
-            hint="`media/` 里的账号目录应是真目录；链接会让删除落到本工具范围之外，请手工处理该链接后重试")
+            hint="`media/` 里的账号目录应是真目录；链接会让删除落到本工具范围之外，请手工处理该链接后重试"
+                 "（只删链接，它指向的内容还在）")
 
 
 def unlisted_namespace_dirs(chat_ids: Iterable[str],
                             known: Iterable[pathlib.Path]) -> tuple[pathlib.Path, ...]:
     """`media/acct-*/<md5>/` 里这些会话的目录中、**不在 `known`** 的那些（名字还在的，含符号链接）。
     账号已不在微信目录、索引与排除清单里也没有它时，只有磁盘上的这些目录还指名该会话；
-    `--all-accounts` 要把它们并进删除面与核查。导出根不存在 → 空；读不了目录 → 抛 OSError。"""
+    `--all-accounts` 要把它们并进删除面与核查。导出根不存在 → 空；读不了目录 → 抛 OSError；
+    账号目录自己是断开的链接、判不出里面有没有 → `PurgeRefused`。"""
     root = media.export_root()
     try:
         names = sorted(os.listdir(root))
@@ -1208,6 +1214,7 @@ def unlisted_namespace_dirs(chat_ids: Iterable[str],
     for name in names:
         if not layout.is_namespace_dir(name):
             continue
+        refuse_broken_link(root / name, "账号的导出目录")
         for md5 in md5s:
             d = root / name / private.safe_part(md5)
             if d not in skip and destroy.name_there(d):
@@ -1262,7 +1269,7 @@ def plan_chat(resolved: list[dict], *, cross_account: bool = False) -> ChatPlan:
                         (*ident.messages_args, last)).fetchone()[0]
             d = chat_export_dir(item["account"], item["chat_id"])   # 与 CLI 那条路同一个出处（见本函数）
             _check_export_dir_is_sane(d)
-            exists = strictfs.exists(d)
+            exists = destroy.name_there(d)       # 断开的链接也算在：执行时会拒绝，计划表不能说「不存在」
             entries.append(ChatEntry(
                 item["account"], item["chat_id"], md5, counts, counts["messages"],
                 d, exists, destroy.tree_size(d) if exists and not strictfs.is_symlink(d) else 0,
@@ -1287,11 +1294,7 @@ def plan_chat(resolved: list[dict], *, cross_account: bool = False) -> ChatPlan:
         # ——那也是「读不了」，在同一处一并翻（`__cause__` 保持最深那层病因）。
         # `exists()` / `destroy.tree_size()` 也在 try 里：`media/` 父目录不可搜索时 pathlib 抛 EACCES
         # （EACCES 不在它忽略的 errno 里），同样不许裸穿。
-        raise errors.PurgeRefused(
-            f"读取索引失败，未生成销毁计划：{exc}",
-            hint="确认 index.db 可读、且没有别的进程正在写它（导出任务 / MCP server）；"
-                 "库损坏（file is not a database 等）时：" + errors.INDEX_REPAIR_HINT
-        ) from _root_cause(exc)
+        raise _unreadable("读取索引失败，未生成销毁计划", exc) from _root_cause(exc)
     return replace(base, index_pages=pages)
 
 
@@ -1366,6 +1369,16 @@ def execute_chat(plan: ChatPlan, *, own_task: str | None = None) -> tuple[ChatRe
         return _execute_chat_locked(plan, own)
 
 
+def _unreadable(what: str, exc: BaseException) -> errors.PurgeRefused:
+    """读不了库或目录时的拒绝。坏的是索引库还是排除清单、该怎么办，由 `store.index_unavailable` 分：
+    在这里另写一份「库损坏就重建索引」，排除清单坏了的人会照着把好端端的索引删掉。"""
+    if isinstance(exc, sqlite3.Error):
+        exc = store.index_unavailable(exc)
+    hint = (exc.hint if isinstance(exc, errors.AgentWeChatError)
+            else "确认数据目录和导出目录读得了，再重试")
+    return errors.PurgeRefused(f"{what}：{exc}", hint=hint)
+
+
 def _refuse_if_running(own_task: str) -> None:
     """按会话销毁的在飞任务闸门（排除本次 claim 自身）：有长任务在跑就拒绝。"""
     running = [t for t in tasks.running(strict=True) if t.get("id") != own_task]
@@ -1377,20 +1390,17 @@ def _refuse_if_running(own_task: str) -> None:
             hint="等任务结束后重试（进度可用 MCP 的 `get_task_status` 查）")
 
 
-def forget_chat_traces_gated(chat_ids: Iterable[str],
-                             accounts: Iterable[str] | None = None, *,
-                             targets: Iterable[dict] = ()) -> None:
+def destroy_chat_without_index(targets: Sequence[dict]) -> None:
     """索引库不在时的 `purge --chat --yes`：与 `execute_chat` 同一道 claim + 在飞任务闸门，
     记下 `targets`（`{account, chat_id}`）的销毁时刻，再清 `forget_chat_traces` 那两处痕迹。
     数据目录不在就没有痕迹可清，也不建它、不记销毁时刻。"""
-    ids = list(chat_ids)
+    _check_home_is_sane(private.HOME_DIR)
     if not strictfs.is_dir(private.HOME_DIR):
         return
-    _check_home_is_sane(private.HOME_DIR)
     with tasks.claim("purge_chat") as own:
         _refuse_if_running(own)
         _mark_destroyed(targets)
-        forget_chat_traces(ids, accounts)
+        forget_chat_traces([t["chat_id"] for t in targets], {t["account"] for t in targets})
 
 
 def _mark_destroyed(targets: Iterable[dict]) -> None:
@@ -1501,6 +1511,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                  f"否则检查 {exclusions.path()} 是否可读——它没了，被删内容下次导出就会回来"
         ) from _root_cause(exc)
     for e in plan.entries:
+        marked = False
         try:
             with _open_index() as con:
                 con.execute("PRAGMA secure_delete=ON")   # 必须在任何 DELETE 之前（spec §2.2b 实测）
@@ -1515,6 +1526,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                     con.commit()
                 except (sqlite3.Error, OSError) as exc:
                     raise store.index_unavailable(exc) from exc
+                marked = True
                 # ---- ② 再派生一次 + 删除，同一事务 ----
                 # 重派生是为了盖住「① 提交之后、② 删除之前别人写进来的行」：那些行会被下面的
                 # 谓词 DELETE 删掉，必须同时被墓碑挡住。INSERT OR IGNORE，幂等。
@@ -1530,7 +1542,8 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                         f"删除未执行：{e.account}/{e.chat_id} 有 {unblocked} 条消息没能写进"
                         f"排除清单（本次计划 {len(plan.entries)} 项，此前已完成 {len(out)} 项）",
                         hint=f"删掉它们下次导出就会复活；检查 {exclusions.path()} 是否可写后重试")
-                deleted = store.delete_chat(con, account=e.account, chat_id=e.chat_id)
+                deleted = store.delete_chat(con, account=e.account, chat_id=e.chat_id,
+                                            in_ann=vector.ann_holds_removed(con, e.account, e.chat_id))
                 try:
                     con.commit()
                 except (sqlite3.Error, OSError) as exc:
@@ -1544,7 +1557,8 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
             # 该账号的 ANN 文件里有这个会话的向量（int8 量化）：删向量的同时删掉它（token 已在
             # `store.delete_chat` 里换过，下一次向量构建按删后的向量重建）。删不掉由核查报出。
             # 没删到向量（只有图片 / 还没嵌入的会话，或只为删导出物而设的目标）时不碰它：
-            # 否则会无谓地让这个账号的整份 ANN 作废、下次重建。
+            # 否则会无谓地让这个账号的整份 ANN 作废、下次重建。（ANN 里还有它作废了的向量时，
+            # `delete_chat` 换过 token，下面的残留判据就认得出来。）
             #
             # 判据与核查同源：删到了向量，**或** `vector.ann_residue` 非空（该账号有与当前向量状态对不上的
             # ANN 文件）。只看前者的话，上一次删行已提交、ANN 没删掉（EACCES / 进程被杀）时重跑删到 0 条，
@@ -1573,12 +1587,11 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
             # 都会落到这一支，真因在 `{exc}` 里），并带上本轮进度——不然「此前已完成的」
             # 会被说成没发生。两个数字数的是**项**（`plan.entries` 的条数 = 账号 × 会话），
             # **不是会话数**：跨账号 purge 里同一个会话是两项（每个有它的账号各一条）。
-            raise errors.PurgeRefused(
+            # ① 已提交的话排除已经生效：不说，人会以为什么都没发生。
+            raise _unreadable(
                 f"删除未执行：{e.account}/{e.chat_id} 未被删除"
-                f"（本次计划 {len(plan.entries)} 项，此前已完成 {len(out)} 项）：{exc}",
-                hint="`database is locked` → 有别的进程正在写索引（导出任务 / MCP server），"
-                     "等它结束后重试；库损坏（file is not a database 等）→ "
-                     + errors.INDEX_REPAIR_HINT) from exc
+                + ("，但销毁时刻已经记下、那之前的消息不再导入，重跑同一条命令会接着删" if marked else "")
+                + f"（本次计划 {len(plan.entries)} 项，此前已完成 {len(out)} 项）", exc) from exc
         # 删**这条 entry 自己的**导出物目录（`media/<账号目录>/<md5>/`，账号级、不与别的账号共享）。
         # 判据取**当下**的文件系统，不用计划时刻的 `e.export_exists`：plan → --yes 之间
         # 目录可能被删掉、也可能被重新导出出来，后者同样该删（本命令要的正是它消失）。
@@ -1721,11 +1734,7 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
     except (sqlite3.Error, OSError, errors.IndexUnavailable, errors.SchemaMigrationError) as exc:   # EA-074：connect 段已翻过一次
         # 同 plan_chat：读不了库时不许裸 sqlite3.Error 逃到 CLI。而且**「核查不了」必须与
         # 「核查通过」区分开**——静默返回一个空 leftover 就是对着未知状态报 ✅。
-        raise errors.PurgeRefused(
-            f"核查失败，本次结果不可信：{exc}",
-            hint="确认 index.db / exclusions.db 可读且没有别的进程正在写索引"
-                 "（导出任务 / MCP server）；库损坏时：" + errors.INDEX_REPAIR_HINT
-        ) from _root_cause(exc)
+        raise _unreadable("核查失败，本次结果不可信", exc) from _root_cause(exc)
     return ChatResidue(tuple(leftover), written, sum(e.tombstone for e in plan.entries),
                        surviving, untouched, _earliest(times))
 

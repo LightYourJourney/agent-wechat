@@ -391,7 +391,7 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
   `add_from_messages` 写过，`OR IGNORE` 跳过）——不挡的话，下次回填命令会把刚删掉的
   载荷原样写回来。最后写会话级那一行，并把该会话**全部**行的 `excluded_at` 刷成这一次的时间（`exclusions.mark_chat`）：再次销毁时若没有新消息可立碑，
   时间停在上一次，两次之间记下的主张就会从备份里复活（§15「恢复时的『已销毁』判据」）。
-- **写入侧的判据**（`exclusions.blocked_keys`，五条复活路径都经过它）：键立过碑，或者所在会话销毁过、`create_time` 不晚于销毁时刻、
+- **写入侧的判据**（`exclusions.blocked_keys`；名册重建按上一条整会话判，其余四条复活路径都经过它）：键立过碑，或者所在会话销毁过、`create_time` 不晚于销毁时刻、
   `messages` 里又没有这个键，就不写。按时间挡的那一半管两种：重装微信、换电脑、迁移聊天记录之后换了编号的旧消息；销毁时还没导出过的旧消息。
   索引里已有的照常更新：0.8.0 之前销毁的会话，销毁之后补同步到的旧消息可能已经导进来了。0.8.0 之前写下的清单没有会话级那一行，
   换回旧版本再销毁也不会刷新它，所以销毁时刻一律取该会话最晚的 `excluded_at`（`exclusions.destroyed_at`）。理由与代价见 [ADR-0008](adr/0008-purge-blocks-by-time.md)。
@@ -733,7 +733,8 @@ CREATE TABLE IF NOT EXISTS sync_state (
 不是历史；日志（`sync.log`，JSONL）才保留多条。读它的有 `doctor --account`（不带 `--account` 时不看这张表）、检索 0 命中时的
 `index_state` 和工作台的诊断页。`purge --all` 会随整个数据目录一起清掉。
 有消息分片读不了、被跳过时 `last_error` 点名是哪几个库、`stats_json` 带 `skipped_shards`（库的相对路径），日志那一行同样带
-`skipped_shards`。中途失败的终态 `stats_json` 也有 `exported` / `skipped`：失败之前已经提交的那部分。
+`skipped_shards`。中途失败的终态 `stats_json` 也有 `exported` / `skipped`（失败之前已经提交的那部分），那时已经知道读不了的库也照记；
+一个库都没读成时不记（那不是跳过了几个，错误本身就是原因）。
 
 **「上次没干完」只有一个判据**（`sync.is_incomplete`）：终态是 `partial` / `failed` / `key_missing` / `key_invalid` / `source_unavailable` /
 `index_unavailable` / `disk_low` / `disk_error`，或者 `stats_json` 里有 `skipped_shards`（向量阶段也失败时状态记成 `vector_unavailable`，

@@ -152,7 +152,7 @@ async function api(path, signal) {
   const body = await res.json();
   signal.throwIfAborted();
   if (res.status === 401) needLink();
-  if (!res.ok) throw new Error(body.error || res.status);
+  if (!res.ok) throw new Error((body.error || res.status) + (body.hint ? '（' + body.hint + '）' : ''));
   return body;
 }
 // 页面上所有查询共用的账号就是下拉框当前的值，且每个请求在**发出时**取一次、渲染前核对：
@@ -232,11 +232,12 @@ async function doSearch(signal) {
     return li;
   });
   $('hits').replaceChildren(...items);
-  if (!items.length) $('hits').append(el('li', '没有命中', 'meta'));
+  if (!items.length) $('hits').append(el('li', res.capped_hint ? '看过的候选里没有命中' : '没有命中', 'meta'));
   // 没给全要说出来：只列出条数上限内的几条时，页面上看不出后面还有
   if (res.truncated) {
     $('hits').append(el('li', '结果没有给全：调大条数（最多 100），或缩小时间范围、换更具体的关键词', 'meta'));
   }
+  if (res.capped_hint) $('hits').append(el('li', res.capped_hint, 'meta'));
   if (res.hint) $('hits').append(el('li', res.hint, 'meta'));
   if (res.degraded.length) $('hits').append(el('li', '降级：' + JSON.stringify(res.degraded), 'meta'));
 }
@@ -493,9 +494,7 @@ class _Handler(BaseHTTPRequestHandler):
             _json(self, 404, {"error": "not found"})
             return
         try:
-            if not store.index_exists():
-                _json(self, 400, {"error": "本地索引还不存在"})
-                return
+            _require_index()
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0 or length > 4096:
                 raise errors.DerivedInputError("请求体缺失或过大")
@@ -627,6 +626,11 @@ def _limit(qs: dict, default: int = 30) -> int:
     return default if n is None else max(1, min(n, MAX_LIMIT))
 
 
+def _require_index() -> None:
+    """工作台不得顺手建库：没有索引就如实说，不制造一个空库。"""
+    store.require_index(hint="先运行一次 `agent-wechat sync` 或导出")
+
+
 def _route(path: str, qs: dict) -> dict:
     with store.readonly_scope():
         return _route_impl(path, qs)
@@ -636,8 +640,7 @@ def _route_impl(path: str, qs: dict) -> dict:
     if path == "/api/status":
         return _status()
     acct = _account(qs)
-    # 只读工作台不得顺手建库：没有索引就如实说，不制造一个空库。
-    store.require_index(hint="先运行一次 `agent-wechat sync` 或导出")
+    _require_index()
     # 读取范围（AGENT_WECHAT_DENY）由被调函数按默认值执行
     if path == "/api/chats":
         limit = _limit(qs, 50)

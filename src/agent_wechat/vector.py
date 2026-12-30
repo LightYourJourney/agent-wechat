@@ -6,6 +6,7 @@ pre-v1，存在已知崩溃/内存泄漏 bug），便于回归测试与将来整
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -19,7 +20,7 @@ import time
 from collections.abc import Collection, Iterator
 from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
-from . import appmsg, errors, exclusions, messages, migrations, private, search, store
+from . import appmsg, errors, exclusions, messages, migrations, private, search, store, strictfs
 from .errors import SearchInputError, VectorError, VectorIndexEmpty, redact
 from .scope import ReadScope, or_env
 
@@ -375,6 +376,12 @@ def semantic_installed() -> bool:
     return importlib.util.find_spec("fastembed") is not None
 
 
+def _refetch_model_hint() -> str:
+    """模型缓存坏了时的修法。用户自己放的语音识别模型也在这个目录里，不能让人整个删掉。"""
+    return (f"删除 {MODEL_CACHE_DIR} 里除 ggml-*.bin（自己放的语音识别模型）以外的内容，"
+            "联网重跑一次 vector-build 重新下载模型")
+
+
 class FastEmbedEmbedder:
     """fastembed 懒加载封装：模型只在首次使用时载入（首次会下载 ~95MB 公共资产）。
 
@@ -432,9 +439,7 @@ class FastEmbedEmbedder:
                         # 坏文件，此前原样穿出、CLI 打 traceback。
                         raise VectorError(
                             f"嵌入模型加载失败（模型缓存可能已损坏）：{redact(str(exc))}",
-                            hint=f"删除 {MODEL_CACHE_DIR} 里除 ggml-*.bin（自己放的语音识别模型）"
-                                 "以外的内容，联网重跑一次 vector-build 重新下载模型",
-                        ) from exc
+                            hint=_refetch_model_hint()) from exc
                     pass                       # 目录不存在或读得了 → 按「缓存缺失」回退下载
             # 显式 local_files_only=True 的调用方要求「失败即报错」，不做下载回退。
             # 兜住 fastembed 的裸 ValueError：同步的向量阶段要把它翻成「向量不可用」，
@@ -443,7 +448,7 @@ class FastEmbedEmbedder:
                 self._model = TextEmbedding(local_files_only=self._local_only, **kwargs)
             except Exception as exc:                    # noqa: BLE001 — 第三方异常统一翻译
                 raise VectorError(
-                    f"嵌入模型不可用：{exc}",
+                    f"嵌入模型不可用：{redact(str(exc))}",
                     hint=f"模型缓存缺失或损坏；联网环境可先跑一次 vector-build 下载模型，"
                          f"离线环境请准备 {private.home_path('models')}") from exc
         return self._model
@@ -468,7 +473,7 @@ class FastEmbedEmbedder:
             except Exception as exc:                # noqa: BLE001 — onnx 推理异常统一翻译
                 raise VectorError(
                     f"嵌入推理失败：{redact(str(exc))}",
-                    hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+                    hint="重试仍失败，多半是模型缓存坏了：" + _refetch_model_hint()
                 ) from exc
 
     def embed_query(self, text: str) -> Sequence[float]:
@@ -480,7 +485,7 @@ class FastEmbedEmbedder:
             except Exception as exc:                # noqa: BLE001 — onnx 推理异常统一翻译
                 raise VectorError(
                     f"查询嵌入失败：{redact(str(exc))}",
-                    hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+                    hint="重试仍失败，多半是模型缓存坏了：" + _refetch_model_hint()
                 ) from exc
 
 
@@ -509,13 +514,10 @@ def warm_up_if_ready() -> bool:
     try:
         if not any(MODEL_CACHE_DIR.iterdir()):
             return False
-        con = sqlite3.connect(private.sqlite_ro_uri(store.DB_PATH), uri=True)
-        try:
+        with store.open_readonly() as con:
             row = con.execute("SELECT embedded FROM vector_meta WHERE model_id=?",
                               (MODEL_ID,)).fetchone()
-        finally:
-            con.close()
-    except (OSError, sqlite3.Error):        # 没有模型目录 / 没有 vector_meta 表 / 库读不了
+    except (OSError, sqlite3.Error, errors.AgentWeChatError):   # 没有模型目录 / 没有 vector_meta 表 / 库读不了
         return False
     if not (row and int(row[0]) > 0):
         return False
@@ -678,7 +680,7 @@ def _build_account(con: sqlite3.Connection, acct: str, embedder: FastEmbedEmbedd
         except Exception as exc:                    # noqa: BLE001 — 嵌入器（含注入的）统一翻译
             raise VectorError(
                 f"嵌入推理失败：{redact(str(exc))}",
-                hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+                hint="重试仍失败，多半是模型缓存坏了：" + _refetch_model_hint()
             ) from exc
         # EA-123：**维度自检**并在这里——嵌入模型与 `store.VECTOR_DIM`（DDL 用它建 vec0 表）
         # 是两个必须同步的常量，此前没有任何校验：换模型时失败面是循环中途的裸
@@ -1547,7 +1549,7 @@ def _capped_hint() -> str:
     """补取到了 `K_MAX` 仍不够一页时的说明。"""
     return (f"语义检索最多只看最相近的 {K_MAX} 条候选（sqlite-vec 的 k 硬上限），其中大部分被"
             "时间窗、已销毁消息或拒读会话等条件滤掉了，结果因此不足所要的条数；限定会话（contact）"
-            "或收窄时间窗能让候选落在要找的范围里，找原话可改用关键词检索")
+            "能让候选落在要找的范围里，找原话可改用关键词检索")
 
 
 def _budget_hint() -> str:
@@ -1555,8 +1557,8 @@ def _budget_hint() -> str:
     这里不是候选取尽了，是这一次不再接着取。"""
     return (f"候选大多被时间窗、已销毁消息或拒读会话等条件滤掉，补取候选到了单次检索的耗时上限"
             f"（约 {REFETCH_BUDGET_S:g} 秒）就停了，结果因此不足所要的条数（已给出的都是对的、顺序"
-            "不变；机器忙时深页可能比空闲时短）；收窄时间窗或限定会话（contact）能让候选落在要找的"
-            "范围里，找原话可改用关键词检索")
+            "不变；机器忙时深页可能比空闲时短）；限定会话（contact）能让候选落在要找的范围里，"
+            "找原话可改用关键词检索")
 
 
 def _hits(con: sqlite3.Connection, rows: list[tuple[int, float]], *,
@@ -1710,9 +1712,17 @@ def ann_delta_files(account: str) -> tuple[pathlib.Path, pathlib.Path]:
 
 
 def _ann_all_files(account: str) -> list[pathlib.Path]:
-    """该账号名下的全部 ANN 文件（主文件、增量），含写到一半被打断留下的临时文件。"""
+    """该账号名下的全部 ANN 文件（主文件、增量），含写到一半被打断留下的临时文件。目录进不去、或它是断开的
+    链接（外置盘没插）时抛 `OSError`：那时答「一个都没有」，销毁后的核查会当成已经删干净。"""
     idx, _ = ann_files(account)
-    return sorted(ann_dir().glob(f"{idx.stem}.*"))
+    try:
+        names = os.listdir(ann_dir())
+    except (FileNotFoundError, NotADirectoryError):
+        link = strictfs.broken_link(ann_dir())
+        if link is None:
+            return []
+        raise OSError(errno.ENOENT, "近似索引目录现在够不着（断开的链接，外置盘没插？）", str(link)) from None
+    return sorted(ann_dir() / n for n in names if n.startswith(f"{idx.stem}."))
 
 
 def drop_ann(account: str) -> None:
@@ -1901,6 +1911,19 @@ def ann_residue(con: sqlite3.Connection, account: str) -> list[pathlib.Path]:
         if st.delta is not None:                       # 没有增量元数据时留下的增量文件是孤儿
             keep.update(ann_delta_files(account))
     return [p for p in _ann_all_files(account) if p not in keep]
+
+
+def ann_holds_removed(con: sqlite3.Connection, account: str, chat_id: str) -> bool:
+    """近似索引里是不是还有这个会话**已经作废**的向量：撤回、改写之后向量当场从 sqlite-vec 删掉，主文件里的
+    那一份要等合并才清，期间只记着墓碑（消息的 rowid）。`ann_residue` 不算它——文件本身没过期。
+    要在删消息行之前问：行没了，就对不上墓碑是谁的。"""
+    st = _ann_status(con, account)
+    if st.delta is None or not st.delta["tombstones"]:
+        return False
+    ident = messages.ChatIdentity.of(account, chat_id)
+    return not {r[0] for r in con.execute(
+        f"SELECT id FROM messages WHERE account=? AND {ident.messages_where}",
+        ident.messages_args)}.isdisjoint(st.delta["tombstones"])
 
 
 def _ann_note(why: str | AnnReason) -> dict:
@@ -2655,7 +2678,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             raise SearchInputError(
                 f"offset + limit 最大 {K_MAX}（本次 {offset + limit}）",
                 hint=f"语义检索一次最多从 sqlite-vec 取 {K_MAX} 个最相近的候选（它的 k 硬上限），"
-                     "更靠后的结果取不到；要看更多请限定会话或时间窗，要穷举原话请用关键词检索")
+                     "更靠后的结果取不到；要看更多请限定会话，要穷举原话请用关键词检索")
         _check_max_distance(max_distance)
         cutoff = DEFAULT_MAX_DISTANCE if max_distance is None else max_distance
         # 先在**没装扩展**的连接上判空：这几张表（vector_meta / vector_state / vector_watermark）都是
@@ -2680,7 +2703,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         except Exception as exc:                    # noqa: BLE001 — 查询嵌入失败按项目异常报
             raise VectorError(
                 f"查询嵌入失败：{redact(str(exc))}",
-                hint="嵌入模型推理出错；确认模型缓存完好，必要时删除模型缓存目录后重跑 vector-build"
+                hint="重试仍失败，多半是模型缓存坏了：" + _refetch_model_hint()
             ) from exc
         if len(vec) != store.VECTOR_DIM:
             raise VectorError(
@@ -2754,6 +2777,8 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             out["capped_hint"] = _capped_hint() if stop == "k_max" else _budget_hint()
         return out
     except sqlite3.Error as exc:
+        if exclusions.damaged(store.DB_PATH):
+            raise exclusions.unavailable(exc) from exc
         raise VectorError(
             f"语义检索读取索引失败：{redact(str(exc))}",
             hint="索引库可能被占用或损坏：等写任务结束后重试；持续失败可重建向量索引"

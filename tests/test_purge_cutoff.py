@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import os
+import sqlite3
 import time
 import zlib
 from types import SimpleNamespace
@@ -284,9 +286,42 @@ def test_without_a_data_dir_nothing_is_created(tmp_path, monkeypatch, clock, cap
     assert not home.exists()
 
     monkeypatch.setattr(usecases, "purge_chat_targets", lambda *a, **k: [target])
+    assert _purge() == 0
+    err = capsys.readouterr().err
+    assert "加 --yes 也不会建立排除：数据目录还不存在" in err and "会记下销毁时刻" not in err
     assert _purge("--yes") == 0
-    assert "没有活消息可删。没有建立排除：数据目录还不存在。" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "没有活消息可删。没有建立排除：数据目录还不存在" in err and "agent-wechat bootstrap" in err
     assert not home.exists()
+
+
+def test_an_account_whose_wechat_directory_is_locked_is_still_covered(world, clock, capsys):
+    """B 的微信目录进不去（权限），但它导出过这个会话。只删它的导出物、不给它记销毁时刻的话，权限修好之后旧消息
+    会导回来，而核查刚说过「不可逆性已建立」。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    export.run_export(A)
+    d = purge.chat_export_dir(B, FRIEND)
+    d.mkdir(parents=True)
+    (d / "index.html").write_text("B 的导出物", encoding="utf-8")
+    wechat_dir = private.XWECHAT_FILES / B
+    wechat_dir.chmod(0)
+    try:
+        assert _purge() == 0
+        out = capsys.readouterr().out
+        assert "另外 1 个账号里也有数据" in out and B in out, "只销毁 A 时要说 B 也有"
+        assert _purge(acct=B) == 1
+        err = capsys.readouterr().err
+        assert "进不去" in err and "不存在" not in err, err
+        assert _purge("--all-accounts", "--yes") == 0
+    finally:
+        wechat_dir.chmod(0o700)
+    assert not d.exists() and _destroyed_at(B) == CUT
+    export.run_export(B, full=True)
+    assert _lids(B) == [], "权限修好之后，销毁过的旧消息不许导回来"
+    assert _purge("--undo", "--yes", acct=B) == 0
+    export.run_export(B, full=True)
+    assert _lids(B) == [1, 2, 3], "正对照：撤销之后能进"
 
 
 # ---------- G：--undo ----------
@@ -367,6 +402,36 @@ def test_counts_show_messages_and_chats(world, clock, monkeypatch, capsys):
     assert _cli("purge", "--all", "--yes") == 0
     assert "排除清单已随之删除：5 条、2 个会话的排除失效，被删内容下次导出会回来。" \
         in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("step", ["mark", "delete"])
+def test_a_failed_delete_says_whether_the_exclusion_already_holds(world, clock, monkeypatch, capsys, step):
+    """两段式：先记销毁时刻、再删。第二段失败时一条没删，但那一刻之前的消息已经导不进来——只说「删除未执行」，
+    人会以为什么都没发生。"""
+    export.run_export(A)
+
+    def boom(*_a, **_k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(*((purge, "_write_tombstone") if step == "mark" else (store, "delete_chat")), boom)
+    assert _purge("--yes") == 1
+    err = capsys.readouterr().err
+    held = step == "delete"
+    assert "删除未执行" in err and "disk I/O error" in err
+    assert ("销毁时刻已经记下" in err) is held, err
+    assert (_destroyed_at(A) is not None) is held
+
+
+@pytest.mark.parametrize("list_there", [True, False])
+def test_an_empty_list_is_not_reported_as_kept(world, capsys, list_there):
+    """谁都没销毁过（清单是空的，或者还没有这个文件）：没有排除可言，不必说「保留 0 条」。"""
+    export.run_export(A)
+    if not list_there:
+        exclusions.path().unlink()
+    capsys.readouterr()
+    assert _cli("purge", "--index", "--yes") == 0
+    out = capsys.readouterr().out
+    assert "已删除" in out and "排除清单" not in out, out
 
 
 def test_listing_has_one_line_per_account_and_chat(world, clock, capsys):

@@ -1,5 +1,6 @@
 """编排层：合成 sns.db + 注入假 fetch，全程离线。"""
 import contextlib
+import errno
 import json
 import os
 import pathlib
@@ -716,6 +717,33 @@ def test_export_keeps_the_previous_page_when_the_new_one_lacks_posts(env):
     assert (pathlib.Path(res.out_dir) / kept).stat().st_mode & 0o777 == 0o600
     assert [d for d in res.report.degraded if kept in d and "1 条" in d]
     assert kept not in pages["index.html"], "这句是说给这一次运行的，不进页面"
+
+
+@pytest.mark.parametrize("exc", [OSError(errno.ENOSPC, "No space left on device"), KeyboardInterrupt()],
+                         ids=["disk_full", "ctrl_c"])
+def test_a_new_page_that_cannot_be_written_leaves_the_old_one_in_place(env, monkeypatch, exc):
+    """旧页先改名、新页后写：写不成时旧页不能就这么换了名字，用户照原来的地址打开什么都没有。"""
+    _add_post(SECOND_XML)
+    res = usecases.moments_export(account=ACCT)
+    before = _pages(res)
+    real = private.atomic_write
+    renamed = []
+
+    def failing(dest, data, **kw):
+        if dest.name == "index.html":
+            renamed.extend(p.name for p in dest.parent.glob("index-*.html"))
+            raise exc
+        return real(dest, data, **kw)
+    with monkeypatch.context() as m:
+        m.setattr(private, "atomic_write", failing)
+        with pytest.raises((errors.MediaOutputError, KeyboardInterrupt)) as ei:
+            usecases.moments_export(account=ACCT, limit=1)
+    assert len(renamed) == 1, "这一次确实走到了「旧页已改名」那一步"
+    assert _pages(res) == before
+    if isinstance(exc, OSError):
+        assert "No space left on device" in ei.value.hint and "重跑" in ei.value.hint
+    res = usecases.moments_export(account=ACCT, limit=1)            # 腾出空间后重跑：照常留页、照常说
+    assert len(_pages(res)) == 2 and [d for d in res.report.degraded if "已改名" in d]
 
 
 def test_export_does_not_keep_a_page_that_lost_nothing(env):

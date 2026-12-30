@@ -167,6 +167,9 @@ def resolve_account(account: str | None) -> str:
         if not account.strip():
             raise AccountNotFound("账号不能为空", hint="省略账号表示当前登录账号；要指定就给账号目录名")
         if account not in private.account_dirs():
+            if account in private.locked_account_dirs():
+                raise AccountNotFound(f"账号目录进不去: {account}",
+                                      hint="检查它在微信数据目录里的权限（需要读 + 进入权限）后重试")
             raise AccountNotFound(f"账号目录不存在: {account}（已知: {private.account_dirs()}）")
         return account
     st = status()

@@ -127,16 +127,16 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
         # `except AgentWeChatError` 之外，用户看到的是一整个 traceback 而不是一行拒绝。
         # EA-074 之后 `store.connect()` 会先翻一次（IndexUnavailable）——同样是「读不了」，
         # 在这里统一翻成销毁路径自己的 PurgeRefused，`__cause__` 取最深那层病因。
-        raise errors.PurgeRefused(
-            f"读不出会话「{contact}」的销毁目标：{exc}",
-            hint="确认 index.db 可读、且没有别的进程正在写它（导出任务 / MCP server）；"
-                 "库损坏（file is not a database 等）时：" + errors.INDEX_REPAIR_HINT
-        ) from (exc.__cause__ or exc)
+        # 提示跟着成因走：坏的可能是排除清单，那时叫人重建索引只会白丢索引。
+        why = exc if isinstance(exc, errors.AgentWeChatError) else store.index_unavailable(exc)
+        raise errors.PurgeRefused(f"读不出会话「{contact}」的销毁目标：{why}",
+                                  hint=why.hint) from (exc.__cause__ or exc)
     # 磁盘上有该会话账号目录的账号也算「持有」：`purge --index` 之后索引里没有行，导出物仍在盘上
     held = {r[0] for r in rows}
     export_root = media.export_root()
     try:
-        for a in private.account_dirs():
+        # 微信目录进不去的账号也算：销毁只用得到它的名字，漏掉它就是删了导出物、却没给它记销毁时刻
+        for a in (*private.account_dirs(), *private.locked_account_dirs()):
             # 存活判据与删除 / 核查同一个（`name_there`）：悬空链接也算「在」，EACCES 不吞成「不在」
             if a not in held and destroy.name_there(artifacts.chat_dir(export_root, a, md5)):
                 held.add(a)

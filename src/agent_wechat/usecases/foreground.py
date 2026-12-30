@@ -10,7 +10,7 @@ import pathlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 
-from .. import destroy, errors, store, tasks, vector
+from .. import destroy, errors, export, private, store, strictfs, tasks, vector
 from . import _core
 from . import chat as uc_chat
 from ._core import Degradation, ExportPlan, to_accounts
@@ -25,11 +25,13 @@ class ForegroundExport:
     skipped: int                               # 被排除清单挡下的行数
 
 
-def export_now(plan: ExportPlan, *, progress: Callable[[int], None]) -> ForegroundExport:
-    """同步跑一次导出。整个写盘期间占一条 `cli_export` 在飞记录（kind 与后台任务的 `export`
-    不同，见 `tasks.claim`）：`purge` 的在飞闸门由此看得见它，有销毁在跑时这里拒绝入场。"""
+def export_now(plan: ExportPlan, *, progress: Callable[[int], None],
+               out: export.ExportResult | None = None) -> ForegroundExport:
+    """同步跑一次导出（`out` 见 `run_export_plan`）。整个写盘期间占一条 `cli_export` 在飞记录
+    （kind 与后台任务的 `export` 不同，见 `tasks.claim`）：`purge` 的在飞闸门由此看得见它，
+    有销毁在跑时这里拒绝入场。"""
     with tasks.claim("cli_export", account=plan.account, chat_id=plan.chat_id):
-        res, degraded = uc_chat.run_export_plan(plan, progress=progress)
+        res, degraded = uc_chat.run_export_plan(plan, progress=progress, out=out)
         with store.reading() as con:
             counts = store.counts(con)
     return ForegroundExport(rows=res.rows, counts=counts, degraded=degraded,
@@ -64,6 +66,7 @@ class IndexlessChatPurge:
     legacy: tuple[pathlib.Path, ...] = ()
     # 真的清过时是这一次记下的销毁时刻（写完重读），否则（预览、被导出物挡住）是上一次的；None = 没有
     destroyed_at: int | None = None
+    no_home: bool = False              # 数据目录还没建过：没有地方记销毁时刻，`--yes` 也不建立排除
 
     @property
     def blocked(self) -> bool:
@@ -88,6 +91,7 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
     同一道在飞任务闸门），再按 `verify_chat` 的口径重读一遍：`forget_chat_traces` 失败不抛，
     不核查就等于对着残留报成功。"""
     from .. import purge      # 惰性：只有这一支要它，别让每个 usecases 使用者都载入销毁模块
+    purge._check_home_is_sane(private.HOME_DIR)      # 与有索引时同一道闸：数据目录不对，预览也拒绝
     targets = list(targets)
     chat_ids = [t["chat_id"] for t in targets]
     accounts = {t["account"] for t in targets}
@@ -96,14 +100,18 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
     try:
         purge.check_export_root()
     except errors.PurgeRefused as exc:
-        unknown.append(str(exc))
-    for t in targets:
-        d = purge.chat_export_dir(t["account"], t["chat_id"])
-        try:
-            if destroy.name_there(d):
-                left.append(d)
-        except OSError as exc:
-            unknown.append(f"{d}（{exc}）")
+        unknown.append(errors.to_text(exc))
+    else:
+        for t in targets:
+            d = purge.chat_export_dir(t["account"], t["chat_id"])
+            try:
+                purge.refuse_broken_link(d.parent, "账号的导出目录")
+                if destroy.name_there(d):
+                    left.append(d)
+            except errors.PurgeRefused as exc:
+                unknown.append(errors.to_text(exc))
+            except OSError as exc:
+                unknown.append(f"{d}（{exc}）")
     # 总目录页（`media/<账号目录>/index.html`）里该会话那一行也是导出物：会话 id 与条数还在上面
     try:
         for account in dict.fromkeys(t["account"] for t in targets):
@@ -116,7 +124,7 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
         if legacy_page is not None:
             legacy.append(legacy_page)
     except errors.PurgeRefused as exc:
-        unknown.append(str(exc))
+        unknown.append(errors.to_text(exc))
         legacy = []
     if cross_account:
         left += legacy
@@ -125,12 +133,14 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
         try:
             left += purge.unlisted_namespace_dirs(
                 chat_ids, (purge.chat_export_dir(t["account"], t["chat_id"]) for t in targets))
+        except errors.PurgeRefused as exc:
+            unknown.append(errors.to_text(exc))
         except OSError as exc:
             unknown.append(f"导出目录根（{exc}）")
     res = IndexlessChatPurge(left=tuple(dict.fromkeys(left)),
                              unknown=tuple(dict.fromkeys(unknown)), applied=apply,
-                             legacy=tuple(legacy))
+                             legacy=tuple(legacy), no_home=not strictfs.is_dir(private.HOME_DIR))
     if apply and not res.blocked:
-        purge.forget_chat_traces_gated(chat_ids, accounts, targets=targets)
+        purge.destroy_chat_without_index(targets)
         res = replace(res, residue=tuple(purge.chat_trace_residue(chat_ids, accounts)))
     return replace(res, destroyed_at=purge.chat_destroyed_at(targets))

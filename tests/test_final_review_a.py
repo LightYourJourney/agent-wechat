@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import json
 import pathlib
-from types import SimpleNamespace
 
 import pytest
 
 from agent_wechat import (artifacts, derived, destroy, errors, exclusions, messages, private, purge,
                           retention, store, usecases, vector)
 
+from helpers import destroy_clock
 from test_account_scoped_artifacts import A, B, FRIEND, FRIEND_MD5, _purge_seed, _seed, two  # noqa: F401
 from test_retention import (ACCT, CHAT, CHAT2, T0, _export, _fresh_home, _md5, _row,  # noqa: F401
                             home)
@@ -414,7 +414,7 @@ def test_all_accounts_deletes_legacy_index_page_and_verify_has_no_untouched(two)
 
 def _destroy(monkeypatch, chat: str, at: int) -> None:
     """`purge --chat` 的索引那一半：同一事务里立碑、删行，时刻定在 `at`。"""
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: at))
+    destroy_clock(monkeypatch, at)
     with store.open() as con:
         exclusions.add_from_messages(con, ACCT, chat)
         store.delete_chat(con, account=ACCT, chat_id=chat)
@@ -449,7 +449,7 @@ def test_refreshing_tombstones_creates_none(home, monkeypatch):
     with store.open() as con:
         store.upsert_batch(con, [_row(1, CHAT2)])
     _destroy(monkeypatch, CHAT2, T0 + 100)
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: T0 + 300))
+    destroy_clock(monkeypatch, T0 + 300)
     with store.open() as con:
         assert exclusions.add_from_messages(con, ACCT, CHAT) == 0      # 这个会话没有墓碑
         assert exclusions.count(con) == 1, "不新增消息墓碑，只记下 CHAT 的销毁时刻"

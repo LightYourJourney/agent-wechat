@@ -196,7 +196,7 @@ def test_result_shapes(stub, monkeypatch):
     assert out["hits"][0]["display"] == "名:wxid_target"
 
     assert usecases.contacts("张三") == []
-    assert stub["contacts_limit"] == 200      # reader 默认值：CLI 不传 limit
+    assert stub["contacts_limit"] == 200      # 不传 limit 时用 reader 的默认值
 
 
 # ---------- 消歧的三种结果：唯一命中 / 歧义 / 未命中 ----------

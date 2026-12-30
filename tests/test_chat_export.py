@@ -5,7 +5,7 @@ import zlib
 
 import pytest
 
-from agent_wechat import (errors, exclusions, keys, media, messages, private, purge, store,
+from agent_wechat import (chat_text, errors, exclusions, keys, media, messages, private, purge, store,
                           tasks, usecases)
 from helpers import acct_root, ext_buffer, member, mk_row, patch_atomic_failure
 from test_reader_export_pipeline import PW, build_shard, enc_db
@@ -351,8 +351,8 @@ def test_chat_export_survives_an_out_of_range_timestamp(con, chat_env):
 
     消息自身的 `ts` 走**同一条**路径（`chat_html` 的 `.when` / `chat_md` 的标题行），
     所以那条也一并压上 —— 用 `2**62`（SQLite 存得下、`fromtimestamp` 抛 `OSError`），
-    与载荷那条（Python 整数可以更大，抛 `OverflowError`）一起覆盖三类异常里的两类；
-    `ValueError` 是第三种（`253402300800` = 公元 10000 年）。
+    与载荷那条一样。`when` 要接的另外两类异常（更大的 Python 整数抛 `OverflowError`、
+    公元 10000 年抛 `ValueError`）在末尾直接调它来钉。
 
     回归：把 `when` 里的 `try/except` 去掉（或收窄成只接 `ValueError`）→ 本用例红。
     """
@@ -371,6 +371,7 @@ def test_chat_export_survives_an_out_of_range_timestamp(con, chat_env):
         assert "合成备注" in out, "整块转账信息被丢弃了 —— 要的是「印不出来就空着」"
         # 标签在、值是空串：`when` 返回 "" 而不是编一个日期，也不是把整行删掉。
         assert "发起时间：" in out
+    assert [chat_text.when(ts) for ts in (10 ** 20, 253402300800 + 10 ** 6)] == ["", ""]
 
 
 def test_chat_export_reports_no_degradation_once_backfilled(con, chat_env):

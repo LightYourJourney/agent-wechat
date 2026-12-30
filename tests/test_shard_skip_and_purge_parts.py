@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import json
 import os
 import shutil
 
@@ -82,9 +83,7 @@ def test_all_shards_failing_still_raises_the_original_error(env, tmp_path, monke
     with pytest.raises(errors.DecryptError) as ei:
         export.run_export(ACCT, full=True, out=out)
     assert not isinstance(ei.value, errors.SourceUnreadable), "密钥不对不是源侧失败"
-    assert (out.rows, out.skipped) == (0, 0)
-    assert [rel for rel, _ in out.skipped_shards] == ["message/message_0.db",
-                                                      "message/message_1.db"]
+    assert out == export.ExportResult(), "没有「跳过了这几个、其余照常」可说"
     with store.open() as con:
         assert store.load_export_watermarks(con, ACCT) == {}
 
@@ -141,7 +140,7 @@ def _two_shard_sync_env(tmp_path, monkeypatch):
     real_run = export.run_export
 
     def counting(*a, **k):
-        attempts.append(1)
+        attempts.append(k.get("full"))
         return real_run(*a, **k)
     monkeypatch.setattr(sync.export, "run_export", counting)
     return attempts
@@ -157,6 +156,16 @@ def test_sync_retries_a_transient_shard_failure_within_the_round(tmp_path, monke
     res = sync.run_sync(ACCT, skip_vector=True)
     assert (res.status, res.exported, len(attempts)) == ("ok", 4, 2)
     assert not any("message_1.db" in d["effect"] for d in res.degraded), res.degraded
+
+
+def test_the_retry_after_a_torn_shard_is_incremental(tmp_path, monkeypatch):
+    """`full` 那一趟已经把其余的库读完：再全量重扫一遍只是白读，还把挡下的行数多数一遍。"""
+    attempts = _two_shard_sync_env(tmp_path, monkeypatch)
+    _fail_open(monkeypatch, "message_1.db",
+               lambda: errors.SourceUnreadable("读取微信库时页校验失败（页无法解密或已损坏）"),
+               when=lambda: len(attempts) == 1)
+    res = sync.run_sync(ACCT, full=True, skip_vector=True)
+    assert (res.status, res.exported) == ("ok", 4) and attempts == [True, False]
 
 
 def test_sync_reports_a_persistently_skipped_shard_in_json(tmp_path, monkeypatch, capsys):
@@ -191,6 +200,56 @@ def test_sync_all_shards_torn_keeps_source_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(decrypt, "open_db", fake)
     res = sync.run_sync(ACCT, skip_vector=True)
     assert (res.status, len(attempts)) == ("source_unavailable", 2)
+
+
+def _said(entry, capsys) -> list[str]:
+    """跑一遍失败的导出，交回这个入口说出来的降级说明。"""
+    if entry == "sync":
+        res = sync.run_sync(ACCT, skip_vector=True)
+        assert not res.ok
+        with store.open() as con:
+            stats = json.loads(store.load_sync_state(con, ACCT)["stats"])
+        logged = json.loads(sync.log_path().read_text().splitlines()[-1])
+        named = [stats.get("skipped_shards", []), logged.get("skipped_shards", [])]
+        assert named == [res.skipped_shards] * 2, "终态与日志要和结果一致"
+        return [d["effect"] for d in res.degraded] + res.skipped_shards
+    if entry == "mcp":
+        seen = tasks.finished_count()
+        tid = usecases.export_history(account=ACCT)["task_id"]
+        tasks.wait_finished(seen, 20)
+        st = tasks.status(tid)
+        assert st["status"] == "failed"
+        return [d["effect"] for d in st.get("degraded", [])]
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["export", "--account", ACCT])
+    assert ei.value.code == 1
+    return capsys.readouterr().err.splitlines()
+
+
+@pytest.mark.parametrize("entry", ["sync", "mcp", "cli"])
+def test_a_failed_run_still_names_the_shard_it_could_not_read(tmp_path, monkeypatch, capsys, entry):
+    """一个库解不开、索引又写不进去：只报后一件的话，修好盘重跑之前不知道还有一个库读不了。"""
+    _two_shard_sync_env(tmp_path, monkeypatch)
+    _fail_open(monkeypatch, "message_0.db",
+               lambda: errors.DecryptError("message_0.db: 解密失败（DatabaseError）"))
+    writes = []
+
+    def full_disk(con, rows):
+        writes.append(len(rows))
+        raise errors.IndexUnavailable("本地检索库不可用：disk I/O error")
+    monkeypatch.setattr(store, "upsert_batch_counted", full_disk)
+    said = _said(entry, capsys)
+    assert writes, "没走到写库那一步"
+    assert any("message/message_0.db 读不出来" in s for s in said), said
+
+
+@pytest.mark.parametrize("entry", ["sync", "mcp", "cli"])
+def test_a_run_that_read_nothing_does_not_say_the_rest_went_through(tmp_path, monkeypatch, capsys, entry):
+    """一个库都没读成不是「跳过了这几个、其余照常导出」，只报错误本身。"""
+    _two_shard_sync_env(tmp_path, monkeypatch)
+    keys.save_cached_hex(SELF, ("f" * 32).encode().hex())
+    said = _said(entry, capsys)
+    assert not [s for s in said if "message/message_" in s or "照常" in s or "不受影响" in s], said
 
 
 # ---------------------------------------------------------------- 2. `purge --parts`

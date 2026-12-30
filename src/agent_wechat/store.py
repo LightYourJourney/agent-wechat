@@ -1037,6 +1037,8 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
 
 
 _UNREADABLE = "本地检索库不可用"
+STRUCTURE_HINT = ("重跑一次导出会自动补齐索引结构（不要为此 purge --index："
+                  "那是数据销毁，会删掉人工编辑的文本与事实记忆）")
 
 
 def index_unavailable(exc: BaseException, *, what: str = _UNREADABLE) -> errors.IndexUnavailable:
@@ -1064,6 +1066,10 @@ def index_unavailable(exc: BaseException, *, what: str = _UNREADABLE) -> errors.
         # 报 IndexMissing，好让适配层追加导出命令名（errors.IndexMissing 的「不存在或为空」）
         head = "本地索引还没有建好" if what == _UNREADABLE else what
         return errors.IndexMissing(f"{head}：{errors.redact(msg)}", hint="请先运行一次导出")
+    elif isinstance(exc, sqlite3.Error) and exclusions.damaged(DB_PATH):
+        return exclusions.unavailable(exc)
+    elif is_structural_error(exc):
+        hint = STRUCTURE_HINT
     return errors.IndexUnavailable(f"{what}：{errors.redact(msg)}", hint=hint)
 
 
@@ -1074,6 +1080,11 @@ def is_lock_error(exc: BaseException) -> bool:
     ——后者此前自己拼 `" database is locked"` / `"database is busy"` 两个字面量。
     """
     return "locked" in str(exc) or "busy" in str(exc)
+
+
+def is_structural_error(exc: BaseException) -> bool:
+    """索引结构不完整或比本程序旧（缺表 / 缺列）：能降级就降级，要报错就叫人重跑一次导出。"""
+    return "no such table" in str(exc) or "no such column" in str(exc)
 
 
 @contextlib.contextmanager
@@ -1586,13 +1597,6 @@ def _drop_side_rows(con: sqlite3.Connection, keys: Sequence[str]) -> None:
             con.execute(f"DELETE FROM {table} WHERE msg_key IN ({revoked})", chunk)
 
 
-def not_revoked(table: str) -> str:
-    """旁表的读取条件：`messages` 里这一行已是系统 / 撤回的当作没有（存量自愈之前就不再给出）；
-    `messages` 里没有这一行的照给（只跑过回填命令的索引就是这样）。"""
-    return (f" AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.msg_key = {table}.msg_key "
-            f"AND m.msg_type IN ({messages.SYSTEM_TYPES_SQL}))")
-
-
 def upsert_batch(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> int:
     """批量幂等写入，返回**被排除而跳过的**行数。要「真正新插入多少行」用 `upsert_batch_counted`。"""
     return upsert_batch_counted(con, rows)[0]
@@ -1835,7 +1839,8 @@ def drop_aux_vectors(con: sqlite3.Connection) -> list[str]:
     return sorted(affected)
 
 
-def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[str, int]:
+def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str,
+                in_ann: bool = False) -> dict[str, int]:
     """删掉一个会话在本工具里的全部副本：`chat_copies.COPIES` 登记的每一张表，一张不漏（spec §5.1）；
     FTS 由触发器跟随、两张向量元数据表就地改写。
 
@@ -1852,6 +1857,9 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     - **墓碑必须先落**（由调用方在本函数之前写，同一事务）：先删后挡的话，崩在中间就是
       「删了但没挡」，那批东西会复活；先挡后删最坏只是「挡住了但没删掉」，核查看得见、重跑能收口。
 
+    `in_ann`：一个向量都没删到，也要让该账号的 ANN 失效——里面还有这个会话作废了的向量
+    （`vector.ann_holds_removed`，本模块看不到 ANN 文件）。
+
     各表**按自己的列认行**，不是经 `messages` 子查询删——所以它们与 `messages` 的先后没有约束，
     而且消息行早就不在了的**孤儿行照样盖得住**（子查询版会漏掉孤儿，见 `chat_row_counts`）。
     """
@@ -1859,12 +1867,12 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     # 四张 FTS 都由这里的删除带动（正文两张、派生、辅助）：删得多就整表 optimize，不逐行抹零
     with fts_bulk_delete(con, SECURE_DELETE_FTS,
                          before["messages"] + before["aux"] + before["derived"]):
-        _delete_chat_rows(con, account, chat_id, before)
+        _delete_chat_rows(con, account, chat_id, before, in_ann)
     return before
 
 
 def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
-                      before: dict[str, int]) -> None:
+                      before: dict[str, int], in_ann: bool) -> None:
     """`delete_chat` 的删除段（顺序与谓词的约束见那里）。"""
     chat_copies.register(con)
     # `ident` 是全部派生值的唯一来源。
@@ -1883,10 +1891,10 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
         # 同一事务里让该账号的 ANN 失效（ANN 文件本身由 purge 删除并核查）、向量数扣掉删的这些；
         # 变更日志整段作废而不是逐条记删：ANN 文件反正要删（int8 向量是被删内容的派生物，增量
         # remove 只是打删除标记、数据还在文件里），下一次构建整份重建。
-        # **只在真删到向量时做**：换 token 等于作废整个账号的近似索引。重跑时（上次提交了删除、
-        # 没来得及删 ANN 文件）这里删到 0 条，旧文件记的 token 仍与当前对不上，`vector.ann_residue`
-        # 照样认得出它。
-        if before["vectors"]:
+        # **只在真删到向量、或 ANN 里还有它的向量（`in_ann`）时做**：换 token 等于作废整个账号的
+        # 近似索引。重跑时（上次提交了删除、没来得及删 ANN 文件）这里删到 0 条，旧文件记的 token
+        # 仍与当前对不上，`vector.ann_residue` 照样认得出它。
+        if before["vectors"] or in_ann:
             bump_vector_state(con, account, -before["vectors"])
             reset_vector_changes(con, account)
     # 本会话主张的**全部证据**都要删：证据可能挂在别的会话的消息上（跨会话引用），
@@ -2127,7 +2135,7 @@ def media_refs_by_chat(con: sqlite3.Connection, account: str,
         sql = ("SELECT m.msg_key, m.ts, r.file_key FROM media_refs r "
                "JOIN messages m ON m.msg_key = r.msg_key "
                f"WHERE m.account = ? AND {chat_sql} AND r.file_key IS NOT NULL"
-               f" AND m.msg_type NOT IN ({messages.SYSTEM_TYPES_SQL})")
+               f" AND {readable.not_revoked()}")
         args: list[object] = [account, *chat_args]
         if kind is not None:
             sql += " AND r.media_kind = ?"
@@ -2206,7 +2214,7 @@ def extras_by_keys(con: sqlite3.Connection,
     for i in range(0, len(keys), KEYS_BATCH):
         chunk = keys[i:i + KEYS_BATCH]
         sql = ("SELECT msg_key, msg_type, payload FROM msg_extras WHERE msg_key IN ("
-               + ",".join("?" * len(chunk)) + ")" + not_revoked("msg_extras"))
+               + ",".join("?" * len(chunk)) + ") AND " + readable.source_not_revoked("msg_extras"))
         out.update({k: (t, p_) for k, t, p_ in con.execute(sql, chunk)})
     return out
 
@@ -2490,7 +2498,8 @@ def msg_parts_by_keys(con: sqlite3.Connection, keys: Sequence[str]
     for i in range(0, len(uniq), batch):
         chunk = uniq[i:i + batch]
         sql = ("SELECT msg_key, appmsg_type, ref_svrid, ref_msg_key, raw_xml FROM msg_parts "
-               f"WHERE msg_key IN ({','.join('?' * len(chunk))})" + not_revoked("msg_parts"))
+               f"WHERE msg_key IN ({','.join('?' * len(chunk))}) AND "
+               + readable.source_not_revoked("msg_parts"))
         for k, kind, svrid, ref, blob in con.execute(sql, chunk):
             out[k] = (kind, svrid, ref, blob)
     return out

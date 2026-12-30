@@ -89,7 +89,7 @@ const fetch = (path) => {
   urls.push(path);
   const [p] = path.split('?');
   return new Promise(resolve => {
-    const answer = (data) => resolve({ok:true, status:200, json: async () => data});
+    const answer = (data) => resolve({ok: !data.error, status: data.error ? 400 : 200, json: async () => data});
     const auto = respond(p, path);
     if (auto !== undefined) answer(auto); else pending.push({path, answer});
   });
@@ -245,6 +245,38 @@ def test_page_says_when_there_is_no_hit():
   await tick(); await tick();
   assert.deepEqual(texts($('hits')), ['没有命中']);
 })().catch(e => {console.error(e); process.exitCode = 1;});
+""")
+
+
+@node
+def test_page_does_not_call_a_capped_search_empty():
+    """日期窗里确有命中、只是没排进最相近的那几千条候选：说「没有命中」会被当成「那几天没聊过」。"""
+    _node(_search_page("{hits:[], degraded:[], truncated:false, candidates_capped:true,"
+                       " capped_hint:'候选到上限了'}") + """
+(async () => {
+  await tick(); await tick();
+  $('q').value = 'x';
+  $('search').click();
+  await tick(); await tick();
+  assert.deepEqual(texts($('hits')), ['看过的候选里没有命中', '候选到上限了']);
+})().catch(e => {console.error(e); process.exitCode = 1;});
+""")
+
+
+@node
+@pytest.mark.parametrize("answer,shown", [
+    ("{error:'本地索引还不存在', hint:'先运行一次导出'}", "Error: 本地索引还不存在（先运行一次导出）"),
+    ("{error:'q 过长'}", "Error: q 过长"),
+], ids=["with_hint", "without_hint"])
+def test_page_shows_the_next_step_of_an_error(answer, shown):
+    _node(_search_page(answer) + f"""
+(async () => {{
+  await tick(); await tick();
+  $('q').value = 'x';
+  $('search').click();
+  await tick(); await tick();
+  assert.equal($('error').textContent, {json.dumps(shown)});
+}})().catch(e => {{console.error(e); process.exitCode = 1;}});
 """)
 
 

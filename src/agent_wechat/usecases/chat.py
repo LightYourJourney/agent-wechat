@@ -327,11 +327,13 @@ def export_plan(contact: str | None = None, full: bool = False,
     return ExportPlan(account=ctx.account, chat_id=chat_id, full=full)
 
 
-def run_export_plan(plan: ExportPlan, *, progress: Callable[[int], None]
+def run_export_plan(plan: ExportPlan, *, progress: Callable[[int], None],
+                    out: export.ExportResult | None = None
                     ) -> tuple[export.ExportResult, tuple[Degradation, ...]]:
-    """按计划跑一趟导出（MCP 与 CLI 共用）：交回结果与降级，成功后收掉「上次同步没干完」的记录。"""
+    """按计划跑一趟导出（MCP 与 CLI 共用）：交回结果与降级，成功后收掉「上次同步没干完」的记录。
+    `out` 见 `export.run_export`：中途失败时，调用方从自己传进来的那一份里数已经提交的行。"""
     res = export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
-                            progress=progress)
+                            progress=progress, out=out)
     uc_retrieve.settle_sync_state(plan.account, chat_id=plan.chat_id,
                                   skipped_shards=res.skipped_shards)
     return res, _core.degradations_of(res.drift, res.source_notes)
@@ -350,19 +352,23 @@ def export_history(contact: str | None = None, full: bool = False,
         return plan
 
     def _run(tid: str) -> int:
-        # EA-082：progress 的入参正是**已入库行数**，与终值同口径；终值由 tasks._run 用返回值覆盖
-        res, degraded = run_export_plan(plan, progress=lambda n: tasks.update(tid, rows=n))
-        # 「成功但有保留」要随任务记录带回 MCP 信封（spec §7）：`rows` 只数实际入库的行，只给它
-        # 的话 agent 见数少了却不知道少在哪。`skipped` 与 vector 任务同名字段，`tasks.status()`
-        # 原样透出。降级与 CLI `export` 同一份。
+        res = export.ExportResult()
         fields: dict[str, object] = {}
-        if res.skipped:
-            fields["skipped"] = res.skipped
-        if degraded:
-            fields["degraded"] = [d.envelope() for d in degraded]
-        if plan.full:
-            fields["processed"] = res.processed
-        if fields:
+        try:
+            # EA-082：progress 的入参正是**已入库行数**，与终值同口径
+            run_export_plan(plan, out=res, progress=lambda n: tasks.update(tid, rows=n))
+            if plan.full:
+                fields["processed"] = res.processed
+        finally:
+            # 失败也要记：前面几批已经提交，而进度隔 2 万行才报一次。
+            # 「有保留」要随任务记录带回 MCP 信封（spec §7）：`rows` 只数实际入库的行，只给它
+            # 的话 agent 见数少了却不知道少在哪。`skipped` 与 vector 任务同名字段，`tasks.status()`
+            # 原样透出。降级与 CLI `export` 同一份。
+            fields["rows"] = res.rows
+            if res.skipped:
+                fields["skipped"] = res.skipped
+            if degraded := _core.degradations_of(res.drift, res.source_notes):
+                fields["degraded"] = [d.envelope() for d in degraded]
             tasks.update(tid, **fields)
         return res.rows
 

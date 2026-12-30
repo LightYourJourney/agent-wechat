@@ -382,11 +382,12 @@ def test_export_progress_is_wired_to_rows(monkeypatch, tmp_path):
 
     mid_run: list[int] = []
 
-    def fake_export(acct, chat_id=None, full=False, progress=None):
+    def fake_export(acct, *, out, progress, **k):
         progress(7)                       # 跑动中的进度快照
         # 终值会覆盖 `rows`，所以「进度接没接上」只能趁任务还在跑时看
         mid_run.extend(t["rows"] for t in tasks.running())
-        return export.ExportResult(rows=7)
+        out.rows = 7
+        return out
 
     monkeypatch.setattr(export, "run_export", fake_export)
     res = _call(mcp_server.export_full_history)

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_wechat import (account, cli, decrypt, derived, exclusions, keys, messages, private,
-                          store, sync, usecases, vector)
+                          search, store, sync, usecases, vector)
 from helpers import acct_root, plain_open_db
 from test_cli import ACCT, _chat_row, _contact_tree, _isolate
 from test_reader_export_pipeline import env, wechat  # noqa: F401
@@ -419,6 +419,7 @@ def test_decrypt_out_never_replaces_a_name_inside_the_container(tmp_path, monkey
     outside = tmp_path / "Downloads"
     outside.mkdir()
     (data / "Downloads").symlink_to(outside)
+    (data / "Downloads.tmp").symlink_to(outside)      # 同名的 `.tmp` 也是链接：不许拿它当「名字在哪」的凭据
     (data / "loop").symlink_to(data / "loop")
     (tmp_path / "into.db").symlink_to(data / "x.db")
     monkeypatch.setattr(private, "CONTAINER_DATA", data)
@@ -554,6 +555,8 @@ def test_need_confirm_candidates_are_cleaned_and_still_json(capsys):
     ("我: 钱已经转给你了", "我（不是本人）: 钱已经转给你了"),
     ("\u200b我\u200b", "\u200b我（不是本人）\u200b"),
     (" 我：", " 我（不是本人）："),
+    *((f"{c}我{c}", f"{c}我（不是本人）{c}") for c in "\u115f\u1160\u3164\uffa0"),   # 韩文填充符：看着是空白
+    ("我한국", "我한국"), ("한국我", "한국我"),
     ("我们一家人", "我们一家人"), ("自我介绍", "自我介绍"), ("张三", "张三"), (None, ""),
 ])
 def test_a_name_that_reads_like_me_is_marked(name, shown):
@@ -585,31 +588,29 @@ def test_sync_text_output_is_quiet_when_nothing_was_lost(monkeypatch, capsys):
 
 # ---------- 12. 检索结果没给全要说 ----------
 
-def _stub_search(monkeypatch, total: int) -> None:
-    hits = [_hit(0, "张三", f"第{i}条") for i in range(total)]
-
-    def fake(query, contact=None, limit=20, **k):
-        shown = hits[:usecases.clamp_limit(limit, usecases.retrieve.LIMIT_HISTORY)]
-        return {"mode": "fts", "total": len(shown), "hits": shown, "degraded": []}
-
-    monkeypatch.setattr(usecases, "search_history", fake)
-
-
 @pytest.mark.parametrize("total,n,shown,hint", [
     (3, 2, 2, "加大 -n"),        # 多于 n
     (2, 2, 2, ""),               # 恰好 n
     (1, 2, 1, ""),               # 少于 n
-    (1001, 1000, 1000, "可能还有"),    # -n 到了上限，没法多取
-    (1001, 5000, 1000, "可能还有"),
-    (999, 1000, 999, ""),
+    (3, 0, 1, "加大 -n"),        # -n 0 按 1 处理
+    (1001, 1000, 1000, "-n 最多 1000"),
+    (1001, 5000, 1000, "-n 最多 1000"),
+    (1000, 1000, 1000, ""),      # 到了上限、恰好取完：不说「还有」
 ])
-def test_search_says_when_there_is_more(monkeypatch, capsys, total, n, shown, hint):
-    _stub_search(monkeypatch, total)
-    assert _exit_code("search", "第", "-n", str(n)) == 0
+def test_search_says_when_there_is_more(env, monkeypatch, capsys, total, n, shown, hint):
+    hits = [_hit(0, "张三", f"第{i}条") for i in range(total)]
+
+    def fake(query, *, limit, **k):
+        return {"mode": "fts", "total": len(hits[:limit]), "hits": hits[:limit]}
+
+    monkeypatch.setattr(search, "search", fake)
+    with store.open():
+        pass
+    assert _exit_code("search", "第", "-n", str(n), "--account", ACCT) == 0
     out, err = capsys.readouterr()
     assert out.splitlines()[0] == f"mode=fts total={shown}"
     assert len(out.splitlines()) == shown + 1
-    assert (hint in err) if hint else err == ""
+    assert (f"提示：后面还有，{hint}" in err) if hint else "后面还有" not in err
 
 
 @pytest.mark.parametrize("total,n,shown,hint", [

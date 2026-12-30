@@ -85,7 +85,8 @@ def test_refetch_stops_at_the_time_budget_with_its_own_hint(env, monkeypatch, an
     assert res["hits"] == [] and res["candidates_capped"] is True
     hint = res["capped_hint"]
     assert hint != vector._capped_hint()
-    assert "耗时" in hint and "时间窗" in hint and str(vector.K_MAX) not in hint
+    assert "耗时" in hint and "限定会话" in hint and str(vector.K_MAX) not in hint
+    assert "收窄时间窗" not in hint                  # 时间窗在取回候选之后才滤：收窄只会更少
 
 
 @pytest.mark.parametrize("ann", [False, True])

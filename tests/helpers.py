@@ -8,11 +8,13 @@
 import contextlib
 import hashlib
 import importlib.util
+import shutil
 import sqlite3
+import types
 
 import pytest
 
-from agent_wechat import artifacts, messages
+from agent_wechat import artifacts, exclusions, messages
 
 
 def patch_atomic_failure(monkeypatch, match, *, exc, partial: bool = False):
@@ -74,6 +76,22 @@ def patch_atomic_failure(monkeypatch, match, *, exc, partial: bool = False):
         return _Failing(real, exc() if callable(exc) else exc, partial)
 
     monkeypatch.setattr(os, "fdopen", fake_fdopen)
+
+
+def destroy_clock(monkeypatch, at: int) -> None:
+    """把 `exclusions` 看到的时钟拨到夹具的时间轴上：此后立的碑、记的销毁时刻都是 `at`，
+    `create_time` 晚于它的键是销毁之后的新消息。"""
+    monkeypatch.setattr(exclusions, "time", types.SimpleNamespace(time=lambda: at))
+
+
+def disk_free(monkeypatch, free: int | None) -> None:
+    """桩磁盘可用空间；None = 探测本身失败。"""
+    def usage(_path):
+        if free is None:
+            raise OSError("statvfs failed")
+        return types.SimpleNamespace(total=1 << 40, used=0, free=free)
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+
 
 T0 = 1700000000
 

@@ -28,6 +28,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import BinaryIO, Literal, TextIO
@@ -242,6 +243,11 @@ def in_wechat_container(p: str | pathlib.Path) -> bool:
     return container_verdict(p) is True
 
 
+# 比目录身份（inode）时，这几种错误等于「那里没有这个目录」，不算判不出来。比 `strictfs` 问「在不在」的那份多一个
+# ENAMETOOLONG：名字长得盘上放不下的路径，不可能是某个现存的目录
+ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG)
+
+
 def container_verdict(p: str | pathlib.Path) -> bool | None:
     """三态版：True＝在容器内 / False＝确定不在 / **None＝判不出来**。
 
@@ -286,13 +292,11 @@ def container_verdict(p: str | pathlib.Path) -> bool | None:
         return True
     if guard.is_relative_to(resolved):
         return True                       # 祖先链：一路到 `/`（含 `/` 本身）
-    import errno as _errno
-    _ABSENT_ERRNOS = (_errno.ENOENT, _errno.ENOTDIR, _errno.ENAMETOOLONG)
     try:
         if not strictfs.exists(guard):
             return False                      # 容器不在 ⇒ 没有可写进去的东西
     except OSError as exc:
-        if exc.errno in _ABSENT_ERRNOS:
+        if exc.errno in ABSENT_ERRNOS:
             return False
         return None                           # 判不出来（权限/IO 错误）：写闸门按 fail-closed 拒绝
     for anc in (resolved, *resolved.parents):
@@ -300,7 +304,7 @@ def container_verdict(p: str | pathlib.Path) -> bool | None:
             if strictfs.exists(anc) and os.path.samefile(anc, guard):
                 return True
         except OSError as exc:
-            if exc.errno in _ABSENT_ERRNOS:
+            if exc.errno in ABSENT_ERRNOS:
                 continue
             return None
     for node in (guard, *guard.parents):
@@ -308,7 +312,7 @@ def container_verdict(p: str | pathlib.Path) -> bool | None:
             if strictfs.exists(node) and os.path.samefile(node, resolved):
                 return True
         except OSError as exc:
-            if exc.errno in _ABSENT_ERRNOS:
+            if exc.errno in ABSENT_ERRNOS:
                 continue
             return None
     return False
@@ -406,8 +410,8 @@ def refuse_file_out(p: pathlib.Path) -> None:
     撞上索引库、排除清单这类名字会把它整份换掉，里面的人工记录重导不回来。名字不分大小写（APFS 默认大小写不敏感）。
     """
     refuse_container_out(p)
-    _refuse_gated(                       # 临时文件与名字同目录，自己不是链接：判的就是「名字在哪」
-        p.with_name(f"{p.name}.tmp"), what="输出文件",
+    _refuse_gated(                       # 同目录里一个肯定不存在的名字，自己不会是链接：判的就是「名字在哪」
+        p.with_name(uuid.uuid4().hex), what="输出文件",
         inside=f"拒绝把输出写进微信容器目录：{p} 是容器里的链接，写入会把它换掉",
         hint="换一个容器之外的文件名，例如 ~/Desktop/session-plain.db")
     names = {n.casefold() for n in _HOME_NAMES}
@@ -638,11 +642,25 @@ def _is_account_dir(p: pathlib.Path) -> bool:
 
 
 def account_dirs() -> list[str]:
-    """枚举本机所有账号数据目录名（<微信号>_<hex4>，且其下有 db_storage/）。"""
+    """枚举本机所有账号数据目录名（<微信号>_<hex4>，且其下有 db_storage/）。进不去的不在其中，
+    见 `locked_account_dirs`。"""
     entries = _listdir_or_project_error(XWECHAT_FILES, what="微信数据目录")
     if entries is None:
         return []
     return sorted(p.name for p in entries if os.path.isdir(p) and _is_account_dir(p))
+
+
+def locked_account_dirs() -> list[str]:
+    """名字像账号、却进不去的目录（权限）。读取只当少了一个账号；「有哪些账号」会让人做错事的地方
+    （销毁的范围、「账号不存在」的报错）要连它们一起算。"""
+    out = []
+    for p in _listdir_or_project_error(XWECHAT_FILES, what="微信数据目录") or []:
+        if ACCOUNT_RE.match(p.name):
+            try:
+                strictfs.is_dir(p / "db_storage")
+            except OSError:
+                out.append(p.name)
+    return sorted(out)
 
 
 def _name_shape(name: str) -> str:

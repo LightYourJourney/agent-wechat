@@ -15,9 +15,9 @@ import time
 import pytest
 
 from agent_wechat import (cli, destroy, errors, exclusions, messages, private, purge, shard_hints,
-                          store, sync, tasks)
+                          store, sync, tasks, usecases)
 
-from helpers import acct_root
+from helpers import acct_root, mk_row
 from test_cli import ACCT, _contact_tree, _isolate
 from test_purge_registry import _redirect
 
@@ -227,6 +227,133 @@ def test_purge_chat_names_a_listing_page_it_cannot_reach(tmp_path, monkeypatch, 
     assert purge.index_page_listing(ACCT, ["victim"]) == page       # 正对照：够得着时认得出来
 
 
+# ---------- 外置盘没插：数据目录或账号目录自己是断开的链接 ----------
+
+VICTIM = "wxid_target"
+_CHAT = ("--chat", VICTIM, "--account", ACCT)
+
+
+def _purge(capsys, *argv: str) -> tuple[int, str, str]:
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["purge", *argv])
+    got = capsys.readouterr()
+    return ei.value.code, got.out, got.err
+
+
+@pytest.fixture(params=["itself", "parent"])
+def disk_home(request, tmp_path, monkeypatch):
+    """数据目录放在外置盘上：它自己、或它的上级是指过去的链接。里面有索引、导出物，也销毁过一次。
+    交回拔盘 / 插回的开关。"""
+    base = tmp_path / "ext"
+    home = _isolate(base, monkeypatch)
+    link, disk = (home if request.param == "itself" else base), tmp_path / "disk"
+    link.rename(disk)
+    link.symlink_to(disk, target_is_directory=True)
+    _contact_tree(tmp_path, monkeypatch, VICTIM)
+    with store.open() as con:
+        store.upsert_batch(con, [mk_row(ACCT, VICTIM, 1, "绝密正文")])
+        exclusions.mark_chat(con, ACCT, messages.chat_md5(VICTIM))
+        con.commit()
+    page = purge.chat_export_dir(ACCT, VICTIM) / "index.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("导出的明文", encoding="utf-8")
+
+    def plug(there: bool) -> None:
+        disk.rename(tmp_path / "off") if not there else (tmp_path / "off").rename(disk)
+
+    return plug
+
+
+@pytest.mark.parametrize("argv", [
+    ("--index",), ("--index", "--media", "--keys", "--yes"), ("--all", "--yes"), ("--excluded",),
+    _CHAT, (*_CHAT, "--yes"), (*_CHAT, "--all-accounts", "--yes"), (*_CHAT, "--undo", "--yes"),
+], ids=" ".join)
+def test_an_unplugged_data_directory_is_never_called_clean(disk_home, capsys, argv):
+    """盘没插时里面的东西看起来都「不存在」：照走会报「已清空」「没有被销毁过」「0 条」，插回来全都在。"""
+    disk_home(False)
+    code, out, err = _purge(capsys, *argv)
+    assert code == 1 and "数据目录现在够不着" in err, (code, out, err)
+    assert "✅" not in out and "0 条" not in out
+    disk_home(True)                                  # 正对照：插回来，同样的东西认得出来
+    code, out, _ = _purge(capsys, "--excluded")
+    assert code == 0 and "1 个会话" in out
+    code, out, _ = _purge(capsys, "--index", "--yes")
+    assert code == 0 and "已删除 0 项" not in out and not store.DB_PATH.exists()
+
+
+@pytest.mark.parametrize("whose", ["own", "former"])
+@pytest.mark.parametrize("index", [True, False], ids=["index", "no_index"])
+def test_an_unplugged_account_directory_stops_the_purge(tmp_path, monkeypatch, capsys, index, whose):
+    """`media/<账号目录>/` 自己是断开的链接：判不出里面有没有这个会话，不许说「不可逆性已建立」。"""
+    home = _isolate(tmp_path, monkeypatch)
+    _contact_tree(tmp_path, monkeypatch, VICTIM)
+    if index:
+        with store.open() as con:
+            store.upsert_batch(con, [mk_row(ACCT, VICTIM, 1, "绝密正文")])
+    link = acct_root(home / "media", ACCT if whose == "own" else "wxid_other2222_ab12")
+    link.parent.mkdir(parents=True)
+    link.symlink_to(tmp_path / "disk", target_is_directory=True)
+    argv = (*_CHAT, "--all-accounts", "--yes") if whose == "former" else (*_CHAT, "--yes")
+
+    code, out, err = _purge(capsys, *argv)
+    assert code == 1 and str(link) in err, (code, out, err)
+    assert "✅" not in out and "已记下销毁时刻" not in err
+    if not index:
+        assert "先接上再重试" in err and "先重跑 export" not in err, err
+    with exclusions.standalone(store.DB_PATH, readonly=True) as con:
+        assert exclusions.destroyed_at(con, ACCT, messages.chat_md5(VICTIM)) is None
+
+    link.unlink()                                    # 正对照：链接去掉，同一条命令照常建立排除
+    code, out, err = _purge(capsys, *argv)
+    assert code == 0 and ("✅" in out if index else "已记下销毁时刻" in err), (code, out, err)
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["gone", "still_there"])
+def test_without_index_a_plugged_in_account_link_is_looked_through(tmp_path, monkeypatch, capsys, held):
+    """索引库不在时这条命令不删导出物，只看还在不在。账号目录链到外置盘、盘插着就看得清：没有就照常记下销毁时刻，
+    有就说还在。"""
+    home = _isolate(tmp_path, monkeypatch)
+    _contact_tree(tmp_path, monkeypatch, VICTIM)
+    link, disk = acct_root(home / "media", ACCT), tmp_path / "disk"
+    disk.mkdir()
+    link.parent.mkdir(parents=True)
+    link.symlink_to(disk, target_is_directory=True)
+    d = purge.chat_export_dir(ACCT, VICTIM)
+    if held:
+        d.mkdir()
+    code, out, err = _purge(capsys, *_CHAT, "--yes")
+    assert code == (1 if held else 0), (code, out, err)
+    assert (f"该会话的导出物仍在盘上：{d}" in err) is held and ("已记下销毁时刻" in err) is not held, err
+
+
+def test_the_plan_shows_an_export_directory_that_is_a_broken_link(tmp_path, monkeypatch, capsys):
+    """会话目录自己是断开的链接：执行时会拒绝，计划表就不能印「不存在」。"""
+    home = _isolate(tmp_path, monkeypatch)
+    _contact_tree(tmp_path, monkeypatch, VICTIM)
+    with store.open() as con:
+        store.upsert_batch(con, [mk_row(ACCT, VICTIM, 1, "绝密正文")])
+    d = purge.chat_export_dir(ACCT, VICTIM)
+    assert d.is_relative_to(home)
+    assert "（不存在）" in _purge(capsys, *_CHAT)[1]      # 正对照：真没有时照旧印
+    d.parent.mkdir(parents=True)
+    d.symlink_to(tmp_path / "gone" / "chat")
+    code, out, _ = _purge(capsys, *_CHAT)
+    assert code == 0 and str(d) in out and "（不存在）" not in out
+    assert _purge(capsys, *_CHAT, "--yes")[0] == 1
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["preview", "yes"])
+def test_purge_chat_without_index_refuses_a_bad_data_directory(tmp_path, monkeypatch, apply):
+    """索引库不在也过数据目录那道闸：相对路径会按当前工作目录解析，预览与执行都要拒绝。"""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("data"))
+    monkeypatch.setattr(store, "DB_PATH", pathlib.Path("data") / "index.db")
+    target = {"account": ACCT, "chat_id": VICTIM, "other_accounts": ()}
+    with pytest.raises(errors.PurgeRefused, match="拒绝在相对路径上执行销毁"):
+        usecases.purge_chat_without_index([target], apply=apply)
+    assert not (tmp_path / "data").exists()
+
+
 # ---------- D4 / F6. 任务终态的记账 ----------
 
 def test_a_finish_that_failed_to_persist_keeps_done_and_rows(monkeypatch):
@@ -299,7 +426,7 @@ def _shard(tmp_path: pathlib.Path) -> pathlib.Path:
 
 
 def _learn(hints, shard, md5: str, below: float) -> None:
-    """记一条提示而不读盘（`before=inf` 不读）。"""
+    """记一条提示（`before=inf`：看最近消息那种，没有时间上界）。"""
     hints.learn(hints.look(shard, md5, float("inf")), below)
 
 

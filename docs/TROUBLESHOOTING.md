@@ -228,6 +228,7 @@ CLI 的 `search` / `semantic` / `retrieve` 同样判定：0 命中且不是「�
 「派生数据写不进去：…」、向量那一路的「语义检索读取索引失败：…」「向量索引库不可用：…」，冒号后面的原因与处理相同）：
 
 - `database is locked` / `busy`：导出、同步或向量构建正在写，等它结束再试；
+- `no such column`、`no such table`：索引是旧版本建的，或还没建好。跑一次 `agent-wechat export`，结构会自动补齐，不要为此 `purge --index`；
 - `No space left on device`、`Permission denied`、`unable to open database file`：查磁盘空间，以及 `~/.agent-wechat/` 的属主与权限；
 - `file is not a database`、`malformed`：库文件坏了。**先别删**：`agent-wechat manual export <文件>` 备份人工数据
   （事实记忆、纠正过的 OCR/ASR 文本，重导恢复不了），再 `purge --index` → `export` → `manual import <文件>`。
@@ -240,10 +241,12 @@ CLI 的 `search` / `semantic` / `retrieve` 同样判定：0 命中且不是「�
 
 1. `sqlite3 ~/.agent-wechat/index.db 'PRAGMA integrity_check;'`（macOS 自带的命令）结果是 `ok` 就是库文件没坏，否则按上面「库文件坏了」那条重建。
    用过 `purge --chat` 的，对 `exclusions.db` 也查一次，坏了按下面「排除清单不可用」那条处理。
-2. 用过 `purge --chat` 的，对每个销毁过的会话预览一次 `agent-wechat purge --chat <会话>`。印着「上次销毁于 …」、下面没说有更早的消息，就没事；
-   没有这一行（当时的排除记录没存住），或说索引里有早于那一刻的消息（旧内容回来过），加 `--yes` 再销毁一次（之后的新消息会一起清掉）。
-   要在下一步之前做：重新销毁过之后，旧内容就不会被全量重扫带回来。
-3. 库文件没坏也可能少了消息：`agent-wechat export --full` 全量重扫一遍补齐，已有的不重复写。
+2. 用过 `purge --chat` 的，先跑 `agent-wechat purge --excluded`（只读，按账号与会话列出还记着的销毁），再对每个销毁过的会话、**带上当时那个账号**
+   预览一次 `agent-wechat purge --chat <会话> --account <账号目录名>`。印着「上次销毁于 …」、下面没说有更早的消息，就没事。
+   说索引里有早于那一刻的消息（旧内容回来过），或者没有这一行、而你确定在这个账号里销毁过它（当时的排除记录没存住），加 `--yes` 再销毁一次
+   （之后的新消息会一起清掉）。`--chat` 只看一个账号，省略 `--account` 就是当前登录的那个：在这个账号里从没销毁过的会话同样没有这一行，
+   不确定就别加 `--yes`。要在下一步之前做：重新销毁过之后，旧内容就不会被全量重扫带回来。
+3. 库文件没坏也可能少了消息：`agent-wechat export --full` 全量重扫一遍补齐，已有的不重复写。有几个账号就各跑一次（加 `--account <账号目录名>`）。
 
 「本地索引还不存在」「本地索引还没有建好」是另一回事：还没导出过，跑一次 `agent-wechat export`。
 
@@ -336,7 +339,7 @@ agent-wechat recent filehelper -n 3           # 端到端读取
 | `degraded` 里有 `semantic_stale`：「向量索引落后于消息库：N 条较新的消息还没有向量…」 | 导出之后没再构建向量（水位线之后还有没扫过的消息），或有内容变更还在重嵌队列里；这些消息关键词搜得到、语义搜不到 | 跑一次 `vector-build`（增量即可）；同步（sync）的向量阶段也会补 |
 | `semantic_ann` 说明里有「近似索引上次构建失败：…」，或 `vector-status` 的 `ann.accounts.<账号>.error` | 上次构建末尾刷新近似索引失败（磁盘满、权限等），原因已脱敏记下 | 按原因修好（多半是数据目录的空间 / 权限）后再跑一次 `vector-build`；成功即清掉这条记录 |
 | `vector-status` 的 `ann.accounts.<账号>.state` | `present` 可用；`stale` 向量变过、等下一次构建；`missing` 还没建；`below_threshold` 向量不到 5 万（不建，也不提示）；`invalid` 元数据坏 / 别的模型或格式 / 大小或 sha256 不对 | `stale` / `missing` / `invalid` 跑一次 `vector-build` 即可；`below_threshold` 不用管 |
-| `semantic` 结果少于 N 条，带 `candidates_capped` / stderr「提示：…」 | 最相近的 4096 条候选（sqlite-vec 上限）大多被过滤掉了，或补取候选用满了约 0.5 秒的耗时预算（提示里说的是哪一种）；后者机器忙时更容易出现，深页可能比空闲时短 | 限定会话（`--contact`）或收窄时间窗；找原话用关键词检索 |
+| `semantic` 结果少于 N 条，带 `candidates_capped` / stderr「提示：…」 | 最相近的 4096 条候选（sqlite-vec 上限）大多被过滤掉了，或补取候选用满了约 0.5 秒的耗时预算（提示里说的是哪一种）；后者机器忙时更容易出现，深页可能比空闲时短 | 限定会话（`--contact`）；找原话用关键词检索。收窄时间窗没有用：时间在取回候选之后才滤 |
 | MCP `semantic_search` 报「offset + limit 最大 4096」 | 想翻到 4096 名之后 | 一次 KNN 取不到那么远：限定会话后再翻，或改用关键词检索 |
 
 ## 9. 同步与健康诊断（`sync` / `doctor`）

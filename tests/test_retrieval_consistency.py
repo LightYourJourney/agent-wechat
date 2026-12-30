@@ -12,12 +12,11 @@
 from __future__ import annotations
 
 import random
-from types import SimpleNamespace
 
 import pytest
 
 from agent_wechat import exclusions, messages, retrieval, search, store, vector
-from helpers import T0, mk_row, requires_usearch
+from helpers import T0, destroy_clock, mk_row, requires_usearch
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -385,7 +384,7 @@ def test_purged_messages_stay_gone_on_every_route_through_rebuilds(monkeypatch):
 
     assert gone_keys <= searched("hybrid")
     # 销毁时刻落在既有消息与 `fresh` 之间
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: T0 + 500))
+    destroy_clock(monkeypatch, T0 + 500)
     # 阶段一：墓碑已提交、删行事务还没提交——三路检索都要自己认墓碑
     with store.open() as con:
         exclusions.add_from_messages(con, ACCT, "wxid_friend02")

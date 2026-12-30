@@ -1,19 +1,13 @@
 """exclusions 模块的单元测试。**不得指向真实 ~/.agent-wechat**（红线同 test_purge.py）。"""
-from types import SimpleNamespace
 
 import pytest
 
 from agent_wechat import exclusions, keys, messages, private, usecases
+from helpers import destroy_clock
 from test_reader_export_pipeline import PW, build_shard
 
 ACCT = "acct_ab12"
 CHAT = "c"
-
-
-def _destroy_clock(monkeypatch, at: int) -> None:
-    """把 `exclusions` 看到的时钟拨到夹具的时间轴上：`add` 立的碑就在 `at` 时刻销毁，
-    `create_time` 晚于它的键是销毁之后的新消息。"""
-    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: at))
 
 
 def _wx_appmsg(tmp_path, monkeypatch, rows):
@@ -133,7 +127,7 @@ def test_excluded_rows_are_never_written_but_watermark_still_advances(tmp_path, 
     """两条一起钉：① 被排除的行不写库；② **水位线照常推进**——跳过写、不跳过水位线，
     否则该会话的增量导出会卡在被排除的那一段反复重扫（spec §5.4 第 1 条）。"""
     from agent_wechat import store
-    _destroy_clock(monkeypatch, 50)
+    destroy_clock(monkeypatch, 50)
     con = store.connect()                      # 走 patch 过的 DB_PATH，不另开路径
     exclusions.add(con, [("a|aaaa|message_0.db|1|100", "a", "aaaa")])
     con.commit()
@@ -190,7 +184,7 @@ def test_watermark_advances_when_the_excluded_row_is_the_batch_max(tmp_path, mon
     （spec §5.4 第 1 条）。
     """
     from agent_wechat import store
-    _destroy_clock(monkeypatch, 50)
+    destroy_clock(monkeypatch, 50)
     con = store.connect()
     exclusions.add(con, [("a|aaaa|message_0.db|2|200", "a", "aaaa")])
     con.commit()
@@ -251,7 +245,7 @@ def test_msg_parts_and_media_refs_intercepts(tmp_path, monkeypatch):
     与 `upsert_batch` 分开钉：三处各写各的 `keep`，改坏一处不会连带另两处变红。
     """
     from agent_wechat import store
-    _destroy_clock(monkeypatch, 101)
+    destroy_clock(monkeypatch, 101)
     con = store.connect()
     exclusions.add(con, [("a|aaaa|message_0.db|1|101", "a", "aaaa")])
     con.commit()
@@ -385,7 +379,7 @@ def test_appmsg_rebuild_progress_reports_written_rows(tmp_path, monkeypatch):
     **判别性**：`progress(parts)` → `[2, 4]`；改成增量 → `[1, 2]`。两者都红。
     """
     from agent_wechat import store
-    _destroy_clock(monkeypatch, 101)    # 第一条的 create_time
+    destroy_clock(monkeypatch, 101)    # 第一条的 create_time
     monkeypatch.setattr(store, "BATCH", 2)          # 攒满 2 条即 flush，好让回调跑起来
     rows = [(i, 100 + i, f"<msg><appmsg><title>t{i}</title><type>5</type></appmsg></msg>")
             for i in (1, 2, 3, 4, 5)]
@@ -471,10 +465,26 @@ def _healthy_index(tmp_path, monkeypatch):
     export.run_export(ACCT)
 
 
-def _corrupt_exclusions():
+def _corrupt_exclusions(how: str = "whole_file"):
+    """把清单弄坏。`data_pages`：文件头、结构与各表的根页都好，只有数据页是零——打开那几步
+    看不出来，查到它才报错；`empty`：0 字节（建到一半被杀），只读入口不建表。"""
+    p = exclusions.path()
+    if how == "data_pages":
+        with exclusions.standalone(create=True) as con:
+            exclusions.add(con, [(f"{ACCT}|{i:032x}|message_0.db|1|1", ACCT, f"{i:032x}")
+                                 for i in range(3000)])
+            con.commit()
+            size = con.execute("PRAGMA exclusions.page_size").fetchone()[0]
+            keep = {1, *(r[0] for r in con.execute("SELECT rootpage FROM exclusions.sqlite_master"))}
+            con.execute("PRAGMA exclusions.wal_checkpoint(TRUNCATE)")
+        raw = p.read_bytes()
+        broken = b"".join(raw[i:i + size] if i // size + 1 in keep else bytes(size)
+                          for i in range(0, len(raw), size))
+    else:
+        broken = b"" if how == "empty" else b"not a database" * 200
     for suf in ("-wal", "-shm", "-journal"):
-        exclusions.path().with_name("exclusions.db" + suf).unlink(missing_ok=True)
-    exclusions.path().write_bytes(b"not a database" * 200)
+        p.with_name("exclusions.db" + suf).unlink(missing_ok=True)
+    p.write_bytes(broken)
 
 
 def _doctor_problems(monkeypatch) -> list[str]:
@@ -497,20 +507,59 @@ def _uses_of_the_index():
             pass
 
     return {"writable": writable, "readonly": readonly,
-            "export": lambda: export.run_export(ACCT),
+            "export": lambda: export.run_export(ACCT, full=True),
             "search": lambda: search.search("分享", account=ACCT)}
 
 
-@pytest.mark.parametrize("use", ["writable", "readonly", "export", "search"])
+@pytest.mark.parametrize("use,how", [
+    ("writable", "whole_file"), ("readonly", "whole_file"),
+    ("export", "whole_file"), ("export", "data_pages"),
+    ("search", "whole_file"), ("search", "data_pages"), ("search", "empty"),
+])
 def test_a_corrupt_exclusions_db_is_named_and_never_blamed_on_the_index(tmp_path, monkeypatch,
-                                                                        use):
+                                                                        use, how):
     from agent_wechat import errors
     _healthy_index(tmp_path, monkeypatch)
-    _corrupt_exclusions()
+    _corrupt_exclusions(how)
     with pytest.raises(errors.IndexUnavailable) as ei:
         _uses_of_the_index()[use]()
     assert str(ei.value).startswith("排除清单不可用：")
     assert "purge --index" not in ei.value.hint and "先别删它" in ei.value.hint
+
+
+@pytest.mark.parametrize("how", ["whole_file", "data_pages"])
+@pytest.mark.parametrize("index_there", [True, False], ids=["with_index", "without_index"])
+@pytest.mark.parametrize("extra", [[], ["--yes"], ["--undo"], ["--undo", "--yes"]],
+                         ids=["preview", "yes", "undo", "undo_yes"])
+def test_purge_chat_names_the_corrupt_exclusions_db(tmp_path, monkeypatch, capsys, how, index_there,
+                                                    extra):
+    """用过销毁的人最先在 `purge --chat` 上撞见它：不许叫人查 index.db、更不许引到 `purge --index`。"""
+    from agent_wechat import cli, store
+    from agent_wechat.usecases import _core
+    _healthy_index(tmp_path, monkeypatch)
+    monkeypatch.setattr(_core.ChatContext, "resolve", lambda self, contact, **k: CHAT)
+    _corrupt_exclusions(how)
+    if not index_there:
+        store.DB_PATH.unlink()
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["purge", "--chat", CHAT, "--account", ACCT, *extra])
+    err = capsys.readouterr().err
+    assert ei.value.code == 1 and "排除清单" in err and "先别删它" in err, err
+    assert "purge --index" not in err and "index.db" not in err, err
+
+
+def test_purge_chat_steps_name_the_corrupt_exclusions_db(tmp_path, monkeypatch):
+    """目标解析之后清单才坏：出计划与核查两步说的也是它。"""
+    from agent_wechat import errors, purge
+    _healthy_index(tmp_path, monkeypatch)
+    targets = [{"account": ACCT, "chat_id": CHAT}]
+    plan = purge.plan_chat(targets)
+    _corrupt_exclusions("data_pages")
+    for step in (lambda: purge.plan_chat(targets), lambda: purge.execute_chat(plan),
+                 lambda: purge.verify_chat(plan)):
+        with pytest.raises(errors.PurgeRefused) as ei:
+            step()
+        assert "排除清单" in str(ei.value) and "purge --index" not in ei.value.hint, ei.value
 
 
 def test_a_corrupt_index_is_not_blamed_on_the_exclusions(tmp_path, monkeypatch):
@@ -522,7 +571,7 @@ def test_a_corrupt_index_is_not_blamed_on_the_exclusions(tmp_path, monkeypatch):
     for use in ("writable", "readonly"):
         with pytest.raises(errors.IndexUnavailable) as ei:
             _uses_of_the_index()[use]()
-        assert "排除清单" not in str(ei.value), use
+        assert "排除清单" not in str(ei.value) and "purge --index" in ei.value.hint, use
 
 
 def test_a_locked_exclusions_db_says_retry_not_corrupt(tmp_path, monkeypatch):

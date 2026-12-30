@@ -113,6 +113,28 @@ def test_git_in_a_test_never_reaches_the_repository_whose_hook_runs_the_suite(tm
     assert git(tree, "ls-files") == before[1]
 
 
+def test_git_in_a_test_ignores_the_users_own_git_config(tmp_path):
+    """全局开着提交签名、装着全局钩子的机器上，用例里的 `git commit` 会跟着失败（conftest 第十一个闸）。"""
+    (tmp_path / ".gitconfig").write_text("[commit]\n\tgpgsign = true\n")
+
+    def seen(env) -> str:
+        return subprocess.run(["git", "config", "--get", "commit.gpgsign"], cwd=tmp_path, capture_output=True,
+                              text=True, env={**env, "HOME": str(tmp_path)}).stdout.strip()
+
+    assert seen(os.environ) == ""
+    # 正对照：没有那道闸时读得到
+    assert seen({k: v for k, v in os.environ.items() if not k.startswith("GIT_")}) == "true"
+
+
+def test_the_callers_own_deny_list_does_not_reach_the_tests():
+    """shell 里 `export AGENT_WECHAT_DENY=…` 的人跑门禁：读取接口没传范围就按它限制，用例会跟着红。"""
+    r = subprocess.run([sys.executable, "-c", "import conftest, os; print(os.environ.get('AGENT_WECHAT_DENY'))"],
+                       cwd=ROOT / "tests", env={**os.environ, "PYTHONPATH": str(ROOT / "src"),
+                                                "AGENT_WECHAT_DENY": "wxid_testacct02"},
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == "None", r.stdout + r.stderr
+
+
 # ---------- 合成 bench 脚本：假 HOME 下跑完不留 ~/.agent-wechat ----------
 
 # 小样本、不带 --check（不比墙钟，免得并行负载下抖）；参数只求把脚本跑通一遍。

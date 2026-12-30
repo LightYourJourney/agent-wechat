@@ -44,19 +44,12 @@ def fts_phrase(q: str) -> str:
     return '"' + q.replace('"', '""') + '"'
 
 
-def _is_structural(msg: str) -> bool:
-    """sqlite 报的是「索引库结构不完整」（可降级），还是别的失败（要翻译/重抛）。"""
-    return "no such table" in msg or "no such column" in msg
-
-
 def _structural_degrade(notes: list[dict], msg: str) -> None:
     """结构不完整 → 追加降级说明；同一能力只记一条（FTS 支路记过之后 LIKE 又撞同一堵墙）。"""
     if any(n["capability"] == "search_fts" for n in notes):
         return
     notes.append({"capability": "search_fts",
-                  "effect": f"索引库结构不完整（{msg}）——已退回 LIKE 兜底；"
-                            "重跑一次导出会自动补齐索引结构（不要为此 purge --index："
-                            "那是数据销毁，会删掉人工编辑的文本与事实记忆）"})
+                  "effect": f"索引库结构不完整（{msg}）——已退回 LIKE 兜底；{store.STRUCTURE_HINT}"})
 
 
 def _body_not_searched(notes: list[dict], msg: str) -> None:
@@ -65,8 +58,7 @@ def _body_not_searched(notes: list[dict], msg: str) -> None:
     notes[:] = [n for n in notes if n["capability"] not in ("search_fts", "search_short")]
     notes.append({"capability": "search_fts",
                   "effect": f"索引库结构不完整（{msg}）——这次没有搜消息正文，0 命中不代表没有；"
-                            "重跑一次导出会自动补齐索引结构（不要为此 purge --index："
-                            "那是数据销毁，会删掉人工编辑的文本与事实记忆）"})
+                            + store.STRUCTURE_HINT})
 
 
 _INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
@@ -197,7 +189,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
                 bulk_interrupted = store.fts_bulk_interrupted(con) > 0
         except sqlite3.DatabaseError as exc:
             msg = str(exc)
-            if _is_structural(msg):
+            if store.is_structural_error(exc):
                 rows = []
                 mode = "like"            # 降级要说出来：不再假报 mode=fts
                 failed = True            # 计数侧不能把这种结构缺失报成「完整」
@@ -222,7 +214,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
         try:
             desynced = _fts_desynced(con)
         except sqlite3.DatabaseError as exc:
-            if not _is_structural(str(exc)):
+            if not store.is_structural_error(exc):
                 raise
             _structural_degrade(notes, str(exc))
             desynced = False
@@ -257,7 +249,7 @@ def _body_route(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
                 f"WHERE {match} AND {w}{order} LIMIT ?", [needle, *args, limit]).fetchall()
         except sqlite3.DatabaseError as exc:
             msg = str(exc)
-            if _is_structural(msg):
+            if store.is_structural_error(exc):
                 rows = []
                 failed = True
                 _body_not_searched(notes, msg)
@@ -449,7 +441,7 @@ def _short_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], lim
         return rows
     except sqlite3.DatabaseError as exc:
         msg = str(exc)
-        if not _is_structural(msg):
+        if not store.is_structural_error(exc):
             raise
         notes.append({"capability": "search_short",
                       "effect": f"索引库结构不完整（短词索引：{msg}）——这次 1–2 字检索已退回"
@@ -469,8 +461,7 @@ def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit
     结构不完整（极老的库、表被手工删）时降级、不报错；其余库侧失败与正文那一路同样翻成项目异常。
     `count_only`（`chat_hit_counts` 用）：只取 `_COUNT_COLUMNS`，不连名册、不排序。
     """
-    # 撤回改的是消息行本身，存量的辅助文本在自愈之前还在表里：这里不给出来
-    w = f"{w} AND m.msg_type NOT IN ({messages.SYSTEM_TYPES_SQL})"
+    w = f"{w} AND {readable.not_revoked()}"        # 撤回了的，存量的辅助文本在自愈之前还在表里
     # CROSS JOIN 钉住连接顺序：先过辅助文本、再按 msg_key 回表。写成普通 JOIN 时 1–2 字（LIKE）
     # 那一支会被规划成「按时间索引扫整张 messages、逐行回查辅助表」（为了省掉排序），等于整表
     # 扫描——20 万行合成库实测每次 150–200 ms，比正文那一路还慢。
@@ -496,7 +487,7 @@ def _aux_rows(con: sqlite3.Connection, q: str, w: str, args: list[object], limit
         return con.execute(sql, params).fetchall()
     except sqlite3.DatabaseError as exc:
         msg = str(exc)
-        if not _is_structural(msg):
+        if not store.is_structural_error(exc):
             raise
         notes.append({"capability": "search_aux",
                       "effect": f"引用原文 / 转发记录的检索表不完整（{msg}）——这部分没有搜；"

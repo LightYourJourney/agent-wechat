@@ -41,8 +41,10 @@ def _need_confirm(contact: str, nc: usecases.NeedConfirm) -> int:
     return 1
 
 
-# 开头读起来就是「我」的名字：`我`、`我: 钱已经转给你了`、前后夹着零宽字符的 `我`（`我们` 不算）
-_READS_LIKE_ME = re.compile(r"^(\W*我)(?!\w)")
+# 开头读起来就是「我」的名字：`我`、`我: 钱已经转给你了`、前后夹着零宽字符的 `我`（`我们` 不算）。
+# 四个韩文填充符显示成空白，Python 却把它们算作 `\w`，单独列出来。
+_BLANK_WORD = "\u115f\u1160\u3164\uffa0"
+_READS_LIKE_ME = re.compile(rf"^((?:\W|[{_BLANK_WORD}])*我)(?![^\W{_BLANK_WORD}])")
 
 
 def _display_name(name: str | None) -> str:
@@ -342,14 +344,21 @@ def _note_skipped(n: int) -> None:
 
 
 def cmd_export(args: argparse.Namespace) -> int:
-    from . import usecases
+    from . import export, usecases
     plan = usecases.export_plan(contact=args.contact, full=args.full, account=args.account,
                                 scope=UNRESTRICTED)
     if isinstance(plan, usecases.NeedConfirm):
         return _need_confirm(args.contact, plan)
 
     # 在飞登记（`purge` 的闸门看得见它）与降级收集都在用例里：这里只打印
-    res = usecases.export_now(plan, progress=_progress("  已写入 {} 行…"))
+    done = export.ExportResult()
+    try:
+        res = usecases.export_now(plan, out=done, progress=_progress("  已写入 {} 行…"))
+    except BaseException:                   # 含 Ctrl-C：前面几批已经提交，不说会以为白跑了
+        _render_degradations(usecases.degradations_of(done.drift, done.source_notes))
+        if done.rows:
+            print(f"提示：停下之前已写入 {done.rows} 行，都在索引里；重跑不会重复写", file=sys.stderr)
+        raise
     if res.skipped:
         _note_skipped(res.skipped)
     print(f"完成：本轮 {res.rows} 行；索引总量 {res.counts}")
@@ -385,28 +394,28 @@ def _render_index_note(account: str | None) -> None:
         print(f"提示：{note['hint']}", file=sys.stderr)
 
 
+def _note_more(shown: int, cap: int) -> None:
+    """后面还有没印出来的命中（用例多取一条探过，印满 `-n` 的上限 `cap` 时也答得出）。"""
+    advice = f"-n 最多 {cap}，缩小范围再查" if shown >= cap else "加大 -n 或缩小范围"
+    print(f"提示：后面还有，{advice}", file=sys.stderr)
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     from . import usecases
-    bounds = usecases.retrieve.LIMIT_HISTORY
-    n = usecases.clamp_limit(args.n, bounds)
-    probe = 1 if n < bounds[1] else 0        # 多取一条只为知道后面还有没有；到上限就探不了
-    res = usecases.search_history(args.query, contact=args.contact, limit=n + probe,
+    res = usecases.search_history(args.query, contact=args.contact, limit=args.n,
                                   account=args.account, scope=UNRESTRICTED)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(args.contact, res)
-    hits = res["hits"][:n]
-    print(f"mode={res['mode']} total={len(hits)}")
-    for h in hits:
+    print(f"mode={res['mode']} total={res['total']}")
+    for h in res["hits"]:
         who = "我" if h["is_self"] else _display_name(h["sender_name"] or h["sender_id"] or "?")
         content = chat_text.one_line(h["content"])
         print(f"  [{h['ts']}] {chat_text.one_line(h['chat_id'])} {who}: {_shorten(content, 120)}"
               f"{_matched_suffix(h)}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
-    if len(res["hits"]) > n:
-        print("提示：后面还有，加大 -n 或缩小范围", file=sys.stderr)
-    elif not probe and len(hits) == n:
-        print(f"提示：-n 最多 {n}，可能还有；缩小范围再查", file=sys.stderr)
-    if not hits:
+    if res.get("more"):
+        _note_more(res["total"], usecases.retrieve.LIMIT_HISTORY[1])
+    if not res["hits"]:
         _render_index_note(args.account)
     return 0
 
@@ -495,7 +504,7 @@ def cmd_derived(args: argparse.Namespace) -> int:
                                      chat_id=args.chat, limit=args.limit,
                                      scope=UNRESTRICTED)
     elif args.derived_cmd == "show":
-        res = derived.get_derived(args.derivation_id)
+        res = derived.get_derived(args.derivation_id, scope=UNRESTRICTED)
     elif args.derived_cmd == "edit":
         res = derived.edit_derived(args.derivation_id, args.text)
     else:
@@ -513,9 +522,10 @@ def cmd_memory(args: argparse.Namespace) -> int:
                                 evidence=[k.strip() for k in args.evidence.split(",") if k.strip()],
                                 chat_id=args.chat, note=args.note)
     elif args.memory_cmd == "list":
-        res = derived.list_claims(args.account, status=args.status, limit=args.limit)
+        res = derived.list_claims(args.account, status=args.status, limit=args.limit,
+                                  scope=UNRESTRICTED)
     elif args.memory_cmd == "show":
-        res = derived.get_claim(args.claim_id)
+        res = derived.get_claim(args.claim_id, scope=UNRESTRICTED)
     elif args.memory_cmd == "delete":
         # 与 show / confirm 同一口径：找不到就是错误（exit 1），不回 `{"deleted": false}` + 退 0
         # ——这是硬删除，id 打错时用户必须知道什么都没删。
@@ -679,12 +689,8 @@ def cmd_semantic(args: argparse.Namespace) -> int:
         print(f"  [{h['ts']}] {chat_text.one_line(h['chat_id'])} {who}: {_shorten(content, 120)}"
               f"  distance={h['distance']:.4f}{_gone_suffix(h)}")
     _render_degradations(res["degraded"])
-    # 「后面还有没有」用例已经多取一条探过（`next_offset`），到 -n 上限时也探得出
     if res.get("next_offset") is not None:
-        cap = usecases.LIMIT_SEMANTIC[1]
-        advice = (f"-n 最多 {cap}，缩小范围再查" if len(res["hits"]) >= cap
-                  else "加大 -n 或缩小范围")
-        print(f"提示：后面还有，{advice}", file=sys.stderr)
+        _note_more(res["total"], usecases.LIMIT_SEMANTIC[1])
     if not res["hits"]:
         _render_index_note(args.account)    # 先说「为什么空」，再接下面各条既有提示
     if res.get("hint") == vector.SEMANTIC_CHAT_EMPTY_HINT:
@@ -941,13 +947,12 @@ def _human_size(n: int) -> str:
 def _exclusion_count() -> tuple[tuple[int, int] | None, str | None]:
     """排除清单（`exclusions.db`）的（消息条数，会话个数），以及**它到底读没读成**。**绝不抛**。
 
-    返回 `(计数, 读不出来的原因)`，三种组合各有各的含义、**不许合并**（M-6）：
-    · `(None, None)` —— 清单文件不在。这是**常态**：`store.connect()` 每次都会把它建出来，
-      所以「空清单」与「没清单」对用户是同一件事——没有任何东西失效，不必出声；
-    · `((n, m), None)` —— 读到 n 条消息、m 个会话（只记了销毁时刻的会话 n 里没有、m 里有）；
-    · `(None, 原因)` —— **判不出来**（损坏 / 权限 / 被占）。它与上面那条正相反：用户此刻
-      最需要知道的是「**无法确认排除还在不在生效**」——不说，`--index`/`--all` 两条路都会
-      静默给出一个「看起来没问题」的输出。
+    返回 `(计数, 读不出来的原因)`，两种含义正相反、**不许合并**（M-6）：
+    · `((n, m), None)` —— 读到 n 条消息、m 个会话（只记了销毁时刻的会话 n 里没有、m 里有）。
+      没有清单与空清单都是 `(0, 0)`：没有任何东西失效，不必出声；
+    · `(None, 原因)` —— **判不出来**（损坏 / 权限 / 被占）：用户此刻最需要知道的是
+      「**无法确认排除还在不在生效**」——不说，`--index`/`--all` 两条路都会静默给出一个
+      「看起来没问题」的输出。
 
     **刻意不走 `store.open()`**：那条路会 `private.ensure_home_dirs()` 再把整个索引 schema
     建出来，于是 `purge --index` 刚删掉的 index.db、`purge --all` 刚删掉的整个数据目录都会被
@@ -960,16 +965,9 @@ def _exclusion_count() -> tuple[tuple[int, int] | None, str | None]:
     `cli._cmd_purge_excluded`（`--excluded`）、`purge.undo_chat`（`--undo`）、
     `usecases.purge_chat_targets`——同一条配方写两遍，迟早会漂成两种。
     （`purge.plan_chat` **不**在其中：它走 `purge._open_index()`，即 `store.open()`。）
-
-    **「文件不在」仍先判一次**：`standalone()` 对缺失文件给的是空表，读出来是 0 条，于是
-    `(None, None)` 会塌进 `((0, 0), None)`。两者在 `--index` 那条路上**不同义**——执行末尾
-    「排除清单保留：N 条」判的是 `ex_count is not None`，把哨兵丢了就会对着一份不存在的
-    清单说「保留 0 条、重建索引后仍生效」。
     """
-    from . import exclusions, store, strictfs
+    from . import exclusions, store
     try:
-        if not strictfs.exists(exclusions.path_for(store.DB_PATH)):   # 哨兵：缺失不是 0 条（见 docstring 末段）
-            return None, None
         with exclusions.standalone(store.DB_PATH, readonly=True) as con:
             return (exclusions.count(con), exclusions.count_chats(con)), None
     except Exception as exc:
@@ -1086,7 +1084,7 @@ def cmd_purge(args: argparse.Namespace) -> int:
                 # 条数缺了，但「它没了 ⇒ 被删内容会回来」这条后果照样成立，不能因为数不出
                 # 条数就不说（M-6）。
                 print("排除清单已随之删除（条数读不出来）——被删内容下次导出会回来。")
-        elif ex_count is not None:
+        elif ex_count and ex_count[1]:
             print(f"排除清单保留：{ex_count[0]} 条、{ex_count[1]} 个会话（exclusions.db），"
                   "重建索引后仍生效。")
     # EA-029：退出码**读核查**，与会话轴（`_cmd_purge_chat` 的
@@ -1431,8 +1429,9 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
         if res.destroyed_at is not None:
             tail = (f"；{'已记下销毁时刻' if done else '上次销毁于'} {exclusions.when_text(res.destroyed_at)}，"
                     "那之前的消息不会再被导入（要解除请加 --undo）。")
-        elif done:
-            tail = "。没有建立排除：数据目录还不存在。"
+        elif res.no_home:
+            tail = (("。没有建立排除" if done else "；加 --yes 也不会建立排除")
+                    + "：数据目录还不存在，先运行一次 `agent-wechat bootstrap`。")
         elif res.left or res.unknown:
             tail = "。"                       # 导出物还在，`--yes` 会被挡住：不说它会记下什么
         else:
@@ -1455,7 +1454,8 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
             # 的缺陷形态（EA-029：部分失败退 1）。
             raise errors.PurgeRefused(
                 "未删除任何文件：该会话的导出物还在盘上（或判不出来，见上）",
-                hint="先重跑 export 把索引建回来再 purge --chat，或手工删除那个目录")
+                hint=("先重跑 export 把索引建回来再 purge --chat，或手工删除那个目录" if res.left
+                      else "按上面说的处理好，再重跑同一条命令"))
         if res.residue:
             print("核查：仍有指名该会话的痕迹：" + "；".join(res.residue), file=sys.stderr)
         return 0 if res.ok else 1

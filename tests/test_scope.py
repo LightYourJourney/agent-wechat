@@ -70,6 +70,8 @@ def wx(tmp_path, monkeypatch):
                 " engine, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                 (f"{_key(chat, 2)}|ocr", _key(chat, 2), ACCT, chat, "ocr", f"{QUERY}的截图",
                  "fake", "auto", T0))
+    for chat in (VISIBLE, HIDDEN):
+        derived.add_claim(ACCT, f"{QUERY}定在周六", evidence=[_key(chat, 1)])
     con = vector.connect()
     try:
         vector.build_index(accounts=[ACCT], embedder=FakeEmbedder())
@@ -156,6 +158,11 @@ def _chats_in_index(**kw) -> str:
         return repr(store.chats_in_index(con, ACCT, **kw))
 
 
+def _claim_of(chat: str) -> str:
+    return next(c["claim_id"] for c in derived.list_claims(ACCT, scope=UNRESTRICTED)["items"]
+                if c["chat_id"] == chat)
+
+
 def _delete_derived(**kw) -> str:
     return repr(derived.delete_derived(f"{_key(HIDDEN, 2)}|ocr", **kw))
 
@@ -186,6 +193,10 @@ REFUSED = {
                  errors.ScopeDenied, "乙"),
     "derived.list_derived(chat)": (lambda mp, **kw: repr(derived.list_derived(
         ACCT, chat=HIDDEN, **kw)), errors.ScopeDenied, HIDDEN),
+    "derived.get_derived": (lambda mp, **kw: repr(derived.get_derived(
+        f"{_key(HIDDEN, 2)}|ocr", **kw)), errors.ScopeDenied, "截图"),
+    "derived.get_claim": (lambda mp, **kw: repr(derived.get_claim(_claim_of(HIDDEN), **kw)),
+                          errors.ScopeDenied, "定在周六"),
     "derived.delete_derived": (lambda mp, **kw: _delete_derived(**kw),
                                errors.ScopeDenied, "deleted"),
 }
@@ -218,6 +229,7 @@ HIDDEN_FROM = {
         QUERY, account=ACCT, **kw)), HIDDEN),
     "derived.search_derived(chat_id)": (lambda **kw: repr(derived.search_derived(
         QUERY, account=ACCT, chat_id=HIDDEN, **kw)), HIDDEN),
+    "derived.list_claims": (lambda **kw: repr(derived.list_claims(ACCT, **kw)), HIDDEN),
     "vector.semantic_search": (_vector_search, HIDDEN),
     "vector.semantic_search(chat_id)": (lambda **kw: _vector_search(HIDDEN, **kw), HIDDEN),
     "store.chats_in_index": (_chats_in_index, HIDDEN),
@@ -229,6 +241,34 @@ def test_forgetting_the_scope_still_hides(wx, name):
     call, mark = HIDDEN_FROM[name]
     assert mark not in call()
     assert mark in call(scope=UNRESTRICTED)                   # 正对照
+
+
+def test_claims_of_a_denied_chat_do_not_count_either(wx):
+    assert derived.list_claims(ACCT)["total"] == 1
+    assert derived.list_claims(ACCT, scope=UNRESTRICTED)["total"] == 2
+
+
+def test_a_claim_tied_to_no_chat_is_listed(wx):
+    """表里允许 `chat_id` 为空：按编号取得到，列表也要列出来。"""
+    with store.open() as con:
+        con.execute("UPDATE fact_claim SET chat_id=NULL WHERE chat_id=?", (VISIBLE,))
+    page = derived.list_claims(ACCT)
+    assert page["total"] == 1 and HIDDEN not in repr(page)
+    assert derived.get_claim(page["items"][0]["claim_id"])["chat_id"] is None
+
+
+def test_writing_a_claim_still_echoes_what_was_written(wx):
+    """范围只管读：记一条、改状态都照常交回那一条，不会写完了再报「不在读取范围内」。"""
+    c = derived.add_claim(ACCT, "周六出发", evidence=[_key(HIDDEN, 1)])
+    assert c["claim"] == "周六出发"
+    assert derived.set_claim_status(c["claim_id"], "confirmed")["status"] == "confirmed"
+
+
+@pytest.mark.parametrize("contact", [HIDDEN, f"md5:{md5(HIDDEN)}"])
+def test_naming_a_denied_chat_by_id_can_still_export_it(wx, contact):
+    """`export_full_history` 只写本地索引：直接给 id 时不受名单约束（TOOLS「通用约定」）。"""
+    plan = usecases.export_plan(contact, account=ACCT)
+    assert isinstance(plan, usecases.ExportPlan) and messages.chat_md5(plan.chat_id) == md5(HIDDEN)
 
 
 # ---------------------------------------------------------------- 接口形状
@@ -252,6 +292,14 @@ def test_every_read_usecase_takes_a_scope():
     assert {n for n, p in with_chat.items() if "scope" not in p} == set(NO_SCOPE)
 
 
+def test_every_read_of_derived_text_and_claims_takes_a_scope():
+    reads = {name: inspect.signature(fn).parameters
+             for name, fn in inspect.getmembers(derived, inspect.isfunction)
+             if fn.__module__ == derived.__name__ and name.startswith(("get_", "list_", "search_"))}
+    assert set(reads) >= {"get_derived", "list_derived", "search_derived", "get_claim", "list_claims"}
+    assert [n for n, p in reads.items() if "scope" not in p] == []
+
+
 # ---------------------------------------------------------------- 入口
 
 def _cli(capsys, *argv) -> str:
@@ -271,7 +319,9 @@ CLI_UNRESTRICTED = {
     "semantic": (["semantic", QUERY], HIDDEN),
     "derived list": (["derived", "list", "--chat", HIDDEN], HIDDEN),
     "derived search": (["derived", "search", QUERY], HIDDEN),
+    "derived show": (["derived", "show", f"{_key(HIDDEN, 2)}|ocr"], HIDDEN),
     "derived delete": (["derived", "delete", f"{_key(HIDDEN, 2)}|ocr"], "deleted"),
+    "memory list": (["memory", "list"], HIDDEN),
     "media export": (["media", "export", "--chat", HIDDEN, "--kinds", "image"], HIDDEN),
     "media locate": (["media", "locate", "--chat", HIDDEN], HIDDEN),
     "moments export": (["moments", "export", "--chat", HIDDEN], "已导出 1 条动态"),
@@ -282,8 +332,12 @@ CLI_UNRESTRICTED = {
 @pytest.mark.parametrize("name", list(CLI_UNRESTRICTED))
 def test_cli_commands_are_not_scoped(wx, capsys, name):
     argv, seen = CLI_UNRESTRICTED[name]
-    account = [] if name == "derived delete" else ["--account", ACCT]   # 它按 derivation_id 定位
-    assert seen in _cli(capsys, *argv, *account)
+    by_id = name in ("derived show", "derived delete")               # 按 derivation_id 定位，不带账号
+    assert seen in _cli(capsys, *argv, *([] if by_id else ["--account", ACCT]))
+
+
+def test_cli_memory_show_is_not_scoped(wx, capsys):
+    assert HIDDEN in _cli(capsys, "memory", "show", _claim_of(HIDDEN))
 
 
 def test_cli_retrieve_and_context_stay_scoped(wx, capsys):

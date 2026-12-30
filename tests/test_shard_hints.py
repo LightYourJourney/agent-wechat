@@ -102,7 +102,6 @@ def test_a_shard_without_the_chat_is_persisted_as_null(tmp_path):
     assert "Infinity" not in raw and "null" in raw
 
     second = shard_hints.ShardHints()
-    second.look(shard, "d" * 32, 1)                      # 有限的上界才读盘
     assert _knows(second, shard, "d" * 32, INF)
 
 

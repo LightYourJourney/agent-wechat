@@ -15,6 +15,7 @@ from agent_wechat.usecases import _core, foreground
 from agent_wechat.usecases import chat as uc_chat
 from helpers import mk_row
 from test_chat_export import _MSG_SQL, build_chat_wx
+from test_exclusions import _corrupt_exclusions
 from test_migrations import _legacy_db
 from test_retrieval import TopicEmbedder
 
@@ -89,7 +90,7 @@ def _files(root: pathlib.Path) -> set[str]:
 
 
 class _Broken:
-    """真实连接外面套一层：指定的方法抛错并记数，其余原样转给真实连接。"""
+    """真实连接外面套一层：指定的方法抛错并记数，其余原样转给真实连接。开事务那句照常执行，坏在事务里头。"""
 
     def __init__(self, con, hits: list, exc: BaseException, fail: tuple[str, ...]):
         self._con, self._hits, self._exc, self._fail = con, hits, exc, fail
@@ -97,6 +98,8 @@ class _Broken:
     def __getattr__(self, name):
         if name in self._fail:
             def boom(*a, **k):
+                if a[:1] == ("BEGIN IMMEDIATE",):
+                    return self._con.execute(*a, **k)
                 self._hits.append((name, a[:1]))
                 raise self._exc
             return boom
@@ -191,7 +194,7 @@ def test_write_paths_keep_their_own_opening_for_a_missing_main_table():
 
 def _export_now(monkeypatch):
     monkeypatch.setattr(foreground.uc_chat, "run_export_plan",
-                        lambda plan, progress: (SimpleNamespace(rows=0, skipped=0), ()))
+                        lambda plan, **k: (SimpleNamespace(rows=0, skipped=0), ()))
     return foreground.export_now(SimpleNamespace(account=ACCT, chat_id=None),
                                  progress=lambda n: None)
 
@@ -268,6 +271,16 @@ def test_semantic_search_keeps_its_vector_error(home, monkeypatch):
     assert hits
 
 
+def test_semantic_search_names_a_corrupt_exclusions_db(home, monkeypatch):
+    """语义一路也读排除清单：它坏了时重建向量索引没有用。"""
+    _seed()
+    _corrupt_exclusions("data_pages")                 # 打开时看不出来的那种坏法
+    hits = _break(monkeypatch)
+    with pytest.raises(errors.IndexUnavailable, match="排除清单不可用") as ei:
+        vector.semantic_search("爬山", account=ACCT)
+    assert hits and "先别删它" in ei.value.hint
+
+
 def test_semantic_search_never_creates_the_index(home):
     with pytest.raises(errors.IndexMissing):
         vector.semantic_search("爬山", account=ACCT)
@@ -308,19 +321,34 @@ WRITERS = {
 }
 
 
+def _says_redacted(ei, hits, what: str) -> None:
+    assert hits, "注入的故障没有打到"
+    text = json.dumps(errors.to_payload(ei.value), ensure_ascii=False) + str(ei.value)
+    assert str(ei.value).startswith(f"{what}：disk I/O error"), text
+    assert SECRET not in text and "ab" * 16 not in text, text
+
+
+@pytest.mark.parametrize("step", ["execute", "commit"])
 @pytest.mark.parametrize("name", list(WRITERS))
-def test_derived_write_errors_are_redacted(home, monkeypatch, name):
+def test_derived_write_errors_are_redacted(home, monkeypatch, name, step):
     _seed()
     setup, write = WRITERS[name]
     ident = setup()
     exc = sqlite3.OperationalError(f"disk I/O error {RAW_KEY} {SECRET}")
-    hits = _break(monkeypatch, exc, fail=("commit",))
+    hits = _break(monkeypatch, exc, fail=(step,))
     with pytest.raises(errors.IndexUnavailable) as ei:
         write(ident)
-    assert hits, "注入的故障没有打到"
-    text = json.dumps(errors.to_payload(ei.value), ensure_ascii=False) + str(ei.value)
-    assert str(ei.value).startswith("派生数据写不进去：disk I/O error"), text
-    assert SECRET not in text and "ab" * 16 not in text, text
+    _says_redacted(ei, hits, "派生数据写不进去")
+
+
+def test_appmsg_backfill_write_errors_are_redacted(home, monkeypatch):
+    _seed()
+    monkeypatch.setattr(_core, "ChatContext", lambda *a, **k: SimpleNamespace(account=ACCT))
+    exc = sqlite3.OperationalError(f"disk I/O error {RAW_KEY} {SECRET}")
+    hits = _break(monkeypatch, exc)
+    with pytest.raises(errors.IndexUnavailable) as ei:
+        usecases.appmsg_rebuild_parts(ACCT)
+    _says_redacted(ei, hits, "appmsg 回填写不进去")
 
 
 # ---------------------------------------------------------------- CLI 读命令
@@ -361,6 +389,8 @@ def test_cli_read_commands_never_migrate(home, monkeypatch, capsys, name):
     monkeypatch.setattr(_core.ChatContext, "resolve", lambda self, contact, **k: CHAT)
     code, err = _run_cli(name, ACCT, capsys)
     assert code in (0, 1) and "Traceback" not in err and "本地索引还不存在" not in err, err
+    if "no such " in err:                             # 旧结构读不了：跑一次导出就好，不是索引坏了
+        assert "重跑一次导出会自动补齐索引结构" in err and "确认要重建索引" not in err, err
     assert _version(store.DB_PATH) == 1 and "source_gone_at" not in _columns(store.DB_PATH)
 
 
@@ -410,6 +440,14 @@ def test_chat_export_still_upgrades_an_old_index(home, tmp_path, monkeypatch):
     res = usecases.chat_export(chat, account=acct)
     assert _version(store.DB_PATH) == store.SCHEMA_VERSION
     assert res.files and "第一条旧消息" in pathlib.Path(res.files[0]).read_text(encoding="utf-8")
+
+
+def test_media_export_still_upgrades_an_old_index(home, monkeypatch):
+    """视频与贴纸按索引认归属，走的是可写打开：旧库第一次用到时照样升级。"""
+    _old_index(store.DB_PATH)
+    monkeypatch.setattr(_core.ChatContext, "resolve", lambda self, contact, **k: CHAT)
+    usecases.media_export(CHAT, kinds=["video"], account=ACCT)
+    assert _version(store.DB_PATH) == store.SCHEMA_VERSION
 
 
 def test_hybrid_survives_a_broken_vec_extension(home, monkeypatch):

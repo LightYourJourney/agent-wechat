@@ -8,15 +8,13 @@ import datetime as dt
 import fcntl
 import hashlib
 import pathlib
-import shutil
-from types import SimpleNamespace
 
 import pytest
 
 from agent_wechat import (derived, errors, exclusions, media, messages, private, retention,
                           retrieval, store)
 from agent_wechat.scope import ReadScope
-from helpers import acct_root
+from helpers import acct_root, disk_free
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -354,19 +352,10 @@ def test_ingest_requires_an_explicit_chat_or_all(tmp_path, monkeypatch):
                           asr=FakeAsr())["counts"] == {"ocr": 1, "asr": 1}
 
 
-def _disk_free(monkeypatch, free: int | None) -> None:
-    """桩磁盘可用空间；None = 探测本身失败。"""
-    def usage(_path):
-        if free is None:
-            raise OSError("statvfs failed")
-        return SimpleNamespace(total=1 << 40, used=0, free=free)
-    monkeypatch.setattr(shutil, "disk_usage", usage)
-
-
 @pytest.mark.parametrize("free", [0, 4096])
 def test_disk_low_stops_ingest(tmp_path, monkeypatch, free):
     _env(tmp_path, monkeypatch)
-    _disk_free(monkeypatch, free)
+    disk_free(monkeypatch, free)
     with pytest.raises(errors.HomeUnavailable, match="磁盘可用空间不足"):
         derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr())
 
@@ -374,7 +363,7 @@ def test_disk_low_stops_ingest(tmp_path, monkeypatch, free):
 def test_unknown_free_space_is_not_reported_as_disk_full(tmp_path, monkeypatch):
     """探测失败是「未知」：与 sync 同口径放行，不报「不足 50 MB」。"""
     _env(tmp_path, monkeypatch)
-    _disk_free(monkeypatch, None)
+    disk_free(monkeypatch, None)
     assert derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr())["counts"]
 
 
@@ -627,6 +616,26 @@ def test_derived_listing_reports_the_real_total_under_every_filter(tmp_path, mon
     assert listed(chat=CHAT, kind="ocr", status="auto") == (5, 2, True)
     assert listed(kind="asr") == (1, 1, False)
     assert "truncated" not in derived.list_derived(ACCT, scope=ReadScope((denied,)), kind="asr")
+
+
+@pytest.mark.parametrize("query", ["发票抬头", "发票"], ids=["fts", "like"])
+def test_derived_search_says_when_there_is_more(tmp_path, monkeypatch, query):
+    """与 `derived list` 同一个记号：只看 `total` 的话，默认 20 条会被读成「一共 20 条」。"""
+    _env(tmp_path, monkeypatch)
+    with store.open() as con:
+        rows = [_row(100 + i, messages.TYPE_IMAGE, "[图片]") for i in range(3)]
+        store.upsert_batch(con, rows)
+        con.executemany(
+            "INSERT INTO derived_text(derivation_id, msg_key, account, chat_id, kind, text, engine,"
+            " created_at) VALUES (?,?,?,?, 'ocr', '发票抬头', 'e', 1)",
+            [(f"{r['msg_key']}|ocr", r["msg_key"], ACCT, CHAT) for r in rows])
+
+    def found(limit):
+        res = derived.search_derived(query, account=ACCT, limit=limit)
+        assert res["total"] == len(res["hits"])
+        return res["total"], res.get("truncated", False)
+
+    assert [found(n) for n in (2, 3, 4)] == [(2, True), (3, False), (3, False)]
 
 
 # ---------------------------------------------------------------- 撤回之后：搜不到，数据留着
