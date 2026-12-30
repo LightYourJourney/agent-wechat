@@ -29,7 +29,7 @@ import time
 import uuid
 from typing import Callable, Iterator
 
-from . import errors, private
+from . import errors, private, strictfs
 
 # 孤儿任务的失败文案：上次进程退出时还在 running，说明它已经死了。不得新增
 # `interrupted` 状态值——TOOLS.md §5 已把枚举发布为 running/done/failed 三值。
@@ -103,6 +103,12 @@ def quarantine_file() -> pathlib.Path:
     """读不出来的注册表被改名留底的位置。**调用时求值**（同 `lock_file`）。它在时销毁类拒绝
     （见 `registry_unreadable`）；确认没有任务在跑后手工删除即解除。"""
     return TASKS_FILE.with_name(TASKS_FILE.name + ".unreadable")
+
+
+def quarantined() -> bool:
+    """留底还在吗。只看名字：注册表本来是条链接时留底也是链接，它指向的地方进不去、甚至已经不在，都算在。
+    数据目录进不去时这里答「不在」，不要紧：那时同目录的 `tasks.json` 也读不了，销毁类照样拒绝。"""
+    return os.path.lexists(quarantine_file())
 
 
 def _harvest(rec: dict, now: int) -> dict:
@@ -300,7 +306,7 @@ def registry_unreadable() -> errors.PurgeRefused:
     （那是给非销毁类用的：坏文件不能让注册表整体不可用）。非销毁登记遇到坏文件会把它改名留底
     （`quarantine_file`）后继续——那一刻别的进程的记录已经看不见了，所以留底在时同样拒绝，
     直到人确认没有任务在跑、删掉留底。hint 给恢复步骤。"""
-    bad = [p for p in (TASKS_FILE, quarantine_file()) if p.exists()]
+    bad = [p for p in (TASKS_FILE, quarantine_file()) if os.path.lexists(p)]
     files = "、".join(str(p) for p in bad) or str(TASKS_FILE)
     return errors.PurgeRefused(
         f"任务注册表读不出来（损坏或权限不足，或曾损坏而留有未处理的留底）：{files}——"
@@ -406,7 +412,7 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
            "started_at": now, "updated_at": now, "error": None, "pid": os.getpid(), **fields}
     with _lock, _file_lock():
         readable = _load_locked()
-        if kind in PURGE_KINDS and (not readable or quarantine_file().exists()):
+        if kind in PURGE_KINDS and (not readable or quarantined()):
             # 销毁类 fail closed：不拿内存视图覆写坏文件（那会抹掉别的进程的在飞记录），也不登记
             raise registry_unreadable()
         _refuse_during_purge_locked(kind)
@@ -437,9 +443,9 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
                 _tasks.pop(task_id, None)
             # `purge --all` 删空了 HOME_DIR 后再退出 claim：不要因为释放记录把刚删的目录与
             # tasks.json / tasks.json.lock 重建回来。
-            if private.HOME_DIR.exists() and TASKS_FILE.exists():
+            if strictfs.exists(private.HOME_DIR) and strictfs.exists(TASKS_FILE):
                 with _lock, _file_lock():
-                    if private.HOME_DIR.exists() and TASKS_FILE.exists():
+                    if strictfs.exists(private.HOME_DIR) and strictfs.exists(TASKS_FILE):
                         _load_locked()
                         _tasks.pop(task_id, None)
                         _persist_locked({}, frozenset({task_id}))
@@ -546,12 +552,12 @@ def flush_unsaved() -> None:
     if not _unsaved:
         return
     with contextlib.suppress(OSError, errors.AgentWeChatError):
-        # 数据目录进不去时 `exists()` 自己就抛裸 `PermissionError`，要一起接住
-        if not TASKS_FILE.exists():
+        # 数据目录进不去时 `strictfs.exists` 自己就抛，要一起接住
+        if not strictfs.exists(TASKS_FILE):
             return
         with _lock, _file_lock(create=False):
             # 锁外那次 exists() 与这里之间 purge --all 可能刚删完：进锁后再看一次
-            if not TASKS_FILE.exists():
+            if not strictfs.exists(TASKS_FILE):
                 return
             _load_locked()
             # 记录已不在注册表里（被修剪 / forget，或属于别的注册表文件）的终态无处可盖：清掉，
@@ -606,7 +612,7 @@ def forget(match: Callable[[dict], bool]) -> int:
     残留由调用方的核查去报。
     """
     global _tasks
-    if not TASKS_FILE.exists():
+    if not strictfs.exists(TASKS_FILE):
         return 0
     with _lock, _file_lock():
         disk = snapshot()
@@ -633,7 +639,7 @@ def running(*, strict: bool = False) -> list[dict]:
     """
     flush_unsaved()
     with _lock:
-        if strict and (not _load_locked() or quarantine_file().exists()):
+        if strict and (not _load_locked() or quarantined()):
             raise registry_unreadable()
         if not strict:
             _load_locked()

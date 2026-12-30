@@ -260,7 +260,7 @@ def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> di
     who = account or current
     try:
         out["key"]["cached"] = (keys.load_cached_hex(private.bare_wxid(who)) is not None
-                                if who else keys.CACHE_FILE.exists())
+                                if who else strictfs.exists(keys.CACHE_FILE))
     except (OSError, errors.AgentWeChatError) as exc:
         out["problems"].append(f"密钥缓存读不了：{exc}")
     # 解密后端（Phase 02）：进程内是默认；回退到 CLI 时没有 sqlcipher 命令就什么都读不了
@@ -296,11 +296,7 @@ def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> di
             "running": sum(1 for r in recs.values() if r.get("status") == "running"),
             "failed": sum(1 for r in recs.values() if r.get("status") == "failed"),
         }
-    # 进不去时 `exists()` 抛裸异常；那一情形上面已经记过问题
-    quarantined = False
-    with contextlib.suppress(OSError):
-        quarantined = tasks.quarantine_file().exists()
-    if quarantined:
+    if tasks.quarantined():
         out["problems"].append(
             f"任务注册表曾损坏、已改名留底：{tasks.quarantine_file()}（确认没有任务在跑后删除它；"
             "它在时 purge 拒绝执行）")

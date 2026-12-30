@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import pathlib
 import threading
 import time
@@ -58,7 +59,7 @@ def _file_epoch(data: object) -> int:
 def _dir_writable() -> bool:
     """能不能落提示文件：数据目录在（不建它：purge --all 之后不许建回来），且不在微信容器里
     （`ensure_home_dirs` 的容器红线；读消息这条路径上没有别处会过那道闸）。"""
-    return (private.HOME_DIR.is_dir() and not private._write_gate_refuses(private.HOME_DIR)
+    return (os.path.isdir(private.HOME_DIR) and not private._write_gate_refuses(private.HOME_DIR)
             and not private._write_gate_refuses(lock_path()))
 
 

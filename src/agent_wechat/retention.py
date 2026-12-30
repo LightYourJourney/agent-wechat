@@ -29,7 +29,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from . import derived, errors, exclusions, messages, private, store, tasks
+from . import derived, errors, exclusions, messages, private, store, strictfs, tasks
 
 # ---------------------------------------------------------------- 分类
 
@@ -387,9 +387,13 @@ def export_manual(dest: str | pathlib.Path, *,
     if os.path.lexists(dest):
         raise errors.ManualBackupError(
             f"目标已存在，拒绝覆盖：{dest}", hint="换一个文件名，或确认不再需要后手工删除旧备份")
-    if not dest.parent.is_dir():
-        raise errors.ManualBackupError(f"目标目录不存在：{dest.parent}",
-                                       hint="先创建该目录，或换一个路径")
+    try:
+        if not strictfs.is_dir(dest.parent):
+            raise errors.ManualBackupError(f"目标目录不存在：{dest.parent}",
+                                           hint="先创建该目录，或换一个路径")
+    except OSError as exc:
+        raise errors.ManualBackupError(f"目标目录进不去：{dest.parent}",
+                                       hint=f"{exc}；检查它与上级目录的权限，或换一个路径") from exc
     db = pathlib.Path(db_path or store.DB_PATH)
     if not (os.path.islink(db) or store.index_exists(db)):   # 进不去要如实报，不能答「没有」
         raise errors.ManualBackupError("本地索引不存在：没有人工数据可导出",

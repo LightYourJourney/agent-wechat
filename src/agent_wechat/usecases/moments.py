@@ -7,7 +7,7 @@ import pathlib
 import time
 from typing import TYPE_CHECKING
 
-from .. import artifacts, errors, private
+from .. import artifacts, errors, private, strictfs
 from ..scope import ReadScope
 from . import _core
 from ._core import NeedConfirm, in_flight, validate_months
@@ -131,7 +131,7 @@ def _keep_old_page(index: pathlib.Path, new_ids: set[str]) -> str | None:
 
     `new_ids` 要连同被读取范围滤掉的那些：它们源里还在，为它们留下的旧页里正是被拒者的动态。
     """
-    if not index.exists():
+    if not strictfs.exists(index):
         return None
     old_ids = _post_ids(index)
     lost: set[str] = set()

@@ -319,6 +319,7 @@ def _write_gate(p: str | pathlib.Path) -> bool | None:
 
     候选路径**自己**成环时放行：路径形态就不可用，随后的 `mkdir` 会给既有的 `HomeUnavailable` 文案
     （`is_dir()` 对环返回 False，exist_ok 挡不住），在这里拒会变成「在容器里」的误诊断。
+    不经 `mkdir`、直接换掉名字的写法不能靠它，走 `refuse_file_out`。
     """
     try:
         strictfs.resolve(pathlib.Path(p))
@@ -397,18 +398,32 @@ def refuse_container_out(p: str | pathlib.Path) -> None:
              f"见 {MCP_OUT_ROOTS_ENV}）")
 
 
-def refuse_home_entry_out(p: pathlib.Path) -> None:
-    """`p` 是数据目录里登记的产物、或落在登记目录里面 → `PrivateArtifactRefused`。
+def refuse_file_out(p: pathlib.Path) -> None:
+    """往用户起的**文件名**上写之前的闸门（`decrypt --out`）：不进微信容器，也不换掉本工具自己的产物。
 
-    给「往用户起的文件名上写」的入口用（`decrypt --out`）：撞上索引库、排除清单这类名字会把
-    它整份换掉，里面的人工记录重导不回来。名字不分大小写（APFS 默认大小写不敏感）。
+    写入先在同目录写临时文件，再换掉 `p` 这个名字，链接不写穿。所以 `p` 是链接时两处都要看：它指向哪，名字自己
+    又在哪。只看前者的话，容器里一条指到外面的链接（沙盒容器的 `Data/Downloads` 通常就是）会被换成整库明文。
+    撞上索引库、排除清单这类名字会把它整份换掉，里面的人工记录重导不回来。名字不分大小写（APFS 默认大小写不敏感）。
     """
+    refuse_container_out(p)
+    _refuse_gated(                       # 临时文件与名字同目录，自己不是链接：判的就是「名字在哪」
+        p.with_name(f"{p.name}.tmp"), what="输出文件",
+        inside=f"拒绝把输出写进微信容器目录：{p} 是容器里的链接，写入会把它换掉",
+        hint="换一个容器之外的文件名，例如 ~/Desktop/session-plain.db")
     names = {n.casefold() for n in _HOME_NAMES}
-    home = strictfs.resolve(HOME_DIR)
-    # 登记项本身可能是指到数据目录外面的链接（例如 media 挪到了外置盘）
-    real = [strictfs.resolve(HOME_DIR / n) for n in _HOME_NAMES]
-    # 两个落点都比：写入替换的是这个名字本身（链接不写穿），链接指向的文件也不许是产物
-    for spot in (strictfs.resolve(p.parent) / p.name, strictfs.resolve(p)):
+    try:
+        home = strictfs.resolve(HOME_DIR)
+        spots = (strictfs.resolve(p.parent) / p.name, strictfs.resolve(p))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PrivateArtifactRefused(
+            f"解析不出输出文件或数据目录在哪（符号链接成环？），拒绝写入：{p}",
+            hint=f"{exc}；换一个文件名，或检查 AGENT_WECHAT_HOME") from exc
+    # 登记项本身可能是指到数据目录外面的链接（例如 media 挪到了外置盘）；成环的指不到别处，要护的只剩名字
+    real = []
+    for n in _HOME_NAMES:
+        with contextlib.suppress(RuntimeError):
+            real.append(strictfs.resolve(HOME_DIR / n))
+    for spot in spots:
         for c in (spot, *spot.parents):
             if ((c.name.casefold() in names and _same_dir_identity(c.parent, home))
                     or any(_same_dir_identity(c, r) for r in real)):

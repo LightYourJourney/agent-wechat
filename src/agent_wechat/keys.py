@@ -82,7 +82,7 @@ def _deprivilege(path: pathlib.Path) -> str | None:
     uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
     if not (uid and gid):
         return None
-    if path.is_symlink():
+    if os.path.islink(path):
         return f"跳过符号链接的属主归还（{path}）"
     try:
         os.chown(path, int(uid), int(gid))
@@ -179,7 +179,7 @@ def save_cached_hex(bare: str, passphrase_hex: str) -> str | None:
             f"无法写入密钥缓存：{CACHE_FILE}",
             hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可用") from exc
     # 锁文件也要归还属主：sudo 下它是 root 建的 0600，不还的话之后普通用户保存缓存时打不开它
-    side = [corrupt_copy()] if corrupt_copy().exists() else []
+    side = [corrupt_copy()] if os.path.exists(corrupt_copy()) else []
     warns = [w for w in (_deprivilege(CACHE_FILE), _deprivilege(lock_path),
                          *(_deprivilege(x) for x in side),
                          _deprivilege(private.HOME_DIR)) if w]

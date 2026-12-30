@@ -925,7 +925,7 @@ def _exported_in(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
                     p = out_path(out_root, chat_md5, kind, mon, stem, ext)
                 except errors.MediaOutputError:
                     return None
-                if p.exists():
+                if os.path.exists(p):
                     return p
     return None
 
@@ -1076,7 +1076,7 @@ def _discard_if_purged_meanwhile(account: str, chat_ids: list[str], out_root: pa
     if out_root.resolve() == export_root().resolve():
         for chat_id in gone:
             d = artifacts.chat_dir(out_root, account, messages.chat_md5(chat_id))
-            if not d.is_symlink():
+            if not os.path.islink(d):
                 shutil.rmtree(d, ignore_errors=True)
     raise errors.ScopeDenied(
         f"导出期间会话 {gone[0]} 被 purge --chat 销毁，本次写出的媒体已作废"
@@ -1144,7 +1144,7 @@ class _ExportState:
             cands = tuple(c for c in cands if c[1] != "slk")
         hit, artifact = next(
             ((e, p) for s, e in cands
-             if (p := out_path(self.out_root, cm, kind, mon, s, e)).exists()), (None, None))
+             if os.path.exists(p := out_path(self.out_root, cm, kind, mon, s, e))), (None, None))
         if hit == "wxgf" and _find_ffmpeg() is not None:
             # 与上面的 `.slk` 同一立场：`.wxgf` 是没转成 JPEG 时存的原容器（浏览器打不开），
             # 有 ffmpeg 时不算完成、每轮重试转码。没有 ffmpeg 时照旧算完成——重跑也只会再存
@@ -1332,8 +1332,8 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                                 "wxgf 图未转 JPEG（无 ffmpeg 或转码失败），存原容器")
                             wxgf_warned = True
                         if (ext == "wxgf" and not st.force
-                                and (kept := out_path(st.out_root, cm, "image", mon,
-                                                      dat.stem, "wxgf")).exists()
+                                and os.path.exists(kept := out_path(st.out_root, cm, "image", mon,
+                                                                    dat.stem, "wxgf"))
                                 and not _written_after(dat, kept)):
                             # 上一轮已存过原容器、这次重试又没转成：不重写、**不占 limit**
                             # （同语音 `.slk` 的重试，见 `_export_voices_from`）。dat 变新过的要重写：
@@ -1431,7 +1431,7 @@ class _ImageProbe:
                     continue
                 for stem, ext in _out_candidates("image", f"{file_key}{suf}"):
                     if ((got is None or _fold(f"{stem}.{ext}") in got[0])
-                            and (d / f"{stem}.{ext}").exists()):
+                            and os.path.exists(d / f"{stem}.{ext}")):
                         return True
         return False
 
@@ -2057,8 +2057,8 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
             continue
         if md5 in outcome:
             prior, prior_why = outcome[md5]
-            if prior_why == kept_wxgf and out_path(
-                    st.out_root, cm, "sticker", mon, md5, "wxgf").exists():
+            if prior_why == kept_wxgf and os.path.exists(out_path(
+                    st.out_root, cm, "sticker", mon, md5, "wxgf")):
                 st.report.sticker.skipped += 1      # 与下方那条 skipped 分支同一约定
                 continue
             if prior is not None:
@@ -2121,7 +2121,7 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
                 st.report.degraded.append("wxgf 贴纸未转 JPEG（无 ffmpeg 或转码失败），存原容器")
                 wxgf_warned = True
             prev = out_path(st.out_root, cm, "sticker", mon, md5, "wxgf")
-            if ext == "wxgf" and not st.force and prev.exists():
+            if ext == "wxgf" and not st.force and os.path.exists(prev):
                 outcome[md5] = (prev, kept_wxgf)
                 st.report.sticker.skipped += 1      # 重试又没转成：不重写、不占 limit（同图片分支）
                 continue
@@ -2318,7 +2318,7 @@ def _decode_voice(worker: _VoiceWorker, td: pathlib.Path, blob: bytes) -> bytes 
     try:
         tmp_pcm.unlink(missing_ok=True)   # 上一条的 pcm 不许被当成这一条的结果
         tmp_silk.write_bytes(blob)
-        if worker.decode(tmp_silk, tmp_pcm) and tmp_pcm.exists():
+        if worker.decode(tmp_silk, tmp_pcm) and os.path.exists(tmp_pcm):
             if tmp_pcm.stat().st_size > _MAX_PCM_BYTES:
                 return None
             return _wav_bytes(tmp_pcm.read_bytes())
@@ -2368,7 +2368,7 @@ def _export_voices_from(st: _ExportState, con: decrypt.ReadConnection,
                     continue
                 st.report.voice.ok += 1
             elif (_PILK is not None and not st.force
-                  and out_path(st.out_root, cm, "voice", mon, f"{ts}_{lid}", "slk").exists()):
+                  and os.path.exists(out_path(st.out_root, cm, "voice", mon, f"{ts}_{lid}", "slk"))):
                 # 上一轮已存过 `.slk`、这次重试又失败：不重写、**不占 limit**——否则最老的
                 # 一批坏语音每轮都把名额用光，后面的永远轮不到（truncated 恒真）。
                 st.report.voice.decode_failed += 1

@@ -11,7 +11,7 @@ import types
 import pytest
 
 from agent_wechat import (appmsg, bootstrap, cli, errors, keys, private, purge, shard_hints, store,
-                          sync, tasks, vector, webui)
+                          strictfs, sync, tasks, vector, webui)
 
 
 def _redirect(home: pathlib.Path, monkeypatch) -> pathlib.Path:
@@ -391,21 +391,21 @@ def test_flush_unsaved_does_not_recreate_a_purged_home(tmp_path, monkeypatch):
     home.mkdir()
     tasks.TASKS_FILE.write_text("{}")
     monkeypatch.setitem(tasks._unsaved, "t1", {"status": "done"})
-    real_exists = pathlib.Path.exists
+    real_exists = strictfs.exists
     calls = {"n": 0}
 
-    def racy_exists(self):
+    def racy_exists(p):
         # 锁外那次看到还在，随即 purge --all 删掉整个目录
-        if self == tasks.TASKS_FILE and calls["n"] == 0:
+        if p == tasks.TASKS_FILE and calls["n"] == 0:
             calls["n"] += 1
             import shutil
             shutil.rmtree(home)
             return True
-        return real_exists(self)
+        return real_exists(p)
 
-    monkeypatch.setattr(pathlib.Path, "exists", racy_exists)
+    monkeypatch.setattr(strictfs, "exists", racy_exists)
     tasks.flush_unsaved()
-    assert not real_exists(home), "补写不许把 purge 掉的数据目录建回来"
+    assert calls["n"] == 1 and not home.exists(), "补写不许把 purge 掉的数据目录建回来"
 
 
 def test_a_symlink_to_a_system_dir_is_not_reported_as_the_system_dir(tmp_path):

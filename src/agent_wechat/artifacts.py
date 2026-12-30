@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import pathlib
 import re
 from collections.abc import Iterable
@@ -140,7 +141,7 @@ def legacy_chat_dirs(out_root: pathlib.Path, chat_md5s: Iterable[str] | None = N
         return sorted(found)
     try:
         return sorted(p for p in root.iterdir()
-                      if _LEGACY_CHAT_DIR.fullmatch(p.name) and p.is_dir())
+                      if _LEGACY_CHAT_DIR.fullmatch(p.name) and os.path.isdir(p))
     except OSError:
         return []
 

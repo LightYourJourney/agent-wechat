@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import http.client
+import os
 import pathlib
 import re
 import struct
@@ -412,7 +413,7 @@ def existing_artifact(out_root: pathlib.Path, kind: str, mon: str, stem: str,
     for ext in exts:
         p = media.out_path(out_root, artifacts.MOMENTS_MEDIA_DIR, kind, mon, stem, ext)
         try:
-            st = p.stat() if p.is_file() else None
+            st = p.stat() if os.path.isfile(p) else None
             if st is not None and st.st_size > 0 and (
                     not_before is None or st.st_mtime >= not_before):
                 return p

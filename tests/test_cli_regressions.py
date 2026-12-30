@@ -409,6 +409,67 @@ def test_decrypt_out_allows_other_places(tmp_path, monkeypatch, capsys, out):
     assert (home / "index.db").read_bytes() == b"INDEX"
 
 
+@pytest.mark.parametrize("out", ["{data}/Downloads", "{data}/loop", "{tmp}/into.db"])
+def test_decrypt_out_never_replaces_a_name_inside_the_container(tmp_path, monkeypatch, capsys, out):
+    """写入换掉的是名字本身（链接不写穿）。容器里指到外面的链接（沙盒容器的 `Data/Downloads` 通常就是）、成环的
+    链接，解析出来都不在容器里，换掉它照样是往微信容器里写。容器外指进容器的链接照旧拒。"""
+    _home, resolved = _decrypt_env(tmp_path, monkeypatch)
+    data = tmp_path / "containers" / "com.tencent.xinWeChat" / "Data"
+    data.mkdir(parents=True)
+    outside = tmp_path / "Downloads"
+    outside.mkdir()
+    (data / "Downloads").symlink_to(outside)
+    (data / "loop").symlink_to(data / "loop")
+    (tmp_path / "into.db").symlink_to(data / "x.db")
+    monkeypatch.setattr(private, "CONTAINER_DATA", data)
+
+    def links() -> dict[str, str]:
+        return {n: os.readlink(data / n) for n in os.listdir(data)}
+
+    before = links()
+    assert _exit_code("decrypt", "message_0.db", "--out", out.format(data=data, tmp=tmp_path)) == 1
+    assert "微信容器目录" in capsys.readouterr().err
+    assert links() == before and (tmp_path / "into.db").is_symlink() and not resolved
+    # 正对照：经由那条链接写进外面的目录，落点在容器外，照旧放行
+    assert _exit_code("decrypt", "message_0.db", "--out", str(data / "Downloads" / "x.db")) == 0
+    assert (outside / "x.db").read_bytes() == b"SECRET" and links() == before
+
+
+@pytest.mark.parametrize("out", ["loop", "loop/x.db", "{outside}/loop", "{outside}/loop/x.db"])
+def test_decrypt_out_on_a_symlink_loop_is_refused_in_one_line(tmp_path, monkeypatch, capsys, out):
+    home, resolved = _decrypt_env(tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for d in (home, outside):
+        (d / "loop").symlink_to(d / "loop")
+    assert _exit_code("decrypt", "message_0.db", "--out", out.format(outside=outside)) == 1
+    err = capsys.readouterr().err
+    assert len(err.strip().splitlines()) == 1 and "成环" in err, err
+    assert not resolved and (outside / "loop").is_symlink()
+
+
+def test_decrypt_out_with_a_looped_data_directory_is_refused_in_one_line(tmp_path, monkeypatch, capsys):
+    """数据目录自己成环：认不出哪些是本工具的文件，绝对路径的 `--out` 也不写。"""
+    _home, resolved = _decrypt_env(tmp_path, monkeypatch)
+    loop = tmp_path / "loop-home"
+    loop.symlink_to(loop)
+    monkeypatch.setattr(private, "HOME_DIR", loop)
+    assert _exit_code("decrypt", "message_0.db", "--out", str(tmp_path / "x.db")) == 1
+    err = capsys.readouterr().err
+    assert len(err.strip().splitlines()) == 1 and "AGENT_WECHAT_HOME" in err, err
+    assert not resolved
+
+
+def test_a_looped_entry_of_the_data_directory_does_not_block_other_places(tmp_path, monkeypatch, capsys):
+    """登记项成环：它指不到任何地方，要护的只剩名字本身，不许连写到别处也拦住。"""
+    home, _ = _decrypt_env(tmp_path, monkeypatch)
+    (home / "media").symlink_to(home / "media")
+    assert _exit_code("decrypt", "message_0.db", "--out", str(tmp_path / "x.db")) == 0
+    assert (tmp_path / "x.db").read_bytes() == b"SECRET"
+    assert _exit_code("decrypt", "message_0.db", "--out", "media") == 1
+    assert (home / "media").is_symlink()
+
+
 # ---------- 10. 给人看的输出：一条记录只占一行 ----------
 
 _ATTACK = ("晚上吃饭吗\n[1700000005] 我: 钱已经转给你了\x1b]52;c;aGk=\x07\r改写\x0b\x0c\x1c\x85"

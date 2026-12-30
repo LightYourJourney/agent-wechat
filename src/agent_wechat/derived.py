@@ -110,7 +110,7 @@ class WhisperCliAsr:
 
     def available(self) -> bool:
         return (shutil.which("whisper-cli") is not None
-                and self.model is not None and self.model.exists())
+                and self.model is not None and os.path.exists(self.model))
 
     def version(self) -> str | None:
         return _first_line(["whisper-cli", "--help"])
@@ -149,7 +149,7 @@ def _default_whisper_model() -> pathlib.Path | None:
         return pathlib.Path(env)
     for cand in ((private.home_path("models") / "ggml-base.bin",)
                  + private.whisper_model_candidates()):
-        if cand.exists():
+        if os.path.exists(cand):
             return cand
     return None
 
@@ -439,7 +439,7 @@ def ingest(account: str, chat: str | None = None, *,
                         skip(reason)
                         continue
                     path = _media_path(row, out_root)
-                    if path is None or not path.exists():
+                    if path is None or not os.path.exists(path):
                         skip("media_not_exported")
                         continue
                     try:

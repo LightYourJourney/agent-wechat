@@ -1,6 +1,7 @@
 """会话类用例：账号状态、联系人、时间线、导出、会话导出与总目录页。"""
 from __future__ import annotations
 
+import os
 import pathlib
 import sqlite3
 from collections.abc import Callable, Sequence
@@ -31,11 +32,14 @@ def index_snapshot() -> tuple[dict, list[str]]:
     if store.index_exists():
         # 位置跟着 `path_for(DB_PATH)` 走：那正是 `store.connect` ATTACH 的目标
         ex_path = exclusions.path_for(store.DB_PATH)
-        if not ex_path.exists():
-            # 手工删过它。计数照读：下面只开 index.db，不会把清单补建出来（F9）
-            schema_notes.append(
-                f"排除清单不在（{ex_path}）而索引库在——用 `purge --chat` 删过的内容"
-                "会在下次导出时回来；那次导出会重建一份空清单")
+        try:
+            if not strictfs.exists(ex_path):
+                # 手工删过它。计数照读：下面只开 index.db，不会把清单补建出来（F9）
+                schema_notes.append(
+                    f"排除清单不在（{ex_path}）而索引库在——用 `purge --chat` 删过的内容"
+                    "会在下次导出时回来；那次导出会重建一份空清单")
+        except OSError as exc:
+            schema_notes.append(f"排除清单读不出来（{exc}）——检查 {ex_path} 的权限")
         try:
             # **只读连接，不走 `store.open()`**：那个会 executescript(SCHEMA) 并在旧库上
             # 跑迁移——诊断命令变成写操作，而 `status` 是故障时最先跑的那条；另一个进程
@@ -839,7 +843,7 @@ def chat_index(out_dir: str | None = None, account: str | None = None) -> ChatIn
         raise errors.HomeUnavailable(
             f"数据目录无法解析，无法确认导出目录是否在销毁范围内：{private.HOME_DIR}",
             hint=f"{exc}；请检查 AGENT_WECHAT_HOME 是否为符号链接环或不可读") from exc
-    if not out_root.is_relative_to(home_root) or not out_root.exists():
+    if not out_root.is_relative_to(home_root) or not os.path.exists(out_root):
         # 不在 purge 的删除面（HOME_DIR）里，或导出根都还没有：没有要互斥的写盘，保持零依赖。
         return _write_index(out_root, account)
     # 登记本身就是互斥：有销毁（`purge` 任一形态）在跑时 `tasks.claim` 抛 `TaskBusy`；本命令
@@ -895,23 +899,22 @@ def _write_index(out_root: pathlib.Path, account: str | None) -> ChatIndexResult
             hint="用 --account 显式指定账号")
     legacy_degraded = _core.legacy_degraded(out_root, acct, index=True)
     acct_root = artifacts.account_root(out_root, acct)
-    # EA-035：枚举 `index.*` 后按 `{chat_md5}` **归并**——此前只枚举 `index.html`，
-    # 于是用 `--format md` 导出的会话**永远不出现在索引页上**（`has_md` 只覆盖反方向）。
-    # 排序让页面顺序不依赖文件系统。
+    # EA-035：html 与 md 两种页面都算——此前只枚举 `index.html`，于是用 `--format md` 导出的会话
+    # **永远不出现在索引页上**（`has_md` 只覆盖反方向）。只认这两个**真的产物名**（复审 #3）：`index.txt` /
+    # `index.md.bak` 这类外部文件会让条目带一条**必死链**，而 `has_md` 存在的全部意义就是「不印死链」。
+    # 不用 `glob`：碰到进不去的会话目录它不出声地跳过，那个会话就从页上消失了。
     found: dict[str, set[str]] = {}
     try:
-        # `glob` 是惰性的，OSError（子目录没权限、符号链接环）在**迭代时**才抛：物化要在 try 里，
-        # 否则它从 for 循环裸穿出 core（CLI 印 traceback）。
-        candidates = sorted(acct_root.glob("*/chat/index.*"))
+        for d in acct_root.iterdir():
+            if index_html.is_chat_dir(d.name) and (
+                    names := {n for n in ("index.html", "index.md") if strictfs.exists(d / "chat" / n)}):
+                found[d.name] = names
+    except FileNotFoundError:
+        pass                                  # 只有别的账号导出过
     except OSError as exc:
         raise errors.MediaOutputError(
             f"读不了导出目录：{acct_root}",
             hint=f"{exc}；检查该目录及其子目录的权限后重试") from exc
-    for p in candidates:
-        # 白名单：只认**真的两种产物名**（复审 #3）——`index.txt` / `index.md.bak` 这类
-        # 外部文件会让条目带一条**必死链**，而 `has_md` 存在的全部意义就是「不印死链」。
-        if p.name in ("index.html", "index.md") and index_html.is_chat_dir(p.parent.parent.name):
-            found.setdefault(p.parent.parent.name, set()).add(p.name)
     if not found:
         return ChatIndexResult(out_dir=str(acct_root), file=None, chats=0, degraded=legacy_degraded)
     rows: list[tuple] = []

@@ -74,12 +74,26 @@ def test_resolve_follows_links_and_accepts_what_is_not_there(tree, name, target)
     assert strictfs.resolve(tree / name) == tree.resolve() / target
 
 
-@pytest.mark.parametrize("module", ["destroy", "exclusions", "private", "purge", "store"])
+def _asks(source: str, asks, via) -> list[str]:
+    """源码里问路径的调用（`p.exists()`），经 `via` 里的模块问的不算。"""
+    return [f"{node.lineno}: {ast.unparse(node.func)}()" for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in asks
+            and ast.unparse(node.func.value) not in via]
+
+
+def test_nobody_asks_pathlib_directly():
+    """`Path.exists()` 一族碰到进不去的目录，3.13 及以前抛、3.14 起答 False：写下它就是没说清要哪一种。
+    判不出来要停下的问 `strictfs`，进不去算没有的问 `os.path`。"""
+    via = ("strictfs", "os.path")
+    found = {str(p.relative_to(SRC)): raw for p in sorted(SRC.rglob("*.py"))
+             if (raw := _asks(p.read_text(encoding="utf-8"), ASKS, via))}
+    assert not found
+    assert _asks("p.exists()\nstrictfs.exists(p)\nos.path.exists(p)", ASKS, via) == ["1: p.exists()"]
+
+
+@pytest.mark.parametrize("module", ["destroy", "exclusions", "private", "purge", "store", "tasks"])
 def test_the_gates_ask_only_through_it(module):
-    """闸门所在的模块不直接问 pathlib：那样写在 3.12 上全绿，换一版 Python 才放行。"""
-    raw = [f"{module}.py:{node.lineno} .{node.func.attr}()"
-           for node in ast.walk(ast.parse((SRC / f"{module}.py").read_text(encoding="utf-8")))
-           if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-           and node.func.attr in {*ASKS, "resolve"}
-           and not (isinstance(node.func.value, ast.Name) and node.func.value.id == "strictfs")]
-    assert not raw
+    """销毁与写入闸门所在的模块连 `os.path.exists()` 也不用：判不出来答「没有」就是放行。解析路径同理——成环的
+    链接，`Path.resolve()` 从 3.13 起不再抛。"""
+    source = (SRC / f"{module}.py").read_text(encoding="utf-8")
+    assert not _asks(source, [*ASKS, "resolve"], ("strictfs",))

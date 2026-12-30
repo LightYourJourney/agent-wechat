@@ -293,21 +293,56 @@ def test_own_tempdir_is_never_swept(monkeypatch):
 
 # ---------- 9. chat index：目录读不了是单行错误 ----------
 
-def test_chat_index_turns_an_unreadable_tree_into_a_project_error(tmp_path, monkeypatch):
-    import pathlib
-    out = tmp_path / "out"
-    out.mkdir()
-
-    def boom(self, pattern):
-        raise PermissionError(13, "Permission denied")
-
-    # 有账号目录才会走到枚举（没有任何账号目录时 chat index 直接零依赖返回）
+def _two_exported_chats(tmp_path, monkeypatch) -> tuple[pathlib.Path, pathlib.Path]:
+    """`out` 下两个会话页，返回 (out, 其中一个会话的目录)。"""
     from agent_wechat import account as acc_mod
     monkeypatch.setattr(acc_mod, "resolve_account", lambda a: a)
-    acct_root(out, "acct").mkdir()
-    monkeypatch.setattr(pathlib.Path, "glob", boom)
-    with pytest.raises(errors.MediaOutputError, match="读不了导出目录"):
-        usecases.chat_index(out_dir=str(out), account="acct")
+    out = tmp_path / "out"
+    for name in ("a" * 32, "b" * 32):
+        page = acct_root(out, "acct") / name / "chat" / "index.html"
+        page.parent.mkdir(parents=True)
+        page.write_text("会话页", encoding="utf-8")
+    return out, acct_root(out, "acct") / ("a" * 32)
+
+
+@pytest.mark.parametrize("which", ["account", "chat"])
+@pytest.mark.parametrize("mode", [0o000, 0o600], ids=oct)
+def test_chat_index_names_a_directory_it_cannot_enter(tmp_path, monkeypatch, which, mode):
+    """账号目录或其中一个会话的目录进不去：报错。悄悄少列它（或答「没有已导出的会话」），人会以为没导出过。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    out, chat = _two_exported_chats(tmp_path, monkeypatch)
+    locked = chat if which == "chat" else chat.parent
+    locked.chmod(mode)
+    try:
+        with pytest.raises(errors.MediaOutputError, match="读不了导出目录") as ei:
+            usecases.chat_index(out_dir=str(out), account="acct")
+        assert "权限" in ei.value.hint
+    finally:
+        locked.chmod(0o700)
+    assert usecases.chat_index(out_dir=str(out), account="acct").chats == 2       # 正对照
+
+
+def test_chat_index_lists_a_chat_whose_directory_cannot_be_listed(tmp_path, monkeypatch):
+    """会话目录进得去、只是列不出名字（0300）：页面够得着就照样列。3.12 的 `glob` 会漏掉它，3.13 起不漏。"""
+    out, chat = _two_exported_chats(tmp_path, monkeypatch)
+    chat.chmod(0o300)
+    try:
+        assert usecases.chat_index(out_dir=str(out), account="acct").chats == 2
+    finally:
+        chat.chmod(0o700)
+
+
+def test_chat_index_counts_only_real_chat_pages(tmp_path, monkeypatch):
+    """只导过媒体的会话、只有外部文件的目录、名字不是会话 md5 的目录都不列；只有别的账号导出过时答没有，不报错。"""
+    out, chat = _two_exported_chats(tmp_path, monkeypatch)
+    (chat.parent / ("c" * 32) / "image").mkdir(parents=True)
+    for rel in ("d" * 32 + "/chat/index.txt", "notes/chat/index.html"):
+        p = chat.parent / rel
+        p.parent.mkdir(parents=True)
+        p.write_text("外部文件", encoding="utf-8")
+    assert usecases.chat_index(out_dir=str(out), account="acct").chats == 2
+    assert usecases.chat_index(out_dir=str(out), account="other").chats == 0
 
 
 # ---------- 10. 会话导出：写失败不许是成功 ----------

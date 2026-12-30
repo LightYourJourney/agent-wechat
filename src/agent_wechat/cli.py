@@ -183,14 +183,12 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
     from . import decrypt   # 惰性：sqlcipher3 只在真解密时才需要（冷启动不为它买单）
     if args.out:
         # C-11：整库明文（SECURITY.md §1 标为极高敏感）**绝不**落进微信自己的容器目录。
-        # 判据在 private（五个 `--out` 入口共用），且先于账号解析与解密——那才是真正贵的两步。
+        # 判据在 private，且先于账号解析与解密——那才是真正贵的两步。
         # 路径与下面写入时**逐字一致**（`HOME_DIR / args.out`：绝对路径时 pathlib 丢弃左操作数）。
         out_path = pathlib.Path(args.out)
         if not out_path.is_absolute():
             private.ensure_home_dirs()
-        target = private.HOME_DIR / out_path
-        private.refuse_container_out(target)
-        private.refuse_home_entry_out(target)
+        private.refuse_file_out(private.HOME_DIR / out_path)
     acc = account.resolve_account(args.account)
     db = _db_under_storage(acc, args.db)
     if private.source_missing(db):
@@ -1301,7 +1299,7 @@ def _render_chat_plan(plan: purge.ChatPlan, query: str, *, all_accounts: bool = 
     for page in plan.index_pages:
         print(f"  总目录页  {page}   列着该会话，"
               + ("**是符号链接，不会删除**（删名字不删内容）——请自行处理"
-                 if page.is_symlink()
+                 if os.path.islink(page)
                  else "一并删除（重跑 `agent-wechat chat index` 即重建，不含已删会话）"))
     for d in plan.other_namespace_dirs:
         # 账号已不在微信目录、索引里也没有它：账号名无从得知，只知道目录；--all-accounts 授权后一并删除

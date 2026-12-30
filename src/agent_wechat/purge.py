@@ -1076,9 +1076,9 @@ def legacy_export_dirs(chat_ids: Iterable[str]) -> tuple[pathlib.Path, ...]:
 
 def _page_listing(page: pathlib.Path, chat_ids: Iterable[str]) -> pathlib.Path | None:
     """`page` 这一页若列着这些会话，返回它（读不出来 fail-closed，理由见 `index_page_listing`）。"""
-    if not strictfs.is_file(page):
-        return None
     try:
+        if not strictfs.is_file(page):
+            return None
         text = page.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise errors.PurgeRefused(

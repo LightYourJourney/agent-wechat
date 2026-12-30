@@ -69,6 +69,62 @@ def test_cli_manual_export_does_not_claim_there_is_nothing(locked_home, tmp_path
     assert code == 1 and "检查该目录的权限" in err and "没有人工数据" not in err
 
 
+@pytest.fixture()
+def locked_dir(tmp_path):
+    """旁边一个 `chmod 000` 的目录，里面放得进东西：`put(文件)` 挪进去、原处留一条指过去的链接。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    d = tmp_path / "locked"
+    (d / "sub").mkdir(parents=True)
+
+    def put(p) -> None:
+        d.chmod(0o700)
+        p.rename(d / p.name)
+        p.symlink_to(d / p.name)
+        d.chmod(0o000)
+    d.chmod(0o000)
+    try:
+        yield types.SimpleNamespace(path=d, put=put)
+    finally:
+        d.chmod(0o700)
+
+
+def test_manual_export_names_a_target_directory_it_cannot_enter(locked_home, locked_dir, tmp_path,
+                                                                monkeypatch, capsys):
+    """按没装微信算：装了的话写入闸门会先一步说判不出来。"""
+    monkeypatch.setattr(private, "CONTAINER_DATA", tmp_path / "none" / "com.tencent.xinWeChat" / "Data")
+    locked_home.chmod(0o700)
+    code, _out, err = _cli(["manual", "export", str(locked_dir.path / "sub" / "m.json")], capsys)
+    assert code == 1 and len(err.strip().splitlines()) == 1
+    assert "权限" in err and "目标目录不存在" not in err, err
+    code, _out, err = _cli(["manual", "export", str(locked_home / "nope" / "m.json")], capsys)
+    assert code == 1 and "目标目录不存在" in err                  # 正对照：确实没有
+
+
+def test_status_does_not_call_an_unreachable_exclusion_list_missing(locked_home, locked_dir):
+    """`exclusions.db` 是一条指进「进不去的目录」的链接：它在，只是读不出来。说成「不在、下次导出会重建一份空的」，
+    人会以为排除记录已经没了。"""
+    locked_home.chmod(0o700)
+    ex = locked_home / "exclusions.db"
+    locked_dir.put(ex)
+    notes = usecases.index_snapshot()[1]
+    assert any("排除清单读不出来" in n for n in notes) and not any("排除清单不在" in n for n in notes), notes
+    ex.unlink()
+    assert any("排除清单不在" in n for n in usecases.index_snapshot()[1])      # 正对照：确实没有
+
+
+def test_a_claim_released_while_the_home_is_unreachable_is_settled_later(locked_home, monkeypatch):
+    """收尾那一刻数据目录恰好进不去：记录删不掉，记着下次补。当成「文件不在」就会一直留着一条 running——常驻进程的
+    pid 活着，`purge` 要被它挡满 24 小时。"""
+    monkeypatch.setattr(tasks, "_unsaved", {})
+    locked_home.chmod(0o700)
+    with tasks.claim("chat_export", chat_id=CHAT) as tid:
+        locked_home.chmod(0o000)
+    locked_home.chmod(0o700)
+    assert tasks.snapshot()[tid]["status"] == "running"            # 盘上那条还没人动过
+    assert tasks.running() == [] and tasks.snapshot()[tid]["status"] == "done"
+
+
 def test_cli_sync_reports_a_failed_status(locked_home, capsys):
     code, out, err = _cli(["sync", "--account", ACCT], capsys)
     assert code == 1 and out.startswith("failed") and "数据目录不可读" in err
@@ -82,6 +138,7 @@ def test_doctor_records_a_problem(locked_home, capsys, argv):
     assert code == 0
     assert "数据目录不存在或不可读" in info["problems"]
     assert info["index"]["exists"] is None
+    assert info["key"]["cached"] is None and any(p.startswith("密钥缓存读不了") for p in info["problems"])
 
 
 @pytest.mark.parametrize("call", [

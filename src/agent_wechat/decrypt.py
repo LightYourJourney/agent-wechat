@@ -32,7 +32,7 @@ import threading
 from collections.abc import Iterator
 from typing import Any, Protocol
 
-from . import errors, keys, private
+from . import errors, keys, private, strictfs
 from .errors import DecryptError, HomeUnavailable
 
 try:
@@ -202,7 +202,7 @@ def snapshot(db: pathlib.Path, td: pathlib.Path) -> pathlib.Path:
                 out.unlink(missing_ok=True)     # 重拍：clonefile 不覆盖既有文件，上一轮的 -wal 也不能留
                 if suf == "-wal":
                     wal_before = _stamp(src)
-                if src.exists():
+                if strictfs.exists(src):
                     try:
                         _clone_or_copy(src, out)
                     except FileNotFoundError:
@@ -334,7 +334,7 @@ def decrypted(db: pathlib.Path, passphrase: bytes) -> Iterator[pathlib.Path]:
                 f"调用 sqlcipher 失败：{exc}",
                 hint="确认 sqlcipher 可执行、磁盘与内存有空间后重试"
             ) from exc
-        if r.returncode != 0 or not out.exists():
+        if r.returncode != 0 or not os.path.exists(out):
             # EA-047：**不在这里截断**——`[:300]` 曾把跨过截断点的密钥切成「前半段」，
             # 而 redact 需要完整 64 位才认得出（截断必须发生在脱敏**之后**，由
             # errors.redact 统一做）。

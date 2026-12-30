@@ -173,7 +173,8 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
 - 注释密度向现有代码看齐：解释"为什么"，不复述"是什么"
 - 读会话内容的新接口收 `scope: ReadScope | None = None`，没传就按 `AGENT_WECHAT_DENY` 限制
   （[ADR-0007](adr/0007-read-scope-defaults-to-restricted.md)）；用例层漏了这个参数，`tests/test_scope.py` 会红
-- 销毁与写入闸门（`destroy` / `exclusions` / `private` / `purge` / `store`）问路径只用 `strictfs`（判不出来就抛）；别处「进不去算没有」用 `os.path`。
-  `Path.exists()` 一族与 `Path.resolve()` 对进不去的目录、成环的链接，答案随 Python 版本变
+- 不直接问 `Path.exists()` / `is_dir()` / `is_file()` / `is_symlink()`：碰到进不去的目录，它们的答案随 Python 版本变。判不出来要停下的用 `strictfs`
+  （它会抛），进不去算没有的用 `os.path`；销毁与写入闸门所在的模块（`destroy` / `exclusions` / `private` / `purge` / `store` / `tasks`）只用
+  `strictfs`，解析路径也用 `strictfs.resolve`。写错了 `tests/test_strictfs.py` 会红
 - 错误信息一律中文并带下一步指引；用户可见输出不经由 print 散落在核心层
   （核心层抛异常/返回数据，展示归 CLI/MCP 层）

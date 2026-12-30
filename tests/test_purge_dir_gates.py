@@ -17,6 +17,7 @@ import pytest
 from agent_wechat import (cli, destroy, errors, exclusions, messages, private, purge, shard_hints,
                           store, sync, tasks)
 
+from helpers import acct_root
 from test_cli import ACCT, _contact_tree, _isolate
 from test_purge_registry import _redirect
 
@@ -198,6 +199,32 @@ def test_purge_chat_without_index_does_not_vouch_for_an_unplugged_disk(tmp_path,
     disk.mkdir()                               # 接上（里面没有这个会话）：照常清痕迹、退 0
     assert run("--yes") == 0
     assert md5 not in shard_hints.path().read_text()
+
+
+def test_purge_chat_names_a_listing_page_it_cannot_reach(tmp_path, monkeypatch, capsys):
+    """总目录页是一条指进「进不去的目录」的链接：判不出它列没列着这个会话。点名它、不动手，不印 traceback。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    home, md5 = _seed_no_index(tmp_path, monkeypatch)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "page.html").write_text(md5, encoding="utf-8")
+    page = acct_root(home / "media", ACCT) / "index.html"
+    page.parent.mkdir(parents=True)
+    page.symlink_to(locked / "page.html")
+    locked.chmod(0o000)
+    try:
+        for yes, code in ([], 0), (["--yes"], 1):
+            with pytest.raises(SystemExit) as ei:
+                cli.main(["purge", "--chat", "小李", "--account", ACCT, *yes])
+            err = capsys.readouterr().err
+            assert ei.value.code == code and f"总目录页读不出来，未生成销毁计划：{page}" in err, err
+        # 有索引时走同一个判据：说的也是这一页，不是「读取索引失败」
+        with pytest.raises(errors.PurgeRefused, match="总目录页读不出来"):
+            purge.index_page_listing(ACCT, ["victim"])
+    finally:
+        locked.chmod(0o700)
+    assert purge.index_page_listing(ACCT, ["victim"]) == page       # 正对照：够得着时认得出来
 
 
 # ---------- D4 / F6. 任务终态的记账 ----------

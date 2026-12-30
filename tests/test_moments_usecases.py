@@ -759,6 +759,26 @@ def test_export_keeps_a_page_without_post_ids(env):
     assert len(_pages(usecases.moments_export(account=ACCT))) == 2      # 只留一次
 
 
+def test_export_does_not_replace_an_old_page_it_cannot_look_at(env, tmp_path):
+    """旧页是一条指进「进不去的目录」的链接：判不出它有没有、缺了什么，就不换掉它。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    index = pathlib.Path(usecases.moments_export(account=ACCT).out_dir) / "index.html"
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    index.rename(locked / "index.html")
+    index.symlink_to(locked / "index.html")
+    locked.chmod(0o000)
+    try:
+        with pytest.raises(errors.MediaOutputError):
+            usecases.moments_export(account=ACCT)
+        assert index.is_symlink()
+    finally:
+        locked.chmod(0o700)
+    res = usecases.moments_export(account=ACCT)                      # 正对照：够得着、什么也没缺就换掉
+    assert list(_pages(res)) == ["index.html"] and not index.is_symlink()
+
+
 def test_kept_pages_never_overwrite_each_other(env):
     """同一秒里留下两页：名字不能撞上。"""
     _add_post(SECOND_XML)
