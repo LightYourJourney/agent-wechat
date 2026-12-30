@@ -254,15 +254,15 @@ def test_run_export_reports_partial_counts_on_failure(tmp_path, monkeypatch):
     assert (out.rows, out.skipped) == (1, 1)
 
 
-def _second_batch_fails(monkeypatch):
-    """每批 2 行；第二批写库时抛 `IndexUnavailable`（不重试的那一类），第一批已提交。"""
+def _batch_fails(monkeypatch, nth):
+    """每批 2 行；第 nth 批写库时抛 `IndexUnavailable`（不重试的那一类），前面几批已提交。"""
     monkeypatch.setattr(store, "BATCH", 2)
     real = store.upsert_batch_counted
     batches = []
 
     def failing(con, rows):
         batches.append(len(rows))
-        if len(batches) == 2:
+        if len(batches) == nth:
             raise errors.IndexUnavailable("本地检索库不可用：disk I/O error")
         return real(con, rows)
     monkeypatch.setattr(store, "upsert_batch_counted", failing)
@@ -273,7 +273,7 @@ def _second_batch_fails(monkeypatch):
 def test_a_failed_export_still_reports_committed_rows(tmp_path, monkeypatch, full):
     _env(tmp_path, monkeypatch, texts=("甲一", "乙二", "丙三"))
     _exclude_first_message(monkeypatch)
-    batches = _second_batch_fails(monkeypatch)
+    batches = _batch_fails(monkeypatch, 2)
     out = export.ExportResult()
     with pytest.raises(errors.IndexUnavailable):
         export.run_export(ACCT, full=full, out=out)
@@ -281,6 +281,47 @@ def test_a_failed_export_still_reports_committed_rows(tmp_path, monkeypatch, ful
         in_index = con.execute("SELECT count(*) FROM messages").fetchone()[0]
     assert batches == [2, 1]
     assert (out.rows, out.skipped, in_index) == (1, 1, 1)
+
+
+@pytest.fixture
+def export_fails_midway(tmp_path, monkeypatch):
+    """第三批写库失败：前两批已提交 3 行、挡下 1 行；进度只在第一批之后报过一次（那时是 1 行）。"""
+    _env(tmp_path, monkeypatch, texts=("甲一", "乙二", "丙三", "丁四", "戊五"))
+    _exclude_first_message(monkeypatch)
+    batches = _batch_fails(monkeypatch, 3)
+    yield
+    assert batches == [2, 2, 1]
+    with store.open() as con:
+        assert con.execute("SELECT count(*) FROM messages").fetchone()[0] == 3
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_a_failed_export_task_reports_what_was_committed(export_fails_midway, full):
+    """MCP：失败的任务记录里 `rows` 不能停在上一次进度，`skipped` 也不能缺。"""
+    seen = tasks.finished_count()
+    tid = usecases.export_history(full=full, account=ACCT)["task_id"]
+    tasks.wait_finished(seen, 20)
+    st = tasks.status(tid)
+    assert (st["status"], st["rows"], st["skipped"]) == ("failed", 3, 1)
+    assert "disk I/O error" in st["error"] and "processed" not in st
+
+
+def test_a_failed_cli_export_says_what_was_committed(export_fails_midway, capsys):
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["export", "--account", ACCT])
+    assert ei.value.code == 1
+    err = capsys.readouterr().err.splitlines()
+    assert err[0] == "提示：停下之前已写入 3 行，都在索引里；重跑不会重复写"
+    assert "disk I/O error" in err[1] and len(err) == 2
+
+
+def test_a_cli_export_that_committed_nothing_only_reports_the_error(tmp_path, monkeypatch, capsys):
+    _env(tmp_path, monkeypatch)
+    _batch_fails(monkeypatch, 1)
+    with pytest.raises(SystemExit):
+        cli.main(["export", "--account", ACCT])
+    err = capsys.readouterr().err
+    assert "disk I/O error" in err and "已写入" not in err
 
 
 def _sync_counts():
@@ -296,7 +337,7 @@ def test_sync_reports_committed_counts_when_the_export_fails(tmp_path, monkeypat
     """不重试的失败：`full` 下这一次的跳过数也算数（没有下一次重扫来重报）。"""
     _env(tmp_path, monkeypatch, texts=("甲一", "乙二", "丙三"))
     _exclude_first_message(monkeypatch)
-    batches = _second_batch_fails(monkeypatch)
+    batches = _batch_fails(monkeypatch, 2)
     res = sync.run_sync(ACCT, full=full, skip_vector=True)
     assert batches == [2, 1]
     assert (res.status, res.exported, res.skipped) == ("index_unavailable", 1, 1)

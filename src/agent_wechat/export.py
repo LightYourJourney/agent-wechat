@@ -31,7 +31,8 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False, *,
     异常时返回值拿不到，而失败前那些批次已经连同水位线提交——重试不会再读到它们，调用方只能
     从自己传进来的 `out` 里数到。`skipped_shards` / `drift` / `source_notes` 无论成败都从本趟
     的 reader 抄过来：降级只落在 reader 身上，不带出来用户只看到「导出成功」，索引里却静默
-    躺着 `md5:<hex>` 会话（spec §7 要消灭的正是这个）。
+    躺着 `md5:<hex>` 会话（spec §7 要消灭的正是这个）。例外是一个消息库都没读成（抛
+    `DecryptError`，见 `MessageReader._shards`）：那几样说的是「少了这几个、其余照常」，不成立。
 
     计数契约（spec §5.4）：
 
@@ -66,6 +67,7 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False, *,
     """
     res = ExportResult() if out is None else out
     r = (_reader_factory or reader.MessageReader)(acct)
+    nothing_read = False
     try:
         with store.open() as con:
             if full and not chat_id:
@@ -158,11 +160,15 @@ def run_export(acct: str, chat_id: str | None = None, full: bool = False, *,
                 # 显式取属性：fake reader 忘了 `audit_marks` 时要响亮地红，而不是静默地
                 # 永远不推进游标（那会让同一段历史被无限重读）。
                 store.save_audit_cursors(con, acct, r.audit_marks)
+    except errors.DecryptError:
+        nothing_read = True
+        raise
     finally:
-        # `getattr`：测试里的 reader 桩只建模各自用到的状态
-        res.skipped_shards = list(getattr(r, "skipped_shards", ()))
-        res.drift = list(getattr(r, "_drift", ()))
-        res.source_notes = list(getattr(r, "_source_notes", ()))
+        if not nothing_read:
+            # `getattr`：测试里的 reader 桩只建模各自用到的状态
+            res.skipped_shards = list(getattr(r, "skipped_shards", ()))
+            res.drift = list(getattr(r, "_drift", ()))
+            res.source_notes = list(getattr(r, "_source_notes", ()))
     return res
 
 

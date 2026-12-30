@@ -107,10 +107,10 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     doc = moments_html.render(kept, report)
     index = artifacts.index_page_in(out_root)
     try:
-        kept_note = _keep_old_page(index, {p.tid for p in kept} | hidden)
-        private.atomic_write(index, doc.encode("utf-8"))   # 并发/中断不留半截页
+        kept_note = _write_page(index, doc, {p.tid for p in kept} | hidden)
     except OSError as exc:
-        raise errors.MediaOutputError(f"写产物失败：{index}") from exc
+        raise errors.MediaOutputError(
+            f"写产物失败：{index}", hint=f"{exc}；检查磁盘空间与目录权限后重跑") from exc
     try:
         # 文件级 0600 收尾尽力而为：目录树已由 ensure_tree 强制 0700/校验属主，这里不改
         # 目录；单文件 chmod 失败不该把「全部媒体都已下载完」的导出作废。
@@ -122,8 +122,22 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     return MomentsExportResult(out_dir=str(out_root), report=report)
 
 
-def _keep_old_page(index: pathlib.Path, new_ids: set[str]) -> str | None:
-    """新页缺旧页的动态时，先把旧页改名成 `index-<旧页写成的时间>.html` 留下，返回要告诉用户的一句话。
+def _write_page(index: pathlib.Path, doc: str, new_ids: set[str]) -> str | None:
+    """写新页；新页缺旧页的动态时先把旧页改名留下，返回要告诉用户的一句话。新页没写成就把旧页改回来。"""
+    kept = _old_page_to_keep(index, new_ids)
+    if kept is not None:
+        index.rename(kept[0])
+    try:
+        private.atomic_write(index, doc.encode("utf-8"))   # 并发/中断不留半截页
+    except BaseException:
+        if kept is not None:
+            kept[0].rename(index)
+        raise
+    return kept[1] if kept is not None else None
+
+
+def _old_page_to_keep(index: pathlib.Path, new_ids: set[str]) -> tuple[pathlib.Path, str] | None:
+    """新页缺旧页的动态时，旧页要改成的名字（`index-<旧页写成的时间>.html`）与要告诉用户的一句话。
 
     页面每次整页重写，而微信本地只缓存一段朋友圈：换个筛选条件重导，上一页里的旧动态可能再也
     导不回来。已经在别的留下的页里的不算缺，不然窗口每滚动一次就多一页。旧页读不了、或是没带
@@ -147,9 +161,8 @@ def _keep_old_page(index: pathlib.Path, new_ids: set[str]) -> str | None:
     while os.path.lexists(target):
         n += 1
         target = index.with_stem(f"{index.stem}-{stamp}-{n}")
-    index.rename(target)
     what = f"有 {len(lost)} 条动态这次没有" if lost else "比不出这次少了哪些动态"
-    return f"上一次的页面{what}，已改名留在同一目录：{target.name}"
+    return target, f"上一次的页面{what}，已改名留在同一目录：{target.name}"
 
 
 def _post_ids(page: pathlib.Path) -> set[str] | None:

@@ -195,10 +195,11 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
     `scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`。点名的会话被拒就报错，
     不限会话时在 SQL 里排除（limit 仍填得满）。
 
+    结果里的 `more` 答「还有没有更早的命中」（多取一条探出来的，那一条不在 hits 里）。
+
     `whole_second`（MCP 翻页用，同 `recent_messages`）：每一页都以整秒为界。多取一条只为看出
-    页尾那一秒是否被 limit 切开——切开了就把这一秒的命中全部取回（可能超过 limit），并在
-    `more` 里答「还有没有更早的」；于是下一页传「本页最早一条的秒」既不重复也不漏。命中在同一秒内
-    按 `(local_id, msg_key)` 降序，顺序确定。
+    页尾那一秒是否被 limit 切开——切开了就把这一秒的命中全部取回（可能超过 limit）；于是下一页传
+    「本页最早一条的秒」既不重复也不漏。命中在同一秒内按 `(local_id, msg_key)` 降序，顺序确定。
 
     `cursor`（只与 `whole_second` 一起用，优先于 `before_ts`）：复合游标（`encode_cursor`），
     从该位置（含）起往更早读；同一秒的命中多到 MCP 的体积预算放不下时用它在秒中间续读
@@ -227,8 +228,11 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
         if pos is not None and pos.offset and hits and hits[0].get("msg_key") == pos.msg_key:
             res["offset"] = pos.offset         # 游标指向的那条正文已给出的字符数
     else:
-        res = search.search(query, chat_id=chat_id, limit=lim, account=ctx.account,
+        res = search.search(query, chat_id=chat_id, limit=lim + 1, account=ctx.account,
                             before_ts=before_ts, scope=ctx.scope)
+        res["more"] = len(res["hits"]) > lim
+        res["hits"] = res["hits"][:lim]
+        res["total"] = len(res["hits"])
     fell_back = False
     if with_chats:
         if chat_id:

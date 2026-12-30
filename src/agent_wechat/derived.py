@@ -629,7 +629,8 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                    limit: int = 20, scope: ReadScope | None = None) -> dict:
     """在派生文本里检索，返回带 `msg_key` 的证据片段（供 retrieve 融合与 CLI 使用）。
 
-    `scope` 同 `search.search`：省略 = 按 `AGENT_WECHAT_DENY`，在 SQL 里排除。"""
+    `scope` 同 `search.search`：省略 = 按 `AGENT_WECHAT_DENY`，在 SQL 里排除。
+    `total` 是这次给出的条数；后面还有时带 `truncated`（多取一条探出来的）。"""
     if not query or not query.strip():
         raise errors.DerivedInputError("检索串不能为空")
     if "\x00" in query:
@@ -663,7 +664,7 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                     " ON d.rowid = derived_fts.rowid" + joins
                     + " WHERE derived_fts MATCH ? AND " + filt
                     + " ORDER BY rank, d.rowid LIMIT ?",
-                    (search.fts_phrase(q_stripped), *args, limit)).fetchall()
+                    (search.fts_phrase(q_stripped), *args, limit + 1)).fetchall()
             except sqlite3.DatabaseError as exc:
                 # 只有「结构不完整」才是 FTS 不可用、可退 LIKE；`database is locked` 这类库侧
                 # 运行时错误此前也被一并吞成「FTS 不可用」，真故障看起来像没搜到。接
@@ -683,9 +684,11 @@ def search_derived(query: str, *, account: str, chat_id: str | None = None,
                                 .replace("%", "\\%").replace("_", "\\_")) + "%"
             rows = con.execute(
                 base + f" AND {match} ORDER BY m.ts DESC, d.rowid DESC LIMIT ?",
-                (*args, needle, limit)).fetchall()
+                (*args, needle, limit + 1)).fetchall()
+    more, rows = len(rows) > limit, rows[:limit]
     # 原消息在微信里已删除时带 `source_deleted`：hybrid 的命中可能只来自这一路
-    return {"total": len(rows), "hits": [messages.take_source_deleted(
+    return {"total": len(rows), **({"truncated": True} if more else {}),
+            "hits": [messages.take_source_deleted(
         {"derivation_id": r["derivation_id"], "msg_key": r["msg_key"],
          "chat_id": r["chat_id"], "ts": r["ts"], "sender": r["sender"] or "?",
          **messages.group_sender(r["chat_id"], r["sender_id"]),

@@ -507,6 +507,7 @@ def run_sync(account: str | None = None, *, full: bool = False,
             # 「真正新插入的行」，`full` 重扫时这些行已在库里、不会再数一遍；跳过数会：被排除的行
             # 重扫时再挡一遍，所以「`full` 失败且还要再试」的那一次不加。
             run_full = full
+            out = export.ExportResult()
             try:
                 for attempt in range(1 + SOURCE_RETRIES):
                     out = export.ExportResult()
@@ -530,13 +531,14 @@ def run_sync(account: str | None = None, *, full: bool = False,
                     time.sleep(SOURCE_RETRY_DELAY)
             finally:
                 stats.update(exported=res.exported, skipped=res.skipped)
-            # 降级与跳过的库只报最后一次成功的尝试：重试补上了的不算
-            res.degraded = [d.envelope()
-                            for d in usecases.degradations_of(out.drift, out.source_notes)]
-            # 仍被跳过的库：本轮记 `partial`，并落进终态与日志
-            res.skipped_shards = [rel for rel, _exc in out.skipped_shards]
-            if res.skipped_shards:
-                stats["skipped_shards"] = res.skipped_shards
+                # 降级与跳过的库只报最后一次尝试：重试补上了的不算。中途失败也报——哪个库读不了，
+                # 和这次为什么停下是两件事
+                res.degraded = [d.envelope()
+                                for d in usecases.degradations_of(out.drift, out.source_notes)]
+                # 仍被跳过的库落进终态与日志；其余照常同步完了的，本轮记 `partial`
+                res.skipped_shards = [rel for rel, _exc in out.skipped_shards]
+                if res.skipped_shards:
+                    stats["skipped_shards"] = res.skipped_shards
         except errors.KeyNotFound as exc:
             raise _Abort(KEY_MISSING, str(exc), "重新引导") from exc
         except errors.DecryptError as exc:

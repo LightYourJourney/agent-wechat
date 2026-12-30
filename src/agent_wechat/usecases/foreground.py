@@ -10,7 +10,7 @@ import pathlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 
-from .. import destroy, errors, private, store, strictfs, tasks, vector
+from .. import destroy, errors, export, private, store, strictfs, tasks, vector
 from . import _core
 from . import chat as uc_chat
 from ._core import Degradation, ExportPlan, to_accounts
@@ -25,11 +25,13 @@ class ForegroundExport:
     skipped: int                               # 被排除清单挡下的行数
 
 
-def export_now(plan: ExportPlan, *, progress: Callable[[int], None]) -> ForegroundExport:
-    """同步跑一次导出。整个写盘期间占一条 `cli_export` 在飞记录（kind 与后台任务的 `export`
-    不同，见 `tasks.claim`）：`purge` 的在飞闸门由此看得见它，有销毁在跑时这里拒绝入场。"""
+def export_now(plan: ExportPlan, *, progress: Callable[[int], None],
+               out: export.ExportResult | None = None) -> ForegroundExport:
+    """同步跑一次导出（`out` 见 `run_export_plan`）。整个写盘期间占一条 `cli_export` 在飞记录
+    （kind 与后台任务的 `export` 不同，见 `tasks.claim`）：`purge` 的在飞闸门由此看得见它，
+    有销毁在跑时这里拒绝入场。"""
     with tasks.claim("cli_export", account=plan.account, chat_id=plan.chat_id):
-        res, degraded = uc_chat.run_export_plan(plan, progress=progress)
+        res, degraded = uc_chat.run_export_plan(plan, progress=progress, out=out)
         with store.reading() as con:
             counts = store.counts(con)
     return ForegroundExport(rows=res.rows, counts=counts, degraded=degraded,

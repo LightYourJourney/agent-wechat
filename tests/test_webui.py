@@ -183,6 +183,10 @@ def test_read_only_ui_never_creates_an_index(tmp_path, monkeypatch):
         assert _json(res, body)["index_exists"] is False
         res, body = _req(s, f"/api/chats?account={ACCT}")
         assert res.status == 400 and "本地索引还不存在" in _json(res, body)["error"]
+        deleted = _req(s, "/api/derived/delete", method="POST", body={"derivation_id": "x"},
+                       headers={"Origin": f"http://127.0.0.1:{s.port}"})
+        assert deleted[0].status == 400 and _json(*deleted) == _json(res, body), "同一句话、同一个下一步"
+        assert _json(*deleted)["hint"]
         assert not store.DB_PATH.exists(), "只读接口不得建库"
     finally:
         httpd.shutdown(); httpd.server_close()

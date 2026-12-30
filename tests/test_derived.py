@@ -618,6 +618,26 @@ def test_derived_listing_reports_the_real_total_under_every_filter(tmp_path, mon
     assert "truncated" not in derived.list_derived(ACCT, scope=ReadScope((denied,)), kind="asr")
 
 
+@pytest.mark.parametrize("query", ["发票抬头", "发票"], ids=["fts", "like"])
+def test_derived_search_says_when_there_is_more(tmp_path, monkeypatch, query):
+    """与 `derived list` 同一个记号：只看 `total` 的话，默认 20 条会被读成「一共 20 条」。"""
+    _env(tmp_path, monkeypatch)
+    with store.open() as con:
+        rows = [_row(100 + i, messages.TYPE_IMAGE, "[图片]") for i in range(3)]
+        store.upsert_batch(con, rows)
+        con.executemany(
+            "INSERT INTO derived_text(derivation_id, msg_key, account, chat_id, kind, text, engine,"
+            " created_at) VALUES (?,?,?,?, 'ocr', '发票抬头', 'e', 1)",
+            [(f"{r['msg_key']}|ocr", r["msg_key"], ACCT, CHAT) for r in rows])
+
+    def found(limit):
+        res = derived.search_derived(query, account=ACCT, limit=limit)
+        assert res["total"] == len(res["hits"])
+        return res["total"], res.get("truncated", False)
+
+    assert [found(n) for n in (2, 3, 4)] == [(2, True), (3, False), (3, False)]
+
+
 # ---------------------------------------------------------------- 撤回之后：搜不到，数据留着
 
 @pytest.mark.parametrize("recalled_as", messages.SYSTEM_TYPES)

@@ -314,11 +314,13 @@ def test_search_history_clamps_limit_to_a_ceiling(tmp_path, monkeypatch):
             media_hint=None) for i in range(1, 1006)])
 
     res = usecases.search_history("hello", limit=10**8, account=ACCT)
-    assert len(res["hits"]) == retrieve.LIMIT_HISTORY[1] == 1000
+    assert len(res["hits"]) == res["total"] == retrieve.LIMIT_HISTORY[1] == 1000 and res["more"] is True
     res = usecases.search_history("hello", limit=10**8, whole_second=True, account=ACCT)
     assert len(res["hits"]) == 1000 and res["more"] is True
     res = usecases.search_history("hello", limit=0, account=ACCT)
     assert len(res["hits"]) == 1
+    res = usecases.search_history("hello 1005", limit=1, account=ACCT)
+    assert len(res["hits"]) == 1 and res["more"] is False
 
 
 # ---------- 10. 工作台 ----------

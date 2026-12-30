@@ -1549,7 +1549,7 @@ def _capped_hint() -> str:
     """补取到了 `K_MAX` 仍不够一页时的说明。"""
     return (f"语义检索最多只看最相近的 {K_MAX} 条候选（sqlite-vec 的 k 硬上限），其中大部分被"
             "时间窗、已销毁消息或拒读会话等条件滤掉了，结果因此不足所要的条数；限定会话（contact）"
-            "或收窄时间窗能让候选落在要找的范围里，找原话可改用关键词检索")
+            "能让候选落在要找的范围里，找原话可改用关键词检索")
 
 
 def _budget_hint() -> str:
@@ -1557,8 +1557,8 @@ def _budget_hint() -> str:
     这里不是候选取尽了，是这一次不再接着取。"""
     return (f"候选大多被时间窗、已销毁消息或拒读会话等条件滤掉，补取候选到了单次检索的耗时上限"
             f"（约 {REFETCH_BUDGET_S:g} 秒）就停了，结果因此不足所要的条数（已给出的都是对的、顺序"
-            "不变；机器忙时深页可能比空闲时短）；收窄时间窗或限定会话（contact）能让候选落在要找的"
-            "范围里，找原话可改用关键词检索")
+            "不变；机器忙时深页可能比空闲时短）；限定会话（contact）能让候选落在要找的范围里，"
+            "找原话可改用关键词检索")
 
 
 def _hits(con: sqlite3.Connection, rows: list[tuple[int, float]], *,
@@ -2678,7 +2678,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
             raise SearchInputError(
                 f"offset + limit 最大 {K_MAX}（本次 {offset + limit}）",
                 hint=f"语义检索一次最多从 sqlite-vec 取 {K_MAX} 个最相近的候选（它的 k 硬上限），"
-                     "更靠后的结果取不到；要看更多请限定会话或时间窗，要穷举原话请用关键词检索")
+                     "更靠后的结果取不到；要看更多请限定会话，要穷举原话请用关键词检索")
         _check_max_distance(max_distance)
         cutoff = DEFAULT_MAX_DISTANCE if max_distance is None else max_distance
         # 先在**没装扩展**的连接上判空：这几张表（vector_meta / vector_state / vector_watermark）都是
