@@ -85,6 +85,34 @@ def test_stale_default_would_be_detected(tmp_path):
     assert not _under(tmp_path / "index.db", REAL_DEFAULT)
 
 
+# ---------- 用例里的 git 只碰自己的临时仓库 ----------
+
+def test_git_in_a_test_never_reaches_the_repository_whose_hook_runs_the_suite(tmp_path):
+    """从链接的 worktree 里 `git push`，git 给钩子设 `GIT_DIR`，门禁里的 pytest 跟着继承：用例在临时目录里跑的
+    `git init` / `git config` / `git add` 全改到真仓库上，用例自己照样绿（conftest 第十一个闸）。这里拿一个替身
+    仓库，按钩子的环境跑一遍真的会起 git 的那些用例。"""
+    repo, tree = tmp_path / "repo", tmp_path / "tree"
+    repo.mkdir()
+
+    def git(cwd: pathlib.Path, *args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                              cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+    git(repo, "init", "-q")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "x")
+    git(repo, "worktree", "add", "-q", str(tree))
+    git_dir = pathlib.Path(git(tree, "rev-parse", "--absolute-git-dir").strip())
+    assert git_dir.parent.name == "worktrees"
+    before = (repo / ".git" / "config").read_text(), git(tree, "ls-files")
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                        "tests/test_scan.py", "-k", "staged or commit_message_only"],
+                       cwd=ROOT, env={**os.environ, "GIT_DIR": str(git_dir)},
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0 and " passed" in r.stdout, r.stdout[-800:] + r.stderr[-800:]
+    assert (repo / ".git" / "config").read_text() == before[0]
+    assert git(tree, "ls-files") == before[1]
+
+
 # ---------- 合成 bench 脚本：假 HOME 下跑完不留 ~/.agent-wechat ----------
 
 # 小样本、不带 --check（不比墙钟，免得并行负载下抖）；参数只求把脚本跑通一遍。
