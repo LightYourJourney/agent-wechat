@@ -14,8 +14,10 @@
 | 解密后的消息明文 | `~/.agent-wechat/tmp/`（临时；默认后端只放**密文**快照，只有 CLI 回退后端与语音导出的转码中间文件才有明文，见 §4）→ `index.db`（持久） | 极高 |
 | 解密后的媒体明文（图片/语音 WAV/视频）与**会话时间线产物**（HTML / Markdown 明文，含引用 / 链接 / 转账内容） | `~/.agent-wechat/media/`（持久） | 极高 |
 | 朋友圈正文 / 评论 / 点赞 / 媒体明文（`moments export` 产物） | `~/.agent-wechat/moments/`（持久；目录 0700、文件 0600） | 极高 |
+| 已销毁消息的墓碑（账号、会话 md5、消息编号与时间）与每个会话的销毁时刻 | `~/.agent-wechat/exclusions.db` | 中（不含正文） |
+| 任务记录（账号、导出过的会话 id、进度与报错）、翻页提示缓存（分片路径与会话 md5）、同步日志（账号与计数） | `~/.agent-wechat/tasks.json`、`shard_hints.json`、`sync.log` | 中（不含正文与密钥） |
 | **例外**：`moments export --out DIR` 会把同一份朋友圈明文（含已下载的媒体）写到**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；逐级校验属主并强制 0700，失败即拒绝，但不在 `~/.agent-wechat/` 之下） | 极高（用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖） |
-| **例外**：`decrypt <db> --out` 调试命令会**持久**写出整库明文 | 相对路径（不含 `..`）落 `~/.agent-wechat/<out>`；**绝对路径与含 `..` 的相对路径写到其解析结果处**（带容器路径判据：解析后落在微信容器内即拒绝，见 §3）；文件恒 0600 | 极高（用后必须手动删除；上述两类产物不在 `~/.agent-wechat/` 之下，不受 `purge` 与 TM 排除覆盖） |
+| **例外**：`decrypt <db> --out` 调试命令会**持久**写出整库明文 | 相对路径（不含 `..`）落 `~/.agent-wechat/<out>`；**绝对路径与含 `..` 的相对路径写到其解析结果处**（带容器路径判据：解析后落在微信容器内、或这个文件名自己就在容器里，即拒绝，见 §3）；落在索引库、媒体目录等本工具自己的产物上同样拒绝；文件恒 0600 | 极高（用后必须手动删除；上述两类产物不在 `~/.agent-wechat/` 之下，不受 `purge` 与 TM 排除覆盖） |
 | **例外**：`media export --out DIR` 会把同一份媒体明文写到**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；逐级校验属主并强制 0700，失败即拒绝，但不在 `~/.agent-wechat/` 之下） | 极高（用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖） |
 | **例外**：`chat export --out DIR` 会把同一份**会话正文明文**（HTML / Markdown，含引用原文与转账字段）写到**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；逐级校验属主并强制 0700、文件 0600 失败即拒绝，但不在 `~/.agent-wechat/` 之下） | 极高（用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖） |
 | **例外**：`chat index --out DIR` 只写一页会话索引（HTML，列出该根下已导出的会话），同样落在**容器之外的任意指定目录** | `DIR`（带容器路径判据：解析后落在微信容器内即拒绝，见 §3；逐级校验属主并强制 0700、文件 0600 失败即拒绝，但不在 `~/.agent-wechat/` 之下） | 高（只含会话名与条数；用后必须手动删除；不受 Time Machine 排除与 `purge` 覆盖） |
@@ -23,6 +25,12 @@
 数据流向**默认始终在本机**：embedding、检索、MCP（stdio 传输）全部本地闭环，
 不存在任何网络上传路径。媒体导出同理——pilk（隔离子进程：`python -I`，它的 C 代码会往 stdout 打诊断，不能和 MCP 的 stdio 通道共用一个进程）与 ffmpeg（本地子进程）
 都只做本机解码，不联网、不上传。
+
+**嵌入运行时的遥测（0.8.0 起关掉）**：语义检索用的 onnxruntime，官方包默认把使用遥测经 HTTPS 发给微软。本工具在载入它之前设
+`ORT_DISABLE_TELEMETRY=1`（`vector._text_embedding`，只有这一处载入它），设备标识、待发队列与上传线程都不会建。0.8.0 之前没有关：
+装了 `[semantic]` 又建过向量索引、用过语义或混合检索的，一载入它就开始发。按它程序里的字段名与本机待发队列的残留核对，带的是设备标识、
+机型、系统版本、CPU、内存、网络类型、程序名、运行时版本，以及模型的名称与元数据、载入与推理的次数、耗时与错误；**没有输入内容，消息与联系人不在其中**。
+以前留下的文件在 `~/Library/Application Support/Microsoft/DeveloperTools/.onnxruntime/`，没有别的软件在用 onnxruntime 就可以删。
 
 **MCP 信封里的消息正文（含本次新增的 `get_message_parts`）**
 
@@ -41,7 +49,7 @@ URL 里的 `user:pass@`、百分号编码后才露出凭据参数的嵌套 URL �
 规则见 TOOLS.md §13）。合并转发（19）另返回子消息列表 `children`：**只有四项**（发送人显示名、可读时间串、
 子项类型、正文），内层 `<dataitem>` 里的头像地址、`cdndataurl` / `cdndatakey` / `fullmd5`、本地文件路径、
 链接 URL 一个都不建模；非文本子项只给类型占位，标题带凭据参数或像 XML 时连标题也不给（发送人与时间串
-同一判据，命中即不给）；内层 XML 走与外层同一个守卫（拒 DTD / 实体，超过 1 MB 不解析），条数（200）、
+同一判据，命中即不给）；内层 XML 走与外层同一个守卫（拒 DTD / 实体，超过 100 万字符不解析），条数（200）、
 每条正文（500 字）与发送人 / 时间串（各 64 字）有上限并计数。**这是刻意的、
 有据的**——2026-09-16 的裁定 8：与 `search_history` 已在信封返回正文一致，**不为转账单开例外**，
 不是遗漏。不想让某类内容离开本机，就不要调用会返回它的工具。
@@ -108,7 +116,7 @@ XML 标记 / 长 Base64 块（≥128 字符）/ 超长值（>2000 字符）过�
    「写不了」：只读目录不算缺失——完整缓存本来就能只读加载，走到回退说明缓存有问题，
    那时下载会在同一个只读目录上以写失败告终）；目录读得了、但加载抛的不是 `ValueError` /
    `FileNotFoundError`（如 onnx 文件截断时的 `InvalidProtobuf`）⇒ 视为缓存损坏，报错并提示删除缓存后重下，不自动下载；
-   模型就位后嵌入与检索完全离线（见 FAQ Q15）。它与下面这条一样，都是**入站下载**。
+   模型就位后嵌入与检索完全离线（见 FAQ Q15；运行时自带的遥测已关掉，见上）。它与下面这条一样，都是**入站下载**。
 2. **朋友圈媒体下载**：下面详述（正文媒体与评论图片走 HTTPS；**评论表情走明文 HTTP**）。
 3. **贴纸 CDN 取件**（2026-09-23 新增）：本节末尾详述。**它走明文 HTTP**——见下。
 
@@ -229,15 +237,16 @@ XML 标记 / 长 Base64 块（≥128 字符）/ 超长值（>2000 字符）过�
   `…/com.tencent.xinWeChat`（整个容器 bundle，不只是 `Data` / `Documents`）之内、**或是它的
   任何一级祖先目录**（一路到 `/`，含 `/` 本身）即拒绝（`private.in_wechat_container`，
   按解析后的路径判，覆盖 `..`、符号链接与大小写变体；
-  **不静默改写落点、也不警告后照写**）；默认产物根（`HOME/media`、`HOME/moments`、`HOME/tmp`）
+  **不静默改写落点、也不警告后照写**）；`decrypt --out` 写的是一个文件名，写入会换掉这个名字、不写穿链接，所以名字自己所在的目录
+  也要在容器之外（`private.refuse_file_out`）：容器里一条指到外面的链接同样不许换；默认产物根（`HOME/media`、`HOME/moments`、`HOME/tmp`）
   同样在写入 / 建目录前过闸（`private.ensure_tree`），`purge --chat` 也检查 `media/` 不得经
   符号链接解析进容器；
   **`AGENT_WECHAT_HOME` 指进同一范围时，`private.ensure_home_dirs` 同样拒绝**（本工具的数据
   目录整体不落容器）；数据目录下的已知写入子路径（索引库 / 排除清单文件族、`HOME/tmp`、同步锁与日志、
   任务/派生/向量/密钥/提示缓存锁、模型缓存目录、近似索引目录）也在打开或写入前按解析后的路径再过一次容器写闸，指向容器的符号链接
   被拒绝；索引库 / 排除清单文件族若是符号链接同样拒绝（包括 `exclusions.standalone()` 独立连接：
-  文件族符号链接拒绝、容器 fail-closed，只读调用以 `mode=ro` / `query_only` 打开），文件族权限加固用
-  `O_NOFOLLOW` 打开后 `fchmod`；同步日志与各锁文件（任务、派生、向量、提示缓存）以 `O_NOFOLLOW|O_CREAT|O_APPEND`
+  文件族符号链接拒绝、容器 fail-closed，只读调用以 `mode=ro` / `query_only` 打开），文件族权限按路径收紧
+  （`lstat` 核对属主 + 不跟随链接的 `chmod`，不打开文件：打开再关掉会丢掉 SQLite 在它上面的锁）；同步日志与各锁文件（任务、派生、向量、提示缓存）以 `O_NOFOLLOW|O_CREAT|O_APPEND`
   与 0600 打开并 `fchmod`，已有更宽权限的文件也会收紧、不跟随符号链接（符号链接 / 属主不符 /
   0600 或 0700 收紧失败一律抛 `PrivateArtifactRefused`；仅 `mkdir` / 打开失败等真写不动的 I/O 故障
   保持 `MediaOutputError` / `HomeUnavailable`）；
@@ -254,7 +263,7 @@ XML 标记 / 长 Base64 块（≥128 字符）/ 超长值（>2000 字符）过�
   `semantic` / `media locate` / `derived list|search|show` / `memory list|show` / `chat index`）不改微信数据；
   依赖本地索引的入口在索引库不存在时直接答「本地索引还不存在」，**不建库**（不会在空数据目录下凭空建出
   `index.db` 与 `exclusions.db`）；`chat index` 例外：索引库不存在时不打开、不报错，按 `md5:<hex>`
-  标签回落（同样不建库）。只读入口进入 `store.readonly_scope()`：不跑 schema 自愈/迁移、不改文件权限，
+  标签回落（同样不建库）。这些查询都在只读作用域里打开索引：不跑 schema 自愈/迁移、不改文件权限，
   `exclusions.db` 缺失时用内存空表，已有的以只读方式 ATTACH；旧 schema 库需先跑一次 export/sync 升级。
   它们会写的只有两处小缓存：检索前刷新的名册缓存（`display_names`，在索引库内）与翻页提示缓存
   `shard_hints.json`；解析联系人/语音时仍可能在 `tmp/` 产生短暂密文快照（见 §4）
@@ -271,13 +280,13 @@ XML 标记 / 长 Base64 块（≥128 字符）/ 超长值（>2000 字符）过�
 
 | 控制项 | 措施 |
 |---|---|
-| 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读）；索引库与排除清单的文件族（`index.db` / `exclusions.db` 及 `-wal` / `-shm` / `-journal`）回收紧到 `0600`（`O_NOFOLLOW` + `fchmod`，不跟随符号链接）——`AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（不顺着链接改目标目录权限）也不被同机其他用户读到。数据目录闸门拒绝用户主目录及其祖先、系统 / 共享目录（`/tmp`、`/private/tmp`、`/var`、`/Library` 等及 `$TMPDIR` 根）与已有非空且不含本工具**真实普通文件**型标记（`index.db` / `passphrase.json` / `tasks.json` 等；`media` / `tmp` 这类通用目录名或同名目录/符号链接不算凭据）的无关目录；`purge --all` 按同一口径要求顶层存在真实文件型标记，只剩 `media/` / `models/` 等通用目录时不整树删除。目录属主不是当前用户（以 root 跑在 sudo 下时，sudo 发起者 `SUDO_UID` 也算）或权限收紧失败时直接报错、不再继续写入 |
+| 文件权限 | `~/.agent-wechat/` 全目录 `0700`，passphrase 缓存 `0600`（仅当前用户可读）；索引库与排除清单的文件族（`index.db` / `exclusions.db` 及 `-wal` / `-shm` / `-journal`）回收紧到 `0600`（按路径 `chmod`，不打开文件、不跟随符号链接）——`AGENT_WECHAT_HOME` 是指向 0755 共享目录的符号链接时（不顺着链接改目标目录权限）也不被同机其他用户读到。数据目录闸门拒绝用户主目录及其祖先、系统 / 共享目录（`/tmp`、`/private/tmp`、`/var`、`/Library` 等及 `$TMPDIR` 根）与已有非空且不含本工具**真实普通文件**型标记（`index.db` / `passphrase.json` / `tasks.json` 等；`media` / `tmp` 这类通用目录名或同名目录/符号链接不算凭据）的无关目录；`purge --all` 按同一口径要求顶层存在真实文件型标记，只剩 `media/` / `models/` 等通用目录时不整树删除。目录属主不是当前用户（以 root 跑在 sudo 下时，sudo 发起者 `SUDO_UID` 也算）或权限收紧失败时直接报错、不再继续写入 |
 | 全盘加密 | 索引明文依赖 **FileVault**（**建议开启**，见 INSTALL.md）；未开 FileVault 的机器不建议使用本项目的导出功能。⚠️ **代码不校验也不阻断**，建议自行用 `fdesetup status` 确认 |
 | 备份排除 | 代码先用 `tmutil isexcluded` 查询，未排除时自动执行 `tmutil addexclusion ~/.agent-wechat`（每个进程查一次；已排除不再重复执行）；失败时请手动执行，防止明文档案绕过 FileVault 进入备份盘 |
 | 临时文件 | 默认（进程内解密后端）`tmp/`（0700）里只有**密文**快照，查询在内存里按页解密，**明文不落盘**；快照用后即焚。回退到 CLI 后端（`AGENT_WECHAT_DECRYPT=cli`，或 sqlcipher3 不可用）时，解密明文在 `tmp/` 短暂存在，单分片、用后即焚——**按消息查媒体归属（`media locate` / `get_message_media`）的语音本体判定也走这一条**；语音导出（`media export` / `export_chat_media`）与后端无关，会把 SILK 与中间 PCM 明文短暂写进 `tmp/awvoice-<pid>-*`，用后即焚、崩溃残留由 `sweep_stale_tempdirs` 清扫；此外是 `decrypt --out` 显式导出的明文库（见上表；写出时的临时文件 `<out>.<pid>.<tid>.tmp` 同为整库明文，进程被强杀留下的残留由下一次写同一个 `--out` 时清掉，只清死进程的）。所有 `atomic_write` / `atomic_copy`（媒体、会话页、朋友圈页、提示缓存、索引页等）写前都会清同目标的死进程残骸（`private.sweep_stale_tmp`），强杀留下的明文 tmp 不会永久留存；临时文件以 `O_EXCL | O_NOFOLLOW` 建出后**持有同一个 fd 写入**（`os.fdopen` + `fchmod` + `fsync`），换名前核对路径与 fd 的 `(st_dev, st_ino)` 一致，不再按路径重开；`private.ensure_tree` 从 `/` 起逐级 `mkdir(dir_fd=…)`/`open(O_DIRECTORY | O_NOFOLLOW, dir_fd=…)`，root 及以下属主不符或 `fchmod(0700)` 失败抛 `PrivateArtifactRefused`（安全拒绝），仅 `mkdir` / 打开失败等 I/O 故障报 `MediaOutputError`（不再静默继续写） |
 | 传输 | MCP 走 stdio。可选工作台只监听本机回环地址，Agent 客户端可能将结果传给云端模型 |
 | 销毁 | `agent-wechat purge --all --yes` 清除**整个 `~/.agent-wechat/` 超集**——不只是「密钥 + 索引」，还包括 `media/`、`moments/`、`models/`、`tasks.json`、`tmp/` 等全部产物；不加 `--yes` 只预览，删完给出残留核查。手工 `rm -rf ~/.agent-wechat` 仍是等价后备 |
-| 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行——删后下次同步重扫该会话，旧行由墓碑挡住、新消息照常进）、`media/<账号目录>/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录与翻页提示缓存里该会话的条目——核查同样覆盖任务记录），并把它们的 `msg_key` 逐条写进 `exclusions.db`——那批内容不会因重导复活（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而删除之后新来的消息照常进索引。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）、空锁文件 `passphrase.json.lock`，以及写缓存时被杀留下的 `passphrase.json*.tmp`（同样含密钥）。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别 / 派生编辑与删除 / 事实记忆写操作拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。**账号范围**：缺省只清当前登录账号（`--account` 指定则只清它），别的账号里的同一会话不动、计划表点名提示；跨账号必须显式 `--all-accounts`（dry-run、`--yes`、`--undo` 同一口径）。旧布局目录（`media/<会话md5>/`，ADR-0004 之前、归属不明）单账号清理不删、只提示，`--all-accounts` 才一并删。默认导出根下该账号的 `chat index` 总目录页（`media/<账号目录>/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
+| 按会话销毁 | `agent-wechat purge --chat <会话> --yes` 只删该会话在**本工具里的副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、同会话事实主张与证据——无证据的主张转 `retracted`、导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行——删后下次同步重扫该会话，旧行由排除清单挡住、新消息照常进）、重嵌队列与失败记录里该会话的消息键、`media/<账号目录>/<会话md5>/`、任务注册表 `tasks.json` 里指名该会话的已结束任务记录与翻页提示缓存里该会话的条目——核查同样覆盖任务记录），并把它们的 `msg_key` 逐条、连同**销毁时刻**写进 `exclusions.db`：这个会话里不晚于那一刻的消息都不会因重导复活，换了编号的、当时还没导出过的也一样（`export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建五条路都在写入端被拦；`media export` / `export_chat_media` 对该会话**整体拒绝**——媒体按磁盘目录取件、没有逐条过滤的抓手，代价是 purge 之后新到的媒体也要先 `purge --chat <会话> --undo --yes` 才导得出），而销毁时刻之后的新消息照常进索引（电脑离线时别人发来、销毁之后才同步到的，时间早于那一刻，也会被挡掉）。墓碑先落、删行在后（两步之间、或第二步失败时行还在），所以关键词 / 语义 / 派生文本三路检索与 `get_message_context` 的前后文都**自己认墓碑**、不返回已立墓碑的消息（同一会话里墓碑之外的新消息照常可检索）；翻页提示缓存 `shard_hints.json`（存分片路径与会话 md5）里该会话的条目一并剔掉，整个文件随 `--all` 删；`purge --keys` 同时删密钥缓存损坏时留底的 `passphrase.json.corrupt`（含密钥）、空锁文件 `passphrase.json.lock`，以及写缓存时被杀留下的 `passphrase.json*.tmp`（同样含密钥）。销毁与写入方**双向互斥**：有 `purge`（任一形态）在跑时，导出 / 同步 / 向量构建 / 媒体与会话导出 / `chat index` / 派生识别 / 派生编辑与删除 / 事实记忆写操作拒绝开始。**微信容器一个字节都不动**（只读红线不变）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，不按会话分目录）。**账号范围**：缺省只清当前登录账号（`--account` 指定则只清它），别的账号里的同一会话不动、计划表点名提示；跨账号必须显式 `--all-accounts`（dry-run、`--yes`、`--undo` 同一口径）。旧布局目录（`media/<会话md5>/`，ADR-0004 之前、归属不明）单账号清理不删、只提示，`--all-accounts` 才一并删。默认导出根下该账号的 `chat index` 总目录页（`media/<账号目录>/index.html`）列着该会话时**一并删除**（重跑 `chat index` 即重建、不含已删会话）；**不在保证内的一处**：自定义 `--out` 根下的那一页本命令无从得知，那一行会留到下次在那个根上重跑 `chat index` |
 | 近似索引里被删 / 被重嵌的向量 | `vector_ann/` 存的是 int8 量化后的向量（消息内容的派生物）。usearch 的删除只打标记、字节原样留在文件里，所以**被删或被重嵌的消息**（撤回、改写、引用 / 转发文字变了之后的重嵌、上文前缀变了的后继）的旧量化向量会**留在该账号的主文件 `<md5>.usearch` 里，直到下一次合并**；查询侧按墓碑丢掉它们、距离一律回 sqlite-vec 重算，结果里不会出现。合并只在向量构建（CLI `vector-build`、MCP `build_vector_index`、`sync` 的向量阶段）末尾发生，触发条件恰好两条：主文件写成之后变过的向量超过它条数的 5%（`ANN_DELTA_MAX_FRACTION`），或**当天（本地日期）第一次构建**时有待合并的增量；合并时把空出的槽位全部写成零向量再删掉（核实不了就整份重建）。所以残留最长到「下一个自然日的第一次向量构建」——`sync` 按小时跑时不超过一天多一点；一直不跑构建就一直在。**手动 `vector-build` 不会提前合并**；要立即清掉：`purge --chat`（删该账号全部 ANN 文件，下次构建整份重建）。增量文件 `<md5>.delta.usearch` 每次从头建，只含现存行的当前向量。`purge --chat` / `--index` / `--all` 连增量一并删，`purge --chat` 的核查（`vector.ann_residue`）报出任何与当前向量状态对不上的残留 |
 | 会话转录 | `~/.claude/projects/`、`~/.claude/file-history/` 等承载内容的位置**已移出 Time Machine 备份范围**（`tmutil addexclusion`），配置与插件照常备份。**注意：这是"移出备份"，不是"清除"——转录本身仍在盘上** |
 
@@ -298,7 +307,8 @@ XML 标记 / 长 Base64 块（≥128 字符）/ 超长值（>2000 字符）过�
 > ≈2.5–3 小时、密钥要重新 bootstrap、`media/` 要从本机重新导出且历史媒体可能已被微信清理），排除清单不能——它没了，`purge --chat`
 > 删掉的内容下次 `export --full` 就会回来。它**活过** `purge --index`（重建索引后排除仍生效），
 > 但**活不过** `purge --all`（全清就该什么都不剩，CLI 会当场报出有多少条排除随之失效）。
-> 而这条命令保证的是「索引里没有存活行 + 它们的 `msg_key` 进了排除清单」，**不是「字节层面
+> 它按 `msg_key` 与销毁时刻两样挡：重装微信、换电脑或迁移聊天记录之后旧消息换了编号，照样进不来（[ADR-0008](adr/0008-purge-blocks-by-time.md)）。
+> 而这条命令保证的是「索引里没有存活行 + 销毁时刻之前的消息不再导入」，**不是「字节层面
 > 不存在」**：`secure_delete` 只清 SQLite 自己释放的页，vec0 的 `preview` 列装的是相邻消息的
 > 正文——chunk 没整块清空时，把 `index.db` 连同 `-wal` 读成字节去 grep，仍能在活跃页里命中它
 > （全文索引两张 FTS5 表自索引库 v8 起开了 `secure-delete`，第三张——引用原文 / 转发子消息的
@@ -317,7 +327,7 @@ XML 标记 / 长 Base64 块（≥128 字符）/ 超长值（>2000 字符）过�
 > **硬链接**（同一 inode 的另一个名字——`cp -l`、`rsync -H --link-dest` 的产物，或手工
 > `ln` 出来的「备份链接」），那个名字完全不受影响：实测 `ln $OUT $H/index.db` 之后
 > `purge --index --yes` 会报「✅ 计划内路径已清空」并退 0，而那 200 KB 明文在 `$OUT` 下
-> 原样可读。现在闸门会**拒绝**并点名路径（判据 `st_nlink > 1`，只判文件不判目录——
+> 原样可读。现在闸门会**拒绝**并点名路径（判据 `st_nlink > 1`，符号链接按它自己算；不判目录——
 > 目录的 `nlink` 是 `2 + 子目录数`，天生 > 1）。**这条判据只覆盖得了硬链接**：APFS 的
 > **写时复制克隆**（`cp -c`）连 `nlink` 都不变，本工具检测不到。那半靠人：拿 `purge` 当
 > 「销毁」用之前，先确认没有任何硬链接/克隆与待删树共用 inode。
@@ -379,14 +389,14 @@ Time Machine 的排除是绑在 **inode** 上的扩展属性，文件一旦被�
 | 2 | **git 提交**（含提交信息） | `pre-commit` + `commit-msg` 两个钩子，命中即拦。**这是本仓库唯一反复复发过的出口（2026-09-13 / 09-17 / 09-27 三次）**。机制：钩子**源随仓库入库**（`security/hooks/`，带执行位），每个 clone 跑一次 `git config core.hooksPath security/hooks`；`pull` 后**立即生效、不需要重装**，且**安装路径**上丢不了执行位（由 git 跟踪）——但本地 `chmod -x` 仍会让 git 跳过钩子，自检会报出来。⚠️ 该 clone 下 `.git/hooks/` 被**整体旁路**。**自检**：`uv run python security/scan.py --check-hooks`（五态；它的失效形态可以完全静默，所以要主动跑）。本机**已装且已验**：2026-10-12 实测伪造值提交被 `pre-commit` 拦、只进提交信息的同串被 `commit-msg` 拦（四条与收尾自证见 spec §7 的执行记录）——「**已装**」与「**已验**」是两件事，这行现在两者都有 |
 | 3 | 备份 | 承载内容的位置已 `tmutil addexclusion`（见 §4），**当下七条全在排除范围内**。⚠️ 其中 `~/.claude/bash-commands.log` 是**活跃日志**：文件重建后排除随旧 inode 一起丢失（实测发生过一次），**要定期用 `tmutil isexcluded` 复查、丢了就 `tmutil addexclusion` 重做**。**清单是短的、人工确认的**——不要照抄扫描输出（扫描会把第三方插件夹具也列进来） |
 | 4 | `/tmp` | 一次性清理，不改配置。系统重启也会清 |
-| 5 | MCP 信封 → LLM | **无机制，且已不可撤回**（见 §1）。读取范围 `AGENT_WECHAT_DENY` 约束 MCP 所有读会话内容的工具（含 `export_moments`，动态作者与评论 / 点赞者都拦；点名读取报错、检索在 SQL/KNN 里排除，按 `chat_md5` 判；`get_message_media` / `get_message_parts` 只对 `contact` 判，`keys` 里属于被拒或其它会话的 key 进 `unanswered`；`list_contacts` 与 `need_confirm` 候选同样排除被拒会话；`export_full_history` 只写本地索引，不受约束），CLI 上只约束 `retrieve`/`context`，另有本地工作台（`ui`）。它是本地配置，不是安全边界——数据仍在索引里，管的只是「哪些会话不进信封」 |
+| 5 | MCP 信封 → LLM | **无机制，且已不可撤回**（见 §1）。读取范围 `AGENT_WECHAT_DENY` 约束 MCP 所有读会话内容的工具（含 `export_moments`，动态作者与评论 / 点赞者都拦；点名读取报错、检索在 SQL/KNN 里排除，按 `chat_md5` 判；`get_message_media` / `get_message_parts` 只对 `contact` 判，`keys` 里属于被拒或其它会话的 key 进 `unanswered`；`list_contacts` 与 `need_confirm` 候选同样排除被拒会话；`export_full_history` 只写本地索引，除了用展示名 / 备注点名被拒会话时按找不到处理之外不受约束），CLI 上只约束 `retrieve`/`context`，另有本地工作台（`ui`）。它是本地配置，不是安全边界——数据仍在索引里，管的只是「哪些会话不进信封」 |
 
 **自动层的触发边界**（EA-066）：`pre-commit` / `commit-msg` 只由 `git commit` 触发（`merge`
 会触发 `commit-msg`）；`cherry-pick` / `revert` / `rebase` **两枚都不触发**。经这些路径进来的
 内容不在自动层的覆盖里——`git log` 里出现了没被 `--staged` 看过的行，不是矛盾，是这条边界。
 
 **`pre-push` 那一枚覆盖到 push**（2026-10-14 加，spec §7）：它跑 `scripts/check.sh` 的全量门禁
-（运行时 import 环 / vulture 候选集不超基线 / ruff（F 规则，含 `spike`）/ pyright（含 `spike`）/ `pytest`（含 `spike/` 合成测试）/ 性能基准回归门槛 / `scan --all` / allowlist 校验 / 钩子自检）。
+（运行时 import 环 / vulture 候选集不超基线 / ruff（F 规则，含 `spike`）/ pyright（含 `spike`）/ `pytest`（含 `spike/` 合成测试）/ 性能基准回归门槛 / `scan --all` / allowlist 校验 / 钩子自检 / 打包内容与版本一致性）。
 **它同样不是「内容出门的最后一道」**：`git push --no-verify` 会跳过它。这个仓库已公开，
 唯一还靠人守的红线是「**不要把真实聊天数据 / 密钥 / 本机路径推上去**」——形状扫描拦得住
 形状，拦不住语义（见下）。它挡的是
@@ -438,7 +448,7 @@ Time Machine 的排除是绑在 **inode** 上的扩展属性，文件一旦被�
 
 ## Phase 06 补充：本地识别与派生数据
 
-- OCR/ASR 只调用本机二进制（`tesseract` / `whisper-cli`），**没有网络客户端**；模型必须
+- OCR/ASR 只调用本机二进制（`tesseract` / `whisper-cli`，音频时长用 `ffprobe`），**没有网络客户端**；模型必须
   由用户事先放好，程序不下载。
 - 识别结果写本机 `index.db` 的 `derived_text`，不覆盖原始消息；`derived delete` 留墓碑、
   重扫不复活；`purge --chat` 删除该会话的派生文本、墓碑、事实证据与**同会话主张**；

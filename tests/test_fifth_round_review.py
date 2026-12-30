@@ -3,7 +3,6 @@ DENY 展示名、日志与锁的权限/不跟随链接、回填分批提交、�
 空账号向量、只读查询优化）。全部合成数据。"""
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import os
 import pathlib
@@ -13,8 +12,9 @@ import pytest
 import sqlite_vec
 
 from agent_wechat import (derived, errors, exclusions, keys, media, messages, private, purge,
-                          search, store, sync, tasks, usecases, vector)
+                          search, shard_hints, store, sync, tasks, usecases, vector)
 from agent_wechat.usecases import _core
+from agent_wechat.scope import ReadScope
 from test_reader_export_pipeline import PW, build_shard, enc_db
 from helpers import acct_root
 
@@ -154,16 +154,17 @@ def test_resolve_deny_hides_display_hits_but_keeps_explicit_username():
     ctx = object.__new__(_core.ChatContext)
     ctx.account = ACCT
     ctx._reader = _DenyReader()
+    ctx.scope = ReadScope(("wxid_testacct01",))
     with pytest.raises(errors.ContactNotFound) as ei:
-        ctx.resolve("张三", deny=frozenset({"wxid_testacct01"}))
+        ctx.resolve("张三")
     assert "wxid_testacct01" not in str(ei.value)
-    # 显式输入（忽略大小写）等于规范 username：解析照常返回，交调用方 ensure_allowed 拒读
-    assert ctx.resolve("ZHANGSAN", deny=frozenset({"ZhangSan"})) == "ZhangSan"
-    # ensure_allowed 的回显用调用方传入的 shown（用户原样输入）
-    from agent_wechat import retrieval
+    # 显式输入（忽略大小写）等于规范 username 算点名：`named_ok` 时照常返回，否则拒读
+    ctx.scope = ReadScope(("ZhangSan",))
+    assert ctx.resolve("ZHANGSAN", named_ok=True) == "ZhangSan"
+    # 拒读的回显用用户原样输入，不是解析出的规范 username
     with pytest.raises(errors.ScopeDenied) as ei:
-        retrieval.ensure_allowed("ZhangSan", frozenset({"ZhangSan"}), shown="ZHANGSAN")
-    assert "ZHANGSAN" in str(ei.value)
+        ctx.resolve("ZHANGSAN")
+    assert "ZHANGSAN" in str(ei.value) and "ZhangSan" not in str(ei.value)
 
 
 # ================================================================ 5. 日志 / 锁：O_NOFOLLOW + 0600
@@ -219,7 +220,7 @@ def test_lock_files_refuse_non_container_symlinks(tmp_path, monkeypatch):
         ("tasks.json.lock", tasks._file_lock, errors.PrivateArtifactRefused),
         ("derived.lock", derived._lock, errors.PrivateArtifactRefused),
         ("vector_build.lock", vector._build_lock, errors.PrivateArtifactRefused),
-        ("shard_hints.json.lock", _hints_lock_cm, errors.PrivateArtifactRefused),
+        ("shard_hints.json.lock", shard_hints._file_lock, errors.PrivateArtifactRefused),
     ]
     for name, cm, exc in cases:
         link = home / name
@@ -231,13 +232,6 @@ def test_lock_files_refuse_non_container_symlinks(tmp_path, monkeypatch):
             assert target.read_text() == "keep", name
         finally:
             link.unlink(missing_ok=True)
-
-
-@contextlib.contextmanager
-def _hints_lock_cm():
-    from agent_wechat import reader
-    with reader._hints_file_lock():
-        yield
 
 
 # ================================================================ 6. media_rebuild_refs 分批提交
@@ -293,13 +287,14 @@ def test_voice_null_create_time_is_normalized_to_zero(tmp_path, monkeypatch):
     tm._voice_fixture(account, [(1, None, 7, b"\x02#!SILK_V3" + b"\x00" * 16)])
     tm._passthrough_open_db(monkeypatch)
     monkeypatch.setattr(media, "_PILK", None)
-    assert media.month_of(None) == "1970-01"
+    mon = media.month_of(0)              # UTC 以西是 1969-12：月份随本机时区，不写死
+    assert media.month_of(None) == mon
     assert media.voice_body_keys(account) == frozenset({(cm, 7, 0)})
     out = tmp_path / "out"
     rep = media.export_media(account, ["chatA@chatroom"], kinds=["voice"], out_dir=out,
-                             months=["1970-01"])
+                             months=[mon])
     assert rep.voice.raw_only == 1 and rep.voice.failed == 0
-    p = acct_root(out, account) / cm / "voice" / "1970-01" / "0_7.slk"
+    p = acct_root(out, account) / cm / "voice" / mon / "0_7.slk"
     assert p.exists()
     assert media.exported_path(out, account=account, chat_md5=cm, kind="voice", ts=None, local_id=7) == p
 
@@ -364,7 +359,7 @@ def test_delete_chat_with_empty_account_skips_vector_state(tmp_path, monkeypatch
 
 def test_execute_chat_account_without_any_rows_does_not_drop_ann(tmp_path, monkeypatch):
     """被选账号在索引里对该会话一行都没有（只为删导出物）：不碰账号级向量产物（ADR-0004 之后
-    不再有 `account=""` 的占位目标，判据改为「该账号对本会话的各项计数全 0」）。"""
+    不再有 `account=""` 的占位目标，判据改为「没删到向量」，见下一条）。"""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(private, "HOME_DIR", home)
@@ -380,6 +375,36 @@ def test_execute_chat_account_without_any_rows_does_not_drop_ann(tmp_path, monke
                            0, acct_root(home / "media", "acct_noindex") / md5, False, 0)
     purge.execute_chat(purge.ChatPlan((entry,)))
     assert calls == []
+
+
+def test_only_purging_a_chat_with_vectors_costs_the_account_its_ann(tmp_path, monkeypatch):
+    """删掉近似索引，整个账号要重建一遍。只有图片、还没嵌入的会话没有向量可清，不该付这个代价。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(private, "HOME_DIR", home)
+    monkeypatch.setattr(store, "DB_PATH", home / "index.db")
+    calls: list[str] = []
+    monkeypatch.setattr(vector, "drop_ann", calls.append)
+    embedded = "wxid_friend02"
+    con = vector.connect()
+    try:
+        store.upsert_batch(con, [messages.make_row(
+            account=ACCT, chat_md5=messages.chat_md5(chat), chat_id=chat, shard="message_0.db",
+            local_id=1, ts=1700000001, msg_type=3, sender_id=None, sender_name=None, is_self=0,
+            content="[图片]", media_hint=None) for chat in (CHAT, embedded)])
+        con.execute(
+            "INSERT INTO vec_messages(msg_rowid, embedding, acct_chat, account, ts, preview) "
+            "SELECT id, ?, ?, ?, ts, NULL FROM messages WHERE chat_id=?",
+            (sqlite_vec.serialize_float32([0.1] * store.VECTOR_DIM),
+             messages.acct_chat(ACCT, messages.chat_md5(embedded)), ACCT, embedded))
+        con.commit()
+    finally:
+        con.close()
+    for chat, dropped in ((CHAT, []), (embedded, [ACCT])):
+        plan = purge.plan_chat([{"account": ACCT, "chat_id": chat}])
+        assert plan.entries[0].counts["messages"] == 1
+        purge.execute_chat(plan)
+        assert calls == dropped, chat
 
 
 # ================================================================ 10. chat_index HOME 不可解析
@@ -421,7 +446,7 @@ def test_short_query_skips_trigram_fts_when_fts_table_missing(tmp_path, monkeypa
         con.commit()
         con.execute("DROP TABLE messages_fts")
         con.commit()
-        monkeypatch.setattr(store, "open", lambda: _OneCon(con))
+        monkeypatch.setattr(store, "open", lambda *a: _OneCon(con))
         res = search.search("乙", account=ACCT)
         assert res["mode"] == "short", res
         assert [h["content"] for h in res["hits"]] == ["甲乙"]
@@ -442,5 +467,5 @@ def test_contacts_with_deny_uses_bounded_windows(tmp_path, monkeypatch):
                       "owner TEXT, ext_buffer BLOB)", [])})
     monkeypatch.setattr(private, "XWECHAT_FILES", wx)
     keys.save_cached_hex(private.bare_wxid(ACCT), PW.encode().hex())
-    got = usecases.contacts(limit=1, offset=0, account=ACCT, deny=frozenset({BLOCKED}))
+    got = usecases.contacts(limit=1, offset=0, account=ACCT, scope=ReadScope((BLOCKED,)))
     assert [r["username"] for r in got] == ["wxid_testacct01"]

@@ -56,11 +56,11 @@ def test_incremental_export_equals_a_from_scratch_export(wx, tmp_path, monkeypat
     total_new = 0
     for cut in cuts:                                  # 微信里陆续来消息，每来一批导一次
         wx(history[:cut])
-        total_new += export.run_export(ACCT)
+        total_new += export.run_export(ACCT).rows
     incremental = _index_snapshot()
 
     monkeypatch.setattr(store, "DB_PATH", scratch_db)  # 同一份最终源数据，一次导出
-    assert export.run_export(ACCT) == len(history)
+    assert export.run_export(ACCT).rows == len(history)
     scratch = _index_snapshot()
 
     assert total_new == len(history), f"seed={seed}: 增量各轮合计应恰好等于总条数（无重复、无遗漏）"
@@ -101,7 +101,7 @@ def test_manual_backup_round_trips_through_a_destroyed_index(wx, tmp_path, monke
 
     for suffix in ("", "-wal", "-shm"):               # 销毁索引（人工记录随之消失）
         (store.DB_PATH.parent / (store.DB_PATH.name + suffix)).unlink(missing_ok=True)
-    assert export.run_export(ACCT) == len(history)
+    assert export.run_export(ACCT).rows == len(history)
     assert retention.export_manual(tmp_path / "empty.json").counts["fact_claim"] == 0
 
     retention.import_manual(tmp_path / "b1.json")
@@ -148,7 +148,7 @@ def test_an_export_killed_between_batches_resumes_to_the_same_index(wx, tmp_path
 
     clean_db, crashed_db = tmp_path / "clean.db", tmp_path / "crashed.db"
     monkeypatch.setattr(store, "DB_PATH", clean_db)
-    assert export.run_export(ACCT) == len(history)
+    assert export.run_export(ACCT).rows == len(history)
     clean = _index_snapshot()
 
     monkeypatch.setattr(store, "DB_PATH", crashed_db)
@@ -168,6 +168,6 @@ def test_an_export_killed_between_batches_resumes_to_the_same_index(wx, tmp_path
     survived = len(_index_snapshot())
     assert 0 < survived < len(history), "崩溃点必须落在中途，否则本用例没有测到恢复"
 
-    assert export.run_export(ACCT) == len(history) - survived, f"seed={seed}: 续跑只补缺的行"
+    assert export.run_export(ACCT).rows == len(history) - survived, f"seed={seed}: 续跑只补缺的行"
     assert _index_snapshot() == clean
-    assert export.run_export(ACCT) == 0, "续跑完成后再跑是空增量"
+    assert export.run_export(ACCT).rows == 0, "续跑完成后再跑是空增量"

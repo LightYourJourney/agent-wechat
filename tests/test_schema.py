@@ -66,6 +66,7 @@ def test_all_declarations_match_the_schema_doc():
 
 def test_schema_drift_carries_the_fields_the_degrade_table_needs():
     d = errors.SchemaDrift("roster", "contact/contact.db", "chat_room")
+    assert "`agent-wechat inspect contact/contact.db`" in d.hint, "hint 里的命令要能照抄着跑"
     assert d.capability == "roster" and d.table == "chat_room"
     assert d.missing_columns == ()
     d2 = errors.SchemaDrift("contacts", "contact/contact.db", "contact",

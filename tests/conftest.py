@@ -47,22 +47,39 @@
 所以在 import agent_wechat **之前**把 `AGENT_WECHAT_HOME` 设成会话临时目录：import 期的常量、
 teardown 还原值、子进程的默认值全部落在里面。`IMPORT_TIME_PATHS` 记下 import 期的值，
 `tests/test_real_home_isolation.py` 钉死它们不在真实默认目录下。
+
+**第八个闸（2026-12-29 补）**：图片密钥码（`media._kvcomm_codes`）从 `private.CONTAINER` 下的目录里列文件名，
+而 `private.CONTAINER` 刻意不指到临时目录（写闸门的拒绝判据要对着真实容器路径算）。结果是凡导出图片、又没自己
+搭容器目录的用例，都会去列用户真实微信容器里的 `kvcomm`（全量跑一遍实测到 4 条）。现在 `CONTAINER` 还是真实值时一律答
+「一个都没有」；自己把 `CONTAINER` 指到临时目录的用例走原函数。
+
+**第九个闸（2026-12-29 补）**：当前账号靠 `account._run` 跑 `pgrep` / `lsof` 判（`status`、`doctor`、省略 `account` 的入口、
+0 命中时的索引状态都会走到），没桩的用例就在查用户机器上真开着的微信，结果还随它开没开而变。现在默认答「微信没在跑」；
+要测识别本身的用例自己桩 `account._run`。
+
+**第十个闸（2026-12-29 补）**：onnxruntime 的官方包默认开着遥测，一载入就往用户目录写设备标识与待发队列、再发给微软。
+生产代码载入它之前会关掉（`vector._text_embedding`），但用例桩 `fastembed.TextEmbedding` 时是直接 import 的，绕过了那里。
+所以整个测试会话都关掉。全量跑过之后进程退出时偶尔 abort（`recursive_mutex lock failed`，本机见过两次）多半也是它的上传线程：
+装进来的原生库里只有它用得到 `std::recursive_mutex`。
 """
 import atexit
 import os
 import pathlib
 import shutil
 import tempfile
+import types
 
 # 必须早于下面任何 `agent_wechat` import：`private.HOME_DIR` 等模块常量在 import 期按它定值。
 # 不用 setdefault：外面带着真实数据目录的 AGENT_WECHAT_HOME 跑测试，同样不许写进去。
 _SESSION_HOME = pathlib.Path(tempfile.mkdtemp(prefix="aw-test-home-")).resolve()
 os.environ["AGENT_WECHAT_HOME"] = str(_SESSION_HOME)
 atexit.register(shutil.rmtree, _SESSION_HOME, ignore_errors=True)
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"       # 见「第十个闸」；要在任何 fastembed import 之前
 
 import pytest  # noqa: E402
 
-from agent_wechat import exclusions, keys, private, purge, store, tasks, vector  # noqa: E402
+from agent_wechat import (account, exclusions, keys, media, private, purge, store, tasks,  # noqa: E402
+                          vector)
 
 IMPORT_TIME_PATHS = {
     "private.HOME_DIR": private.HOME_DIR, "store.DB_PATH": store.DB_PATH,
@@ -102,13 +119,18 @@ def _forbid_real_external_commands(monkeypatch):
 def _reset_process_caches(monkeypatch):
     """进程级缓存（当前账号判定、contact.db 的联系人/名册、分片里「没有更早消息」的记录）
     别让一条用例的结果漏给下一条。"""
-    from agent_wechat import account, reader
+    from agent_wechat import reader, shard_hints
     monkeypatch.setattr(account, "_pid_cache", None)
     monkeypatch.setattr(account, "_account_cache", None)
     monkeypatch.setattr(reader, "_contact_cache", {"sig": None, "items": {}})
-    monkeypatch.setattr(reader, "_empty_before", {})
-    monkeypatch.setattr(reader, "_hints_loaded", False)
-    monkeypatch.setattr(reader, "_hints_saved_at", None)
+    monkeypatch.setattr(shard_hints, "SHARED", shard_hints.ShardHints())
+
+
+@pytest.fixture(autouse=True)
+def _no_refetch_wall_clock(monkeypatch):
+    """语义检索补取候选有 0.5 秒的墙钟预算，机器一忙，「该补够一页」的用例就会假红。
+    要测预算本身的用例自己把它设成 0。"""
+    monkeypatch.setattr(vector, "REFETCH_BUDGET_S", float("inf"))
 
 
 @pytest.fixture(autouse=True)
@@ -126,6 +148,12 @@ def _isolate_index_db(tmp_path, monkeypatch, request):
         # 出现在任何测试输出里）。要账号目录的用例照旧自己 `monkeypatch.setattr(private, "XWECHAT_FILES", …)`。
         # `private.CONTAINER` 不动：写闸门的拒绝判据就是要对着真实容器路径算。
         monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path / "xwechat_files_isolated")
+        # 第九个闸：`pgrep` 没找到就是退 1、没有输出
+        monkeypatch.setattr(account, "_run", lambda *a, **k: types.SimpleNamespace(returncode=1, stdout=""))
+        # 第八个闸
+        real, codes = private.CONTAINER, media._kvcomm_codes
+        monkeypatch.setattr(media, "_kvcomm_codes",
+                            lambda: [] if private.CONTAINER == real else codes())
         # 只查这两个常量本身：在这里调 `purge.known_artifacts()` 会让**每条**用例都执行到
         # decrypt / media / moments 的代码行，映射探针（tests/test_b_mapping.py）的负对照
         # 就永远报「命中」了。清单里每一项的落点由 tests/test_purge.py 的红线夹具逐条查。

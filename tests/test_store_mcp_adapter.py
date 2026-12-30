@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -224,7 +225,7 @@ class _Reader:
 
 
 def _export(rows) -> int:
-    return export.run_export(ACCT, audit_rows=0, _reader_factory=lambda _a: _Reader(rows))
+    return export.run_export(ACCT, audit_rows=0, _reader_factory=lambda _a: _Reader(rows)).rows
 
 
 def test_rescanned_old_rows_are_not_counted_as_exported():
@@ -235,10 +236,12 @@ def test_rescanned_old_rows_are_not_counted_as_exported():
     assert _export([*old[:2], _row(9, "新的")]) == 1
 
 
-def test_incremental_count_unchanged_and_excludes_tombstoned():
+def test_incremental_count_unchanged_and_excludes_tombstoned(monkeypatch):
     old = [_row(i, f"第{i}条") for i in range(1, 3)]
     assert _export(old) == 2
     new = [_row(3, "三"), _row(4, "四")]
+    # 销毁时刻定在被立碑那条上：晚它一秒的那条是销毁之后的新消息
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: T0 + 3))
     _tomb(new[0])
     assert _export(new) == 1
 

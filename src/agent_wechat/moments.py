@@ -34,7 +34,7 @@ def export_root() -> pathlib.Path:
     **调用时求值**，理由见 `media.export_root()`：purge 的红线 fixture 靠 monkeypatch
     `private.HOME_DIR` 保护测试不碰真实数据，import 时绑定值的常量会绕过它。
     """
-    return private.HOME_DIR / "moments"
+    return private.home_path("moments")
 
 
 def split_url(url: str | None) -> urllib.parse.SplitResult | None:
@@ -266,7 +266,7 @@ def _media_of(m: ET.Element) -> SnsMedia:
         video_duration=_duration(_text(m, "videoDuration")),
         # 实况照片：本机不可下载（spec §8 的非目标）；密钥在 liveMedia/enc@key。
         # **理由不是「无 token」**——本期之后无 token 只意味着 `AUTH_READY`（可下）。
-        # 真正的原因是这两个字段**从不进 `build_url`/`_resolve_media` 的路径**：
+        # 真正的原因是这两个字段**从不进 `build_url` / `sns_media.resolve_post_media` 的路径**：
         # 除了 `__repr__`（`live_url is not None`）与 `tests/test_moments.py:174-175`
         # 的解析断言，没有任何消费点。将来若要把实况照片接进下载链路，
         # 得从引入消费点开始，而不是改 token 判定。
@@ -437,7 +437,7 @@ def iter_posts(account: str, *, chat_filter: str | None = None,
     `report=None` 表示只读遍历（真机探针），不计数。
     """
     db = private.db_storage(account) / "sns" / "sns.db"
-    if not db.exists():
+    if private.source_missing(db):
         raise errors.DataNotFound(f"{db} 不存在（该微信版本可能没有朋友圈库）")
     want = set(months) if months else None
     with decrypt.open_db(db, keys.get_passphrase(account)) as con:

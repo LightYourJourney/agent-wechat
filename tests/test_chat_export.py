@@ -7,7 +7,7 @@ import pytest
 
 from agent_wechat import (errors, exclusions, keys, media, messages, private, purge, store,
                           tasks, usecases)
-from helpers import acct_root, patch_atomic_failure
+from helpers import acct_root, ext_buffer, member, mk_row, patch_atomic_failure
 from test_reader_export_pipeline import PW, build_shard, enc_db
 
 ACCT = "acct_ab12"
@@ -223,6 +223,11 @@ _MSG_SQL = ("INSERT INTO messages (msg_key, account, chat_md5, chat_id, shard, l
             " ts, msg_type, is_self, content, exported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
 
 
+# `_seed` 的 ts 是 101 秒起：它落在**本地**哪个月随时区变（UTC 以西是 1969-12），月份从这里推
+_SEED_MON = media.month_of(101)
+_NEXT_MON = media._shift_month(_SEED_MON, 1)
+
+
 def _seed(con, n=1):
     con.executemany(_MSG_SQL, [
         (f"acct_ab12|aaaa|message_0.db|{i}", "acct_ab12", "aaaa", "wxid_testacct02",
@@ -328,16 +333,16 @@ def test_chat_export_counts_unparsed_and_rejected_separately(con, chat_env):
 _TRANSFER_XML = (
     "<msg><appmsg><title>转账</title><type>2000</type><wcpayinfo>"
     "<feedesc>￥1.00</feedesc><pay_memo>合成备注</pay_memo>"
-    "<begintransfertime>99999999999999999999</begintransfertime>"
+    "<begintransfertime>999999999999999999</begintransfertime>"
     "<effectivedate>not-a-number</effectivedate>"
-    "<invalidtime>-99999999999999999999</invalidtime>"
+    "<invalidtime>-999999999999999999</invalidtime>"
     "</wcpayinfo></appmsg></msg>")
 
 
 def test_chat_export_survives_an_out_of_range_timestamp(con, chat_env):
     """**载荷对手可控**（任何人可以给你发一条 appmsg）：`<begintransfertime>` 只要求是数字，
-    `_to_int` 于是放行 `99999999999999999999`，而 `chat_text.when` 的
-    `datetime.fromtimestamp` 会抛裸 `OverflowError`。
+    `_to_int` 对 int64 以内的值一律放行（`999999999999999999`），而 `chat_text.when` 的
+    `datetime.fromtimestamp` 表示不了它。
 
     后果不是「少印一个日期」：它在 core 层无人接住（`chatview.write` 只接 `OSError`、
     `cli.py` 只接 `AgentWeChatError`），CLI 打的是 traceback（违反 USAGE.md §9 的
@@ -362,7 +367,7 @@ def test_chat_export_survives_an_out_of_range_timestamp(con, chat_env):
     assert sorted(pathlib.Path(f).name for f in res.files) == ["index.html", "index.md"]
     for f in res.files:
         out = pathlib.Path(f).read_text(encoding="utf-8")
-        assert "99999999999999999999" not in out, "超范围的时间戳原样进了产物"
+        assert "999999999999999999" not in out, "超范围的时间戳原样进了产物"
         assert "合成备注" in out, "整块转账信息被丢弃了 —— 要的是「印不出来就空着」"
         # 标签在、值是空串：`when` 返回 "" 而不是编一个日期，也不是把整行删掉。
         assert "发起时间：" in out
@@ -491,16 +496,16 @@ def test_chat_export_rejects_a_malformed_month(con, chat_env, bad):
 def test_chat_export_months_span_becomes_the_range_window(con, chat_env):
     """`--months` → `[min(lo), max(hi))` 的窗口（`media.month_bounds` 是 `[lo, hi)`，
     下界含、上界不含——衔接处不能开缝）。夹具的 ts 是 101/102/103 秒（1970 年），
-    故窗口取 1970-01 能带回全部三条、取 1970-02 一条都带不回。
+    故窗口取它们所在的那个月能带回全部三条、取下个月一条都带不回。
 
     把 `after_ts`/`before_ts` 传反（或漏传 `before_ts`）→ 第一条断言红；
     漏传 `after_ts` → 第二条断言红。
     """
     _seed(con, n=3)
-    jan = usecases.chat_export("wxid_testacct02", months=["1970-01"], out_dir=str(chat_env),
+    jan = usecases.chat_export("wxid_testacct02", months=[_SEED_MON], out_dir=str(chat_env),
                                account="acct_ab12")
     assert len(jan.files) == 2 and "第3条" in _html(jan)
-    feb = usecases.chat_export("wxid_testacct02", months=["1970-02"], out_dir=str(chat_env),
+    feb = usecases.chat_export("wxid_testacct02", months=[_NEXT_MON], out_dir=str(chat_env),
                                account="acct_ab12")
     assert "第1条" not in _html(feb) and "第3条" not in _html(feb)
 
@@ -565,7 +570,7 @@ def test_chat_export_rejects_non_contiguous_months(con, chat_env):
     with pytest.raises(errors.SearchInputError):
         usecases.chat_export("wxid_testacct02", months=["2026-08", "2026-10"],
                              out_dir=str(chat_env), account="acct_ab12")
-    ok = usecases.chat_export("wxid_testacct02", months=["1970-01", "1970-02"],
+    ok = usecases.chat_export("wxid_testacct02", months=[_SEED_MON, _NEXT_MON],
                               out_dir=str(chat_env), account="acct_ab12")
     assert "第3条" in _html(ok) and len(ok.files) == 2
 
@@ -831,7 +836,7 @@ def test_chat_export_cli_splits_months_and_format_and_prints_artifacts(con, chat
 
     `--format` 是**单数**属性名（`args.format`），`--months` 才是复数——写反了 argparse 会
     直接 AttributeError。两条参数都**带空白**，所以 `.strip()` 那一步是载荷的一部分：
-    去掉它，`MONTH_RE.fullmatch(" 1970-01 ")` 失配 → `SearchInputError` → 退出码 1，本用例红。
+    去掉它，`MONTH_RE.fullmatch(" YYYY-MM ")` 失配 → `SearchInputError` → 退出码 1，本用例红。
 
     产物逐条印出（`res.files` 的口径：**只印真正落盘的**）——`--format html` 时不能出现
     `index.md`。
@@ -840,7 +845,7 @@ def test_chat_export_cli_splits_months_and_format_and_prints_artifacts(con, chat
     _seed(con, n=3)
     with pytest.raises(SystemExit) as ei:
         cli.main(["chat", "export", "--chat", "wxid_testacct02",
-                  "--months", " 1970-01 , 1970-02 ", "--format", "html",
+                  "--months", f" {_SEED_MON} , {_NEXT_MON} ", "--format", "html",
                   "--out", str(chat_env), "--account", "acct_ab12"])
     assert ei.value.code == 0
     out = capsys.readouterr().out
@@ -914,6 +919,19 @@ def test_chat_index_cli_on_empty_out_dir_is_not_an_error(tmp_path, capsys):
     assert ei.value.code == 0, "「还没有导出过」不是错误"
     out = capsys.readouterr().out
     assert "没有已导出的会话" in out and "chat export" in out
+
+
+def test_chat_index_cli_mentions_the_old_layout_when_it_lists_nothing(tmp_path, capsys):
+    """只剩旧布局产物时，光说「没有已导出的会话」会让人以为以前导出的东西丢了。"""
+    from agent_wechat import cli
+    old = tmp_path / "out" / ("a" * 32) / "chat"
+    old.mkdir(parents=True)
+    (old / "index.html").write_text("x", encoding="utf-8")
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["chat", "index", "--out", str(tmp_path / "out"), "--account", "acct_ab12"])
+    assert ei.value.code == 0
+    out, err = capsys.readouterr()
+    assert "没有已导出的会话" in out and "旧布局" in err
 
 
 def test_chat_index_cli_prints_the_artifact_path(con, chat_env, capsys):
@@ -999,3 +1017,60 @@ def test_chat_export_relays_media_degradations_once(con, chat_env, monkeypatch):
     voices = [d for d in res.degraded if d.capability == "msg_media"]
     assert len(voices) == 1
     assert "语音库读不到" in voices[0].effect
+
+
+# ---------------- 导出前刷新名册 ----------------
+
+_ROSTER_ACCT = "wxid_testacct01_ab12"
+_ROSTER_GROUP = "123456@chatroom"
+
+
+def _write_contact_db(wx, remark: str) -> None:
+    enc_db(wx / _ROSTER_ACCT / "db_storage" / "contact" / "contact.db", {
+        "name2id": ("CREATE TABLE name2id (username TEXT)", [(_ROSTER_GROUP,)]),
+        "contact": ("CREATE TABLE contact (username TEXT, alias TEXT, remark TEXT, "
+                    "nick_name TEXT, delete_flag INTEGER)",
+                    [("wxid_friend01", None, remark, "昵称", None),
+                     (_ROSTER_GROUP, None, None, "合成群", None)]),
+        "chat_room": ("CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT, "
+                      "owner TEXT, ext_buffer BLOB)",
+                      [(1, _ROSTER_GROUP, "wxid_friend01",
+                        ext_buffer(member("wxid_friend01")))])})
+
+
+@pytest.fixture()
+def roster_env(con, tmp_path, monkeypatch):
+    wx = tmp_path / "xwechat_files"
+    _write_contact_db(wx, "备注旧名")
+    monkeypatch.setattr(private, "XWECHAT_FILES", wx)
+    keys.save_cached_hex("wxid_testacct01", PW.encode().hex())
+    store.upsert_batch(con, [mk_row(_ROSTER_ACCT, _ROSTER_GROUP, 1, "大家好",
+                                    sender_id="wxid_friend01", sender_name="wxid_friend01")])
+    return wx
+
+
+def _export_group(tmp_path):
+    res = usecases.chat_export(_ROSTER_GROUP, out_dir=str(tmp_path / "media"),
+                               account=_ROSTER_ACCT)
+    return res, _html(res)
+
+
+def test_chat_export_fills_an_empty_roster(roster_env, tmp_path):
+    """没跑过检索的机器上名册是空的：导出页不能把群成员印成裸 wxid。"""
+    _res, page = _export_group(tmp_path)
+    assert "备注旧名" in page and "wxid_friend01" not in page
+
+
+def test_chat_export_refreshes_a_stale_roster(roster_env, tmp_path, monkeypatch):
+    assert "备注旧名" in _export_group(tmp_path)[1]
+    _write_contact_db(roster_env, "备注新名")
+    monkeypatch.setattr("agent_wechat.usecases._core.ROSTER_TTL", -1)
+    page = _export_group(tmp_path)[1]
+    assert "备注新名" in page and "备注旧名" not in page
+
+
+def test_chat_export_survives_an_unreadable_contact_db(roster_env, tmp_path):
+    (roster_env / _ROSTER_ACCT / "db_storage" / "contact" / "contact.db").write_bytes(b"x" * 8192)
+    res, page = _export_group(tmp_path)
+    assert "大家好" in page
+    assert any(d.capability == "roster" for d in res.degraded), res.degraded

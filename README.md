@@ -47,7 +47,7 @@
 | 微信 4.1.8 | ⚠️ 仅有一份用户报告（Issue #1，账号识别问题已修复），后续步骤未验证 |
 | 微信其他 4.1.x、4.2.x 及更新 | **未验证**，不要假设兼容 |
 | 微信 4.0.x / 3.x / Windows / Linux | ❌ 不支持 |
-| Python | ≥ 3.12，**只有 3.12 经 CI 测试**；3.13+ 未验证 |
+| Python | ≥ 3.12；CI 测 3.12 与 3.14 |
 
 完整矩阵与依据：[INSTALL.md §4.1](docs/INSTALL.md)。
 
@@ -58,17 +58,20 @@
 | 内容 | 位置 | 敏感度 |
 |---|---|---|
 | 数据库密钥（passphrase 缓存） | `passphrase.json`（0600） | 极高 |
-| 聊天索引（**消息明文**、向量、人工记录） | `index.db`、`exclusions.db`、`vector_ann/` | 极高 |
+| 聊天索引（**消息明文**、向量、人工记录） | `index.db`、`vector_ann/` | 极高 |
 | 导出的媒体 / 会话 HTML·MD / 朋友圈 | `media/<账号目录>/…`、`moments/<账号目录>/…`（按账号分目录） | 极高 |
-| 向量模型缓存、临时文件、任务进度 | `models/`、`tmp/`、`tasks.json` | 低 / 中 |
+| 临时文件（库快照；语音转码时短暂有明文，用后即焚） | `tmp/` | 极高 |
+| 排除清单、任务进度（会话标识与计数，不含正文） | `exclusions.db`、`tasks.json` | 中 |
+| 向量模型缓存 | `models/` | 低 |
 | 你用 `--out DIR` 指定的导出位置 | **数据目录之外**，`purge` 与 Time Machine 排除都管不到，用后自己删 | 极高 |
 
 **什么会离开本机**：
 
 1. **MCP 返回的消息会进入 Agent 会话。** 本工具自己不上传任何东西（MCP 走 stdio），但你用云端模型时，客户端可能把工具结果发往云端——
    这是最大的出口，也无法撤回。不想让某会话被读到：`AGENT_WECHAT_DENY`；不想让某类内容离开本机：不要调用会返回它的工具。
-2. **三条按需发起的入站下载**（不上传任何聊天内容，默认关闭）：首次构建向量索引时下载约 95 MB 模型；`--with-media` 下载朋友圈媒体
-   （HTTPS，仅微信 CDN 白名单）；`--with-cdn` 取贴纸本体与朋友圈评论表情（**明文 HTTP**，URL 带 `filekey`）。详见 [SECURITY.md](docs/SECURITY.md) §1。
+2. **三条按需发起的入站下载**（不上传任何聊天内容，默认关闭）：首次构建向量索引时下载约 95 MB 模型；`moments export --with-media` 下载
+   朋友圈媒体（图片 / 视频走 HTTPS，**评论表情是明文 HTTP**）；`media export --with-cdn` 取贴纸本体（**明文 HTTP**）。后两条只连微信 CDN
+   白名单，明文的那两种 URL 带 `filekey`。嵌入运行时 onnxruntime 自带的遥测 0.8.0 起关掉（之前没有关）。详见 [SECURITY.md](docs/SECURITY.md) §1。
 3. **特权只出现一次**：`bootstrap`（lldb 读一次 passphrase，需 sudo 与微信重签名）；之后 MCP、导出、检索全部普通用户权限。
 
 **清理有几档**（都默认只预览，加 `--yes` 才删）：`purge --chat <会话>`（只清**一个账号**里该会话的副本，跨账号要 `--all-accounts`）·
@@ -79,6 +82,7 @@
 ## 快速开始
 
 前置条件（macOS + 微信 4.1.x，完整说明见 [INSTALL.md](docs/INSTALL.md)）：[uv](https://docs.astral.sh/uv/)、Xcode Command Line Tools（lldb）。
+zsh 默认把命令后面的 `# 说明` 也当参数：整段粘贴前先跑一次 `setopt interactivecomments`，或只抄 `#` 之前的部分。
 
 ```bash
 # 1. 安装——两条命令装的是两套独立的环境（INSTALL.md §2.2）
@@ -182,5 +186,5 @@ agent-wechat ui --port 8765                  # 本地只读工作台（默认关
 > 此行为可能违反《微信软件许可及服务协议》，且"规避技术保护措施"的法律定性存在争议。使用本项目的一切后果由使用者自行承担，
 > 包括但不限于账号受限。开发者不对任何人因使用本项目而遭受的损失负责。请勿用于读取他人账号数据或任何商业用途。
 
-版本：`0.7.0`（`pyproject.toml`，发布说明见 [RELEASE_NOTES_0.7.0.md](docs/RELEASE_NOTES_0.7.0.md)）。从 0.6.x 升级（导出产物布局、`purge --chat` 范围、人工数据备份等）见
-[INSTALL.md §8.2](docs/INSTALL.md)。
+版本：`0.8.0`（`pyproject.toml`，发布说明见 [RELEASE_NOTES_0.8.0.md](docs/RELEASE_NOTES_0.8.0.md)）。从 0.7.x 升级见 [INSTALL.md §8.3](docs/INSTALL.md)（升级后要查一次索引）；
+从 0.6.x 升级先看同一份的 §8.2（导出产物布局、`purge --chat` 范围、人工数据备份等）。

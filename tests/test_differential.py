@@ -16,7 +16,7 @@ def test_export_index_search_msgkey_multiset(env, tmp_path):  # noqa: F811
 
     固定条件：`run_export(full=True)` 不截断；不涉及 months。
     """
-    n = export.run_export(ACCT, full=True)
+    n = export.run_export(ACCT, full=True).rows
     assert n > 0
     with store.open() as con:
         indexed = [r["msg_key"] for r in con.execute(

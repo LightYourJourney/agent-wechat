@@ -233,11 +233,10 @@ def test_export_start_up_reads_raise_project_errors_not_raw_sqlite(home, monkeyp
         raise sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(store, loader, boom)
-    partial = []
+    out = export.ExportResult()
     with pytest.raises(errors.IndexUnavailable):
-        export.run_export("wxid_a", _reader_factory=lambda a: R(), audit_rows=100,
-                          on_partial=lambda n, s: partial.append((n, s)))
-    assert partial == [(0, 0)], "失败时仍要把已提交的计数（此处为 0）报给调用方"
+        export.run_export("wxid_a", _reader_factory=lambda a: R(), audit_rows=100, out=out)
+    assert (out.rows, out.skipped) == (0, 0), "失败时调用方那份结果仍要如实（此处计数为 0）"
     monkeypatch.undo()
     # monkeypatch.undo 把 conftest 的隔离 patch 也撤了——重新指回临时目录后，同一份导出重跑成功
     from agent_wechat import private
@@ -245,7 +244,7 @@ def test_export_start_up_reads_raise_project_errors_not_raw_sqlite(home, monkeyp
     monkeypatch.setattr(private, "HOME_DIR", h)
     monkeypatch.setattr(store, "DB_PATH", h / "index.db")
     monkeypatch.setattr(tasks, "TASKS_FILE", h / "tasks.json")
-    assert export.run_export("wxid_a", _reader_factory=lambda a: R(), audit_rows=100) == 0
+    assert export.run_export("wxid_a", _reader_factory=lambda a: R(), audit_rows=100).rows == 0
 
 
 def test_custom_id_mask_fails_closed_when_roster_unreadable(monkeypatch):

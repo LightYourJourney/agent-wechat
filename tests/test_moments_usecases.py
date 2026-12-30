@@ -1,13 +1,15 @@
 """编排层：合成 sns.db + 注入假 fetch，全程离线。"""
 import contextlib
 import json
+import os
 import pathlib
 import re
 import sqlite3
 
 import pytest
 
-from agent_wechat import errors, keys, media, moments, private, sns_media, usecases
+from agent_wechat import (artifacts, errors, keys, media, moments, private, sns_media,
+                          usecases)
 from moments_fixtures import ACCT, _passthrough, env  # noqa: F401  (EA-117 共享夹具)
 
 
@@ -628,3 +630,161 @@ def test_cover_save_failure_counts_failed(env, monkeypatch):
     assert res.report.media_failed == 1, res.report
     assert res.report.media_downloaded == 2      # 基线 + 本体
     assert not list(pathlib.Path(res.out_dir).rglob("*_thumb.jpg"))
+
+
+# ---------------- 与 `chat index` 共用一个 `--out`：两种页面同名，不许互相覆盖 ----------------
+
+def _fake_chat_dir(out: pathlib.Path) -> None:
+    d = artifacts.account_root(out, ACCT) / "aaaa" / "chat"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "index.html").write_text("会话页", encoding="utf-8")
+
+
+def _page(out: pathlib.Path) -> pathlib.Path:
+    return artifacts.index_page(out, ACCT)
+
+
+def test_chat_index_refuses_to_overwrite_a_moments_page(env, tmp_path):
+    out = tmp_path / "out"
+    usecases.moments_export(account=ACCT, out_dir=str(out))
+    before = _page(out).read_bytes()
+    _fake_chat_dir(out)
+    with pytest.raises(errors.MediaOutputError, match="另一种页面") as ei:
+        usecases.chat_index(out_dir=str(out), account=ACCT)
+    assert "--out" in ei.value.hint
+    assert _page(out).read_bytes() == before
+
+
+def test_moments_export_refuses_a_chat_index_page_before_fetching(env, tmp_path):
+    out = tmp_path / "out"
+    _fake_chat_dir(out)
+    usecases.chat_index(out_dir=str(out), account=ACCT)
+    before = _page(out).read_bytes()
+    fetched: list = []
+
+    def fetch(m):
+        fetched.append(m)
+        return _jpeg()
+
+    with pytest.raises(errors.MediaOutputError, match="另一种页面"):
+        usecases.moments_export(account=ACCT, out_dir=str(out), with_media=True, fetch=fetch)
+    assert fetched == [] and _page(out).read_bytes() == before
+    _page(out).unlink()                                   # 正对照：同一夹具去掉旧页就会取件
+    usecases.moments_export(account=ACCT, out_dir=str(out), with_media=True, fetch=fetch)
+    assert fetched
+
+
+def test_same_kind_of_page_is_overwritten(env, tmp_path):
+    out, other = tmp_path / "out", tmp_path / "other"
+    for _ in range(2):
+        usecases.moments_export(account=ACCT, out_dir=str(out))
+    _fake_chat_dir(other)
+    for _ in range(2):
+        assert usecases.chat_index(out_dir=str(other), account=ACCT).file == str(_page(other))
+
+
+@pytest.mark.parametrize("mode", [0o000, 0o600], ids=["unreadable", "unrecognized"])
+def test_a_page_that_cannot_be_identified_is_overwritten(env, tmp_path, mode):
+    out = tmp_path / "out"
+    usecases.moments_export(account=ACCT, out_dir=str(out))
+    if mode:
+        _page(out).write_text("别的东西", encoding="utf-8")
+    _page(out).chmod(mode)
+    _fake_chat_dir(out)
+    usecases.chat_index(out_dir=str(out), account=ACCT)
+    assert "会话导出索引" in _page(out).read_text(encoding="utf-8")
+
+
+# ---------- 新页缺旧页的动态：旧页改名留下 ----------
+
+def _pages(res) -> dict[str, str]:
+    """账号目录里的页面：{文件名: 内容}。"""
+    return {p.name: p.read_text("utf-8") for p in pathlib.Path(res.out_dir).glob("*.html")}
+
+
+def test_export_keeps_the_previous_page_when_the_new_one_lacks_posts(env):
+    """换了筛选条件再导，上一页的动态不能跟着消失——微信清掉缓存之后就导不回来了。"""
+    _add_post(SECOND_XML)
+    usecases.moments_export(account=ACCT)
+    res = usecases.moments_export(account=ACCT, limit=1)
+
+    pages = _pages(res)
+    [kept] = [n for n in pages if n != "index.html"]
+    assert re.fullmatch(r"index-\d{8}-\d{6}\.html", kept)
+    assert ">正文<" in pages[kept] and ">第二条<" in pages[kept]
+    assert ">第二条<" in pages["index.html"] and ">正文<" not in pages["index.html"]
+    assert (pathlib.Path(res.out_dir) / kept).stat().st_mode & 0o777 == 0o600
+    assert [d for d in res.report.degraded if kept in d and "1 条" in d]
+    assert kept not in pages["index.html"], "这句是说给这一次运行的，不进页面"
+
+
+def test_export_does_not_keep_a_page_that_lost_nothing(env):
+    usecases.moments_export(account=ACCT, months=["2000-01"])   # 空页
+    usecases.moments_export(account=ACCT)
+    _add_post(SECOND_XML)
+    res = usecases.moments_export(account=ACCT)                 # 新页包含旧页的全部动态
+    assert list(_pages(res)) == ["index.html"]
+    assert res.report.degraded == []
+
+
+def test_posts_hidden_by_the_read_scope_do_not_keep_the_previous_page(env, monkeypatch):
+    """被读取范围滤掉的动态源里还在、随时能再导，不算缺：为它留下的旧页里正是被拒者的动态，
+    文件名还会经 MCP 告诉 Agent。"""
+    denied = SECOND_XML.replace("wxid_friend<", "wxid_friend02<")
+    _add_post(denied)
+    res = usecases.moments_export(account=ACCT)
+    assert ">第二条<" in _pages(res)["index.html"]               # 正对照：不限时两个人的都在
+    monkeypatch.setenv("AGENT_WECHAT_DENY", "wxid_friend02")
+    res = usecases.moments_export(account=ACCT)
+    [(name, page)] = _pages(res).items()
+    assert name == "index.html" and ">正文<" in page and ">第二条<" not in page
+    assert res.report.degraded == []
+
+
+def test_export_does_not_pile_up_pages_when_the_window_rolls(env):
+    """被挤出去的动态已经在留下的某一页里，就不再多留一页。"""
+    _add_post(SECOND_XML)
+    usecases.moments_export(account=ACCT)
+    usecases.moments_export(account=ACCT, limit=1)
+    res = usecases.moments_export(account=ACCT, months=["2000-01"])
+    assert len(_pages(res)) == 2
+
+
+def test_export_keeps_a_page_without_post_ids(env):
+    """旧版本写的页面没带动态主键，比不出这次少了什么：留着。"""
+    index = pathlib.Path(usecases.moments_export(account=ACCT).out_dir) / "index.html"
+    index.write_text(re.sub(' data-tid="[^"]*"', "", index.read_text("utf-8")), "utf-8")
+    res = usecases.moments_export(account=ACCT)
+    assert len(_pages(res)) == 2
+    assert len(_pages(usecases.moments_export(account=ACCT))) == 2      # 只留一次
+
+
+def test_export_does_not_replace_an_old_page_it_cannot_look_at(env, tmp_path):
+    """旧页是一条指进「进不去的目录」的链接：判不出它有没有、缺了什么，就不换掉它。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    index = pathlib.Path(usecases.moments_export(account=ACCT).out_dir) / "index.html"
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    index.rename(locked / "index.html")
+    index.symlink_to(locked / "index.html")
+    locked.chmod(0o000)
+    try:
+        with pytest.raises(errors.MediaOutputError):
+            usecases.moments_export(account=ACCT)
+        assert index.is_symlink()
+    finally:
+        locked.chmod(0o700)
+    res = usecases.moments_export(account=ACCT)                      # 正对照：够得着、什么也没缺就换掉
+    assert list(_pages(res)) == ["index.html"] and not index.is_symlink()
+
+
+def test_kept_pages_never_overwrite_each_other(env):
+    """同一秒里留下两页：名字不能撞上。"""
+    _add_post(SECOND_XML)
+    for limit in (2, 1):
+        index = pathlib.Path(usecases.moments_export(account=ACCT, limit=limit).out_dir) / "index.html"
+        index.write_text(re.sub(' data-tid="[^"]*"', "", index.read_text("utf-8")), "utf-8")
+        os.utime(index, (1735776000, 1735776000))
+    res = usecases.moments_export(account=ACCT, limit=1)
+    assert len(_pages(res)) == 3

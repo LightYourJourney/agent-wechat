@@ -11,8 +11,8 @@ import time
 
 import pytest
 
-from agent_wechat import (cli, errors, exclusions, keys, messages, private, purge, reader, store,
-                          sync, tasks, vector)
+from agent_wechat import (cli, errors, exclusions, keys, messages, private, purge, shard_hints,
+                          store, sync, tasks, vector)
 
 from test_cli import ACCT, _contact_tree, _isolate
 
@@ -224,7 +224,7 @@ def test_purge_chat_without_index_or_exports_still_forgets_traces(tmp_path, monk
                "started_at": now, "finished_at": now},
         "t2": {"id": "t2", "kind": "chat_export", "status": "done", "chat_id": "keeper",
                "started_at": now, "finished_at": now}}))
-    reader.hints_path().write_text(json.dumps({"version": 1, "entries": [
+    shard_hints.path().write_text(json.dumps({"version": 1, "entries": [
         ["/x/message_0.db", md5, "d", 1], ["/x/message_0.db", "b" * 32, "d", 1]]}))
     _contact_tree(tmp_path, monkeypatch)
 
@@ -233,7 +233,7 @@ def test_purge_chat_without_index_or_exports_still_forgets_traces(tmp_path, monk
 
     assert ei.value.code == 0
     assert set(json.loads(tasks.TASKS_FILE.read_text())) == {"t2"}
-    kept = json.loads(reader.hints_path().read_text())["entries"]
+    kept = json.loads(shard_hints.path().read_text())["entries"]
     assert [e[1] for e in kept] == ["b" * 32]
     assert not (home / "index.db").exists(), "清痕迹不许把索引建回来"
 
@@ -298,21 +298,21 @@ def test_a_task_whose_finish_never_persisted_is_not_running_here(tmp_path, monke
 # ---------- 8. 常驻进程不把别的进程剔掉的提示写回去 ----------
 
 def test_save_hints_does_not_resurrect_entries_forgotten_elsewhere(tmp_path, monkeypatch):
+    monkeypatch.setattr(shard_hints, "_HINTS_SAVE_SECONDS", 0.0)
     shard = tmp_path / "message_0.db"
     shard.write_bytes(b"x")
-    sig = reader._file_sig(shard)
     victim, keeper = "a" * 32, "b" * 32
-    private.HOME_DIR.mkdir(parents=True)      # 第八轮：数据目录不在时 `_save_hints` 不存（不建目录）
-    reader._empty_before[(sig, victim)] = 100
-    reader._save_hints()
+    private.HOME_DIR.mkdir(parents=True)      # 第八轮：数据目录不在时 `flush` 不存（不建目录）
+    resident = shard_hints.ShardHints()
+    resident.learn(resident.look(shard, victim, float("inf")), 100)
+    resident.flush()
     # 另一个进程（CLI 的 purge --chat）只改了文件，本进程内存表里还留着 victim
-    data = json.loads(reader.hints_path().read_text())
+    data = json.loads(shard_hints.path().read_text())
     data["entries"] = [e for e in data["entries"] if e[1] != victim]
-    reader.hints_path().write_text(json.dumps(data))
+    shard_hints.path().write_text(json.dumps(data))
 
-    reader._empty_before[(sig, keeper)] = 200
-    monkeypatch.setattr(reader, "_hints_saved_at", None)
-    reader._save_hints()
+    resident.learn(resident.look(shard, keeper, float("inf")), 200)
+    resident.flush()
 
-    kept = [e[1] for e in json.loads(reader.hints_path().read_text())["entries"]]
+    kept = [e[1] for e in json.loads(shard_hints.path().read_text())["entries"]]
     assert kept == [keeper], kept

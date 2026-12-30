@@ -375,7 +375,7 @@ def test_index_unavailable_hint_does_not_advise_plain_purge(home):
 
 
 def test_search_hints_do_not_advise_plain_purge():
-    exc = search._runtime_failure("disk image is malformed")
+    exc = store.index_unavailable(sqlite3.DatabaseError("disk image is malformed"))
     assert "manual export" in (exc.hint or "")
     notes: list[dict] = []
     search._structural_degrade(notes, "no such table: messages_fts")
@@ -666,3 +666,158 @@ def test_cli_bad_backup_exits_1_with_one_line(home, tmp_path, capsys):
         cli.main(["manual", "verify", str(bad)])
     assert ei.value.code == 1
     assert "format 不符" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- 坏备份只报项目错误
+
+def _edited_backup(tmp_path, edit) -> pathlib.Path:
+    """一份合法备份改过之后重算 sha256（文本里可能有编码不了的字符，sha 算不出就留旧的）。"""
+    _seed()
+    doc = json.loads(_export(tmp_path).read_text(encoding="utf-8"))
+    edit(doc)
+    try:
+        doc["sha256"] = retention._digest(doc["tables"])
+    except UnicodeEncodeError:
+        pass
+    out = tmp_path / "edited.json"
+    out.write_text(json.dumps(doc), encoding="utf-8")        # ensure_ascii：代理字符写成 \ud800
+    return out
+
+
+def _verify(path: pathlib.Path) -> int:
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["manual", "verify", str(path)])
+    return ei.value.code
+
+
+def _set(table: str, column: str, value):
+    return lambda d: d["tables"][table][0].__setitem__(column, value)
+
+
+@pytest.mark.parametrize("edit", [
+    _set("fact_claim", "claim", "截断的\ud800"),
+    _set("fact_claim", "created_at", 1 << 63),
+    _set("fact_evidence", "created_at", -(1 << 63) - 1),
+    _set("derived_text", "quality", float("inf")),
+    _set("derived_text", "quality", float("nan")),
+    _set("derived_text", "quality", 10 ** 400),
+], ids=["lone_surrogate", "int_too_big", "int_too_small", "infinite", "nan", "huge_quality"])
+def test_a_bad_value_is_refused_by_verify_not_at_import(home, tmp_path, capsys, edit):
+    bad = _edited_backup(tmp_path, edit)
+    with pytest.raises(errors.ManualBackupError):
+        retention.load_backup(bad)
+    assert _verify(bad) == 1
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_deeply_nested_json_is_a_backup_error(home, tmp_path, capsys):
+    bad = tmp_path / "deep.json"
+    bad.write_text("[" * 200_000, encoding="utf-8")
+    with pytest.raises(errors.ManualBackupError):
+        retention.load_backup(bad)
+    assert _verify(bad) == 1
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("created", [10 ** 30, -(10 ** 12), 1 << 62],
+                         ids=["huge", "far_past", "far_future"])
+def test_an_undatable_created_at_reads_as_unknown(home, tmp_path, capsys, created):
+    path = _edited_backup(tmp_path, lambda d: d.__setitem__("created_at", created))
+    assert retention.load_backup(path).created_at is None
+    assert _verify(path) == 0
+    assert "导出时间 未知" in capsys.readouterr().out
+
+
+def test_the_largest_int64_and_an_ordinary_created_at_still_load(home, tmp_path):
+    path = _edited_backup(tmp_path, _set("fact_claim", "updated_at", (1 << 63) - 1))
+    back = retention.load_backup(path)
+    assert back.created_at is not None and back.tables["fact_claim"]
+
+
+# ---------------------------------------------------------------- 旧格式（4 段键）的备份
+
+def _as_legacy(key: str) -> str:
+    return "|".join(key.split("|")[:4])
+
+
+def _legacy_backup(tmp_path) -> tuple[pathlib.Path, str, str]:
+    """一条主张（证据 k1）、一条人工纠正的文本（k1）、一个删除墓碑（k2），键都写成 4 段。"""
+    k1, k2 = _row(1)["msg_key"], _row(2)["msg_key"]
+    with store.open() as con:
+        store.upsert_batch(con, [_row(1), _row(2)])
+        con.execute("INSERT INTO derived_text(derivation_id, msg_key, account, chat_id, kind, text,"
+                    " engine, status, created_at, edited_at) VALUES (?,?,?,?,'ocr','人工纠正过的字',"
+                    " 'e','edited',?,?)", (f"{k1}|ocr", k1, ACCT, CHAT, T0 + 10, T0 + 11))
+        con.execute("INSERT INTO derived_tombstone(msg_key, kind, deleted_at) VALUES (?,?,?)",
+                    (k2, "asr", T0 + 10))
+    claim = derived.add_claim(ACCT, "旧备份里的主张", evidence=[k1], chat_id=CHAT, now=T0 + 10)
+    doc = json.loads(_export(tmp_path).read_text(encoding="utf-8"))
+    for name in ("fact_evidence", "derived_text", "derived_tombstone"):
+        for row in doc["tables"][name]:
+            row["msg_key"] = _as_legacy(row["msg_key"])
+            if name == "derived_text":
+                row["derivation_id"] = f"{row['msg_key']}|{row['kind']}"
+    doc["sha256"] = retention._digest(doc["tables"])
+    out = tmp_path / "legacy.json"
+    out.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    return out, claim["claim_id"], k1
+
+
+def test_a_legacy_backup_is_usable_after_import(home, tmp_path, monkeypatch):
+    backup, claim_id, k1 = _legacy_backup(tmp_path)
+    _fresh_home(tmp_path, monkeypatch)
+    with store.open() as con:
+        store.upsert_batch(con, [_row(1), _row(2)])
+    rep = retention.import_manual(backup)
+    assert not any(stats["legacy_key_unresolved"] for stats in rep.tables.values())
+    assert [h["msg_key"] for h in derived.search_derived("纠正过的", account=ACCT)["hits"]] == [k1]
+    assert derived.set_claim_status(claim_id, "confirmed")["status"] == "confirmed"
+    with store.open() as con:
+        assert con.execute("SELECT derivation_id FROM derived_text").fetchone()[0] == f"{k1}|ocr"
+        assert con.execute("SELECT msg_key FROM derived_tombstone").fetchone()[0] == _row(2)["msg_key"]
+    again = retention.import_manual(backup)                              # 仍然幂等
+    assert not any(stats["inserted"] for stats in again.tables.values())
+
+
+@pytest.mark.parametrize("rows", [[], ["twice"]], ids=["no_message", "two_messages"])
+def test_legacy_keys_that_cannot_be_translated_are_kept_and_counted(home, tmp_path, monkeypatch,
+                                                                    capsys, rows):
+    """索引里没有对应消息、或对应两条（会话表重建过）：原样写入，汇总里看得到。"""
+    backup, _claim, k1 = _legacy_backup(tmp_path)
+    _fresh_home(tmp_path, monkeypatch)
+    with store.open() as con:
+        for k in (_row(1), _row(2)) if rows else ():
+            other = dict(k, ts=k["ts"] + 500,
+                         msg_key=f"{_as_legacy(k['msg_key'])}|{k['ts'] + 500}")
+            store.upsert_batch(con, [k, other])
+    rep = retention.import_manual(backup)
+    assert [rep.tables[t]["legacy_key_unresolved"]
+            for t in ("fact_evidence", "derived_text", "derived_tombstone")] == [1, 1, 1]
+    with store.open() as con:
+        assert con.execute("SELECT msg_key FROM fact_evidence").fetchone()[0] == _as_legacy(k1)
+    with pytest.raises(SystemExit):
+        cli.main(["manual", "import", str(backup)])
+    assert "旧格式的键在索引里找不到对应消息，暂时用不上 1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("purged", [True, False], ids=["purged", "never_purged"])
+def test_a_legacy_record_never_moves_onto_a_newer_message(home, tmp_path, monkeypatch, purged):
+    """会话表重建过（删会话后再聊，编号从头数起）：旧键恰好对上同编号的一条，那却是另一条消息。
+    会话销毁过时旧记录按已销毁处理；没销毁过时原样留着、计数。"""
+    backup, _claim, k1 = _legacy_backup(tmp_path)
+    _fresh_home(tmp_path, monkeypatch)
+    newer = [dict(r, ts=r["ts"] + 500, msg_key=f"{_as_legacy(r['msg_key'])}|{r['ts'] + 500}")
+             for r in (_row(1), _row(2))]
+    with store.open() as con:
+        if purged:
+            exclusions.add(con, [(k1, ACCT, _md5(CHAT))])
+            con.execute("UPDATE exclusions.excluded SET excluded_at=?", (T0 + 100,))
+        store.upsert_batch(con, newer)
+        assert con.execute("SELECT count(*) FROM messages").fetchone()[0] == 2     # 新消息照常进来
+    rep = retention.import_manual(backup)
+    names = ("fact_evidence", "derived_text", "derived_tombstone")
+    counted = "skipped_excluded" if purged else "legacy_key_unresolved"
+    assert [rep.tables[t][counted] for t in names] == [1, 1, 1]
+    with store.open() as con:
+        kept = [k for t in names for (k,) in con.execute(f"SELECT msg_key FROM {t}")]
+    assert kept == ([] if purged else [_as_legacy(k1), _as_legacy(k1), _as_legacy(_row(2)["msg_key"])])

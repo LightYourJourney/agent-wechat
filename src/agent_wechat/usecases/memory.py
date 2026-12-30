@@ -6,8 +6,9 @@ import sqlite3
 
 from typing import TYPE_CHECKING
 
-from .. import (appmsg, artifacts, errors, exclusions, media, messages, migrations, private, store,
-                vector)
+from .. import (appmsg, artifacts, chat_copies, destroy, errors, exclusions, media, messages,
+                migrations, private, store, vector)
+from ..scope import UNRESTRICTED
 from . import _core
 from ._core import NeedConfirm, in_flight
 
@@ -25,9 +26,7 @@ def _open_rebuild_index() -> Iterator[sqlite3.Connection]:
         with store.open() as con:
             yield con
     except (sqlite3.Error, OSError) as exc:
-        raise errors.IndexUnavailable(
-            f"appmsg 回填写不进去：{errors.redact(str(exc))}",
-            hint="检查索引库权限与磁盘空间；索引可能被占用或损坏，等其它写入结束后重试") from exc
+        raise store.index_unavailable(exc, what="appmsg 回填写不进去") from exc
 
 
 def _report_degraded(ctx: ChatContext,
@@ -51,7 +50,8 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
     **账号范围（01-C）**——`account` 与清理范围、联系人解析的关系：
     - 缺省 / `account=A`：联系人用当前账号 / A 的通讯录解析，清理范围**只有这一个账号**；
     - `all_accounts=True`：跨账号清理，范围是索引 / 排除清单里持有该会话的**全部**账号，加上磁盘上
-      有该会话账号目录的账号；`account` 此时只决定用哪个账号的通讯录解析联系人名。
+      有该会话账号目录的账号，再加解析联系人名用的那个账号（当前账号 / A）：它还没导出过这个会话也要记下
+      销毁时刻，不然加了这个开关反而挡得比不加少。
     范围之外也有该会话数据的账号，附在每条目标的 `other_accounts` 里（入口据此提示，不动它们）。
     此前 `--account` 只管联系人解析、清理却一律展开成「所有账号」，用户以为只动了一个账号。
 
@@ -79,13 +79,14 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
     那一支走 `exclusions.standalone()`（`:memory:` + ATTACH），同样不落文件。
     """
     contact = _core.need_text("contact", contact)
-    ctx = _core.ChatContext(account, fresh=True)
+    # 销毁不受读取范围限制：被禁读的会话必须仍能 `purge --chat`
+    ctx = _core.ChatContext(account, fresh=True, scope=UNRESTRICTED)
     chat_id = ctx.resolve(contact, prefer_exact=False)
     if isinstance(chat_id, NeedConfirm):
         return chat_id
     md5 = messages.chat_md5(chat_id)
     try:
-        if store.DB_PATH.exists():
+        if store.index_exists():
             # 索引侧的账号来自**每一张**存会话副本的表（`store.accounts_holding_chat`）：只看
             # `messages` 会漏掉「消息没导过、`msg_parts` / `media_refs` / 名册里却有它」的账号
             # ——计划 0 条、核查 ✅，那些行原样留着。判据含退化 id（只剩 `md5:<hex>` 的账号）。
@@ -102,7 +103,8 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
                         hint="先运行 `agent-wechat export --full`（或 `agent-wechat sync`）"
                              "升级索引 schema，再重试本命令")
                 if not vector.load(con) and any(
-                        store.has_table(con, t) for t in ("vec_messages", "vec_chunks")):
+                        store.has_table(con, c.table) for c in chat_copies.COPIES
+                        if c.by == "acct_chat"):
                     # 向量表在、扩展加载失败：`store.accounts_holding_chat` 对
                     # `_vec_exec` 的 PurgeRefused 是 suppress 的，静默跳过会让只在向量表里
                     # 有副本的账号漏出目标解析（计划 0 条、核查 ✅）。这里响亮拒绝。
@@ -133,17 +135,16 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
     # 磁盘上有该会话账号目录的账号也算「持有」：`purge --index` 之后索引里没有行，导出物仍在盘上
     held = {r[0] for r in rows}
     export_root = media.export_root()
-    from .. import purge      # 惰性：与 `purge_chat_without_index` 同款，别让每个使用者都载入销毁模块
     try:
         for a in private.account_dirs():
             # 存活判据与删除 / 核查同一个（`name_there`）：悬空链接也算「在」，EACCES 不吞成「不在」
-            if a not in held and purge.name_there(artifacts.chat_dir(export_root, a, md5)):
+            if a not in held and destroy.name_there(artifacts.chat_dir(export_root, a, md5)):
                 held.add(a)
     except OSError as exc:
         raise errors.PurgeRefused(
             f"读不出会话「{contact}」的导出目录状态：{errors.redact(str(exc))}",
             hint="检查数据目录下 media/ 的权限后重试") from exc
-    selected = (sorted(held) or [ctx.account]) if all_accounts else [ctx.account]
+    selected = sorted(held | {ctx.account}) if all_accounts else [ctx.account]
     others = tuple(a for a in sorted(held) if a not in selected)
     return [{"account": a, "chat_id": chat_id, "other_accounts": others} for a in selected]
 
@@ -195,11 +196,9 @@ def msgextra_rebuild(account: str | None = None,
     """全量重扫微信库回填 `msg_extras`（EA-041）。幂等；**只写 msg_extras**——
     不碰 messages / FTS / 向量 / 水位线 / msg_parts。
 
-    **为什么是一条独立命令而不是并进 `chat export`**：与 `appmsg rebuild` / `media
-    rebuild-refs` 同一个理由（`cli.py` 那张「谁写谁」的表）——导出链每多写一张表，
-    就多一个「导出到一半失败留下半张表」的形态；而这三张旁路表都是**可重算**的，
-    让它们各自有一条显式的、幂等的回填入口更省事。历史行也借此可补（原始 XML 只在
-    微信库里，导出时不解压 48/42）。
+    **为什么是一条独立命令**：导出不写 `msg_extras`（它解压得出 48/42 的原始 XML，但只留展示用的
+    一句话），新到的位置 / 名片与历史一样要跑本命令才有结构化载荷。这张表是**可重算**的，
+    一条显式的、幂等的回填入口就够，不必让每次导出多写一张表。
 
     计数的分母（与 `media_rebuild_refs` / `appmsg_rebuild_parts` 同款）：
       · `extras` = **实际落库**的条数（缓冲数 − 被排除清单挡下的）；被挡下的行一条都不落库
@@ -265,7 +264,7 @@ def appmsg_rebuild_parts(account: str | None = None,
                          ) -> dict:
     """全量重扫微信库回填 msg_parts（spec §4.1）。幂等；**只写 msg_parts 与它的辅助检索文本**
     （`msg_aux_text`，v13：引用原文 / 合并转发子消息正文）——不碰 messages / messages_fts / 水位线。
-    引用原文变了的、已嵌过向量的消息会进重嵌队列（`store.upsert_msg_parts`），向量本身不动。
+    引用原文变了（第一次写进来也算）的消息会进重嵌队列（`store.upsert_msg_parts`），向量本身不动。
 
     第十轮起**导出也写 msg_parts**（`export.run_export`，同一个 `appmsg.to_part`）：本命令留给
     存量历史（导出写 msg_parts 之前就进了索引的 appmsg），以及刷新引用回指（`ref_msg_key`）

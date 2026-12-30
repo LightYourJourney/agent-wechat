@@ -1,5 +1,6 @@
 """delete_chat 的单元测试。红线：本文件每个测试都不得指向真实 ~/.agent-wechat。"""
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 import sqlite_vec
@@ -160,12 +161,14 @@ def test_delete_chat_removes_every_place(_temp_index):
     assert got == {"messages": 2, "vectors": 0, "parts": 2, "extras": 2, "refs": 2,
                    "display_names": 1, "derived": 1, "claims": 1, "evidence": 1,
                    "derived_tombstones": 0, "derived_fts_orphans": 0, "aux": 0, "aux_fts_orphans": 0,
-                   "short_fts_orphans": 0, "watermark": 1, "audit_cursor": 1}
+                   "short_fts_orphans": 0, "watermark": 1, "audit_cursor": 1,
+                   "reembed_queue": 0, "reembed_failures": 0}
     assert store.chat_row_counts(con, "a", VICTIM) == {
         "messages": 0, "vectors": 0, "parts": 0, "extras": 0, "refs": 0,
         "display_names": 0, "derived": 0, "claims": 0, "evidence": 0,
         "derived_tombstones": 0, "derived_fts_orphans": 0, "aux": 0, "aux_fts_orphans": 0,
-        "short_fts_orphans": 0, "watermark": 0, "audit_cursor": 0}
+        "short_fts_orphans": 0, "watermark": 0, "audit_cursor": 0,
+        "reembed_queue": 0, "reembed_failures": 0}
     # 这两条是**宽谓词的回归**（也是上面那两条断言的补丁）：子查询版删不到孤儿，两张表各留一行
     # （`msg_parts.raw_xml` 就是 purge 要销毁的那份载荷），而上面照样全绿。
     # 判据在测试里**独立写一遍**（不借 chat_row_counts，也不用全表计数——keeper 在这两张表里
@@ -229,7 +232,8 @@ def test_delete_chat_leaves_the_other_chat_untouched(_temp_index):
         "messages": 1, "vectors": 0, "parts": 1, "extras": 1, "refs": 1,
         "display_names": 1, "derived": 1, "claims": 0, "evidence": 0,
         "derived_tombstones": 0, "derived_fts_orphans": 0, "aux": 0, "aux_fts_orphans": 0,
-        "short_fts_orphans": 0, "watermark": 1, "audit_cursor": 1}
+        "short_fts_orphans": 0, "watermark": 1, "audit_cursor": 1,
+        "reembed_queue": 0, "reembed_failures": 0}
     assert con.execute("SELECT count(*) FROM watermark WHERE chat_md5=?", (VICTIM_MD5,)
                        ).fetchone()[0] == 0
     assert con.execute("SELECT count(*) FROM audit_cursor WHERE chat_md5=?", (VICTIM_MD5,)
@@ -360,13 +364,14 @@ def test_roster_skips_deleted_chat_but_not_others(_temp_index):
     assert got == {KEEPER}, f"名册应当只剩 keeper，实际 {got}"
 
 
-def test_roster_self_heals_once_new_messages_arrive(_temp_index):
+def test_roster_self_heals_once_new_messages_arrive(_temp_index, monkeypatch):
     """**自愈**：那个会话一旦有新消息入库，名册就照常给出它的名字。
 
     没有这一条，「只清当时已有的」会偷偷变成「把这个会话弄瘸」——私聊的 sender_name 是 NULL，
     新消息会显示成裸 wxid（spec §5.4 第 4 条）。
     """
     con = _temp_index
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 500))   # 销毁时刻
     exclusions.add(con, [(f"a|{VICTIM_MD5}|message_0.db|1", "a", VICTIM_MD5)])
     con.commit()
     store.delete_chat(con, account="a", chat_id=VICTIM)
@@ -374,7 +379,7 @@ def test_roster_self_heals_once_new_messages_arrive(_temp_index):
     store.replace_roster(con, "a", [(VICTIM, "u1", "受害人"), (KEEPER, "u2", "留下的人")])
     assert VICTIM not in {r[0] for r in con.execute("SELECT chat_id FROM display_names")}
     # 新消息进来（未被排除，照常入库）
-    store.upsert_batch(con, [{"msg_key": f"a|{VICTIM_MD5}|message_0.db|9", "account": "a",
+    store.upsert_batch(con, [{"msg_key": f"a|{VICTIM_MD5}|message_0.db|9|900", "account": "a",
         "chat_md5": VICTIM_MD5, "chat_id": VICTIM, "shard": "message_0.db", "local_id": 9,
         "server_id": 9, "ts": 900, "msg_type": 1, "sender_id": None, "sender_name": None,
         "is_self": 0, "content": "新来的", "media_hint": None}])
@@ -525,8 +530,7 @@ def test_tombstone_covers_the_same_rows_that_get_deleted(_temp_index):
 def test_only_chat_id_tables_cover_the_degraded_form(_temp_index):
     """`display_names` / `fact_claim` 只有 `chat_id` 列，也必须覆盖退化形态。
 
-    这两张表此前**没有任何断言**：把 `chat_identity().chat_id_args` 换成只认真名
-    （或把参数顺序对调），全域测试仍绿——退化那批行会被静默漏删。
+    这两张表此前**没有任何断言**：把判据换成只认字面的真名，全域测试仍绿——退化那批行会被静默漏删。
     """
     con = _temp_index
     real = "wxid_testacct01_ab12"
@@ -551,3 +555,34 @@ def test_only_chat_id_tables_cover_the_degraded_form(_temp_index):
     for table, col in (("display_names", "chat_id"), ("fact_claim", "chat_id")):
         left = con.execute(f"SELECT count(*) FROM {table} WHERE {col}=?", (deg,)).fetchone()[0]
         assert left == 0, f"{table} 里还留着退化形态那一行"
+
+
+# ---------------------------------------------------------------- 没删到向量就不作废近似索引
+
+@pytest.mark.parametrize("chat", [VICTIM, "wxid_friend02"], ids=["no_vectors", "not_in_index"])
+def test_deleting_a_chat_without_vectors_keeps_the_ann_generation(_temp_index, chat):
+    """换了 token 就是整个账号的近似索引作废：重跑同一次 purge、销毁从没导出过的会话，都不该
+    付这个代价。有向量的会话照旧作废（正对照）。"""
+    con = _temp_index
+    con.enable_load_extension(True)
+    sqlite_vec.load(con)
+    con.enable_load_extension(False)
+    con.executescript(store.VECTOR_SCHEMA)
+    con.execute(
+        "INSERT INTO vec_messages(msg_rowid, embedding, acct_chat, account, ts, preview) "
+        "VALUES (?,?,?,?,?,NULL)",
+        (1, sqlite_vec.serialize_float32([0.1] * store.VECTOR_DIM),
+         messages.acct_chat("a", KEEPER_MD5), "a", 100))
+    con.execute("INSERT INTO vector_state(account, token, vectors) VALUES ('a', 'tok', 1)")
+    con.execute("INSERT INTO vector_changes(account, msg_rowid, op) VALUES ('a', 1, 'add')")
+    con.commit()
+
+    def state():
+        return (tuple(con.execute("SELECT token, vectors FROM vector_state").fetchone()),
+                con.execute("SELECT count(*) FROM vector_changes").fetchone()[0])
+
+    assert store.delete_chat(con, account="a", chat_id=chat)["vectors"] == 0
+    assert state() == (("tok", 1), 1)
+    assert store.delete_chat(con, account="a", chat_id=KEEPER)["vectors"] == 1
+    token, vectors = state()[0]
+    assert token != "tok" and vectors == 0 and state()[1] == 0

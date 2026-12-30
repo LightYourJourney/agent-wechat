@@ -36,11 +36,30 @@ EXTRA_NO_FIELDS = "（没有可读字段）"
 # `\\x0c` 会打断渲染、`\\x1b` 是终端转义序列、其余在 HTML 里是**非法字符**。
 # 放在两侧**共用的**转义入口之前，两个渲染器的口径才不会分叉（见本模块开篇）。
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# 双向嵌入 / 覆盖 / 隔离控制符（U+202A–U+202E、U+2066–U+2069）：能把它**后面**的文字倒着
+# 显示——标题末尾放一个，紧跟着的主机徽章 `moc.live` 就显示成 `evil.com`。它们本来就不可见，
+# 直接去掉、不换成 U+FFFD。U+200E / U+200F 不动：那两个只是方向标记，改不了拉丁字母的
+# 显示顺序，阿拉伯语 / 希伯来语的正常文字里会用到。
+_BIDI = re.compile("[\u202a-\u202e\u2066-\u2069]")
 
 
 def scrub_controls(v: str | None) -> str:
-    """把裸控制字符换成 U+FFFD（保留换行与制表）。"""
-    return _CTRL.sub("\ufffd", v or "")
+    """把裸控制字符换成 U+FFFD（保留换行与制表），双向控制符直接去掉。"""
+    return _CTRL.sub("\ufffd", _BIDI.sub("", v or ""))
+
+
+_TERMINAL_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def one_line(v: str | None) -> str:
+    """给终端看的一条记录只许占一行：换行（`str.splitlines` 认的那些）与制表符变空格，
+    其余控制字符（C0、DEL、C1）换成 U+FFFD，双向控制符去掉。
+
+    对方发来的正文与昵称里若带换行，能在输出里伪造出一整行「我」说的话；带转义序列能清屏、
+    改标题、写剪贴板。比 `scrub_controls` 严：产物文件要保留换行，逐行输出的终端不能。
+    """
+    text = " ".join(_BIDI.sub("", v or "").splitlines()).replace("\t", " ")
+    return _TERMINAL_CTRL.sub("\ufffd", text)
 
 
 def whatwg_ipv4(host: str) -> bool:
@@ -122,6 +141,9 @@ if TYPE_CHECKING:
 # 媒体类型的中文名。未确认的 kind 兜底成 kind 本身（**不猜**，spec §2.9 的规矩）。
 KIND_LABEL = {"image": "图片", "voice": "语音", "video": "视频", "sticker": "贴纸"}
 
+# 链接本来有、因为带凭据参数被解析层去掉（`Link.url_withheld`）：只剩标题看起来像微信没给链接
+URL_WITHHELD_NOTE = "链接带登录凭据，已略去"
+
 # 引用块的两句措辞：displayname 为空是 0.81% 的常态——补一个**显式的**「未署名」，不猜
 # 名字，也不留空（留空渲染成「引用 ：」，看起来像坏了）；回指不到时说清楚原文从哪来。
 QUOTE_UNSIGNED = "（未署名）"
@@ -156,11 +178,13 @@ def file_summary(title: str | None, ext: str | None, totallen: int | None) -> st
 # （「本机有但你没导出」与「本机找不到」是两件事，前者可挽回、后者不能）。
 # video 的那一条不得让人以为 mp4 本体还在：丙实测 `resolve_video` 命中缩略图时也返回成功。
 EXPORTABLE = {
-    "image": "本机有原图，尚未导出（跑一次 agent-wechat media export 就能看）",
+    "image": "本机有图片文件（可能只是缩略图），尚未导出（跑一次 agent-wechat media export 就能看）",
     "voice": "本机有语音原文件，尚未导出（跑一次 agent-wechat media export 就能听）",
     "video": "本机有转码源，尚未导出成 mp4 —— 它可能只是缩略图，不等于 mp4 本体还在",
 }
 EXPORTABLE_OTHER = "本机有原文件，尚未导出"
+# 图片已导出过低清那份、本机又有了更清晰的：低清的照常显示，后面跟这一句
+EXPORTABLE_SHARPER = "这份是低清的；本机有更清晰的，尚未导出（跑一次 agent-wechat media export）"
 GONE = "本机找不到该媒体的本体（已被清理，或从未下载到本机）"
 
 # 贴纸的 `gone` 与其余三类**不是一回事**，所以措辞必须分开：
@@ -214,8 +238,8 @@ def when(ts: int | None) -> str:
     """`ts == 0` 是「时间戳没解析出来」，不是 1970 年 —— 返回空串，不编一个日期。
 
     **超范围的时间戳同样返回空串，不抛**。载荷是**对手可控**的（任何人可以给你发一条
-    appmsg），而 `<begintransfertime>` 这类字段只要求是数字：`_to_int` 放行
-    `99999999999999999999`，`datetime.fromtimestamp` 随即抛 `OverflowError`。
+    appmsg），而 `<begintransfertime>` 这类字段只要求是数字：`_to_int` 放行 int64 以内的任意值
+    （如 `999999999999999999`），`datetime.fromtimestamp` 表示不了就抛。
     它在 core 层无人接住 —— 两个模板都直接调本函数，于是 CLI 打 traceback（违反
     USAGE.md §9 的「单行中文」）、MCP 返回「内部错误」。与 `_to_int` 对非数字字段的
     立场一致：**不可表示的时间就印空**，不编日期、也不崩掉整次导出。
@@ -272,8 +296,8 @@ def transfer_fields(t: Transfer) -> list[str]:
 def media_src(path: str, out_dir: str, prefix: str) -> str:
     """媒体绝对路径 → 产物里的相对引用。契约见两个模板的模块头。
 
-    `out_dir` 是**本会话的媒体树根**（`{--out}/{chat_md5}`），产物写在它的 `chat/` 子目录里，
-    故缺省 `prefix=".."` 恰好解出 `../image/2026-09/x.jpg`；传成 `--out` 本身会**多一级**，
+    `out_dir` 是**本会话的媒体树根**（`{--out}/<账号目录>/{chat_md5}`），产物写在它的 `chat/` 子目录里，
+    故缺省 `prefix=".."` 恰好解出 `../image/2026-09/x.jpg`；传成它的上级会**多一级**，
     `<img>` 照常渲染但打不开（静默 404）。
 
     裁剪用 `os.path.relpath`（纯词法，**不解析符号链接**：媒体目录可能是软链，解析后算出来的

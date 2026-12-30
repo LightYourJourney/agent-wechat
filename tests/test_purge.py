@@ -8,12 +8,13 @@ import os
 import pathlib
 import sqlite3
 import uuid
+from types import SimpleNamespace
 
 import pytest
 import sqlite_vec
 from helpers import acct_root
 
-from agent_wechat import (cli, decrypt, errors, exclusions, keys, messages, private, purge,
+from agent_wechat import (cli, decrypt, destroy, errors, exclusions, keys, messages, private, purge,
                           store, tasks, vector)
 
 # 导入时取值：此刻 autouse fixture 尚未 patch，private.HOME_DIR 就是真实路径。
@@ -123,10 +124,10 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 10 → 11：F-A（T7 复验）给 tasks 加了跨进程锁文件，已按本用例的红线要求逐条核对
     # （它是 tasks.lock_file()，跟随被 patch 的 TASKS_FILE，落点仍在 tmp 内）。
     # 11 → 14（第三轮审查）：密钥缓存的留底副本与锁文件（`keys.corrupt_copy()` / `keys.lock_file()`，
-    # 跟随被 patch 的 CACHE_FILE）、翻页提示缓存（`reader.hints_path()`，跟随被 patch 的 HOME_DIR）。
+    # 跟随被 patch 的 CACHE_FILE）、翻页提示缓存（`shard_hints.path()`，跟随被 patch 的 HOME_DIR）。
     # 三条都逐个核对过落点在 tmp 内（下面的循环也会再查一遍）。
     # 14 → 15（第七轮审查）：向量构建互斥锁 `vector.lock_file()`，跟随被 patch 的 HOME_DIR。
-    # 15 → 16（第八轮审查）：翻页提示缓存的读-改-写锁 `reader.hints_lock_file()`，跟随被 patch
+    # 15 → 16（第八轮审查）：翻页提示缓存的读-改-写锁 `shard_hints.lock_path()`，跟随被 patch
     # 的 HOME_DIR，落点在 tmp 内。
     # 16 → 17（第十轮审查）：`--parts`（index.db 里的 msg_parts 表），路径即被 patch 的
     # `store.DB_PATH`，落点在 tmp 内。
@@ -138,8 +139,11 @@ def _never_touch_real_home(monkeypatch, tmp_path):
     # 20 → 22（全项目审查）：排除清单也是 WAL，`store.exclusions_db_paths()` 补上 `-wal` / `-shm`，
     # 跟随 `exclusions.path()`（调用时取被 patch 的 HOME_DIR），落点在 tmp 内。
     # 22 → 24（第五轮审查）：两个库的文件族都补上 `-journal`（回滚日志同样可能含明文页）。
-    assert len(arts) == 24, \
-        f"红线：清单条目数由 24 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
+    # 24 → 30：清单（`private.HOME_ENTRIES`）里没有专门一行的自家文件也进产物表
+    # （`tasks.json.unreadable`、派生锁、同步锁与日志、launchd 两个日志），路径跟随被 patch 的
+    # HOME_DIR，落点在 tmp 内。
+    assert len(arts) == 30, \
+        f"红线：清单条目数由 30 变为 {len(arts)}，必有产物未被保护，须先核对再改这个数"
     for a in arts:
         assert a.path != REAL_HOME and REAL_HOME not in a.path.parents, \
             f"红线：{a.path} 指向真实数据目录"
@@ -460,7 +464,7 @@ def test_execute_all_allows_intra_tree_symlink(tmp_path, monkeypatch):
 
 
 def test_execute_all_refuses_symlink_loop(tmp_path, monkeypatch):
-    """符号链接环：3.12 的 Path.resolve 抛 RuntimeError（3.13 才改成 OSError）。
+    """符号链接环抛 RuntimeError（见 `strictfs`）。
     接不住的话它会以裸异常穿透 execute()，违反「core 层只抛 AgentWeChatError 子类」。
     环本身不留东西，但属病态配置，拒绝比放行更容易解释——且与「判不出来就别删」一致。"""
     home = tmp_path / "home"; home.mkdir(parents=True)
@@ -706,8 +710,8 @@ def test_plan_refuses_when_home_unreadable(tmp_path):
 
 def test_plan_refuses_when_home_parent_unsearchable(tmp_path, monkeypatch):
     """闸门里那个 `except OSError: unreadable = True` 分支（为堵裸 OSError 而加）此前无测试。
-    HOME_DIR 的**父目录**不可搜索时，`home.exists()` 抛 EACCES 而不是返回 False（3.12 的
-    _IGNORED_ERRNOS 不含 EACCES，实测确认）——「在不在」都判不出来，与「不可读」同归一类。"""
+    HOME_DIR 的**父目录**不可搜索时，`strictfs.exists` 抛 EACCES 而不是返回 False
+    ——「在不在」都判不出来，与「不可读」同归一类。"""
     parent = tmp_path / "sealed"; parent.mkdir()
     home = parent / "home"; home.mkdir()
     monkeypatch.setattr(private, "HOME_DIR", home)
@@ -738,7 +742,7 @@ def test_plan_refuses_home_with_symlinked_ancestor(tmp_path, monkeypatch):
 
 def test_plan_refuses_symlink_loop_home(tmp_path, monkeypatch):
     """指向符号链接环的 AGENT_WECHAT_HOME 让 **dry-run 也崩**：3.12 的 Path.resolve 对环抛
-    RuntimeError（3.13 才改成 OSError），而 `resolved = home.resolve()` 不在 try 内——
+    RuntimeError，而 `resolved = home.resolve()` 不在 try 内——
     用户只是想看看会删什么，拿到的是一整个 traceback。实测（修前）：
     `RuntimeError: Symlink loop from '/private/tmp/purgeloop/a'`。
     这也是「core 层一律抛 AgentWeChatError 子类」那条约定的违反。"""
@@ -1013,6 +1017,9 @@ def test_execute_chat_blocks_a_row_that_lands_between_the_two_phases(tmp_path, m
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1), _victim_row(2)])
+    # 销毁时刻定在前两条之后；窗口里落进来的那条是这一刻之后的新消息（更早的根本写不进来）
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 102))
+    late = {**_victim_row(3), "msg_key": f"a|{VICTIM_MD5}|message_0.db|3|103"}
     real = purge._write_tombstone
     calls = []
 
@@ -1020,7 +1027,7 @@ def test_execute_chat_blocks_a_row_that_lands_between_the_two_phases(tmp_path, m
         n = real(con, account, chat_id)
         calls.append(n)
         if len(calls) == 1:            # phase ① 之后落进来的一行：phase ① 的墓碑覆盖不到它
-            store.upsert_batch(con, [_victim_row(3)])
+            store.upsert_batch(con, [late])
         return n
 
     monkeypatch.setattr(purge, "_write_tombstone", spy)
@@ -1028,8 +1035,8 @@ def test_execute_chat_blocks_a_row_that_lands_between_the_two_phases(tmp_path, m
     report = purge.execute_chat(plan)
     with store.open() as con:
         assert store.chat_row_counts(con, "a", VICTIM)["messages"] == 0, "窗口行也要被删掉"
-        blocked = {r[0].rsplit("|", 1)[1]
-                   for r in con.execute("SELECT msg_key FROM exclusions.excluded")}
+        blocked = {r[0].split("|")[3] for r in con.execute(      # 不含会话级那一行
+            "SELECT msg_key FROM exclusions.excluded WHERE substr(msg_key, -1) <> '|'")}
     assert blocked == {"1", "2", "3"}, f"被删的都必须被挡住，实际挡住 {blocked}"
     assert report[0].tombstone == 3, "报告要含 phase ② 补写的那条（两阶段之和）"
 
@@ -1067,10 +1074,12 @@ def test_execute_chat_refuses_when_history_tombstones_mask_new_unblocked_rows(tm
     plan_of = lambda: purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1), _victim_row(2)])
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 102))   # 销毁时刻
     purge.execute_chat(plan_of())
     with store.open() as con:
         assert exclusions.count_chat(con, "a", VICTIM_MD5) == 2, "前提：历史墓碑 2 条在"
-        store.upsert_batch(con, [_victim_row(3)])   # 新消息：msg_key 不在清单里，照常入库
+        store.upsert_batch(con, [{**_victim_row(3),        # 销毁时刻之后的新消息，照常入库
+                                  "msg_key": f"a|{VICTIM_MD5}|message_0.db|3|103"}])
     monkeypatch.setattr(purge, "_write_tombstone", lambda *a, **k: 0)
     with pytest.raises(errors.PurgeRefused, match="1 条消息没能写进"):
         purge.execute_chat(plan_of())
@@ -1120,10 +1129,10 @@ def test_execute_chat_refuses_when_the_exclusion_list_is_unreadable(tmp_path, mo
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
+    plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
     monkeypatch.setattr(purge, "exclusions", _BrokenExclusions())
     with pytest.raises(errors.PurgeRefused):
-        purge.execute_chat(purge.plan_chat(
-            [{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}]))
+        purge.execute_chat(plan)
     with store.open() as con:
         assert store.chat_row_counts(con, "a", VICTIM)["messages"] == 1, "一行都不许删"
 
@@ -1271,13 +1280,10 @@ def test_an_unreadable_index_page_fails_closed_with_its_own_message(tmp_path, mo
         purge.plan_chat([{"account": "a", "chat_id": VICTIM}])
 
 
-def test_plan_chat_does_not_report_a_dangling_export_symlink_as_removed(tmp_path):
-    """`media/<md5>` 是**悬空符号链接**时：`rmtree` 跟随它、抛 `FileNotFoundError`，
-    而链接本身原封不动（M-B）。
-
-    于是「FileNotFoundError → 成功」这条幂等分支会报「已删除」，核查若用 `exists()`
-    （问「有没有内容」，悬空链接答「没有」）也跟着说干净——**说删了、东西还在、核查说干净**，
-    正是本项目最忌讳的那一类。判据要用 `lstat`（问「这个名字还在吗」）。
+def test_a_dangling_export_symlink_is_never_reported_as_removed(tmp_path):
+    """`media/<md5>` 是**悬空符号链接**时：目标不在不等于没有东西（外置盘没插也是这样），删链接也不删目标，
+    所以动手之前就拒绝，索引与排除清单一个字节不动。核查问的是「这个名字还在吗」（`lstat`），
+    不是「有没有内容」（`exists()`，悬空链接答「没有」）：否则就是说删了、东西还在、核查说干净（M-B）。
     """
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
@@ -1286,9 +1292,12 @@ def test_plan_chat_does_not_report_a_dangling_export_symlink_as_removed(tmp_path
     link = media / VICTIM_MD5
     link.symlink_to(media / "早就没有了")
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
-    report = purge.execute_chat(plan)
-    assert report[0].export_removed is False, "链接还在，就不算删掉"
-    assert os.path.lexists(link), "前提：rmtree 没能删掉这个悬空链接"
+    with pytest.raises(errors.PurgeRefused, match="链接指向待删目录之外"):
+        purge.execute_chat(plan)
+    assert os.path.lexists(link)
+    with store.open() as con:
+        assert store.chat_row_counts(con, "a", VICTIM)["messages"] == 1
+        assert exclusions.count(con) == 0
     res = purge.verify_chat(plan)
     assert res.export_still_there is True
     assert str(link) in cli._render_chat_residue(res)
@@ -1310,7 +1319,7 @@ def test_execute_chat_allows_a_tree_internal_link(tmp_path):
     (d / "chat" / "index.html").write_text("导出物")
     (d / "latest").symlink_to(d / "chat")            # 目标在树内
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
-    assert purge._escaping_links(plan, home) == [], "树内目标不该被判成逃逸"
+    assert destroy.blockers(purge._export_roots(plan)).links == (), "树内目标不该被判成逃逸"
     report = purge.execute_chat(plan)
     assert report[0].export_removed is True
     assert not os.path.lexists(d) and not (d / "chat" / "index.html").exists()
@@ -1323,26 +1332,30 @@ def test_execute_chat_contains_a_failing_export_recheck(tmp_path, monkeypatch):
     **这是一条注入式判据，不是真 TOCTOU 夹具**：单线程里造不出「`rmtree` 先以 ENOENT 失败、
     紧接着父目录又不可搜索/不再是目录」那个窗口（把 `media` 换成普通文件的话，`rmtree` 先抛的
     是 `NotADirectoryError`，根本走不到这个 handler）。所以把 `name_there` 换成抛异常的桩。
-    判据本身是**真**的：Python 里处理器内抛出的异常不走同一 try 的同级 handler，没有那层兜底
+    判据本身是**真**的：回看的 `lstat` 一样会抛，没有那层兜底
     它就会裸穿出去（删掉兜底那条 `except OSError` 即红），而那正是「core 层只抛项目异常」的
     契约——同一个 EACCES 从 `rmtree` 来是 `removed = False`、从 `lstat` 来却是裸异常，太不一致。
     """
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
-    media = acct_root(home / "media", "a"); media.mkdir(parents=True)
-    link = media / VICTIM_MD5
-    link.symlink_to(media / "早就没有了")   # 先让 rmtree 走 ENOENT 那一支
-    # 前提断言（`test_plan_chat_does_not_report_a_dangling_export_symlink_as_removed` 同款）：
-    # 链接没造出来时 rmtree 走的是另一支，这条测试就测不到它要测的那个 handler。
-    assert os.path.lexists(link), "前提：悬空链接确实在盘上"
+    d = acct_root(home / "media", "a") / VICTIM_MD5       # 没导出过：目录本来就不在，走 ENOENT 那一支
     plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
 
-    def boom(_p):
+    real = destroy.name_there
+    asked: list[pathlib.Path] = []
+
+    def boom(p):
+        if p != d:
+            return real(p)
+        asked.append(p)
+        if len(asked) <= 2:            # 闸门扫树、删之前各问一次「在不在」，照实答才走得到回看
+            return real(p)
         raise PermissionError(13, "Permission denied（桩）")
 
-    monkeypatch.setattr(purge, "name_there", boom)
+    monkeypatch.setattr(destroy, "name_there", boom)
     report = purge.execute_chat(plan)
+    assert len(asked) == 3, "回看那一次必须真的走到"
     assert report[0].export_removed is False, \
         "判不出来 = 没删掉：不许报成功，更不许把裸 OSError 抛出 execute_chat"
 
@@ -1552,8 +1565,8 @@ def test_targets_find_an_account_whose_rows_are_all_degraded(tmp_path, monkeypat
                            + [_row(VICTIM, VICTIM_MD5, 9, account="b")])
 
     targets = usecases.purge_chat_targets("victim", account=acct, all_accounts=True)
-    assert sorted(t["account"] for t in targets) == ["a", "b"], \
-        "只有退化行的账号 a 被漏掉了"
+    assert sorted(t["account"] for t in targets) == ["a", "b", acct], \
+        "只有退化行的账号 a 被漏掉了（被选账号总在）"
     plan = purge.plan_chat(targets)
     purge.execute_chat(plan)
     with store.open() as con:
@@ -1585,7 +1598,7 @@ def test_media_rebuild_refs_cannot_revive_a_purged_chat(tmp_path, monkeypatch):
     build_shard(wx, acct, "message_0.db",
                 {VICTIM: [(1, 3, 1, 100001, img_xml, 0, b"E" * 32)]}, [VICTIM, WX_SELF])
 
-    assert export.run_export(acct) == 1
+    assert export.run_export(acct).rows == 1
     with store.open() as con:                       # 前提：先有一条，否则「仍是 0」是空话
         assert store.chat_row_counts(con, acct, VICTIM)["refs"] == 1
 
@@ -1701,7 +1714,7 @@ def test_execute_chat_refuses_when_home_is_root(monkeypatch):
 
     照 `test_execute_refuses_when_home_is_root` 的写法手搭 `ChatPlan`：闸门必须是
     `execute_chat` 的**第一条语句**（在链接闸门与占用检查之前——顺序与 `execute()` 一致，
-    否则坏树下 `_escaping_links` 读 `private.HOME_DIR` 当基准，判据本身就失真）。
+    否则坏树下链接闸门读 `private.HOME_DIR` 当基准，判据本身就失真）。
     """
     monkeypatch.setattr(private, "HOME_DIR", pathlib.Path("/"))
     entry = purge.ChatEntry("a", VICTIM, VICTIM_MD5,
@@ -1837,7 +1850,7 @@ def test_execute_all_does_not_count_a_failed_path_as_removed(tmp_path, monkeypat
     判据（条目的验收）：`removed ∩ {failed 的路径} == ∅`，且 `removed` 里每个路径都真的不在。
     """
     home = tmp_path / "home"; home.mkdir()
-    (home / "dangling.db").symlink_to("/nonexistent/target")
+    (home / "dangling.db").symlink_to(home / "nonexistent")
     (home / "keep.txt").write_text("x")
     home.chmod(0o500)                                  # 可读可进入、不可写
     monkeypatch.setattr(private, "HOME_DIR", home)
@@ -1857,7 +1870,7 @@ def test_execute_all_does_not_count_a_failed_path_as_removed(tmp_path, monkeypat
     moved = list(tmp_path.glob("home.purging-*"))
     assert len(moved) <= 1
     root = moved[0] if moved else home
-    assert purge.name_there(root / "dangling.db"), "悬空链接必须算「还在」"
+    assert destroy.name_there(root / "dangling.db"), "悬空链接必须算「还在」"
 
 
 def test_verify_reports_snapshots_from_tmutil(monkeypatch, tmp_path):
@@ -1889,7 +1902,7 @@ def test_verify_reports_snapshots_from_tmutil(monkeypatch, tmp_path):
 
 def test_execute_chat_refuses_a_hardlinked_export(tmp_path):
     """EA-030 的**会话轴**那一半（复审 T13 的条件②）：`execute_chat` 只 rmtree
-    `media/<md5>/`、`_escaping_links` 只看符号链接、`verify_chat` 只看目录名还在不在——
+    `media/<md5>/`、链接闸门只看符号链接、`verify_chat` 只看目录名还在不在——
     **没有任何 nlink 判据**，于是 EA-030 那个假象在会话轴上原样成立：报告说
     `export_removed=True`、核查说不在、而明文在另一个名字下原样可读，退 0。
 
@@ -1955,8 +1968,8 @@ def test_escapes_home_refuses_everything_it_cannot_prove_is_inside(tmp_path):
     或 `strict=False` 任一处改掉，`test_purge.py` 全绿。删错一个文件是不可逆的。
 
     四条各钉一头：
-    ① 树内目标 → False；② 解析到树外 → True；③ 断链 → False（删链接不留东西）；
-    ④ 符号链接环 → True（判不出来就拒绝，且不许裸异常穿出）。
+    ① 树内目标 → False；② 解析到树外 → True；③ 断链按指向哪里判：树内 → False（确实没有东西），
+    树外 → True（外置盘没插时也是断链）；④ 符号链接环 → True（判不出来就拒绝，且不许裸异常穿出）。
     """
     home = tmp_path / "home"
     inside = home / "media"
@@ -1966,42 +1979,26 @@ def test_escapes_home_refuses_everything_it_cannot_prove_is_inside(tmp_path):
 
     in_tree = inside / "a.bin"
     in_tree.write_bytes(b"x")
-    assert purge._escapes_home(in_tree, home) is False
+    assert destroy._escapes_home(in_tree, home) is False
 
     escape = inside / "escape"
     escape.symlink_to(outside)
-    assert purge._escapes_home(escape, home) is True
+    assert destroy._escapes_home(escape, home) is True
 
-    broken = inside / "broken"
-    broken.symlink_to(tmp_path / "does-not-exist")
-    assert purge._escapes_home(broken, home) is False
+    broken_in = inside / "broken-in"
+    broken_in.symlink_to(home / "does-not-exist")
+    assert destroy._escapes_home(broken_in, home) is False
+    broken_out = inside / "broken-out"
+    broken_out.symlink_to(tmp_path / "does-not-exist")
+    assert destroy._escapes_home(broken_out, home) is True
 
     loop = inside / "loop"
     loop.symlink_to(loop)
-    assert purge._escapes_home(loop, home) is True
+    assert destroy._escapes_home(loop, home) is True
 
     # home 自己不存在时也不许裸异常（`strict=False` 那处）
     missing_home = tmp_path / "not-yet"
-    assert purge._escapes_home(in_tree, missing_home) is True   # 树外 ⇒ 拒绝
-
-
-def test_escapes_home_refuses_when_existence_cannot_be_probed(tmp_path, monkeypatch):
-    """B 阶段（T14）：`_escapes_home` 的 `except OSError: return True`（探测存在性失败
-    ⇒ 判为逃逸）没有用例——删掉或改成 False，删除边界会在「读不到」时放行。
-
-    EACCES 是真实形态（`Path.exists()` 只吞 ENOENT/ENOTDIR/EBADF/ELOOP）。
-    """
-    link = tmp_path / "x"
-    link.write_bytes(b"x")
-    real = pathlib.Path.exists
-
-    def boom(self):
-        raise PermissionError(13, "Permission denied")
-    monkeypatch.setattr(pathlib.Path, "exists", boom)
-    try:
-        assert purge._escapes_home(link, tmp_path) is True
-    finally:
-        monkeypatch.setattr(pathlib.Path, "exists", real)
+    assert destroy._escapes_home(in_tree, missing_home) is True   # 树外 ⇒ 拒绝
 
 
 # ---------- B 复核后的真缺口（§5.4）：purge ----------
@@ -2030,12 +2027,9 @@ def test_known_artifacts_keeps_the_sensitivity_and_rebuild_flags():
     assert {a.path.name: a.sensitive for a in purge.known_artifacts() if a.scope == "keys"} == {
         "passphrase.json": True, "passphrase.json.corrupt": True, "passphrase.json.lock": False}
     loose = {a.path.name: a for a in purge.known_artifacts() if a.scope is None}
-    # models/ 与 tasks.json(+lock) 是可重建的派生品，不算敏感；
-    # exclusions.db 反之——它是唯一的「删了就回不来」。
-    assert loose and all(loose[n].sensitive is False
-                         for n in ("tasks.json", "tasks.json.lock")), \
-        [(n, a.sensitive) for n, a in loose.items()]
-    assert loose["exclusions.db"].sensitive is True
+    # 锁文件是空的；tasks.json 记着导出过的会话 id，exclusions.db 记着销毁过的消息
+    assert {n: loose[n].sensitive for n in ("tasks.json.lock", "tasks.json", "exclusions.db")} == {
+        "tasks.json.lock": False, "tasks.json": True, "exclusions.db": True}
     ex = [a for a in purge.known_artifacts() if a.unrebuildable]
     assert len(ex) == 1 and ex[0].path == exclusions.path()
     assert dc.is_dataclass(rows["keys"])
@@ -2047,7 +2041,7 @@ def test_loose_entry_sizes_directories_by_the_tree_and_links_by_the_link(tmp_pat
     d = tmp_path / "big"
     d.mkdir()
     (d / "f").write_bytes(b"x" * 5000)
-    assert purge._loose_entry(d).size == purge._tree_size(d) > 4000
+    assert purge._loose_entry(d).size == destroy.tree_size(d) > 4000
 
     link = tmp_path / "link"
     link.symlink_to(d)
@@ -2061,7 +2055,7 @@ def test_loose_entry_sizes_directories_by_the_tree_and_links_by_the_link(tmp_pat
 def test_loose_entry_reports_zero_when_the_size_cannot_be_read(tmp_path, monkeypatch):
     p = tmp_path / "x"
     p.write_bytes(b"z")
-    monkeypatch.setattr(purge, "_tree_size", lambda _p: (_ for _ in ()).throw(OSError("e")))
+    monkeypatch.setattr(destroy, "tree_size", lambda _p: (_ for _ in ()).throw(OSError("e")))
     d = tmp_path / "dir"
     d.mkdir()
     assert purge._loose_entry(d).size == 0
@@ -2167,13 +2161,13 @@ def test_tmutil_says_cannot_tell_instead_of_empty(monkeypatch):
 def test_residue_render_shows_leftovers_and_the_tombstone_verdict(tmp_path):
     left = purge.ChatResidue(
         leftover=(str(tmp_path / "left"),), tombstone_written=0, tombstone_expected=2,
-        export_dirs=(tmp_path / "exp",))
+        export_dirs=(tmp_path / "exp",), destroyed_at=1_700_000_000)
     text = cli._render_chat_residue(left)
     assert "计划内仍未删除" in text and str(tmp_path / "left") in text
     assert "导出目录仍在" in text and str(tmp_path / "exp") in text
     assert "不可逆性未建立" in text
     ok = purge.ChatResidue(leftover=(), tombstone_written=2, tombstone_expected=2,
-                           export_dirs=())
+                           export_dirs=(), destroyed_at=1_700_000_000)
     assert "不可逆性已建立" in cli._render_chat_residue(ok)
 
 
@@ -2196,10 +2190,10 @@ def test_has_another_name_says_yes_when_it_cannot_tell(tmp_path, monkeypatch):
     p.write_bytes(b"x")
     monkeypatch.setattr(pathlib.Path, "lstat",
                         lambda self: (_ for _ in ()).throw(PermissionError(13, "denied")))
-    assert purge._has_another_name(p) is True
+    assert destroy._has_another_name(p) is True
     monkeypatch.undo()
-    assert purge._has_another_name(tmp_path / "nope") is False
-    assert purge._has_another_name(p) is False
+    assert destroy._has_another_name(tmp_path / "nope") is False
+    assert destroy._has_another_name(p) is False
 
 
 def test_user_homes_survives_a_sudo_uid_that_cannot_be_resolved(monkeypatch):
@@ -2273,7 +2267,7 @@ def test_escaping_links_reports_a_root_link_that_escapes(tmp_path):
     d.symlink_to(out)
     entry = purge.ChatEntry("acct", "wxid_testacct01_ab12", "md5", {}, 0, d, True, 0)
     plan = purge.ChatPlan(entries=(entry,))
-    assert purge._escaping_links(plan, private.HOME_DIR) == [d]
+    assert destroy.blockers(purge._export_roots(plan)).links == (d,)
 
 
 def test_plan_chat_does_not_measure_through_a_symlinked_export_dir(tmp_path, monkeypatch):
@@ -2299,7 +2293,7 @@ def test_remove_treats_a_vanish_between_check_and_unlink_as_success(tmp_path, mo
     spec §5.1 第 5 步要求这算**成功**。`unlink(missing_ok=True)` 就是为此——改成 False
     会把一次良性的竞态变成 FileNotFoundError，用户看到的是失败、退 1。"""
     gone = tmp_path / "gone.db"
-    monkeypatch.setattr(purge, "name_there", lambda p: True)     # 检查时还在，unlink 时已没
+    monkeypatch.setattr(destroy, "name_there", lambda p: True)     # 检查时还在，unlink 时已没
     item = purge.PlanItem(purge.Artifact("x", gone, "file", True, "无"), True, 0, False)
     assert purge._remove(item) is True
 
@@ -2389,7 +2383,7 @@ def test_execute_chat_reports_export_not_removed_when_rmtree_fails(tmp_path, mon
     def boom(*a, **k):
         raise PermissionError(13, "denied（桩）")
 
-    monkeypatch.setattr(purge.shutil, "rmtree", boom)
+    monkeypatch.setattr(destroy.shutil, "rmtree", boom)
     assert purge.execute_chat(plan)[0].export_removed is False
 
 

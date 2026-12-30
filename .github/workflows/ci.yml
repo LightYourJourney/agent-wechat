@@ -22,7 +22,7 @@ env:
 jobs:
   gate:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45      # 同一套用例跑两遍，合计约 25 分钟
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -57,6 +57,24 @@ jobs:
       - run: uv run --frozen --no-sync python -m pytest tests -q
         env:
           AGENT_WECHAT_HOME: ${{ runner.temp }}/aw-home-base
+  # `uv tool install` 不写 `--python` 时用的多半是最新的 Python。标准库对坏路径（进不去的目录、成环的链接）的答法
+  # 3.13、3.14 各变过一次，销毁与写入闸门靠它判断，所以最新这一版也跑全部用例。
+  python-3-14:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      UV_PYTHON: "3.14"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: brew install sqlcipher
+      - run: uv sync --frozen --all-extras
+      - run: uv run --frozen --no-sync python -c "import sys; sys.exit(sys.version_info[:2] != (3, 14))"
+      - run: uv run --frozen --no-sync python -m pytest tests -q
+        env:
+          AGENT_WECHAT_HOME: ${{ runner.temp }}/aw-home-314
   # 打包与发布面（Phase 08）：版本一致性、`uv build`（sdist → wheel）、包内容、隔离 venv 里只装这份 wheel 后的冒烟
   # （`agent-wechat --help`、`agent-wechat-mcp` 干净退出、MCP 恰好注册 15 个工具）。
   # 判据全在 scripts/check_package.py（本地同一入口：`python scripts/check_package.py`），它自己的红绿由

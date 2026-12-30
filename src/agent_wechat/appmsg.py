@@ -309,6 +309,7 @@ class Link:
     url: str | None
     title: str | None
     des: str | None
+    url_withheld: bool = False     # 原本有链接、因带凭据被去掉（与「本来就没有」区分开）
 
 
 @dataclass(frozen=True)
@@ -409,7 +410,10 @@ def kind_name(kind: int) -> str:
 
 
 def _to_int(value: str | None) -> int | None:
-    """数字字段解析失败给 `None`，**不抛**。
+    """数字字段解析失败或超出 int64 给 `None`，**不抛**。
+
+    超出 int64 的值绑进 SQLite 时抛裸 `OverflowError`，导出与回填每次都会停在同一批、
+    水位线不前进。
 
     载荷对手可控：`<svrid>abc</svrid>` 不该让整批导出崩掉（与 T1 那条 `&#abc;` 的裸
     `ValueError` 同一个形状）。空是常态不是异常 —— 实测 `payer_username` 61% 为空。
@@ -417,9 +421,10 @@ def _to_int(value: str | None) -> int | None:
     if value is None:
         return None
     try:
-        return int(value)
+        n = int(value)
     except ValueError:
         return None
+    return n if -messages.INT64_MAX - 1 <= n <= messages.INT64_MAX else None
 
 
 def _text(el: ET.Element | None, tag: str) -> str | None:
@@ -434,6 +439,10 @@ def _int(el: ET.Element | None, tag: str) -> int | None:
 # 跳过。不设上限时载荷对手可控的 `<a><a><a>…` 会让下面逐层拼路径变成 O(n²)——深 5 万层、叶子
 # 路径十几万字符（审查合成复现：8 万层 `parse` 2 秒多）。
 _MAX_FIELD_DEPTH = 64
+# 字段路径的最大字数，更长的子树同样整棵跳过（真实路径不到 100 字）。深度上限挡不住超长
+# **标签名**：一个上万字的标签套几千个叶子，每个叶子各拼一遍完整路径，30 KB 的消息能渲出
+# 几十 MB 的页面。
+_MAX_FIELD_PATH = 200
 
 
 def _leaf_fields(appmsg_el: ET.Element, kind: int) -> list[tuple[str, str]]:
@@ -454,7 +463,8 @@ def _leaf_fields(appmsg_el: ET.Element, kind: int) -> list[tuple[str, str]]:
              if c.tag not in skip and c.tag not in _SELF_NAMES]
     while stack:
         el, path, depth = stack.pop()
-        if el.tag in _INNER_XML_PAYLOADS or depth > _MAX_FIELD_DEPTH:
+        if (el.tag in _INNER_XML_PAYLOADS or depth > _MAX_FIELD_DEPTH
+                or len(path) > _MAX_FIELD_PATH):
             continue
         kids = list(el)
         if kids:
@@ -593,11 +603,11 @@ def _link(appmsg_el: ET.Element) -> Link:
     url = appmsg_el.findtext("url")
     # 与 `fields` 的值过滤**同源**：同一个凭据走 fields 被丢、走 Link 却进信封，
     # 这种不一致本身就是缺陷（本函数 docstring 已言明，此处只是把函数换掉）。
-    if url is not None and _has_credential_param(url):
-        url = None
-    return Link(url=url,
+    withheld = url is not None and _has_credential_param(url)
+    return Link(url=None if withheld else url,
                 title=appmsg_el.findtext("title"),
-                des=appmsg_el.findtext("des"))
+                des=appmsg_el.findtext("des"),
+                url_withheld=withheld)
 
 
 def _file(appmsg_el: ET.Element) -> FileRef:

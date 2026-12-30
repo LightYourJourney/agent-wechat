@@ -21,7 +21,6 @@ MCP server 指向同一个 HOME 是文档推荐的部署，长驻进程必须看
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import pathlib
@@ -30,7 +29,7 @@ import time
 import uuid
 from typing import Callable, Iterator
 
-from . import errors, private
+from . import errors, private, strictfs
 
 # 孤儿任务的失败文案：上次进程退出时还在 running，说明它已经死了。不得新增
 # `interrupted` 状态值——TOOLS.md §5 已把枚举发布为 running/done/failed 三值。
@@ -52,7 +51,7 @@ KEEP_FINISHED_SECONDS = 30 * 24 * 3600
 # 会得出**错误**的结论（「李四导出了」而实际没跑）。新增区分字段时把它加进这个元组。
 _IDENTITY_KEYS = ("account", "chat_id", "full", "rebuild")
 
-TASKS_FILE = private.HOME_DIR / "tasks.json"
+TASKS_FILE = private.home_path("tasks.json")
 # 本进程（约略的）启动时刻：本模块载入时取一次。任务都由载入了本模块的进程登记，所以
 # 「pid 是本进程、却开始于此刻之前」的 running 记录只能是上一个用了同一 pid 的进程留下的孤儿。
 _PROCESS_STARTED_AT = int(time.time())
@@ -106,6 +105,12 @@ def quarantine_file() -> pathlib.Path:
     return TASKS_FILE.with_name(TASKS_FILE.name + ".unreadable")
 
 
+def quarantined() -> bool:
+    """留底还在吗。只看名字：注册表本来是条链接时留底也是链接，它指向的地方进不去、甚至已经不在，都算在。
+    数据目录进不去时这里答「不在」，不要紧：那时同目录的 `tasks.json` 也读不了，销毁类照样拒绝。"""
+    return os.path.lexists(quarantine_file())
+
+
 def _harvest(rec: dict, now: int) -> dict:
     """载入时把「进程确实死了」或「陈旧到不可信」的 running 收割成 failed。
 
@@ -155,31 +160,20 @@ def _file_lock(create: bool = True) -> Iterator[None]:
     5 轮里 4 轮），而「id 不在重读结果里就跳过」的守卫会把这个**瞬时**丢失变成
     **永久**丢失（受害进程再也认领不回自己的记录，连自己起的任务都答「未知任务」）。
 
-    锁打在**独立锁文件**上而不是 TASKS_FILE 本身：`os.replace` 每次都换 inode，
-    打在旧 inode 上的 flock 保护不了新文件。读路径（status）不取它：`os.replace`
-    的读者要么看到旧全量、要么看到新全量，加锁只会让查询等在写者后面。
+    读路径（status）不取它：`os.replace` 的读者要么看到旧全量、要么看到新全量，加锁只会让
+    查询等在写者后面。
     """
     lock = lock_file()
-    try:
-        private.refuse_container_write(lock, what="任务锁")
-        if create:      # `create=False`：目录不在就失败（补写不许把 purge 掉的数据目录建回来）
-            lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # `create=False` 时锁文件已不在也不新建：purge --all 删掉 tasks.json.lock 之后，
-        # 锁外那次 exists() 与这里之间被删完的窗口里不许把锁文件重新建回数据目录。
-        f = private.open_append_private(lock, create=create)
-    except OSError as exc:
-        # A 矩阵：建锁目录 / 开锁文件此前裸穿（R2-A-002/003 的同类；ENOSPC / EACCES / EINTR
-        # 都实测到）。任务注册表与锁都在数据目录里——不可用就是 HomeUnavailable。
-        raise errors.HomeUnavailable(
-            f"任务锁不可用：{lock}",
-            hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写、磁盘是否有空间"
-        ) from exc
-    with f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+    # `create=False`：目录不在就失败（补写不许把 purge 掉的数据目录建回来）；锁文件已不在
+    # 也不新建——purge --all 删掉 tasks.json.lock 之后，锁外那次 exists() 与这里之间被删完的
+    # 窗口里不许把锁文件重新建回数据目录。
+    with private.file_lock(
+            lock, what="任务锁", create=create, mkdir=create,
+            # 任务注册表与锁都在数据目录里：建目录 / 开锁文件失败就是数据目录不可用
+            unavailable=lambda exc: errors.HomeUnavailable(
+                f"任务锁不可用：{lock}",
+                hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写、磁盘是否有空间")):
+        yield
 
 
 def _sweep_stale_tmp() -> None:
@@ -296,7 +290,7 @@ def _persist_locked(changed: dict[str, dict], drop: frozenset[str] = frozenset()
 # 挡不住 `media/<md5>/` 里的文件；`--all` 之后 `store.open()` 还会把索引库建回来）。
 PURGE_KINDS = ("purge", "purge_chat")
 # 会往 `messages` 里写的任务种类：`index_state` 据此判「这个账号的索引正在建」（building）。
-# 新增写 `messages` 的任务种类要加进来（`tests/test_task_kinds.py` 逼着每个新种类表态）。
+# 新增写 `messages` 的任务种类要加进来（`tests/test_two_axis_review_fixes.py` 逼着每个新种类表态）。
 BUILD_KINDS = frozenset({"export", "cli_export", "sync"})
 # 同步任务（`claim`）没有 runner 替它报进度：隔这么久自己刷一次心跳，免得超过
 # STALE_RUNNING_SECONDS 的长操作（全量 OCR/ASR、超大媒体导出）被别的进程当成陈旧记录收割掉，
@@ -312,7 +306,7 @@ def registry_unreadable() -> errors.PurgeRefused:
     （那是给非销毁类用的：坏文件不能让注册表整体不可用）。非销毁登记遇到坏文件会把它改名留底
     （`quarantine_file`）后继续——那一刻别的进程的记录已经看不见了，所以留底在时同样拒绝，
     直到人确认没有任务在跑、删掉留底。hint 给恢复步骤。"""
-    bad = [p for p in (TASKS_FILE, quarantine_file()) if p.exists()]
+    bad = [p for p in (TASKS_FILE, quarantine_file()) if os.path.lexists(p)]
     files = "、".join(str(p) for p in bad) or str(TASKS_FILE)
     return errors.PurgeRefused(
         f"任务注册表读不出来（损坏或权限不足，或曾损坏而留有未处理的留底）：{files}——"
@@ -418,7 +412,7 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
            "started_at": now, "updated_at": now, "error": None, "pid": os.getpid(), **fields}
     with _lock, _file_lock():
         readable = _load_locked()
-        if kind in PURGE_KINDS and (not readable or quarantine_file().exists()):
+        if kind in PURGE_KINDS and (not readable or quarantined()):
             # 销毁类 fail closed：不拿内存视图覆写坏文件（那会抹掉别的进程的在飞记录），也不登记
             raise registry_unreadable()
         _refuse_during_purge_locked(kind)
@@ -449,9 +443,9 @@ def claim(kind: str, **fields: object) -> Iterator[str]:
                 _tasks.pop(task_id, None)
             # `purge --all` 删空了 HOME_DIR 后再退出 claim：不要因为释放记录把刚删的目录与
             # tasks.json / tasks.json.lock 重建回来。
-            if private.HOME_DIR.exists() and TASKS_FILE.exists():
+            if strictfs.exists(private.HOME_DIR) and strictfs.exists(TASKS_FILE):
                 with _lock, _file_lock():
-                    if private.HOME_DIR.exists() and TASKS_FILE.exists():
+                    if strictfs.exists(private.HOME_DIR) and strictfs.exists(TASKS_FILE):
                         _load_locked()
                         _tasks.pop(task_id, None)
                         _persist_locked({}, frozenset({task_id}))
@@ -470,11 +464,12 @@ def _error_text(exc: BaseException) -> str:
     `errors.to_text` 看得到修复路径，MCP 用户看不到，就是这里丢的。非项目异常也过
     `errors.redact`：这条 error 是作为**成功结果**返回给 agent 的，不经过 `_guard`。
 
-    长度上限由 `errors.redact` 自己的 300 字负责（此处曾有一道 `[:_MAX_ERROR]`
-    切片，但它在 redact 之后执行、恒定不生效，已删除）。
+    项目异常不在外面再套一层 `redact`：`to_text` 已对消息与提示分别脱敏、限长，拼起来再截
+    一次会把排在后面的恢复步骤切掉。
     """
-    text = errors.to_text(exc) if isinstance(exc, errors.AgentWeChatError) else str(exc)
-    return errors.redact(text)
+    if isinstance(exc, errors.AgentWeChatError):
+        return errors.to_text(exc)
+    return errors.redact(str(exc))
 
 
 def _finish(task_id: str, *, status: str, rows: int | None = None,
@@ -554,12 +549,15 @@ def flush_unsaved() -> None:
     注册表文件不在（`purge --all` 刚删完）不写——`_persist_locked` 会把数据目录建回来。
     常驻 MCP 进程在每次工具调用入口也调它（`mcp_server._Server.call_tool`）：没人查任务状态时
     终态照样能尽快落盘。"""
-    if not _unsaved or not TASKS_FILE.exists():
+    if not _unsaved:
         return
     with contextlib.suppress(OSError, errors.AgentWeChatError):
+        # 数据目录进不去时 `strictfs.exists` 自己就抛，要一起接住
+        if not strictfs.exists(TASKS_FILE):
+            return
         with _lock, _file_lock(create=False):
             # 锁外那次 exists() 与这里之间 purge --all 可能刚删完：进锁后再看一次
-            if not TASKS_FILE.exists():
+            if not strictfs.exists(TASKS_FILE):
                 return
             _load_locked()
             # 记录已不在注册表里（被修剪 / forget，或属于别的注册表文件）的终态无处可盖：清掉，
@@ -571,7 +569,7 @@ def flush_unsaved() -> None:
 
 
 def update(task_id: str, **fields: object) -> None:
-    """就地更新任务字段（供 runner 上报**进度**：rows = 本轮已处理行数，单调递增）。
+    """就地更新任务字段（供 runner 上报**进度**：rows = 导出新插入的行数 / 向量已嵌入的行数，单调递增）。
 
     未知 id 静默忽略：runner 可能在任务被清理后仍在跑（或记录属于别的注册表文件）。
 
@@ -614,7 +612,7 @@ def forget(match: Callable[[dict], bool]) -> int:
     残留由调用方的核查去报。
     """
     global _tasks
-    if not TASKS_FILE.exists():
+    if not strictfs.exists(TASKS_FILE):
         return 0
     with _lock, _file_lock():
         disk = snapshot()
@@ -641,7 +639,7 @@ def running(*, strict: bool = False) -> list[dict]:
     """
     flush_unsaved()
     with _lock:
-        if strict and (not _load_locked() or quarantine_file().exists()):
+        if strict and (not _load_locked() or quarantined()):
             raise registry_unreadable()
         if not strict:
             _load_locked()

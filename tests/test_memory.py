@@ -5,7 +5,7 @@ import hashlib
 
 import pytest
 
-from agent_wechat import derived, errors, messages, private, store
+from agent_wechat import derived, errors, exclusions, messages, private, store
 
 ACCT = "wxid_testacct01_ab12"
 CHAT = "wxid_friend01"
@@ -47,8 +47,12 @@ def test_status_machine_distinguishes_confirmed_retracted_disputed(tmp_path, mon
 
     confirmed = derived.set_claim_status(a["claim_id"], "confirmed", now=10)
     assert confirmed["status"] == "confirmed"
-    with pytest.raises(errors.DerivedInputError):
+    with pytest.raises(errors.DerivedInputError) as ei:
         derived.set_claim_status(a["claim_id"], "candidate"), "确认后不能退回候选"
+    # hint 列出的迁移要与判据是同一份：漏掉的那几条会让人以为走不通
+    for src, dsts in derived._TRANSITIONS.items():
+        listed = next(p for p in ei.value.hint.removeprefix("允许：").split("；") if p.startswith(src + "→"))
+        assert set(listed.partition("→")[2].split("/")) == dsts, listed
 
     disputed = derived.set_claim_status(a["claim_id"], "disputed",
                                         conflicts_with=b["claim_id"], now=11)
@@ -166,3 +170,68 @@ def test_claim_needs_live_evidence_during_two_stage_purge(tmp_path, monkeypatch,
     with pytest.raises(errors.DerivedInputError, match="有效证据"):
         derived.set_claim_status(claim["claim_id"], status)
     assert derived.get_claim(claim["claim_id"])["status"] == "candidate"
+
+
+# ---------------------------------------------------------------- `--chat` 要对得上会话
+
+def _claim_rows() -> int:
+    with store.open() as con:
+        return con.execute("SELECT count(*) FROM fact_claim").fetchone()[0] \
+            + con.execute("SELECT count(*) FROM fact_evidence").fetchone()[0]
+
+
+@pytest.mark.parametrize("chat", ["张三", "wxid_friend02"], ids=["display_name", "mistyped_id"])
+def test_a_chat_that_is_neither_indexed_nor_in_the_roster_is_refused(tmp_path, monkeypatch, chat):
+    """写错的会话 id 落进库里，`purge --chat` 那个会话时找不到这条主张，核查却通过。"""
+    _env(tmp_path, monkeypatch)
+    with store.open() as con:                       # 展示名在名册里有，但它不是会话 id
+        store.replace_roster(con, ACCT, [(CHAT, CHAT, "张三")])
+    with pytest.raises(errors.DerivedInputError, match="索引和名册里都没有这个会话") as ei:
+        derived.add_claim(ACCT, "周末去爬山", evidence=[_key(1)], chat_id=chat)
+    assert "username" in ei.value.hint and "联系人查询" in ei.value.hint
+    assert "名册" in ei.value.hint          # 名册是缓存：刚加的联系人、从没检索过的机器上可以没有它
+    assert _claim_rows() == 0
+
+
+@pytest.mark.parametrize("chat", [CHAT, f"md5:{hashlib.md5(CHAT.encode()).hexdigest()}"],
+                         ids=["username", "degraded"])
+def test_an_indexed_chat_is_accepted(tmp_path, monkeypatch, chat):
+    _env(tmp_path, monkeypatch)
+    assert derived.add_claim(ACCT, "周末去爬山", evidence=[_key(1)],
+                             chat_id=chat)["chat_id"] == chat
+
+
+def test_a_roster_only_chat_and_cross_chat_evidence_are_accepted(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    with store.open() as con:                       # 名册里有、索引里没有消息；证据在别的会话
+        store.replace_roster(con, ACCT, [("wxid_friend02", "wxid_friend02", "李四")])
+    claim = derived.add_claim(ACCT, "周末去爬山", evidence=[_key(1)], chat_id="wxid_friend02")
+    assert claim["chat_id"] == "wxid_friend02"
+    assert derived.add_claim(ACCT, "周末去爬山", evidence=[_key(1)])["chat_id"] == CHAT
+
+
+# ---------------------------------------------------------------- 截断要说
+
+def test_claim_listing_reports_the_real_total_and_truncation(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    with store.open() as con:
+        con.executemany(
+            "INSERT INTO fact_claim(claim_id, account, chat_id, claim, status, created_at,"
+            " updated_at) VALUES (?,?,?,?,?,?,?)",
+            [(f"c{i:03}", ACCT, CHAT, f"主张{i}", "confirmed" if i < 3 else "candidate", i, i)
+             for i in range(260)])
+    res = derived.list_claims(ACCT)
+    assert (res["total"], len(res["items"]), res["truncated"]) == (260, 50, True)
+    confirmed = derived.list_claims(ACCT, status="confirmed")       # 过滤条件同样作用在 total 上
+    assert (confirmed["total"], len(confirmed["items"])) == (3, 3)
+    assert "truncated" not in confirmed
+
+
+def test_a_purged_chat_without_new_messages_is_still_a_known_chat(tmp_path, monkeypatch):
+    """销毁过的会话在索引与名册里都没有了，凭别处的证据记它的事仍然可以。"""
+    _env(tmp_path, monkeypatch)
+    md5 = hashlib.md5(b"wxid_friend02").hexdigest()
+    with store.open() as con:
+        exclusions.add(con, [(f"{ACCT}|{md5}|message_0.db|1", ACCT, md5)])
+    assert derived.add_claim(ACCT, "周末去爬山", evidence=[_key(1)],
+                             chat_id="wxid_friend02")["chat_id"] == "wxid_friend02"

@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import pathlib
 
 import pytest
 
+import test_media as tm
 from agent_wechat import errors, keys, media, messages, private, store, usecases
 from agent_wechat.usecases.media import _state_of
 from test_reader_export_pipeline import PW, drift_tree, enc_db
@@ -546,3 +548,51 @@ def test_whole_chat_query_scans_only_this_chat(tmp_path, monkeypatch, idx):
     sql = next(s for s in seen if "msg_type IN" in s)
     plan = " ".join(str(r[-1]) for r in con.execute(f"EXPLAIN QUERY PLAN {sql}"))
     assert "msg_key>" in plan.replace(" ", "") and "idx_msg_ts" not in plan, plan
+
+
+# ---------- 只导出过缩略图，原图后来到了本机 ----------
+
+@pytest.mark.parametrize("original_month", ["2026-09", "2026-10"], ids=["同月", "相邻月"])
+def test_a_thumbnail_only_export_is_offered_again_once_the_original_arrives(
+        tmp_path, monkeypatch, original_month):
+    root, account, _ = tm.make_media_tree(tmp_path, monkeypatch)
+    chat, fk = "123456@chatroom", "d" * 32
+    cm = messages.md5_of(chat)
+    aes = hashlib.md5(("999999" + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+
+    def dat(month: str, suffix: str, size: int) -> None:
+        d = private.XWECHAT_FILES / account / "msg/attach" / cm / month / "Img"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{fk}{suffix}.dat").write_bytes(tm.build_v2_dat(
+            tm.jpeg_like(size), b"\x11" * 50 + b"\xff\xd9", aes, tm.FAKE_XOR))
+
+    key = messages.row_key(account, cm, "message_0.db", 1, TS)
+    con = store.connect(store.DB_PATH)
+    store.upsert_batch(con, [dict(_row(1, messages.TYPE_IMAGE), msg_key=key, account=account,
+                                  chat_md5=cm, chat_id=chat)])
+    store.upsert_media_refs(con, [(key, "image", fk, None)])
+    con.commit()
+    con.close()
+    out = root / "home" / "media"
+
+    def export() -> None:
+        media.export_media(account, [chat], kinds=["image"], out_dir=out)
+
+    def state():
+        (s,) = usecases.message_media(chat, out_dir=str(out), account=account).states
+        return s.status, s.path and pathlib.Path(s.path).name
+
+    dat("2026-09", "_t", 64)
+    export()
+    assert state() == ("exported", f"{fk}_t.jpg")
+    dat(original_month, "", 1024)
+    original = (private.XWECHAT_FILES / account / "msg/attach" / cm / original_month / "Img"
+                / f"{fk}.dat")
+    whole = original.read_bytes()
+    original.write_bytes(whole[:10])                      # 微信还没下完：导不出来
+    export()
+    assert state() == ("exportable", f"{fk}_t.jpg")       # 手头这份照给，别让人两头落空
+    original.write_bytes(whole)
+    assert state() == ("exportable", f"{fk}_t.jpg")
+    export()
+    assert state() == ("exported", f"{fk}.jpg")

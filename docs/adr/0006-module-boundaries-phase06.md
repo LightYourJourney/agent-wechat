@@ -32,3 +32,10 @@
 
 - 去重后新增一张按 msg_key 键控的回填表，走 `_upsert_unexcluded` 就自带排除 guard。
 - ANN 拆分、连接层搬家被明确记为「需要测试同批改动」的后续工作，下一位读者不必重新评估。
+
+## 修订（2026-12-29，0.8.0）
+
+- **第 5 条已单独裁定为统一**：读不了索引时只有一种文案「本地检索库不可用：…」（库在、主表还没建时是「本地索引还没有建好：…」），
+  提示按成因挑，唯一来源是 `store.index_unavailable`；`exclusions.db` 坏了另说「排除清单不可用：…」（`exclusions.unavailable`）；第 1 条里提到的 `usecases._core.index_unavailable` 随之删除。写入失败用同一个函数、
+  换文案开头（`what=`）。`semantic_search` 的 `VectorError` 不并进来：混合检索靠这个类型退回关键词。
+- 第 3 条不变：`connect` / `open` / `open_readonly` 仍在 `store`、语义不动，只在其上加了查询用的 `store.reading()`。

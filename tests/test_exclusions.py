@@ -1,4 +1,6 @@
 """exclusions 模块的单元测试。**不得指向真实 ~/.agent-wechat**（红线同 test_purge.py）。"""
+from types import SimpleNamespace
+
 import pytest
 
 from agent_wechat import exclusions, keys, messages, private, usecases
@@ -6,6 +8,12 @@ from test_reader_export_pipeline import PW, build_shard
 
 ACCT = "acct_ab12"
 CHAT = "c"
+
+
+def _destroy_clock(monkeypatch, at: int) -> None:
+    """把 `exclusions` 看到的时钟拨到夹具的时间轴上：`add` 立的碑就在 `at` 时刻销毁，
+    `create_time` 晚于它的键是销毁之后的新消息。"""
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: at))
 
 
 def _wx_appmsg(tmp_path, monkeypatch, rows):
@@ -56,7 +64,7 @@ def test_add_is_idempotent_and_count_matches(tmp_path):
     # 后者恒等于 len(rows)，去掉 `OR IGNORE` 也照样绿——那种断言钉不住它自称钉的幂等。
     assert exclusions.add(con, rows) == 0, "重复写入必须真正幂等（INSERT OR IGNORE）"
     assert exclusions.count(con) == 2
-    assert exclusions.by_chat(con) == [("m1", 2)]
+    assert [r[:3] for r in exclusions.by_chat(con)] == [("a", "m1", 2)]
 
 
 def test_derived_columns_match_msg_key(tmp_path):
@@ -121,18 +129,19 @@ def test_connect_attaches_and_creates_the_table(tmp_path):
         con.close()
 
 
-def test_excluded_rows_are_never_written_but_watermark_still_advances(tmp_path):
+def test_excluded_rows_are_never_written_but_watermark_still_advances(tmp_path, monkeypatch):
     """两条一起钉：① 被排除的行不写库；② **水位线照常推进**——跳过写、不跳过水位线，
     否则该会话的增量导出会卡在被排除的那一段反复重扫（spec §5.4 第 1 条）。"""
     from agent_wechat import store
+    _destroy_clock(monkeypatch, 50)
     con = store.connect()                      # 走 patch 过的 DB_PATH，不另开路径
-    exclusions.add(con, [("a|aaaa|message_0.db|1", "a", "aaaa")])
+    exclusions.add(con, [("a|aaaa|message_0.db|1|100", "a", "aaaa")])
     con.commit()
-    rows = [{"msg_key": "a|aaaa|message_0.db|1", "account": "a", "chat_md5": "aaaa",
+    rows = [{"msg_key": "a|aaaa|message_0.db|1|100", "account": "a", "chat_md5": "aaaa",
              "chat_id": "victim", "shard": "message_0.db", "local_id": 1, "server_id": 1,
              "ts": 100, "msg_type": 1, "sender_id": None, "sender_name": None,
              "is_self": 0, "content": "被排除的", "media_hint": None},
-            {"msg_key": "a|aaaa|message_0.db|2", "account": "a", "chat_md5": "aaaa",
+            {"msg_key": "a|aaaa|message_0.db|2|200", "account": "a", "chat_md5": "aaaa",
              "chat_id": "victim", "shard": "message_0.db", "local_id": 2, "server_id": 2,
              "ts": 200, "msg_type": 1, "sender_id": None, "sender_name": None,
              "is_self": 0, "content": "正常的", "media_hint": None}]
@@ -165,14 +174,14 @@ def test_full_reimport_does_not_resurrect(tmp_path):
            "is_self": 0, "content": "本该删掉的", "media_hint": None}
     class _R:
         def iter_all(self, **kw): yield [row], [], []
-    n = export_mod.run_export("a", full=True, on_reader=None, _reader_factory=lambda _a: _R())
+    n = export_mod.run_export("a", full=True, _reader_factory=lambda _a: _R()).rows
     assert n == 0, "被排除的行不许计入导出条数"
     con = store.connect()
     assert con.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
     con.close()
 
 
-def test_watermark_advances_when_the_excluded_row_is_the_batch_max(tmp_path):
+def test_watermark_advances_when_the_excluded_row_is_the_batch_max(tmp_path, monkeypatch):
     """**水位线走全量 rows 的判别性形状**：被排除的那条恰好是批内 max 时必须照样推进。
 
     为什么不能只靠上面那条（被排除的行 `local_id=1`、正常的是 `2`）：两种实现——水位线走
@@ -181,14 +190,15 @@ def test_watermark_advances_when_the_excluded_row_is_the_batch_max(tmp_path):
     （spec §5.4 第 1 条）。
     """
     from agent_wechat import store
+    _destroy_clock(monkeypatch, 50)
     con = store.connect()
-    exclusions.add(con, [("a|aaaa|message_0.db|2", "a", "aaaa")])
+    exclusions.add(con, [("a|aaaa|message_0.db|2|200", "a", "aaaa")])
     con.commit()
-    rows = [{"msg_key": "a|aaaa|message_0.db|1", "account": "a", "chat_md5": "aaaa",
+    rows = [{"msg_key": "a|aaaa|message_0.db|1|100", "account": "a", "chat_md5": "aaaa",
              "chat_id": "victim", "shard": "message_0.db", "local_id": 1, "server_id": 1,
              "ts": 100, "msg_type": 1, "sender_id": None, "sender_name": None,
              "is_self": 0, "content": "正常的", "media_hint": None},
-            {"msg_key": "a|aaaa|message_0.db|2", "account": "a", "chat_md5": "aaaa",
+            {"msg_key": "a|aaaa|message_0.db|2|200", "account": "a", "chat_md5": "aaaa",
              "chat_id": "victim", "shard": "message_0.db", "local_id": 2, "server_id": 2,
              "ts": 200, "msg_type": 1, "sender_id": None, "sender_name": None,
              "is_self": 0, "content": "被排除的", "media_hint": None}]
@@ -227,27 +237,28 @@ def test_tombstone_committed_mid_export_still_blocks_later_batches(tmp_path):
             con.close()
             yield [doomed], [], []
 
-    n = export_mod.run_export("a", full=True, on_reader=None, _reader_factory=lambda _a: _R())
+    n = export_mod.run_export("a", full=True, _reader_factory=lambda _a: _R()).rows
     assert n == 1, "第 2 批在被挡下之前就写进去了（陈旧集合）"
     con = store.connect()
     assert [r[0] for r in con.execute("SELECT content FROM messages")] == ["正常的"]
     con.close()
 
 
-def test_msg_parts_and_media_refs_intercepts(tmp_path):
+def test_msg_parts_and_media_refs_intercepts(tmp_path, monkeypatch):
     """另外两处出口（spec §5.4 第 2、3 条）：`appmsg rebuild` 与 `media rebuild-refs`
     都是**全量重扫微信库**，被排除的 `msg_key` 一条都不许落回这两张表。
 
     与 `upsert_batch` 分开钉：三处各写各的 `keep`，改坏一处不会连带另两处变红。
     """
     from agent_wechat import store
+    _destroy_clock(monkeypatch, 101)
     con = store.connect()
-    exclusions.add(con, [("a|aaaa|message_0.db|1", "a", "aaaa")])
+    exclusions.add(con, [("a|aaaa|message_0.db|1|101", "a", "aaaa")])
     con.commit()
-    parts = [("a|aaaa|message_0.db|1", 57, None, None, b"<excluded/>"),
-             ("a|aaaa|message_0.db|2", 57, None, None, b"<kept/>")]
-    refs = [("a|aaaa|message_0.db|1", "image", "f" * 32, None),
-            ("a|aaaa|message_0.db|2", "video", "d" * 32, None)]
+    parts = [("a|aaaa|message_0.db|1|101", 57, None, None, b"<excluded/>"),
+             ("a|aaaa|message_0.db|2|102", 57, None, None, b"<kept/>")]
+    refs = [("a|aaaa|message_0.db|1|101", "image", "f" * 32, None),
+            ("a|aaaa|message_0.db|2|102", "video", "d" * 32, None)]
     assert store.upsert_msg_parts(con, parts) == 1
     assert store.upsert_media_refs(con, refs) == 1
     # 数用**不 join messages 的那两个入口**（`count_msg_parts` / `count_media_refs`）：
@@ -374,6 +385,7 @@ def test_appmsg_rebuild_progress_reports_written_rows(tmp_path, monkeypatch):
     **判别性**：`progress(parts)` → `[2, 4]`；改成增量 → `[1, 2]`。两者都红。
     """
     from agent_wechat import store
+    _destroy_clock(monkeypatch, 101)    # 第一条的 create_time
     monkeypatch.setattr(store, "BATCH", 2)          # 攒满 2 条即 flush，好让回调跑起来
     rows = [(i, 100 + i, f"<msg><appmsg><title>t{i}</title><type>5</type></appmsg></msg>")
             for i in (1, 2, 3, 4, 5)]
@@ -447,3 +459,96 @@ def test_parts_write_after_the_temp_table_write_is_still_locked(tmp_path, monkey
         assert resurrected == 0, "墓碑已提交而载荷还在——appmsg 原始载荷被写回来了（永久复活）"
         assert seen.get("blocked"), \
             "appmsg rebuild 的入口没把事务开成 IMMEDIATE——判据读在写事务之外，窗口存在"
+
+
+# ---------------------------------------------------------------- 只有排除清单坏了
+
+def _healthy_index(tmp_path, monkeypatch):
+    """两个库都好的起点：导出过一轮。"""
+    from agent_wechat import export
+    _wx_appmsg(tmp_path, monkeypatch, [(1, 1700000001, "<msg><appmsg><title>t</title>"
+                                                       "<type>5</type></appmsg></msg>")])
+    export.run_export(ACCT)
+
+
+def _corrupt_exclusions():
+    for suf in ("-wal", "-shm", "-journal"):
+        exclusions.path().with_name("exclusions.db" + suf).unlink(missing_ok=True)
+    exclusions.path().write_bytes(b"not a database" * 200)
+
+
+def _doctor_problems(monkeypatch) -> list[str]:
+    from agent_wechat import account as account_mod
+    from agent_wechat import sync
+    fake = account_mod.AccountStatus(running=True, current=ACCT, accounts=[ACCT], pid=1)
+    monkeypatch.setattr(sync.account_mod, "status", lambda: fake)
+    return sync.diagnose(ACCT)["problems"]
+
+
+def _uses_of_the_index():
+    from agent_wechat import export, search, store
+
+    def writable():
+        with store.open():
+            pass
+
+    def readonly():
+        with store.reading():
+            pass
+
+    return {"writable": writable, "readonly": readonly,
+            "export": lambda: export.run_export(ACCT),
+            "search": lambda: search.search("分享", account=ACCT)}
+
+
+@pytest.mark.parametrize("use", ["writable", "readonly", "export", "search"])
+def test_a_corrupt_exclusions_db_is_named_and_never_blamed_on_the_index(tmp_path, monkeypatch,
+                                                                        use):
+    from agent_wechat import errors
+    _healthy_index(tmp_path, monkeypatch)
+    _corrupt_exclusions()
+    with pytest.raises(errors.IndexUnavailable) as ei:
+        _uses_of_the_index()[use]()
+    assert str(ei.value).startswith("排除清单不可用：")
+    assert "purge --index" not in ei.value.hint and "先别删它" in ei.value.hint
+
+
+def test_a_corrupt_index_is_not_blamed_on_the_exclusions(tmp_path, monkeypatch):
+    from agent_wechat import errors, store
+    _healthy_index(tmp_path, monkeypatch)
+    for suf in ("-wal", "-shm"):
+        store.DB_PATH.with_name("index.db" + suf).unlink(missing_ok=True)
+    store.DB_PATH.write_bytes(b"not a database" * 200)
+    for use in ("writable", "readonly"):
+        with pytest.raises(errors.IndexUnavailable) as ei:
+            _uses_of_the_index()[use]()
+        assert "排除清单" not in str(ei.value), use
+
+
+def test_a_locked_exclusions_db_says_retry_not_corrupt(tmp_path, monkeypatch):
+    import sqlite3
+
+    from agent_wechat import errors, store
+    _healthy_index(tmp_path, monkeypatch)
+    real = sqlite3.connect
+    monkeypatch.setattr(store.sqlite3, "connect",
+                        lambda *a, **kw: real(*a, **{**kw, "timeout": 0.1}))
+    holder = real(exclusions.path())
+    try:
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("UPDATE excluded SET excluded_at = excluded_at")
+        holder.execute("CREATE TABLE held (x)")
+        with pytest.raises(errors.IndexUnavailable) as ei:
+            _uses_of_the_index()["writable"]()
+    finally:
+        holder.close()
+    assert str(ei.value).startswith("排除清单不可用：") and "稍后重试" in ei.value.hint
+    assert "损坏" not in ei.value.hint
+
+
+def test_doctor_names_an_unreadable_exclusions_db(tmp_path, monkeypatch):
+    _healthy_index(tmp_path, monkeypatch)
+    assert not any("排除清单" in p for p in _doctor_problems(monkeypatch))     # 正对照
+    _corrupt_exclusions()
+    assert any(p.startswith("排除清单读不出来：") for p in _doctor_problems(monkeypatch))

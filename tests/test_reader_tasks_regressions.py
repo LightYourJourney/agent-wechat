@@ -7,12 +7,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import pathlib
 import plistlib
 
 import pytest
 
 from agent_wechat import (decrypt, errors, export, keys, mcp_server, private, purge, reader,
-                          store, sync, tasks, usecases)
+                          shard_hints, store, sync, tasks, usecases)
 from helpers import acct_root, patch_atomic_failure
 from test_chat_export import ACCT as EXPORT_ACCT
 from test_msg_key_v10 import ACCT, T0, wx  # noqa: F401  （夹具）
@@ -54,7 +55,7 @@ def test_a_null_create_time_is_exported_as_zero(wx):
     """源表的 create_time 可空。修前这一行让 `messages.ts NOT NULL` 约束失败，每轮导出都卡在
     同一处；`recent` 的排序也会在 None 与 int 之间抛 TypeError。"""
     wx([(1, None, "没有时间的消息"), (2, T0 + 5, "正常")])
-    assert export.run_export(ACCT) == 2
+    assert export.run_export(ACCT).rows == 2
     with store.open() as con:
         rows = con.execute("SELECT ts, content FROM messages ORDER BY ts").fetchall()
     assert [(r[0], r[1]) for r in rows] == [(0, "没有时间的消息"), (T0 + 5, "正常")]
@@ -75,22 +76,26 @@ def test_a_null_create_time_is_exported_as_zero(wx):
 def test_a_malformed_hints_file_is_ignored(body):
     """修前 `{"entries": null}`、路径里带 NUL 的条目会从 `recent(before_ts=…)` 裸抛出去。"""
     private.HOME_DIR.mkdir(parents=True, exist_ok=True)
-    reader.hints_path().write_text(body, encoding="utf-8")
-    reader._load_hints()                       # 不抛
-    assert reader._empty_before == {}
+    shard_hints.path().write_text(body, encoding="utf-8")
+    hints = shard_hints.ShardHints()
+    hints.look(pathlib.Path("/x"), "m", 1)     # 不抛
+    assert hints._below == {}
 
 
 def test_forget_hints_drops_only_that_chat(tmp_path):
-    private.HOME_DIR.mkdir(parents=True, exist_ok=True)   # 数据目录不在时 `_save_hints` 不存（不建目录）
+    private.HOME_DIR.mkdir(parents=True, exist_ok=True)   # 数据目录不在时 `flush` 不存（不建目录）
     shard = tmp_path / "message_0.db"
     shard.write_bytes(b"x")
-    sig = reader._file_sig(shard)
-    reader._empty_before[(sig, "a" * 32)] = 100
-    reader._empty_before[(sig, "b" * 32)] = 200
-    reader._save_hints()
-    reader.forget_hints(["a" * 32])
-    assert list(reader._empty_before) == [(sig, "b" * 32)]
-    kept = json.loads(reader.hints_path().read_text())["entries"]
+    hints = shard_hints.ShardHints()
+    # 此刻还没有文件：读盘这一下先做掉，后面问到的就只是内存里的
+    hints.look(shard, "a" * 32, 1)
+    hints.learn(hints.look(shard, "a" * 32, 100), 100)
+    hints.learn(hints.look(shard, "b" * 32, 200), 200)
+    hints.flush()
+    hints.forget(["a" * 32])
+    assert not hints.look(shard, "a" * 32, 0).empty
+    assert hints.look(shard, "b" * 32, 200).empty
+    kept = json.loads(shard_hints.path().read_text())["entries"]
     assert [e[1] for e in kept] == ["b" * 32]
 
 
@@ -98,9 +103,9 @@ def test_forget_hints_rewrites_an_unreadable_file_empty_with_a_fresh_epoch():
     """第九轮：读不出来时不再删文件（删掉 = 计数归 0，记着 0 的常驻进程会把被删会话的
     未存盘条目写回来），改写成空表 + 谁都没见过的计数。"""
     private.HOME_DIR.mkdir(parents=True, exist_ok=True)
-    reader.hints_path().write_text("{ not json " + "a" * 32, encoding="utf-8")
-    reader.forget_hints(["a" * 32])
-    data = json.loads(reader.hints_path().read_text())
+    shard_hints.path().write_text("{ not json " + "a" * 32, encoding="utf-8")
+    shard_hints.ShardHints().forget(["a" * 32])
+    data = json.loads(shard_hints.path().read_text())
     assert data["entries"] == [] and data["epoch"] > 10**15
 
 
@@ -108,12 +113,13 @@ def test_purge_chat_drops_the_chats_hint_entries(wx):
     wx([(1, T0 + 1, "x")])
     export.run_export(ACCT)
     shard = private.message_shards(ACCT)[0]
-    reader._empty_before[(reader._file_sig(shard), md5(FRIEND))] = 5
-    reader._save_hints()
-    assert md5(FRIEND) in reader.hints_path().read_text()
+    other = shard_hints.ShardHints()
+    other.learn(other.look(shard, md5(FRIEND), float("inf")), 5)
+    other.flush()
+    assert md5(FRIEND) in shard_hints.path().read_text()
     plan = purge.plan_chat([{"account": ACCT, "chat_id": FRIEND}])
     purge.execute_chat(plan)
-    assert md5(FRIEND) not in reader.hints_path().read_text()
+    assert md5(FRIEND) not in shard_hints.path().read_text()
 
 
 # ---------- 4. 互斥的另一半：有销毁在跑时，写入方不入场 ----------
@@ -160,9 +166,10 @@ def test_launchd_plist_carries_a_custom_home(monkeypatch, tmp_path):
     assert d["StandardOutPath"].startswith(str(tmp_path / "custom-home"))
 
 
-def test_launchd_plist_for_the_default_home_is_unchanged(monkeypatch):
-    import pathlib
-    monkeypatch.setattr(private, "HOME_DIR", pathlib.Path.home() / ".agent-wechat")
+def test_launchd_plist_for_the_default_home_is_unchanged(monkeypatch, tmp_path):
+    # 家目录换成临时的：生成 plist 前要过位置闸门，它会列数据目录——不许列到用户真实的那个
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(private, "HOME_DIR", tmp_path / ".agent-wechat")
     assert "EnvironmentVariables" not in plistlib.loads(sync.launchd_plist().encode())
 
 
@@ -286,21 +293,56 @@ def test_own_tempdir_is_never_swept(monkeypatch):
 
 # ---------- 9. chat index：目录读不了是单行错误 ----------
 
-def test_chat_index_turns_an_unreadable_tree_into_a_project_error(tmp_path, monkeypatch):
-    import pathlib
-    out = tmp_path / "out"
-    out.mkdir()
-
-    def boom(self, pattern):
-        raise PermissionError(13, "Permission denied")
-
-    # 有账号目录才会走到枚举（没有任何账号目录时 chat index 直接零依赖返回）
+def _two_exported_chats(tmp_path, monkeypatch) -> tuple[pathlib.Path, pathlib.Path]:
+    """`out` 下两个会话页，返回 (out, 其中一个会话的目录)。"""
     from agent_wechat import account as acc_mod
     monkeypatch.setattr(acc_mod, "resolve_account", lambda a: a)
-    acct_root(out, "acct").mkdir()
-    monkeypatch.setattr(pathlib.Path, "glob", boom)
-    with pytest.raises(errors.MediaOutputError, match="读不了导出目录"):
-        usecases.chat_index(out_dir=str(out), account="acct")
+    out = tmp_path / "out"
+    for name in ("a" * 32, "b" * 32):
+        page = acct_root(out, "acct") / name / "chat" / "index.html"
+        page.parent.mkdir(parents=True)
+        page.write_text("会话页", encoding="utf-8")
+    return out, acct_root(out, "acct") / ("a" * 32)
+
+
+@pytest.mark.parametrize("which", ["account", "chat"])
+@pytest.mark.parametrize("mode", [0o000, 0o600], ids=oct)
+def test_chat_index_names_a_directory_it_cannot_enter(tmp_path, monkeypatch, which, mode):
+    """账号目录或其中一个会话的目录进不去：报错。悄悄少列它（或答「没有已导出的会话」），人会以为没导出过。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    out, chat = _two_exported_chats(tmp_path, monkeypatch)
+    locked = chat if which == "chat" else chat.parent
+    locked.chmod(mode)
+    try:
+        with pytest.raises(errors.MediaOutputError, match="读不了导出目录") as ei:
+            usecases.chat_index(out_dir=str(out), account="acct")
+        assert "权限" in ei.value.hint
+    finally:
+        locked.chmod(0o700)
+    assert usecases.chat_index(out_dir=str(out), account="acct").chats == 2       # 正对照
+
+
+def test_chat_index_lists_a_chat_whose_directory_cannot_be_listed(tmp_path, monkeypatch):
+    """会话目录进得去、只是列不出名字（0300）：页面够得着就照样列。3.12 的 `glob` 会漏掉它，3.13 起不漏。"""
+    out, chat = _two_exported_chats(tmp_path, monkeypatch)
+    chat.chmod(0o300)
+    try:
+        assert usecases.chat_index(out_dir=str(out), account="acct").chats == 2
+    finally:
+        chat.chmod(0o700)
+
+
+def test_chat_index_counts_only_real_chat_pages(tmp_path, monkeypatch):
+    """只导过媒体的会话、只有外部文件的目录、名字不是会话 md5 的目录都不列；只有别的账号导出过时答没有，不报错。"""
+    out, chat = _two_exported_chats(tmp_path, monkeypatch)
+    (chat.parent / ("c" * 32) / "image").mkdir(parents=True)
+    for rel in ("d" * 32 + "/chat/index.txt", "notes/chat/index.html"):
+        p = chat.parent / rel
+        p.parent.mkdir(parents=True)
+        p.write_text("外部文件", encoding="utf-8")
+    assert usecases.chat_index(out_dir=str(out), account="acct").chats == 2
+    assert usecases.chat_index(out_dir=str(out), account="other").chats == 0
 
 
 # ---------- 10. 会话导出：写失败不许是成功 ----------
@@ -372,7 +414,7 @@ def test_purge_sees_a_running_cli_export(wx, monkeypatch):
 
     def spy(*a, **k):
         seen.extend(t.get("kind") for t in tasks.running())
-        return 0
+        return export.ExportResult()
 
     monkeypatch.setattr(export, "run_export", spy)
     with pytest.raises(SystemExit):

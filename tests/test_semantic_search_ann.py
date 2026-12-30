@@ -21,6 +21,7 @@ import pytest
 from agent_wechat import mcp_budget
 from agent_wechat import (cli, errors, exclusions, mcp_server, messages, private, purge,
                           retrieval, store, tasks, usecases, vector)
+from agent_wechat.scope import UNRESTRICTED, ReadScope
 
 from helpers import mk_row, requires_usearch
 
@@ -242,7 +243,7 @@ def test_hybrid_semantic_leg_relays_vector_degradations(monkeypatch):
     monkeypatch.setattr(vector, "semantic_search",
                         lambda *a, **k: {"hits": [], "degraded": [note]})
     hits, notes, _ = retrieval._semantic("q", account=ACCT, chat_id=None, limit=5,
-                                         after_ts=None, before_ts=None, exclude_chats=frozenset())
+                                         after_ts=None, before_ts=None, scope=UNRESTRICTED)
     assert hits == [] and notes == [note]
 
 
@@ -386,7 +387,7 @@ def test_ann_honours_deny_list_and_tombstones(ann_env, ann_calls):
     con = ann_env.con
     # 第 3 条在 CHAT_A（i % 3 == 0），第 4 条在被拒读的 CHAT_B
     res = vector.semantic_search("第3条消息正文", account=ACCT, limit=50,
-                                 exclude_chats=[CHAT_B], embedder=ann_env.emb)
+                                 scope=ReadScope((CHAT_B,)), embedder=ann_env.emb)
     assert ann_calls and res["hits"]
     assert CHAT_B not in {h["chat_id"] for h in res["hits"]}
     assert "第4条消息正文" not in _contents(res)
@@ -395,7 +396,7 @@ def test_ann_honours_deny_list_and_tombstones(ann_env, ann_calls):
     exclusions.add(con, [(top["msg_key"], ACCT, messages.chat_md5(top["chat_id"]))])
     con.commit()
     again = vector.semantic_search("第3条消息正文", account=ACCT, limit=50,
-                                   exclude_chats=[CHAT_B], embedder=ann_env.emb)
+                                   scope=ReadScope((CHAT_B,)), embedder=ann_env.emb)
     assert top["msg_key"] not in {h["msg_key"] for h in again["hits"]}
 
 
@@ -633,7 +634,7 @@ def _same_as_filtering_afterwards(emb, denied, **kw):
     want = [h for h in full if messages.chat_md5(h["chat_id"]) not in md5s]
     for limit, offset in ((5, 0), (10, 3), (N_MANY, 0)):
         res = vector.semantic_search("问", account=ACCT, limit=limit, offset=offset, embedder=emb,
-                                     exclude_chats=denied, max_distance=2, **kw)
+                                     scope=ReadScope(tuple(denied)), max_distance=2, **kw)
         assert _keyed(res["hits"]) == _keyed(want[offset:offset + limit]), (limit, offset)
     return want
 
@@ -661,11 +662,11 @@ def test_chat_scoped_search_ignores_a_long_deny_list(env):
     base = vector.semantic_search("问", chat_id="c45@chatroom", account=ACCT, embedder=emb,
                                   max_distance=2)
     res = vector.semantic_search("问", chat_id="c45@chatroom", account=ACCT, embedder=emb,
-                                 max_distance=2, exclude_chats=denied)
+                                 max_distance=2, scope=ReadScope(tuple(denied)))
     assert res["hits"] and _keyed(res["hits"]) == _keyed(base["hits"])
     # 直接调 core、点名的会话本身被拒：仍然什么都不给
     gone = vector.semantic_search("问", chat_id="c03@chatroom", account=ACCT, embedder=emb,
-                                  max_distance=2, exclude_chats=denied)
+                                  max_distance=2, scope=ReadScope(tuple(denied)))
     assert gone["hits"] == []
 
 
@@ -678,7 +679,7 @@ def test_global_search_without_ann_and_many_denied_chats(env, monkeypatch, ann_c
         p.unlink()
     denied = [f"c{i:02d}@chatroom" for i in range(20)]
     res = vector.semantic_search("问", account=ACCT, limit=5, embedder=emb, max_distance=2,
-                                 exclude_chats=denied)
+                                 scope=ReadScope(tuple(denied)))
     assert ann_calls == [] and _ann_notes(res)
     assert [h["chat_id"] for h in res["hits"]] == [f"c{i:02d}@chatroom" for i in range(20, 25)]
 

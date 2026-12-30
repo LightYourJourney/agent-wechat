@@ -19,9 +19,9 @@
 
 ```
 src/agent_wechat/
-├── private.py      私有产物：路径常量与账号目录解析 + 容器/位置写闸门 + 私有文件族/目录树加固（0600/0700）+ 原子写（安全/策略拒绝抛 `PrivateArtifactRefused`）
+├── private.py      私有产物：数据目录产物的唯一清单（`HOME_ENTRIES` / `home_path`）与账号目录解析 + 容器/位置写闸门 + 私有文件族/目录树加固（0600/0700）+ 原子写 + 文件锁（`file_lock`）（安全/策略拒绝抛 `PrivateArtifactRefused`）
 ├── artifacts.py    导出产物的账号级定位规则（`{out}/acct-<哈希>/{chat_md5}/…`，**唯一来源**，ADR-0004）；旧布局只识别、提示，不读不改不删
-├── account.py      登录态检测：pgrep -x -u <当前用户> WeChat + lsof -n -P 判定当前账号
+├── account.py      登录态检测：pgrep -x -u <当前用户> WeChat（全部主进程）+ lsof -n -P 判定当前账号
 ├── keys.py         passphrase 缓存、PBKDF2 派生、page1 HMAC 自验证
 ├── bootstrap.py    lldb 断点捕获 passphrase（唯一 sudo 环节）
 ├── decrypt.py      db+wal+shm 三元组快照 → 进程内 SQLCipher 只读连接（`open_db`；CLI 导出为回退）
@@ -32,6 +32,7 @@ src/agent_wechat/
 ├── roster.py       显示名规则：ext_buffer 的 protobuf 解析 + 群昵称/备注/昵称优先级（纯逻辑，不碰 IO）
 ├── schema.py       微信库结构声明：能力 × 必需表/列 + 探测（纯数据，不碰 IO）
 ├── reader.py       消息读取：表发现、内容解码、流式产出（按语义**解码消息内容**的唯一模块——`inspect` 也会读库，但它只 dump 结构与样例行；结构与探测声明在 schema.py）
+├── shard_hints.py  翻页提示：某个分片里某个会话没有早于 X 的消息，往前翻页时不必再解密那一片（跨进程的小缓存；`purge --chat` 剔掉该会话的条目）
 ├── media.py        媒体导出：图片 dat 解密（密钥纯磁盘推导 + 样本验证）、语音 SILK→WAV、视频定位、**贴纸 CDN 取件（本项目唯一为贴纸联网的路径，默认关）**（唯一接触媒体容器与媒体密钥的模块；reader import 它抽 `media_refs`、并借 `extract_sticker_ref` 解析贴纸 XML 的**三个安全字段**，不反向**顶层** import；唯一的反向是 `media` 在贴纸回源一处**函数内惰性** import `reader` 现取原始 XML——为避开模块级环，见 `media.py` 模块头）
 ├── moments.py      朋友圈解析：sns.db 的 `TimelineObject` XML → 结构化动态（纯读取，不联网）
 ├── sns_media.py    朋友圈远程媒体：URL 构造 → 下载 → WX-ISAAC64 解密，及导出时正文媒体与评论表情 / 图片的取件落盘（朋友圈远程媒体：HTTPS、默认关；本项目三条零网络例外之一，均为入站下载、不上传任何内容——另两条是 `media.py` 的贴纸 CDN 取件（明文 HTTP）与首次建索引时的模型下载，见 SECURITY.md §1。隔离带）
@@ -58,16 +59,22 @@ src/agent_wechat/
 │   ├── foreground.py 前台写盘编排：CLI export / vector-build 的登记 + 执行、无索引时的 purge --chat
 │   └── moments.py  朋友圈导出
 ├── purge.py        数据销毁：清单 → 计划 → 执行 → 核查（只做 CLI，不进 MCP）
+├── destroy.py      带闸门的目录销毁：删之前找出「删不干净」的条目（逃出去的链接、还有第二个名字的文件、读不了的子目录），
+│                   不跟随链接地删，删完看名字还在不在。只认文件系统，`purge` 的两条路径共用
+├── strictfs.py     对路径的提问（在不在、是不是目录 / 链接、解析到哪）：判不出来就抛，答案不随 Python 版本变。闸门只从这里问
 ├── retention.py    `index.db` 数据分类与重建能力（单一来源）、销毁前的人工记录盘点、
 │                   人工数据的导出 / 校验 / 恢复（`manual`，CLI）
-├── exclusions.py   被销毁会话的排除清单（`exclusions.db` 的墓碑；**不可重建的独立文件**，
-│                   由 `store.connect()` ATTACH 进来，写入端的拦截判据与写入同事务）
+├── chat_copies.py  会话副本登记表：一个会话在 `index.db` 的哪些表里有行、按哪一列认它（计数、删除、核查、立碑、名字修补共用）
+├── exclusions.py   被销毁会话的排除清单（`exclusions.db`：消息墓碑与每个会话的销毁时刻；**不可重建的独立文件**，
+│                   由 `store.connect()` ATTACH 进来，写入端的拦截判据与写入同事务，ADR-0008）
 ├── webui.py       本地只读工作台（Phase 07）：stdlib HTTP + loopback/Host/访问令牌头/CSP；
 │                   无文件服务、无访问日志、无遥测；只调用 core/usecases
 ├── derived.py     本地 OCR/ASR 派生文本与事实记忆（Phase 06）：只调用本机引擎、
 │                   只处理已导出媒体；派生文本按 msg_key 关联、删除留墓碑
+├── scope.py        读取范围（`AGENT_WECHAT_DENY`）：一个值，没传就按环境变量限制（ADR-0007）
+├── readable.py     「可读消息」（`messages` 表）的 WHERE 只在这里拼：账号、会话（真名与退化 id）、时间窗、读取范围、消息墓碑
 ├── retrieval.py   统一检索与两阶段披露（Phase 05）：keyword/semantic/RRF 融合、
-│                   时间窗、片段预算、读取范围与遮盖；全文由 context 二次读取
+│                   时间窗、片段预算与遮盖；全文由 context 二次读取
 ├── retrieval_modes.py 检索模式常量（`MODES`；轻量模块，避免 CLI 冷启动拉起重依赖）
 ├── sync.py        同步编排与只读诊断（Phase 04）：环境检查→导出→向量脏队列→健康快照；
 │                   全局非阻塞锁；launchd plist 只生成不加载
@@ -89,11 +96,11 @@ src/agent_wechat/
 ### 3.1 登录态检测（无侵入）
 
 ```
-pgrep -x -u <uid> WeChat → 主进程 PID（uid：root 下取 SUDO_UID，否则当前用户）
-lsof -n -P -p <PID> → 过滤 xwechat_files/<微信号>_<hex4> 目录 → 唯一命中 = 当前登录账号
+pgrep -x -u <uid> WeChat → 全部主进程 PID（uid：root 下取 SUDO_UID，否则当前用户）
+lsof -n -P -p <PID,…> → 过滤 xwechat_files/<微信号>_<hex4> 目录 → 唯一命中 = 当前登录账号
 ```
 
-未唯一命中（多开/启动瞬间）时返回"不确定"而不是猜。
+未唯一命中（几个微信各登录一个账号 / 启动瞬间）时返回"不确定"而不是猜；开着几个微信、只有一个登录着时就是它。
 
 ### 3.2 密钥引导（一次性）
 
@@ -137,7 +144,8 @@ export.run_export
          （那行不在、表尾已越过水位线、抽查一条更早的已索引行仍对得上 → 只是最新一条被删：标删除、不重扫）
       ① 前向：local_id > 导出水位线 → 新消息
       ② 回看：local_id > audit_cursor 的一小段旧行（默认 100 行/会话/轮）
-  → 开始前：v13 之前的 msg_parts 分批补辅助检索文本（export.backfill_aux；每页一个短写事务，补完即止）；
+  → 开始前：三张全文索引与各自正文表的行数对不上（库损坏后抢救、丢表）就按正文表重建（store.repair_text_indexes；
+     对得上时只花几次计数）；v13 之前的 msg_parts 分批补辅助检索文本（export.backfill_aux；每页一个短写事务，补完即止）；
      v14 之前的消息分批切进短词索引（export.backfill_short；同样每页一个短写事务，补完后每轮只核一次账）
   → fetchmany(batch) 分批解码 → 批量幂等 upsert + 水位线推进（同一事务）
      同一事务里还写：media_refs（图片/视频/贴纸）与 msg_parts（appmsg 49：完整 XML 经 appmsg.to_part，
@@ -153,6 +161,8 @@ export.run_export
      判据见 §7「源库删除：标记，不删」）；写入时源里读到的行清掉这个标记
   → 快照删除；进度写 tasks.json（进程重启后从该文件载入，遗留的 running 记为 failed）；
   中断后重跑自动续传
+  → 交回一份 `ExportResult`：新插入 / 被排除清单挡下 / 处理过的行数、被跳过的消息库、撞上的漂移。计数边提交边写，
+     中途抛错时调用方手里那一份仍是「已提交的部分」；MCP、CLI 与 sync 读的都是它
 ```
 
 ### 3.5 检索（本地索引）
@@ -223,6 +233,8 @@ vector.semantic_search(query, chat_id, limit, account, offset, max_distance)
         与增量各取 k×2 个 rowid、丢掉主文件里的墓碑行（ef=256；k 从 30 起翻倍，与 offset / limit 无关）
         → 按主键逐条 `vec_distance_cosine` 回表精确重算距离
         （`IN (...)` 在 vec0 上是整表扫描；点查结果跨轮缓存）、按账号与拒读会话过滤、按距离排序
+        → 只给距离不超过「各个还没取尽的来源这一轮取到的最远距离里最小的那个」的，更远的留到下一轮：增量很小，
+          它取到的最远一个几乎总是很远，混着看会以为主文件也已经看到那么远、把没取到的近处命中丢掉
         （ANN 缺失 / 过期 / 校验不符 / 读不了 → 精确 KNN + degraded 说明）
   → 本轮**新出现**的候选按 msg_rowid 回查 messages 取正文，剔墓碑、时间窗、超过 max_distance 的，接在已有结果
     之后（前面的位置不动 ⇒ 翻页一致；精确 KNN 与第 k 名等距的几条留到下一轮整批进）
@@ -271,7 +283,7 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
   → moments_html.render → 单文件 HTML 落 $AGENT_WECHAT_HOME/moments/<账号目录>/index.html（`--out` 可改；路径规则唯一来源 `artifacts.py`，ADR-0004）
 ```
 
-产物页首固定标注「这是微信本地缓存窗口，不是完整历史」——`createTime` 覆盖的只是
+产物页首固定标注「微信本地只有一段缓存窗口，这不是完整历史」——`createTime` 覆盖的只是
 微信滚动缓存的窗口。单条媒体失败只计入**计数行**（解密后不是已知图片格式的那一类另进
 降级区），不中断整次导出；单条动态解析失败同理（计入 `failed`），因为「XML 一条都读不懂」
 与「这个账号没有朋友圈」必须分得开。
@@ -281,8 +293,25 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
 `store.connect()` / `vector.connect()` 在**写路径连接**（不在 `store.readonly_scope()` 内）上分两步：
 先跑整套 `CREATE … IF NOT EXISTS`（缺对象就补建的自愈），再按 scope 跑版本化迁移——后者只处理
 `IF NOT EXISTS` **表达不了**的变更（改触发器体、加列、重建表），每条只执行一次。
-只读入口（MCP 只读工具、工作台 GET、CLI 只读查询）进入 `readonly_scope()`：跳过 ensure 自愈与迁移，
+只读入口（MCP 只读工具、工作台 GET、CLI 只读查询）在 `readonly_scope()` 里打开：跳过 ensure 自愈与迁移，
 只校验版本不过新，旧 schema 库需先跑一次 `export` / `sync` 升级。
+
+打开索引**按用途选入口**，要不要建库、迁移、怎么翻译错误由入口决定，调用方不自己拼：
+
+| 用途 | 入口 | 行为 |
+|---|---|---|
+| 查询 | `store.reading()` | 只读作用域里的 `open()`：不建库、不迁移（仍可写名册缓存）；块内的裸 `sqlite3.Error` / `OSError` 翻成「本地检索库不可用：…」 |
+| 写入（导出、同步、派生与记忆写入、`manual import`、三条回填、带视频 / 贴纸的 `media export`、`purge --chat`）与 `chat export` | `store.open()` | 建库、自愈、迁移；成功提交、异常回滚。块内的裸错误由写入方按自己那件事翻译（`store.index_unavailable(exc, what=…)`） |
+| 诊断（`status` / `doctor` / `index_state` / `vector-status`）与几处旁路（只导图片的 `media export`、向量构建的账号预检、片段遮盖读名册） | `store.open_readonly()` | SQLite 只读打开，不 ATTACH 排除清单；块内的错误原样给调用方，好分清「忙」与「坏」 |
+| 语义检索 | `store.connect()`（经 `vector`，函数整体在只读作用域里） | 要往连接里装 sqlite-vec，装不上会关掉这条连接，所以不借用共用连接 |
+
+「索引还不存在」这一句由 `store.require_index()` 说（只看文件在不在，不打开）；六个读索引的查询里它排在账号、联系人的错误之前
+（`chat export` 先解析账号与联系人）。
+`store.shared_connection()` 期间按「库路径 + 是否只读作用域」共用连接，只读的那条不会被当成迁移过的可写连接用。
+
+**库文件只经 SQLite 打开。** 可写连接末尾要把文件族收紧到 0600，`private.harden_file_family` 只按路径 `lstat` / `chmod`：
+POSIX 记录锁按进程计，本进程 `open` 再 `close` 一次库文件，SQLite 在它上面的锁就全没了，别的进程关库时会把正在用的 `-wal` 删掉。
+`tests/test_index_locks.py` 从另一个进程验锁还在，并把日常流程走一遍看有没有谁直接打开库文件。
 
 版本表 `schema_version(scope, version, applied_at)`，scope = `main` / `vector` /
 `exclusions`。整次升级 = 一笔 `BEGIN IMMEDIATE … COMMIT`（DDL 与版本行同事务）：失败整次
@@ -301,7 +330,7 @@ moments.iter_posts(account, report=…)       # 复用 passphrase 解密 sns/sns
 ```
 decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友圈的唯一入口
   → 快照 db+wal+shm 到 tmp/awdec-<pid>-*（0700；APFS clonefile 写时复制，跨卷/非 APFS 回退复制；
-     三个文件逐个拷，主库在拷贝前后变了——微信在中间 checkpoint 过——就整组重拍，最多 5 次）
+     三个文件逐个拷，主库或 -wal 在拷贝前后变了——微信在中间写过或 checkpoint 过——就整组重拍，最多 5 次）
   → 读 page1 的 salt → PBKDF2（进程内按 salt 缓存）
   → 默认：sqlcipher3 只读打开**加密快照**，查询只解密触及的页，明文不落盘
      回退：AGENT_WECHAT_DECRYPT=cli 或 sqlcipher3 不可用 → sqlcipher CLI 整库导出明文副本再只读打开
@@ -314,8 +343,8 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
 - **两个后端读出的内容逐字节一致**：真机 36 个库 / 1,763 张表 / 480 万行核对过
   （`tests/test_decrypt_real.py`，`-m real`）。
 - **异常口径不变**：sqlcipher3 的异常不是 `sqlite3.Error` 的子类，连接代理把它们翻成同名的
-  `sqlite3` 异常；页 HMAC 校验失败（快照撕裂）翻成 `DecryptError`——CLI 后端在整库导出那一步
-  就以同一个异常失败，进程内只是把它推迟到了查询中途。
+  `sqlite3` 异常；页 HMAC 校验失败（快照撕裂）翻成 `SourceUnreadable`（`DecryptError` 的子类，`sync` 据它本轮再试一次、
+  记 `source_unavailable` 而不是 `key_invalid`）——CLI 后端在整库导出那一步就以同一个异常失败，进程内只是把它推迟到了查询中途。
 - **不做运行期自动回退**：密钥不对时两个后端一样失败，静默重试只会多花一次整库导出、藏住真问题。
 - 只有 `decrypt --out` 仍固定走 CLI 后端（它要的就是一份明文库文件）；`decrypt`（不带 `--out`，
   只做 `quick_check`）与 `inspect` 走 `open_db`。`sqlcipher` CLI 从「必需」降为「`decrypt --out`
@@ -332,7 +361,7 @@ decrypt.open_db(db, passphrase)                     # reader / 语音 / 朋友�
 | SQLite + FTS5（单文件） | PostgreSQL / 独立向量库 | 个人数据量级（百万条内）下零运维、单文件易备份/销毁；trigram 无需分词词典，对中文子串匹配和人名/专名表现稳 |
 | 每会话一张表的全量枚举（不解析表名来源） | 只导出 session 列表中的会话 | Msg_ 表含历史会话；未解析 md5 的会话以 `md5:xxx` 为 id 仍完整导出，不丢数据 |
 | 幂等 upsert（ON CONFLICT DO UPDATE） | INSERT OR IGNORE | 撤回/编辑后重扫能修正内容而非跳过 |
-| 水位线与数据同事务 | 先写数据后改水位线 | 任意时刻被杀都一致：最多重复扫一批（幂等吸收），绝不丢数据。唯一例外是识别到表重建时的水位线归零（`store.reset_export_watermark`）：它先单独提交，崩在中间最坏是下一轮再从头扫一遍（键含 create_time，重扫幂等） |
+| 水位线与数据同事务 | 先写数据后改水位线 | 任意时刻被杀都一致：最多重复扫一批（幂等吸收），绝不丢数据。例外只有把水位线**归零**的两处：识别到表重建（`store.reset_export_watermark`）、`--full` 开始时（`store.clear_export_watermarks`）。它们先单独提交，崩在中间最坏是下一轮再从头扫一遍（键含 create_time，重扫幂等） |
 | 导出与向量化解耦 | 导出时同时嵌入 | 嵌入是 CPU 密集长任务，与 I/O 管道耦合会互相拖累。已落地：`vector.py` 独立嵌入管道，手动/按需触发 |
 
 **消息标识与定位**
@@ -378,8 +407,9 @@ MCP 文本结果使用短键 `<chat_md5 前 8 位>:<local_id>:<create_time>`，�
 
 - 微信升级可能改变库结构/加密参数 → 运行时按 `schema.py` 的声明清单探测（读 `PRAGMA
   table_info`，实例级缓存），受影响的能力降级并在结果里说明；`inspect` 仍是人工对照工具
-- 读取期间微信重度使用时快照可能偶发不一致 → 主库在拷贝前后变了就整组重拍，最多 5 次
-  （`SNAPSHOT_TRIES`，见 §3.10），仍在变才报 `source_unavailable`；重跑即可
+- 读取期间微信重度使用时快照可能偶发不一致 → 主库或 `-wal` 在拷贝前后变了就整组重拍，最多 5 次
+  （`SNAPSHOT_TRIES`，见 §3.10）；仍在变的那个消息库本轮跳过、下一轮补上（`sync` 本轮内先再试一次，仍不行记 `partial`、
+  退出码 0），全部消息库都这样才报 `source_unavailable`。重跑即可
 - `key_info.db` 明文库的存在说明微信本地留存了被包裹的密钥材料；若未来微信改为
   更强的包裹算法，LLDB 路线不受影响（它读的是内存中已解出的 passphrase）
 - **增量嵌入的上下文前缀按会话回查**：增量运行从水位线续跑时，各会话本轮首条可嵌入消息会自动回查
@@ -394,10 +424,10 @@ MCP 文本结果使用短键 `<chat_md5 前 8 位>:<local_id>:<create_time>`，�
 - **源库删除：标记，不删**（schema v12）：微信里删掉或被缓存淘汰的消息**留在索引里、照样被检索出来**，
   但带上 `messages.source_gone_at`（首次发现的时间），读路径据此标「微信里已删除」（MCP 的
   `source_deleted: true`，只在为真时出现）。排序与是否返回都不因它改变。判据是保守的（宁漏不错）：
-  - **只在确实读过的那段 local_id 区间里核对**：前向扫描读的 `(水位线, 表尾]`（`--full`、表重建、首次
-    导出时就是整张表）、回看读的 `(游标, 本段最后一行]`（本段不足回看行数 = 读到了表尾，上界取表尾）。
-    「表尾」是**这一轮的分片快照**里该表的最大 local_id（与本轮开始时的水位线取大），不是索引里的：
-    导出与 sync 互不排斥，别的导出从更新的快照写进来的行不在这份快照里，不核对（第十轮审查）。
+  - **只在确实读过的那段 local_id 区间里核对**：前向扫描读的 `(水位线, ∞)`（`--full`、表重建、首次
+    导出时就是整张表）、回看读的 `(游标, 本段最后一行]`（本段不足回看行数 = 读到了表尾，同样不设上界）。
+    不以快照里的表尾为上界：删掉的正是最新几条、或整段清空时，该标的行编号就在表尾之外；而 `--full` 先清掉了
+    水位线，再没有别的东西记得它们存在过。并发的导出写进来的行由下面「只拿更早的行」那一条挡住。
     区间内索引里有、源表按 `(local_id, create_time)` 回查不到的才标；区间外一律不动——回看绕圈，
     删除最晚在 `ceil(行数/回看行数)` 轮后被发现，要立即核对用 `export --full`；
   - **只核对打开成功的分片里存在的那张会话表**：分片文件不在、会话表不在（分不清被删还是分片

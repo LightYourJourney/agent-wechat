@@ -33,7 +33,7 @@ _INSTRUCTIONS = "\n".join((
     "遇 need_confirm 让用户选候选，按 username 重试，勿猜。account 默认当前账号（build_vector_index 例外，默认全部）。",
     "error 按 hint 处理。degraded 列出受限能力及影响。空字段省略，source_deleted 表示微信已删、索引仍有。"
     "AGENT_WECHAT_DENY 会话不返回内容，点名拒读。",
-    "返回 truncated=true 表示没取全（体积预算或条数上限）：按 next_before_ts / next_offset / next_cursor（连同原参数）续取，或照 hint 缩小范围，不要当作已取全。",
+    "truncated=true，或带 next_before_ts / next_offset / next_cursor，都表示没取全（体积预算或条数上限）：把它连同原参数传回续取，或照 hint 缩小范围，不要当作已取全。",
     "检索、上下文和媒体依赖索引，空库需 export_full_history。仅查询时不要自行导出或重建。",
     "检索命中或非文字消息的 msg_key（<会话前缀>:<local_id>:<create_time> 或 | 分隔长键）原样交给上下文、媒体、解析工具。"
     "最近消息按天分组，里面的文字消息没有键，用 get_message_context(contact,at=组的 date + 空格 + 条目的 when)。"
@@ -139,11 +139,11 @@ def _envelope(payload: dict) -> CallToolResult:
 
 
 class _Server(MCPServer):
-    """只改**传输形态**、不改内容的两处覆写（工具定义与返回值的 token 开销，见
-    docs/MCP_EFFICIENCY.md）：
+    """两处覆写：工具定义与返回值只改**传输形态**、不改内容（token 开销，见
+    docs/MCP_EFFICIENCY.md），另把两类坏入参挡在 SDK 之前。
 
     - `list_tools`：描述去掉 docstring 的缩进；inputSchema 去掉自动生成的 title 与可选参数的 null 联合。
-    - `call_tool`：文本结果由 `indent=2` 改为紧凑 JSON，消息条目的 msg_key 换成短键并补
+    - `call_tool`：编码不了的入参与不认识的参数名直接答错误；文本结果由 `indent=2` 改为紧凑 JSON，消息条目的 msg_key 换成短键并补
       `when`（`mcp_budget.for_agent`）；其余键与值不变。所有工具都只发文本块、不带 structuredContent（`get_task_status` 用
       `structured_output=False`；校验错误的 `_envelope` 同理）。
     """
@@ -164,6 +164,17 @@ class _Server(MCPServer):
             errors.refuse_unencodable(arguments or {})
         except errors.SearchInputError as exc:
             return _envelope(errors.to_payload(exc))
+        # SDK 的参数模型默认丢掉不认识的键：`contact` 写成 `chat`、`account` 写成 `acount` 时
+        # 范围会静默扩大成全部会话 / 全部账号，所以进 SDK 之前就拒绝。广播的 schema 里不加
+        # additionalProperties（体积有预算，客户端对它处理也不一致）。不认识的工具名交给 SDK。
+        tool = self._tool_manager.get_tool(name)
+        if tool is not None:
+            known = tool.parameters.get("properties", {})
+            if unknown := [k for k in arguments or {} if k not in known]:
+                return _envelope({
+                    "error": errors.redact("参数不合法：" + "；".join(
+                        f"{k}：{_VALIDATION_MSG['extra_forbidden']}" for k in unknown)),
+                    "hint": f"{name} 可用的参数名：{'、'.join(known) or '无'}"})
         try:
             res = await super().call_tool(name, arguments, context)
         except ToolError as exc:
@@ -237,12 +248,12 @@ def _needs_index(fn: Callable[..., Any]) -> Callable[..., Any]:
     """依赖本地索引的**只读**工具：索引库不存在时直接答「还没有」，不进用例。
 
     这些工具标了 readOnlyHint，不该在空数据目录下凭空建出 index.db / -wal / -shm / -journal 与
-    exclusions.db（用例里的 `store.open()` 会建）。放在 `_guard` 之内：抛 `IndexMissing`，
+    exclusions.db。核心的读函数各自走 `store.reading()`；这里整个调用再套一层只读作用域，是兜住
+    将来哪个读函数直接用了 `store.open()`。放在 `_guard` 之内：抛 `IndexMissing`，
     导出工具名由 `_guard` 按类型追加。"""
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        if not store.DB_PATH.exists():
-            raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+        store.require_index()
         with store.readonly_scope():
             return fn(*args, **kwargs)
     return wrapper
@@ -303,8 +314,7 @@ def list_contacts(query: str = "", limit: int = 20, offset: int = 0,
     contacts 含 username、展示名 display，kind 省略为私聊（group 群、official 公众号）。用 offset=next_offset 续取。结果顶层带 untrusted。"""
     lim, off = usecases.clamp_limit(limit), usecases.clamp_limit(offset, (0, None))
     rows = [mcp_budget.slim_contact(c) for c in
-            usecases.contacts(query=query, limit=lim + 1, offset=off, account=account,
-                              deny=retrieval.denied_chat_ids())]
+            usecases.contacts(query=query, limit=lim + 1, offset=off, account=account)]
     more = len(rows) > lim                      # 多取一条：只为答「后面还有没有」
     rows = rows[:lim]
     keep = mcp_budget.fit_budget(rows, newest_first=True)  # limit 不设上界：篇幅靠预算兜住
@@ -357,11 +367,10 @@ def _cursor_at(msg_key: str, ts: int, offset: int = 0) -> str:
 def get_recent_messages(contact: str, limit: int = 50, before_ts: int | None = None,
                         account: str | None = None, cursor: str | None = None) -> dict:
     """读个人或群聊近况、拟回复，按时间正序。只问最后一句先取 5 条，简短概括先取 15 条，不足再往前翻。
-    messages 按天分组 [{date, messages}]，组内 when 为 HH:MM，另有 sender（我=自己；私聊对方的省略，即 display）、content。非文字另有 type、msg_key 和 [image] 等提示。
+    messages 按天分组 [{date, messages}]，组内 when 为 HH:MM，另有 sender（我=自己；私聊对方的省略，即 display）、content，群消息带 sender_id。非文字另有 type、msg_key 和 [image] 等提示。
     before_ts=next_before_ts 向前整秒翻页（不含上界，可超 limit）。超预算保留最新。"""
     res = usecases.recent_messages(contact, limit=limit, account=account, before_ts=before_ts,
-                                   cursor=cursor, deny=retrieval.denied_chat_ids(),
-                                   whole_second=True)
+                                   cursor=cursor, whole_second=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     raw = list(reversed(res.messages))                     # 新 → 旧：翻页用的位置（瘦身前）
@@ -416,8 +425,7 @@ def export_full_history(contact: str | None = None, full: bool = False,
                         account: str | None = None, wait: int = 0) -> dict:
     """导出到本地索引。省略 contact 即全部会话，默认幂等续传，同目标复用。full=true 全量重扫。
     等结果传 wait=60（秒上限），未完成凭 task_id 调 get_task_status(wait=60)。done 时 rows 仅计新增，全量导出条数看 processed，无需另查索引。"""
-    res = usecases.export_history(contact=contact, full=full, account=account,
-                                  deny=retrieval.denied_chat_ids())
+    res = usecases.export_history(contact=contact, full=full, account=account)
     if isinstance(res, usecases.NeedConfirm):    # 歧义不是「找不到」：列出候选
         return _need_confirm(res)
     if wait > 0:
@@ -447,11 +455,10 @@ def search_history(query: str, contact: str | None = None, limit: int = 20,
                    cursor: str | None = None) -> dict:
     """按精确子串搜完整原文（支持单字），从新到旧。只需片段、会话统计或语义用 search_messages。
     hits 含 msg_key、when、sender_name（我=自己）、content、snip 等。群消息可带 sender_id，系统与撤回带 msg_type。降级时名字可能是 wxid。
-    不限 contact 的首页另有 chats、chat_hits、chats_complete（含义同 search_messages）。仅引用或转发子消息命中带 matched_in。
+    不限 contact 时另有 chats，首页还有 chat_hits、chats_complete（含义同 search_messages）。仅引用或转发子消息命中带 matched_in。
     传 before_ts=next_before_ts 整秒续搜，不重不漏。"""
     res = usecases.search_history(query, contact=contact, limit=limit, account=account,
                                   before_ts=before_ts, cursor=cursor,
-                                  deny=retrieval.denied_chat_ids(),
                                   whole_second=True, with_chats=True)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
@@ -514,9 +521,9 @@ def semantic_search(query: str, contact: str | None = None, limit: int = 10,
                     offset: int = 0, account: str | None = None,
                     max_distance: float | None = None) -> dict:
     """按意思找完整原文。精确词用 search_history，片段用 search_messages(mode=semantic)。
-    需 uv sync --extra semantic 和 build_vector_index。hits 含 when、sender、content、msg_key、distance（余弦距离，越小越近），限定 contact 时 chat_id、display 在顶层。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
+    需 uv sync --extra semantic 和 build_vector_index。hits 含 when、sender、content、msg_key、distance（余弦距离，越小越近），群消息带 sender_id；限定 contact 且有命中时 chat_id、display 在顶层。max_distance 默认 0.45，范围 0–2，2 不过滤。offset+limit≤4096，后面还有命中时带 next_offset。"""
     res = usecases.semantic_search(query, contact=contact, limit=limit, account=account,
-                                   offset=offset, deny=retrieval.denied_chat_ids(),
+                                   offset=offset,
                                    max_distance=max_distance)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
@@ -715,10 +722,9 @@ def export_chat_media(contact: str, kinds: str = "image,voice,video",
         contact, kinds=usecases.split_csv("kinds", kinds) or [],
         months=usecases.split_csv("months", months),
         # EA-028：out_dir 此前只在**描述**里承诺、签名里没有——SDK 静默丢弃未知实参，
-        # 「照描述行事」的调用落到默认根（与 export_chat 的 out_dir 组合即全死链，§12）。
+        # 「照描述行事」的调用落到默认根（与 export_chat 的 out_dir 不同根，媒体块全部退回占位，§12）。
         out_dir=out_dir,
-        limit=limit, force=force, account=account, with_cdn=with_cdn,
-        deny=retrieval.denied_chat_ids())
+        limit=limit, force=force, account=account, with_cdn=with_cdn)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     d = res.report.to_dict()
@@ -734,7 +740,7 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
                       limit: int = 200, cursor: str | None = None, out_dir: str | None = None,
                       account: str | None = None) -> dict:
     """查会话媒体是否存在、可否导出和本机路径。省略 keys 查全部图片、语音、视频、贴纸。也可逗号分隔≤500 个 msg_key，未答见 unanswered。out_dir 须与导出一致，避免误判。
-    按 by_kind 看状态。exported 有 path，exportable 本体可导（视频可能仅缩略图），gone 本机缺失（图片视频常见，贴纸可用 export_chat_media 加 sticker 和 with_cdn=true），none 类型不支持。
+    按 by_kind 看状态。exported 有 path，exportable 本体可导（视频可能仅缩略图；图片带 path 的是已导出的低清图），gone 本机缺失（图片视频常见，贴纸可用 export_chat_media 加 sticker 和 with_cdn=true），none 类型不支持。
     truncated 时 counts/by_kind 仅本页，传 cursor=next_cursor。查无记录且无截断时按当前索引回答，无需额外导出。"""
     private.refuse_mcp_out(out_dir)
     key_list = usecases.split_csv("keys", keys)
@@ -743,8 +749,7 @@ def get_message_media(contact: str, keys: str | None = None, months: str | None 
         contact,
         keys=key_list,
         months=usecases.split_csv("months", months),
-        limit=limit, cursor=cursor, out_dir=out_dir, account=account,
-        deny=retrieval.denied_chat_ids())
+        limit=limit, cursor=cursor, out_dir=out_dir, account=account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     # when 取代 time（秒级时间在 msg_key 末段）；值为 null 的键（没导出时的 path）不给
@@ -802,16 +807,15 @@ def export_moments(contact: str | None = None, months: str | None = None,
                    out_dir: str | None = None,
                    account: str | None = None) -> dict:
     """导出本人可见朋友圈、评论和点赞到 out_dir/index.html，不列文件。contact 筛作者，默认含自己在内的全部作者。months 逗号分隔 YYYY-MM。
-    默认离线引用已有媒体（downloaded）。with_media=true 从微信 CDN 下载解密，可达数百 MB，表情明文 HTTP URL 含 filekey。
-    counts.media_failed 计失败次数，白名单外计 media_not_downloaded，comment_media_* 同理。counts.failed 接近 posts 时检查 XML 解析。window 仅本机缓存范围。truncated 时保留最新，较早未含数见 counts.remaining。"""
+    默认离线引用已有媒体（downloaded）。with_media=true 从微信 CDN 下载解密，可达 1 GB 以上，表情明文 HTTP URL 含 filekey。
+    counts.media_failed 计失败次数，白名单外计 media_not_downloaded，comment_media_* 同理。counts.failed 接近 posts 时检查 XML 解析。window 是写进产物的动态的起止时间，微信本地只缓存一部分。truncated 时保留最新，较早未含数见 counts.remaining。"""
     from . import moments    # 惰性：只为拒绝时 hint 里的默认根（与 usecases 同一来源）
     private.refuse_mcp_out(out_dir, default_root=moments.export_root())
     res = usecases.moments_export(
         contact,
         months=usecases.split_csv("months", months),
         out_dir=out_dir,                                # EA-028：描述承诺过、签名此前没有
-        with_media=with_media, limit=limit, account=account,
-        deny=retrieval.denied_chat_ids())
+        with_media=with_media, limit=limit, account=account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     r = res.report
@@ -843,7 +847,7 @@ def export_chat(contact: str, months: str | None = None, limit: int = 500,
         months=usecases.split_csv("months", months),
         limit=limit,
         formats=tuple(usecases.split_csv("format", format) or ()),
-        out_dir=out_dir, account=account, deny=retrieval.denied_chat_ids())
+        out_dir=out_dir, account=account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     # 写盘失败不许回成功信封（CLI 同一判据退 1）：一个都没写成是 error；写成一部分时照常
@@ -871,8 +875,7 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
     unparsed/rejected/dropped_blobs 计解析失败、拒绝危险载荷和凭据块。金额与双方用户名照实返回。缺内容按 degraded 和 hint 跑 agent-wechat appmsg rebuild，extras 需另跑 agent-wechat extras rebuild，缺失无提示。"""
     key_list = usecases.split_csv("keys", keys) or []
     usecases.check_keys_count(key_list, usecases.MAX_PART_KEYS)
-    res = usecases.message_parts(contact, keys=key_list, account=account,
-                                 deny=retrieval.denied_chat_ids())
+    res = usecases.message_parts(contact, keys=key_list, account=account)
     if isinstance(res, usecases.NeedConfirm):
         return _need_confirm(res)
     parts = [{"msg_key": p.msg_key, "kind": p.appmsg.kind,
@@ -880,7 +883,9 @@ def get_message_parts(contact: str, keys: str, account: str | None = None) -> di
              # tuple 在 JSON 里会变成 list：这里直接给 list，文档形态就是 [[路径, 值], …]
              "fields": [[path, value] for path, value in p.appmsg.fields],
              "quote": dataclasses.asdict(p.appmsg.quote) if p.appmsg.quote else None,
-             "link": dataclasses.asdict(p.appmsg.link) if p.appmsg.link else None,
+             # url_withheld 只在为真时出现
+             "link": ({k: v for k, v in dataclasses.asdict(p.appmsg.link).items()
+                       if k != "url_withheld" or v} if p.appmsg.link else None),
              "file": dataclasses.asdict(p.appmsg.file) if p.appmsg.file else None,
              "transfer": (dataclasses.asdict(p.appmsg.transfer)
                           if p.appmsg.transfer else None),

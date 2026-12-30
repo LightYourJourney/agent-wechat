@@ -125,8 +125,8 @@ def _key_of(acct: str, local_id: int) -> str:
 
 def test_full_user_journey_across_two_accounts(world, monkeypatch, capsys):
     # ───────── 1. 导入：两个账号各导一遍，行数 = 源库行数，互不串 ─────────
-    n_a = export.run_export(A)
-    n_b = export.run_export(B)
+    n_a = export.run_export(A).rows
+    n_b = export.run_export(B).rows
     assert (n_a, n_b) == (len(_A_ROWS) + 2, len(_B_ROWS)), "A 含两个「小王」各一条"
     assert (_count(A), _count(B)) == (n_a, n_b)
     with store.open() as con:      # 同一联系人同一 local_id 在两个账号里是两行，键不同
@@ -198,7 +198,7 @@ def test_full_user_journey_across_two_accounts(world, monkeypatch, capsys):
     _switch_to(world, A)
 
     # ───────── 7. 再次导出：幂等，人工数据与媒体状态都不动 ─────────
-    assert export.run_export(A) == 0 and export.run_export(B) == 0
+    assert export.run_export(A).rows == 0 and export.run_export(B).rows == 0
     assert (_count(A), _count(B)) == (n_a, n_b)
     assert derived.get_derived(did)["text"] == "发票金额 九千八百"
     assert derived.get_claim(claim["claim_id"])["status"] == "confirmed"
@@ -206,7 +206,7 @@ def test_full_user_journey_across_two_accounts(world, monkeypatch, capsys):
     # ───────── 8. 增量更新：新消息只补新行，旧键不变，人工记录仍挂在原消息上 ─────────
     _build_account(world.root, A, SELF_A,
                    _A_ROWS + [(6, 1, 1, T0 + 6, "补充：预算上限九十万", 0)], with_wangs=True)
-    assert export.run_export(A) == 1
+    assert export.run_export(A).rows == 1
     assert _count(A) == n_a + 1 and _count(B) == n_b
     assert _key_of(A, 3) == img_a, "增量不得改写既有消息的键（人工记录靠它挂接）"
     assert len(_hits(usecases.search_messages("预算", contact=FRIEND, account=A,
@@ -241,7 +241,7 @@ def test_full_user_journey_across_two_accounts(world, monkeypatch, capsys):
                      for acct in (A, B) for c in derived.list_claims(acct)["items"]}
     purge.execute(purge.plan(frozenset({"index"})))
     assert not store.DB_PATH.exists(), "销毁后索引没了——人工记录随之消失（这正是预览要警告的）"
-    assert export.run_export(A) == n_a + 1 and export.run_export(B) == n_b   # 消息从微信重导
+    assert export.run_export(A).rows == n_a + 1 and export.run_export(B).rows == n_b   # 消息从微信重导
     assert derived.list_claims(A)["items"] == [], "重导只恢复消息，恢复不了人工记录"
     imp = retention.import_manual(backup)
     assert imp.tables["fact_claim"]["inserted"] == 2

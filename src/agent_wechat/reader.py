@@ -9,21 +9,17 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
-import hashlib
 import html
-import json
 import pathlib
 import sqlite3
 import threading
-import time
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, asdict
 from typing import Any
 
 from . import (appmsg, decrypt, errors, keys, media, messages, msgextra,
-                private, roster, schema, store)
+                private, roster, schema, shard_hints, store)
 from .errors import DataNotFound, DependencyMissing
 
 try:
@@ -165,276 +161,6 @@ def _cache_put(sig: tuple, key: tuple, val: Any) -> None:
         del items[next(iter(items))]
 
 
-def _file_sig(db: pathlib.Path) -> tuple:
-    out: list[object] = [str(db)]
-    for p in (db, db.with_name(db.name + "-wal")):
-        try:
-            st = p.stat()
-            out.append((st.st_ino, st.st_size, st.st_mtime_ns))
-        except OSError:
-            out.append(None)
-    return tuple(out)
-
-
-# 常驻进程里记下「这个分片（按 _file_sig）里，这个会话没有早于 X 的消息」（没有这张表记 inf）。
-# `recent` 往前翻页时 before_ts 只会越来越小，而微信的 Msg_ 表在 create_time 上没有索引：
-# 不记的话，比 before_ts 新的分片每翻一页都要把这个会话的表整表扫一遍（真机一年前的一页约 0.6 s）。
-# 库或 -wal 一变签名就变，旧记录自然不再命中。条目数设上限，满了清空。
-_EMPTY_BEFORE_MAX = 4096
-_empty_before: dict[tuple, float] = {}
-_empty_lock = threading.Lock()
-
-# 上面那张表只活在进程里：CLI 每条命令都是新进程，于是「第一次大幅往前翻」每次都要把比目标
-# 新的分片逐个打开一遍（真机 6 片 × 约 28 ms）。把条目按**分片签名**落到 HOME 下的小文件，
-# 下次启动读回来；签名不符（微信写过这个分片）的条目直接丢。每条存的是**分片的绝对路径**
-# （读回来要靠它重算签名）、会话 md5、签名摘要与时间界，不存正文；文件 0600。会话 md5 与
-# `media/<md5>/` 的目录名同级敏感，所以 `purge --chat` 会把该会话的条目剔掉（`forget_hints`），
-# 整个文件也登记在 `purge.known_artifacts()` 里。读写失败、内容畸形一律忽略——它只是缓存，
-# 不能影响读消息。
-_HINTS_NAME = "shard_hints.json"
-_HINTS_MAX = 512                 # 落盘条数（内存里仍是 _EMPTY_BEFORE_MAX）
-_HINTS_SAVE_SECONDS = 30.0       # 首次立即写（CLI 跑完一条命令就退出），之后限流
-_hints_loaded = False
-_hints_lock = threading.Lock()
-_hints_saved_at: float | None = None      # None = 本进程还没写过；首次**立即**写
-# 已经在文件里的条目（读回来的、本进程写过的；键同 `_empty_before`，受 `_empty_lock` 保护）。
-# `_save_hints` 只写**不在这里**的——也就是上次保存以来新学到的：常驻 MCP 进程的内存表里还留着
-# 别的进程 `purge --chat`（`forget_hints`）刚从文件剔掉的会话，整张表并回去会让痕迹复活。
-_hints_persisted: set[tuple] = set()
-# purge 计数（文件里的 `epoch` 字段）：`forget_hints` 每剔一次就递增。这里记本进程上次读/写时看到的
-# 那个值（连同文件路径——HOME 改指之后旧值不作数，按 0 算）。`_save_hints` 发现文件里的值变了，
-# 说明期间别的进程 purge 过：本进程**未存盘**的条目可能正是被删会话的，整批丢掉不写回。
-_hints_epoch: tuple[str, int] | None = None
-
-
-def hints_path() -> pathlib.Path:
-    """提示缓存文件。调用时求值：测试把 HOME_DIR 指到临时目录后要跟着走；`purge` 的产物清单
-    也从这里取路径。"""
-    return private.HOME_DIR / _HINTS_NAME
-
-
-def hints_lock_file() -> pathlib.Path:
-    """`forget_hints` 与 `_save_hints` 读-改-写互斥的锁文件（0 字节）。调用时求值，`purge` 的产物
-    清单也从这里取路径。锁打在独立文件上而不是提示文件本身：`atomic_write` 每次都换 inode。"""
-    return private.HOME_DIR / (_HINTS_NAME + ".lock")
-
-
-@contextlib.contextmanager
-def _hints_file_lock() -> Iterator[None]:
-    """跨进程互斥（写法同 `tasks._file_lock`）。**不建目录**：数据目录不在时 `open` 抛
-    FileNotFoundError，由调用方当作「不存」处理——purge --all 之后不许把数据目录建回来。"""
-    private.refuse_container_write(hints_lock_file(), what="提示缓存锁")
-    with private.open_append_private(hints_lock_file()) as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
-
-
-def _file_epoch(data: object) -> int:
-    """文件里的 purge 计数；没有这个字段的旧文件（或值畸形）视为 0。"""
-    e = data.get("epoch", 0) if isinstance(data, dict) else 0
-    return e if isinstance(e, int) and not isinstance(e, bool) else 0
-
-
-def _hints_dir_writable() -> bool:
-    """能不能落提示文件：数据目录在（不建它：purge --all 之后不许建回来），且不在微信容器里
-    （`ensure_home_dirs` 的容器红线；读消息这条路径上没有别处会过那道闸）。"""
-    return (private.HOME_DIR.is_dir() and not private._write_gate_refuses(private.HOME_DIR)
-            and not private._write_gate_refuses(hints_lock_file()))
-
-
-def _fresh_epoch() -> int:
-    """一个任何进程都不可能记着的计数：纳秒时间戳（远大于逐次 +1 的旧计数）。"""
-    return time.time_ns()
-
-
-def _known_epoch() -> int:
-    path = str(hints_path())
-    return _hints_epoch[1] if _hints_epoch is not None and _hints_epoch[0] == path else 0
-
-
-def hinted_chats() -> frozenset[str] | None:
-    """落盘提示文件里出现的会话 md5（`purge --chat` 的核查用）。文件不在 → 空集；读不出来 → None。"""
-    try:
-        data = json.loads(hints_path().read_text(encoding="utf-8"))
-        return frozenset(e[1] for e in data["entries"]
-                         if isinstance(e, list) and len(e) == 4 and isinstance(e[1], str))
-    except FileNotFoundError:
-        return frozenset()
-    except Exception:                    # noqa: BLE001 —— 畸形 ≡ 判不出来
-        return None
-
-
-def _sig_digest(sig: tuple) -> str:
-    """分片签名（路径 + 库与 -wal 的 inode/大小/mtime）的摘要：落盘用，读回时重算同一份来比。"""
-    return hashlib.sha1(repr(sig).encode("utf-8", "surrogatepass")).hexdigest()
-
-
-def _load_hints() -> None:
-    """把上次进程记下的「这片里没有更早的消息」读回来；签名不符的条目直接丢。
-
-    **整段不许抛**：文件是别的进程写的、也可能被手工改过。`{"entries": null}`、条目里的路径
-    带 NUL（`stat` 抛 `ValueError`）这类合法 JSON 此前会从 `recent()` 裸穿出去——缓存坏了
-    就当没有缓存。"""
-    global _hints_loaded
-    with _hints_lock:
-        if _hints_loaded:
-            return
-        _hints_loaded = True
-    global _hints_epoch
-    try:
-        data = json.loads(hints_path().read_text(encoding="utf-8"))
-        _hints_epoch = (str(hints_path()), _file_epoch(data))
-        entries = data["entries"] if data.get("version") == 1 else []
-        if not isinstance(entries, list):
-            return
-        sigs: dict[str, tuple] = {}
-        for e in entries:
-            if not isinstance(e, list) or len(e) != 4:
-                continue
-            shard, md5, digest, below = e
-            if (not isinstance(shard, str) or not isinstance(md5, str)
-                    or isinstance(below, bool)
-                    or not (below is None or isinstance(below, int))):
-                continue
-            below = float("inf") if below is None else below  # null = 分片里根本没有这个会话
-            sig = sigs.get(shard)
-            if sig is None:
-                sig = sigs[shard] = _file_sig(pathlib.Path(shard))
-            if sig[1] is None or _sig_digest(sig) != digest:
-                continue                 # 分片被微信写过 / 删了：这条不再可信
-            with _empty_lock:
-                if len(_empty_before) >= _EMPTY_BEFORE_MAX:
-                    return
-                key = (sig, md5)
-                prev = _empty_before.get(key, float("-inf"))
-                _empty_before[key] = max(prev, below)
-                if below >= prev:            # 内存里的就是文件里那条：不必再写
-                    _hints_persisted.add(key)
-    except Exception:                    # noqa: BLE001 —— 缓存读不出来 ≡ 没有缓存
-        return
-
-
-def forget_hints(chat_md5s: Iterable[str]) -> None:
-    """把这些会话的条目从内存表与落盘文件里剔掉（`purge --chat` 用）。失败不抛：写不回去时
-    整个删掉——它只是缓存，宁可丢掉全部提示也不留下被销毁会话的 md5。
-
-    写回时 `epoch` 递增（即使没有条目可剔）：常驻进程内存里还没存盘的条目可能正是这些会话的，
-    它们下次 `_save_hints` 见到计数变了就整批丢掉（见 `_hints_epoch`）。读-改-写持
-    `_hints_file_lock`，与别的进程的 `_save_hints` 互斥。文件不在或读不出来时写一个空表 +
-    新计数（`_fresh_epoch`）；数据目录不在就什么都不写（不建它）。"""
-    global _hints_epoch
-    gone = set(chat_md5s)
-    with _empty_lock:
-        for key in [k for k in _empty_before if k[1] in gone]:
-            del _empty_before[key]
-            _hints_persisted.discard(key)
-    path = hints_path()
-    if not _hints_dir_writable():
-        return                            # 数据目录不在：没有文件可剔，也不建它
-    try:
-        with _hints_file_lock():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                kept = [e for e in data["entries"]
-                        if isinstance(e, list) and len(e) == 4 and e[1] not in gone]
-                epoch = _file_epoch(data) + 1
-            except FileNotFoundError:
-                # 文件不在也要落一个新计数：否则别的进程存盘时读到「不在」= 计数 0，与它记着的
-                # 初始值 0 相等，未存盘的、恰属被删会话的条目就被写回来
-                kept, epoch = [], _fresh_epoch()
-            except Exception:            # noqa: BLE001 —— 读不出来 / 畸形
-                # 不删文件：删掉之后「文件不在」读作计数 0，记着 0 的常驻进程会把未存盘的、
-                # 恰属被删会话的条目写回来。改写成空表 + 谁都没见过的计数（纳秒时间戳）。
-                kept, epoch = [], _fresh_epoch()
-            private.atomic_write(path, json.dumps(
-                {"version": 1, "epoch": epoch, "entries": kept},
-                ensure_ascii=False).encode("utf-8"))
-        # 本进程内存里这些会话的条目上面已经剔掉：跟上新计数，别把自己的其它未存盘条目也丢了
-        _hints_epoch = (str(path), epoch)
-    except FileNotFoundError:
-        return
-    except Exception:                    # noqa: BLE001 —— 写不回去：只剩整个删掉这一条路
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
-
-
-def _save_hints() -> None:
-    """把内存里**上次保存以来新学到的**条目并回文件（限流；失败不影响读消息）。
-
-    只写新条目、不写整张内存表：文件里已有的那些由文件自己说了算——别的进程剔掉的条目
-    （`forget_hints`）不许被本进程的旧内存表写回来（见 `_hints_persisted`）。新条目本身也可能
-    是被删会话的（purge 之后本进程才学到、还没存）：文件的 `epoch` 与本进程记的不同时整批丢掉。
-
-    数据目录不在就不存（不 `ensure_home_dirs()`）：purge --all 之后不许把它建回来。读-改-写持
-    `_hints_file_lock`，与别的进程的 `forget_hints` 互斥。"""
-    global _hints_saved_at, _hints_epoch
-    now = time.monotonic()
-    with _hints_lock:
-        # 用 None 表示「还没写过」而不是拿 0 当哨兵：`monotonic()` 是开机时长，
-        # 刚开机 30 秒内跑的那条 CLI 命令会被 30 秒限流误挡，提示一条都存不下来。
-        if _hints_saved_at is not None and now - _hints_saved_at < _HINTS_SAVE_SECONDS:
-            return
-        _hints_saved_at = now
-    with _empty_lock:
-        items = [(k, v) for k, v in _empty_before.items()
-                 if k not in _hints_persisted][-_HINTS_MAX:]
-    if not items or not _hints_dir_writable():
-        return
-    path = hints_path()
-    try:
-        with _hints_file_lock():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                old = [e for e in data["entries"] if isinstance(e, list) and len(e) == 4]
-            except FileNotFoundError:
-                data, old = None, []
-            except (OSError, ValueError, KeyError, TypeError):
-                # 畸形：判不出期间有没有人 purge 过——未存盘的整批丢掉，文件改写成空表 +
-                # 新计数（同 `forget_hints`），别的进程的未存盘条目也随之作废
-                with _empty_lock:
-                    for key in [k for k in _empty_before if k not in _hints_persisted]:
-                        del _empty_before[key]
-                epoch = _fresh_epoch()
-                private.atomic_write(path, json.dumps(
-                    {"version": 1, "epoch": epoch, "entries": []}).encode("utf-8"))
-                _hints_epoch = (str(path), epoch)
-                return
-            epoch = _file_epoch(data)
-            if epoch != _known_epoch():
-                # 期间别的进程 purge 过：未存盘的整批丢掉（已在文件里的以文件为准），跟上新计数
-                with _empty_lock:
-                    for key in [k for k in _empty_before if k not in _hints_persisted]:
-                        del _empty_before[key]
-                _hints_epoch = (str(path), epoch)
-                return
-            # `below` 为 None 表示「这一片里根本没有该会话的表」（内存里是 inf）
-            fresh = {(sig[0], md5): [sig[0], md5, _sig_digest(sig),
-                                     None if below == float("inf") else int(below)]
-                     for (sig, md5), below in items}
-            merged: dict[tuple, list] = {(e[0], e[1]): e for e in old
-                                         if isinstance(e[0], str) and isinstance(e[1], str)}
-            for key, e in fresh.items():
-                prev = merged.get(key)
-                # 同一份分片（摘要相同）的两条提示取更强的那个；分片变过则直接换成新的
-                if prev is not None and prev[2] == e[2] and isinstance(prev[3], (int, type(None))):
-                    stronger = max(float("inf") if prev[3] is None else prev[3],
-                                   float("inf") if e[3] is None else e[3])
-                    e = [e[0], e[1], e[2], None if stronger == float("inf") else int(stronger)]
-                merged[key] = e
-            private.atomic_write(path, json.dumps(
-                {"version": 1, "epoch": epoch, "entries": list(merged.values())[-_HINTS_MAX:]},
-                ensure_ascii=False).encode("utf-8"))
-            _hints_epoch = (str(path), epoch)
-    except OSError:
-        return
-    with _empty_lock:
-        # 写入期间又被加强过的（值变了）留着下次写
-        _hints_persisted.update(k for k, v in items if _empty_before.get(k) == v)
-
-
 # 按 username 精确取行时 TEXT 与 BLOB 两种存储类别都认：SQLite 里 TEXT 参数与 BLOB 值永不
 # 相等，而 `text_factory = bytes` 读出来一律是 bytes，看不出微信存的是哪一种。
 _ONE_NAME = "(?, ?)"
@@ -509,7 +235,7 @@ class MessageReader:
         这次计算里记下了漂移或源级降级的**不缓存**：降级说明挂在 reader 实例上，命中缓存的
         下一次调用拿不到它，名字静默回落 wxid 却没有 degraded——宁可再读一次库。
         """
-        sig = _file_sig(private.db_storage(self.acct) / "contact/contact.db")
+        sig = private.file_sig(private.db_storage(self.acct) / "contact/contact.db")
         with _contact_lock:
             hit, val = _cache_get(sig, key)
         if hit:
@@ -534,10 +260,37 @@ class MessageReader:
             self._passphrase = keys.get_passphrase(self.acct)
         return self._passphrase
 
+    def _shards(self) -> Iterator[tuple[pathlib.Path, str]]:
+        """逐个交出 `(分片路径, "message/<名>")`，配合 `_skip_bad` 实现「跳过坏分片、全坏才抛」。
+
+        单个分片解不开 / 读到一半页校验失败只跳过该库，其余照常读：一个坏库中止整轮的话，排在它
+        后面的库就永远进不来（重跑从水位线继续，却在同一个库上再失败一次）。**全部**分片都失败
+        （典型是密钥失效）时按第一个错误原样抛：那不是「少了一个库」，而是什么都读不了——吞掉就
+        成了「成功导出 0 条」。开头清空 `skipped_shards`：它只说本趟。
+        """
+        self.skipped_shards = []
+        shards = private.message_shards(self.acct)
+        for shard in shards:
+            yield shard, f"message/{shard.name}"
+        if shards and len(self.skipped_shards) == len(shards):
+            raise self.skipped_shards[0][1]
+
+    @contextlib.contextmanager
+    def _skip_bad(self, rel: str) -> Iterator[None]:
+        """块内抛 `DecryptError`（含 `SourceUnreadable`）就跳过这个分片：记进 `skipped_shards`
+        （`sync` 据异常类型决定本轮内要不要再试一次），同时记一条源级降级，CLI / MCP / sync 都
+        看得到是哪个库。跳过的库水位线不推进（失败前已提交的整批除外——那些批次的水位线本来就
+        对），下一轮照常重读。"""
+        try:
+            yield
+        except errors.DecryptError as exc:
+            self.skipped_shards.append((rel, exc))
+            self._record_source_degrade("message_shard", rel)
+
     @contextlib.contextmanager
     def _open(self, rel: str) -> Iterator[decrypt.ReadConnection]:
         db = private.db_storage(self.acct) / rel
-        if not db.exists():
+        if private.source_missing(db):
             raise DataNotFound(f"{db} 不存在")
         with decrypt.open_db(db, self.passphrase) as con:
             con.text_factory = bytes   # 库内 TEXT 含非 UTF-8 字节，统一按 bytes 取
@@ -649,7 +402,7 @@ class MessageReader:
             except errors.DecryptError:
                 # 分片源解不开也跳过并记降级（第十轮）：此前这里照抛，理由是「跳过会让时间线静默
                 # 出现空洞」——而读消息的路径各自还会打开这个分片：`iter_all` 跳过它并记一条
-                # `messages` 降级（全部分片都坏时照抛），`recent` 等照常抛。在这里抛只会让
+                # `message_shard` 降级（全部分片都坏时照抛），`recent` 等照常抛。在这里抛只会让
                 # 「一个分片坏了」连带其余分片的导出一起中止。
                 self._record_source_degrade("username_pool", rel)
                 continue
@@ -786,7 +539,7 @@ class MessageReader:
             for row in self._contacts_all:
                 names.setdefault(row["username"], row["display"])
             return {c: names.get(c, c) for c in ids}
-        sig = _file_sig(private.db_storage(self.acct) / "contact/contact.db")
+        sig = private.file_sig(private.db_storage(self.acct) / "contact/contact.db")
         out: dict[str, str] = {}
         with _contact_lock:
             for c in ids:
@@ -1079,16 +832,12 @@ class MessageReader:
             return []
         md5hex = messages.chat_md5(chat_id)
         chat_map = {md5hex: chat_id}
-        if before_ts is not None:
-            _load_hints()                      # 上次进程记下的「这片里没有更早的」
         pieces: list[Message] = []
-        learned = False                              # 这一趟有没有学到新的「这片是空的」
         bound = float("inf") if before_ts is None else before_ts
         for shard in reversed(private.message_shards(self.acct)):
-            sig = (_file_sig(shard), md5hex)
-            with _empty_lock:
-                if _empty_before.get(sig, float("-inf")) >= bound:
-                    continue        # 已知这一片里没有早于 bound 的消息：不必再开库
+            look = shard_hints.SHARED.look(shard, md5hex, bound)   # 签名取在开库之前
+            if look.empty:
+                continue            # 已知这一片里没有早于 bound 的消息：不必再开库
             got: list[Message] = []
             with self._open(f"message/{shard.name}") as con:
                 tables = self._shard_tables(con, md5hex)
@@ -1103,16 +852,7 @@ class MessageReader:
                                            n2i, order_desc=True, limit=limit,
                                            sticker_names=None, before_ts=before_ts)
             if not got:
-                empty_below = bound if tables else float("inf")
-                with _empty_lock:
-                    if len(_empty_before) >= _EMPTY_BEFORE_MAX:
-                        _empty_before.clear()
-                        _hints_persisted.clear()
-                    # pop 再插：落盘时只留最后 _HINTS_MAX 条，最近用到的排到最后才不被截掉
-                    below0 = _empty_before.pop(sig, float("-inf"))
-                    _empty_before[sig] = max(below0, empty_below)
-                    _hints_persisted.discard(sig)        # 新学到的（或加强了）：下次保存要写
-                learned = True
+                shard_hints.SHARED.learn(look, bound if tables else float("inf"))
             pieces += got
             if len(pieces) >= limit:
                 break
@@ -1130,8 +870,8 @@ class MessageReader:
                     for m in pieces]
         # 一趟扫描学到的提示**一次写盘**：放到循环里逐片写的话，30 s 的限流会让这次跳转
         # 只存下第一片，其余几片下次还要重开（实测只落下 1/6 条，跨进程提速几乎为零）。
-        if learned and before_ts is not None:
-            _save_hints()
+        if before_ts is not None:
+            shard_hints.SHARED.flush()
         # EA-016：排序键此前只有 `m.ts`——扫描是 `ORDER BY local_id DESC`（`order_desc=True`），
         # 稳定排序会让同秒的两条保持**降序**到达序（「后发的在前」），与「时间正序」的契约、
         # 与索引侧（`ORDER BY ts`）都不一致。加 `local_id` 作次键：先发的在前，且确定。
@@ -1243,8 +983,8 @@ class MessageReader:
         几乎必然不同），都宁可重扫一遍（幂等）。锚点那行在但 create_time 对不上不走抽查：
         同号换了一条消息，增量从水位线之后读会漏掉它。
         `indexed_in` / `on_source_gone`（schema v12，两个都给才启用）：源库删除的标记。每读完一段
-        **完整的** local_id 区间——前向扫描的 `(起点, 表尾]`、回看的 `(游标, 本段最后一行]`
-        （本段不足 `audit_rows` 行即读到了表尾）——就向调用方要索引里这段区间
+        **完整的** local_id 区间——前向扫描的 `(起点, ∞)`、回看的 `(游标, 本段最后一行]`
+        （本段不足 `audit_rows` 行即读到了表尾，同样不设上界）——就向调用方要索引里这段区间
         内尚未标记的行 `indexed_in(shard, chat_md5, lo, hi)`，分批回源表核对，源表里按
         `(local_id, create_time)` 找不到的经 `on_source_gone(shard, chat_md5, [(local_id, ts)])`
         交回去标记。保守判据（宁漏不错）：
@@ -1253,11 +993,13 @@ class MessageReader:
         - 分片解不开或读到一半失败（被跳过、记降级）：这个分片本轮核对出的结果**整批丢掉**——
           标记攒到分片读完才交出去；
         - 表重建（水位线归零重扫）：旧一代的键确实不在源里了，标上；新一代照常写入、不标；
-        - 「表尾」是**这份快照**里该表的最大 local_id（与本轮开始时的水位线取大），不是索引里的：
-          并发的另一个导出 / sync 从更新的快照写进来的行在快照之外，不核对。
-        - 候选只该是本轮取快照之前就已提交的行（调用方的 `indexed_in` 负责，见
-          `store.source_gone_candidates` 的 `max_id`）：并发的导出写进来的新一代（删表重建后
-          local_id 从 1 重来）与这份旧快照里的同号行 create_time 对不上，同样不是删了。
+        - 区间不以快照表尾为上界：删掉的正是最新几条（或整段清空、表重建后新一代编号更小）时，
+          该标的行编号就在表尾之外，而那时水位线可能已经清掉（`full`、识别出重建后这一轮又中途
+          失败），没有别的东西记得它们存在过。
+        - 不设上界也不误标，靠的是：候选只取本轮取快照之前就已提交的行（调用方的 `indexed_in`
+          负责，见 `store.source_gone_candidates` 的 `max_id`），被判的行都来自比这份快照更早的
+          源状态，这份快照里没有就是真没了。并发的另一个导出 / sync 从更新的快照写进来的行（新消息，
+          或删表重建后 local_id 从 1 重来的新一代）提交得晚，不在候选里。
 
         yield (rows, refs, parts)：rows 是 list[dict]，字段与 store.upsert_batch 对齐；refs 是
         [(msg_key, media_kind, file_key, xml_md5)]，与 store.upsert_media_refs 对齐——
@@ -1273,21 +1015,11 @@ class MessageReader:
         chat_map = self.md5_map()
         sticker_names = self.sticker_captions()   # **循环外取一次**（同 recent）
         want_md5 = messages.chat_md5(chat_id) if chat_id else None
-        # 单个分片解不开 / 读到一半页校验失败（`DecryptError`，含 `SourceUnreadable`）：**跳过该库**，
-        # 其余分片照常导出。此前一个坏库中止整轮，而它排在哪里、后面的库就永远进不来（重跑从水位线
-        # 继续，却在同一个库上再失败一次）。跳过的库水位线不推进（失败前已提交的整批除外——那些批次
-        # 的水位线本来就对），下一轮照常重读；`skipped_shards` 交给调用方（`sync` 据此决定本轮内要不要
-        # 再试一次），同时记一条源级降级，CLI / MCP / sync 都看得到是哪个库。
-        # **全部**分片都失败（典型是密钥失效）时按第一个错误原样抛：那不是「少了一个库」，
-        # 而是什么都读不了——吞掉就成了「成功导出 0 条」。
-        self.skipped_shards = []
         probe = indexed_in if on_source_gone is not None else None    # 两个都给才启用
-        shards = private.message_shards(self.acct)
-        for shard in shards:
-            rel = f"message/{shard.name}"
+        for shard, rel in self._shards():
             # 本分片核对出的「源里已没有」：分片整个读完才交出去（见 docstring 的保守判据）
             source_gone: list[tuple[str, list[tuple[int, int]]]] = []
-            try:
+            with self._skip_bad(rel):
                 with self._open(rel) as con:
                     tables = self._shard_tables(con, want_md5)
                     if tables:          # 空 = 该分片里没有匹配的表，**不是**漂移（spec §4）
@@ -1298,7 +1030,6 @@ class MessageReader:
                         # EA-112：不再逐表比对 want_md5——`_shard_tables(con, want_md5)` 已早退到
                         # 唯一那张表，这里再判一次是恒真分支（同一判据两处维护）。
                         start = resume.get((shard.name, md5hex), 0)
-                        wm = start          # 本轮开始时读到的水位线（重建判定会把 start 清零）
                         anchor = (anchors or {}).get((shard.name, md5hex))
                         rebuilt = bool(start and anchor is not None
                                        and self._table_rebuilt(con, table, start, anchor))
@@ -1313,20 +1044,13 @@ class MessageReader:
                             start = 0
                             if on_rebuilt is not None:
                                 on_rebuilt(shard.name, md5hex)
-                        # 核对区间的上界：**这份快照**的表尾，而不是索引的表尾。导出与 sync 互不排斥，
-                        # 本轮取完快照之后，另一个导出可能从更新的快照写进 local_id 更大的行——它们
-                        # 不在这份快照里，回查必然「找不到」，开到索引表尾就会被误标成已删除。
-                        # 再与本轮开始时的水位线取大：水位线以内的行是更早的快照写下的（水位线在取
-                        # 快照之前读），这份快照里没有就是真没了——表被删除重建（新一代编号更小）、
-                        # 最新几条被删时，旧行照标。
-                        tail = max(self._max_local_id(con, table), wm) if probe is not None else 0
                         if probe is not None:
-                            # 前向扫描接下来读的是 `(start, 表尾]` 整段。核对放在扫描**之前**：同一份
+                            # 前向扫描接下来读的是 `start` 之后的整段。核对放在扫描**之前**：同一份
                             # 快照，先后结果一样；放在之后的话，本轮刚写进去的行（首次导出就是整张表）
                             # 也成了候选，白做一遍回查。
                             lo = start - 1 if latest_gone else start
                             gone = self._source_gone(con, table,
-                                                     probe(shard.name, md5hex, lo, tail))
+                                                     probe(shard.name, md5hex, lo, None))
                             if gone:
                                 source_gone.append((md5hex, gone))
                         cur = con.execute(
@@ -1358,24 +1082,18 @@ class MessageReader:
                             # 仅在 audit_sink 全部提交成功后推进游标，防止中途异常跳过未提交段
                             self.audit_marks[(shard.name, md5hex)] = (
                                 0 if len(got) < audit_rows else int(got[-1][0]))
-                            # 本段读过的区间：`(a_start, 最后一行]`；不足一段 = 读到了表尾，上界取快照
-                            # 表尾（同前向核对，不开到索引表尾）。
+                            # 本段读过的区间：`(a_start, 最后一行]`；不足一段 = 读到了表尾，不设上界
+                            # （同前向核对）。
                             # 前向扫描从 0 读过整表时（全量 / 重建 / 首次）上面已经核对过整段。
                             if probe is not None and start > 0:
-                                hi = int(got[-1][0]) if len(got) >= audit_rows else tail
+                                hi = int(got[-1][0]) if len(got) >= audit_rows else None
                                 gone = self._source_gone(con, table,
                                                          probe(shard.name, md5hex, a_start, hi))
                                 if gone:
                                     source_gone.append((md5hex, gone))
-            except errors.DecryptError as exc:
-                self.skipped_shards.append((rel, exc))
-                self._record_source_degrade("message_shard", rel)
-                continue
-            if on_source_gone is not None:
-                for md5hex, gone in source_gone:
-                    on_source_gone(shard.name, md5hex, gone)
-        if shards and len(self.skipped_shards) == len(shards):
-            raise self.skipped_shards[0][1]
+                if on_source_gone is not None:
+                    for md5hex, gone in source_gone:
+                        on_source_gone(shard.name, md5hex, gone)
 
     @staticmethod
     def _max_local_id(con: decrypt.ReadConnection, table: str) -> int:
@@ -1497,40 +1215,30 @@ class MessageReader:
 
         **刻意不调 `md5_map()`**（与 `iter_parts_input` 同一条理由）：产物里没有 chat_id。
 
-        分片策略同 `iter_all`：单个分片解不开 / 读到一半失败就跳过、记源级降级、记进
-        `skipped_shards`（已供出的行照常落库——回填是幂等 upsert），全部分片都失败才按第一个错误抛。
+        分片策略见 `_shards` / `_skip_bad`；跳过之前已供出的行照常落库——回填是幂等 upsert。
         """
-        self.skipped_shards = []
-        shards = private.message_shards(self.acct)
-        for shard in shards:
-            rel = f"message/{shard.name}"
-            try:
-                with self._open(rel) as con:
-                    tables = self._shard_tables(con, None)
-                    if tables:
-                        self._check("messages", rel, con, table=tables[0])
-                    for table in tables:
-                        md5hex = table[4:]
-                        for lid, ltype, ts, mc, ct in con.execute(
-                                f"SELECT local_id, local_type, create_time, message_content, "
-                                f"WCDB_CT_message_content FROM '{table}'"):
-                            t = ltype & 0xffffffff
-                            if t not in msgextra.KINDS or mc is None:
-                                continue
-                            try:
-                                raw = _decode_content(mc, ct)
-                            except errors.DecryptError:
-                                self._record_source_degrade("message_content", rel)
-                                continue
-                            if not raw:
-                                continue
-                            yield (messages.row_key(self.acct, md5hex, shard.name, lid, ts), t,
-                                   zlib.compress(appmsg.normalize(raw).encode(), 6))
-            except errors.DecryptError as exc:
-                self.skipped_shards.append((rel, exc))
-                self._record_source_degrade("message_shard", rel)
-        if shards and len(self.skipped_shards) == len(shards):
-            raise self.skipped_shards[0][1]
+        for shard, rel in self._shards():
+            with self._skip_bad(rel), self._open(rel) as con:
+                tables = self._shard_tables(con, None)
+                if tables:
+                    self._check("messages", rel, con, table=tables[0])
+                for table in tables:
+                    md5hex = table[4:]
+                    for lid, ltype, ts, mc, ct in con.execute(
+                            f"SELECT local_id, local_type, create_time, message_content, "
+                            f"WCDB_CT_message_content FROM '{table}'"):
+                        t = ltype & 0xffffffff
+                        if t not in msgextra.KINDS or mc is None:
+                            continue
+                        try:
+                            raw = _decode_content(mc, ct)
+                        except errors.DecryptError:
+                            self._record_source_degrade("message_content", rel)
+                            continue
+                        if not raw:
+                            continue
+                        yield (messages.row_key(self.acct, md5hex, shard.name, lid, ts), t,
+                               zlib.compress(appmsg.normalize(raw).encode(), 6))
 
     def iter_parts_input(self) -> Iterator[tuple[int | None, str, str | None]]:
         """为 msg_parts 回填供料：**全量扫描**，逐条 yield `(server_id, msg_key, appmsg_raw)`。
@@ -1549,34 +1257,25 @@ class MessageReader:
         `server_id` 照原样带出，`0` 与 `NULL` 都可能（实测 15 个 0）——丢不丢是调用方
         的事：`sid_map` 的主键放不下「没有 server_id」这件事，两者都不该进去。
 
-        分片策略同 `iter_all` / `iter_extras_input`：单个分片解不开就跳过、记降级，全坏才抛。
+        分片策略见 `_shards` / `_skip_bad`。
         """
-        self.skipped_shards = []
-        shards = private.message_shards(self.acct)
-        for shard in shards:
-            rel = f"message/{shard.name}"
-            try:
-                with self._open(rel) as con:
-                    tables = self._shard_tables(con, None)
-                    if tables:          # 空 = 该分片里没有匹配的表，**不是**漂移（spec §4）
-                        self._check("messages", rel, con, table=tables[0])
-                    for table in tables:
-                        md5hex = table[4:]
-                        for lid, ltype, sid, ts, mc, ct in con.execute(
-                                f"SELECT local_id, local_type, server_id, create_time, "
-                                f"message_content, WCDB_CT_message_content FROM '{table}'"):
-                            if (ltype & 0xffffffff) == messages.TYPE_APPMSG and mc is not None:
-                                try:
-                                    raw = _decode_content(mc, ct)
-                                except errors.DecryptError:
-                                    self._record_source_degrade("message_content", rel)
-                                    raw = None
-                            else:
+        for shard, rel in self._shards():
+            with self._skip_bad(rel), self._open(rel) as con:
+                tables = self._shard_tables(con, None)
+                if tables:          # 空 = 该分片里没有匹配的表，**不是**漂移（spec §4）
+                    self._check("messages", rel, con, table=tables[0])
+                for table in tables:
+                    md5hex = table[4:]
+                    for lid, ltype, sid, ts, mc, ct in con.execute(
+                            f"SELECT local_id, local_type, server_id, create_time, "
+                            f"message_content, WCDB_CT_message_content FROM '{table}'"):
+                        if (ltype & 0xffffffff) == messages.TYPE_APPMSG and mc is not None:
+                            try:
+                                raw = _decode_content(mc, ct)
+                            except errors.DecryptError:
+                                self._record_source_degrade("message_content", rel)
                                 raw = None
-                            yield (sid, messages.row_key(self.acct, md5hex, shard.name, lid, ts),
-                                   raw)
-            except errors.DecryptError as exc:
-                self.skipped_shards.append((rel, exc))
-                self._record_source_degrade("message_shard", rel)
-        if shards and len(self.skipped_shards) == len(shards):
-            raise self.skipped_shards[0][1]
+                        else:
+                            raw = None
+                        yield (sid, messages.row_key(self.acct, md5hex, shard.name, lid, ts),
+                               raw)

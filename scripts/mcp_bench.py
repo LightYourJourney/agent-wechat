@@ -170,8 +170,8 @@ def build_env(tmp: pathlib.Path, chats: int, per_chat: int, groups: int = 0,
     keys.CACHE_FILE = home / "passphrase.json"
     store.DB_PATH = home / "index.db"
     keys.save_cached_hex(SELF, PW.encode().hex())
-    account.wechat_pid = lambda: 4242
-    account.current_account = lambda pid, known=None: ACCT
+    account.wechat_pids = lambda: (4242,)
+    account.current_account = lambda pids, known=None: ACCT
     return ACCT, friends
 
 
@@ -197,7 +197,7 @@ async def calls(tmp: pathlib.Path, chats: int, per_chat: int, runs: int = 5,
     from agent_wechat import export, mcp_server
     acct, friends = build_env(tmp, chats, per_chat, **scale)
     t0 = time.perf_counter()
-    n = export.run_export(acct)
+    n = export.run_export(acct).rows
     export_s = time.perf_counter() - t0
     srv = mcp_server.server
 

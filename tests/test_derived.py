@@ -8,10 +8,14 @@ import datetime as dt
 import fcntl
 import hashlib
 import pathlib
+import shutil
+from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import derived, errors, exclusions, media, messages, private, retrieval, store
+from agent_wechat import (derived, errors, exclusions, media, messages, private, retention,
+                          retrieval, store)
+from agent_wechat.scope import ReadScope
 from helpers import acct_root
 
 ACCT = "wxid_testacct01_ab12"
@@ -350,17 +354,27 @@ def test_ingest_requires_an_explicit_chat_or_all(tmp_path, monkeypatch):
                           asr=FakeAsr())["counts"] == {"ocr": 1, "asr": 1}
 
 
-def test_disk_low_stops_ingest(tmp_path, monkeypatch):
+def _disk_free(monkeypatch, free: int | None) -> None:
+    """桩磁盘可用空间；None = 探测本身失败。"""
+    def usage(_path):
+        if free is None:
+            raise OSError("statvfs failed")
+        return SimpleNamespace(total=1 << 40, used=0, free=free)
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+
+
+@pytest.mark.parametrize("free", [0, 4096])
+def test_disk_low_stops_ingest(tmp_path, monkeypatch, free):
     _env(tmp_path, monkeypatch)
-    monkeypatch.setattr(derived, "_free_bytes", lambda: 1)
-    with pytest.raises(errors.HomeUnavailable):
+    _disk_free(monkeypatch, free)
+    with pytest.raises(errors.HomeUnavailable, match="磁盘可用空间不足"):
         derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr())
 
 
 def test_unknown_free_space_is_not_reported_as_disk_full(tmp_path, monkeypatch):
-    """`_free_bytes()` 探测失败返回 0 =「未知」：与 sync 同口径放行，不报「不足 50 MB」。"""
+    """探测失败是「未知」：与 sync 同口径放行，不报「不足 50 MB」。"""
     _env(tmp_path, monkeypatch)
-    monkeypatch.setattr(derived, "_free_bytes", lambda: 0)
+    _disk_free(monkeypatch, None)
     assert derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr())["counts"]
 
 
@@ -516,3 +530,129 @@ def test_ingest_translates_sqlite_errors_to_project_errors(tmp_path, monkeypatch
     monkeypatch.setattr(derived, "_candidates", locked)
     with pytest.raises(errors.IndexUnavailable, match="派生识别读写索引失败"):
         derived.ingest(ACCT, CHAT, kinds=("ocr",), ocr=FakeOcr(), asr=FakeAsr())
+
+
+# ---------------------------------------------------------------- `--force` 轮着重做
+
+def _many_images(tmp_path, monkeypatch, n: int) -> list[str]:
+    """`n` 张已导出的图（local_id 从 100 起），返回它们的 msg_key。"""
+    out = _env(tmp_path, monkeypatch, export_image=False, export_voice=False)
+    md5 = hashlib.md5(CHAT.encode()).hexdigest()
+    rows = [_row(100 + i, messages.TYPE_IMAGE, "[图片]") for i in range(n)]
+    with store.open() as con:
+        con.execute("DELETE FROM messages")
+        store.upsert_batch(con, rows)
+        store.upsert_media_refs(con, [(r["msg_key"], "image", f"{i:032x}", None)
+                                      for i, r in enumerate(rows)])
+    for i, r in enumerate(rows):
+        month = dt.datetime.fromtimestamp(r["ts"], dt.timezone.utc).strftime("%Y-%m")
+        p = acct_root(out, ACCT) / md5 / "image" / month / f"{i:032x}.png"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+    return [r["msg_key"] for r in rows]
+
+
+def _redone(since: int) -> set[str]:
+    with store.open() as con:
+        return {r[0] for r in con.execute(
+            "SELECT msg_key FROM derived_text WHERE created_at >= ?", (since,))}
+
+
+def test_force_ingest_works_through_the_backlog_oldest_first(tmp_path, monkeypatch):
+    keys = _many_images(tmp_path, monkeypatch, 201)      # 200 张可重做 + 1 张用户改过的
+    while derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr(), now=1000)["counts"]:
+        pass
+    derived.edit_derived(f"{keys[0]}|ocr", "人工纠正")
+    engine = FakeOcr(text="新结果")
+    for round_no in range(4):
+        derived.ingest(ACCT, CHAT, ocr=engine, asr=FakeAsr(), force=True, now=2000 + round_no)
+    assert len(engine.calls) == len(set(engine.calls)) == 200, "每条恰好重做一次"
+    assert _redone(2000) == set(keys[1:])
+    assert derived.get_derived(f"{keys[0]}|ocr")["text"] == "人工纠正"
+
+
+def test_force_ingest_takes_never_recognised_media_first(tmp_path, monkeypatch):
+    keys = _many_images(tmp_path, monkeypatch, 3)
+    derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr(), limit=2, now=1000)
+    derived.ingest(ACCT, CHAT, ocr=FakeOcr(text="新"), asr=FakeAsr(), force=True, limit=1,
+                   now=2000)
+    assert _redone(2000) == {keys[0]}, "最旧的那张从没识别过，排在已识别的前面"
+
+
+def test_force_ingest_never_redoes_a_row_twice_in_one_run(tmp_path, monkeypatch):
+    """本轮重做过的行识别时间变成现在、排到了后面的页里，翻到时要跳过。"""
+    keys = _many_images(tmp_path, monkeypatch, 30)
+    derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr(), now=500)
+    with store.open() as con:                   # 4 条最早识别、可重做；其余是用户改过的
+        con.executemany("UPDATE derived_text SET created_at=100 WHERE msg_key=?",
+                        [(k,) for k in keys[:4]])
+        con.executemany("UPDATE derived_text SET status='edited' WHERE msg_key=?",
+                        [(k,) for k in keys[4:]])
+    engine = FakeOcr(text="新结果")
+    res = derived.ingest(ACCT, CHAT, ocr=engine, asr=FakeAsr(), force=True, limit=5, now=2000)
+    assert res["counts"] == {"ocr": 4} and len(engine.calls) == 4
+    assert res["skipped"] == {"edited": 26}
+
+
+# ---------------------------------------------------------------- 清单截断要说
+
+def test_derived_listing_reports_the_real_total_under_every_filter(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    denied = "wxid_friend02"
+
+    def insert(con, key: str, chat: str, kind: str, status: str):
+        con.execute(
+            "INSERT INTO derived_text(derivation_id, msg_key, account, chat_id, kind, text,"
+            " engine, status, created_at) VALUES (?,?,?,?,?,'t','e',?,1)",
+            (f"{key}|{kind}", key, ACCT, chat, kind, status))
+
+    def key(chat: str, lid: int) -> str:
+        return messages.row_key(ACCT, hashlib.md5(chat.encode()).hexdigest(), "message_0.db",
+                                lid, T0 + lid)
+
+    with store.open() as con:
+        for i in range(5):
+            insert(con, key(CHAT, 10 + i), CHAT, "ocr", "auto")
+        insert(con, key(CHAT, 20), CHAT, "asr", "auto")
+        insert(con, key(CHAT, 21), CHAT, "ocr", "edited")
+        insert(con, key(denied, 1), denied, "ocr", "auto")
+        insert(con, key(CHAT, 30), CHAT, "ocr", "auto")
+        exclusions.add(con, [(key(CHAT, 30), ACCT, hashlib.md5(CHAT.encode()).hexdigest())])
+
+    def listed(**kw):
+        res = derived.list_derived(ACCT, scope=ReadScope((denied,)), limit=2, **kw)
+        return res["total"], len(res["items"]), res.get("truncated", False)
+
+    assert listed() == (7, 2, True)                             # 拒读与墓碑不计
+    assert listed(chat=CHAT, kind="ocr", status="auto") == (5, 2, True)
+    assert listed(kind="asr") == (1, 1, False)
+    assert "truncated" not in derived.list_derived(ACCT, scope=ReadScope((denied,)), kind="asr")
+
+
+# ---------------------------------------------------------------- 撤回之后：搜不到，数据留着
+
+@pytest.mark.parametrize("recalled_as", messages.SYSTEM_TYPES)
+def test_text_recognised_from_a_recalled_message_is_hidden_but_kept(tmp_path, monkeypatch,
+                                                                    recalled_as):
+    """微信把撤回的那一行就地改成系统消息：此前识别出的文字检索与清单都不再给，按编号仍取得到、照样进备份。"""
+    _env(tmp_path, monkeypatch)
+    derived.ingest(ACCT, CHAT, ocr=FakeOcr(), asr=FakeAsr(), now=1000)
+    img, voice = _keys()
+    derived.edit_derived(f"{img}|ocr", "人工纠正过的字样")
+
+    def visible():
+        return (derived.search_derived("人工纠正过", account=ACCT)["total"],
+                derived.search_derived("字样", account=ACCT)["total"],           # 1–2 字走逐行扫描
+                len(retrieval.search_messages("人工纠正过", account=ACCT)["hits"]),
+                [i["msg_key"] for i in derived.list_derived(ACCT)["items"]],
+                derived.list_derived(ACCT)["total"], derived.list_derived(ACCT, kind="ocr")["total"])
+
+    before = visible()
+    assert before[:3] == (1, 1, 1) and set(before[3]) == {img, voice} and before[4:] == (2, 1)
+    with store.open() as con:
+        store.upsert_batch(con, [_row(1, recalled_as, "对方撤回了一条消息")])
+        con.commit()
+    assert visible() == (0, 0, 0, [voice], 1, 0)
+    assert derived.get_derived(f"{img}|ocr")["text"] == "人工纠正过的字样"
+    rep = retention.export_manual(tmp_path / "backup.json")
+    assert rep.counts["derived_text"] == 1

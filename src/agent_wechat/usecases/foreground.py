@@ -7,14 +7,14 @@
 from __future__ import annotations
 
 import pathlib
-import sqlite3
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from .. import errors, export, reader, store, tasks, vector
+from .. import destroy, errors, store, tasks, vector
 from . import _core
+from . import chat as uc_chat
 from ._core import Degradation, ExportPlan, to_accounts
-from .retrieve import ensure_indexed_account, settle_sync_state
+from .retrieve import ensure_indexed_account
 
 
 @dataclass(frozen=True)
@@ -22,30 +22,18 @@ class ForegroundExport:
     rows: int                                  # 本轮写入的行数
     counts: dict                               # 写完后索引总量（`store.counts`）
     degraded: tuple[Degradation, ...]          # 导出用的 reader 上记下的漂移（spec §6）
+    skipped: int                               # 被排除清单挡下的行数
 
 
-def export_now(plan: ExportPlan, *, progress: Callable[[int], None],
-               on_skipped: Callable[[int], None]) -> ForegroundExport:
+def export_now(plan: ExportPlan, *, progress: Callable[[int], None]) -> ForegroundExport:
     """同步跑一次导出。整个写盘期间占一条 `cli_export` 在飞记录（kind 与后台任务的 `export`
     不同，见 `tasks.claim`）：`purge` 的在飞闸门由此看得见它，有销毁在跑时这里拒绝入场。"""
-    degraded: list[Degradation] = []
-    used: list[reader.MessageReader] = []
-
-    def note_reader(r: reader.MessageReader) -> None:
-        used.append(r)
-        degraded.extend(_core.collect_degradations(r))
     with tasks.claim("cli_export", account=plan.account, chat_id=plan.chat_id):
-        n = export.run_export(plan.account, chat_id=plan.chat_id, full=plan.full,
-                              progress=progress, on_reader=note_reader,
-                              on_skipped=on_skipped)
-        settle_sync_state(plan.account, chat_id=plan.chat_id,
-                          skipped_shards=_core.skipped_shards(used))
-        with store.open() as con:
-            try:
-                counts = store.counts(con)
-            except (sqlite3.Error, OSError) as exc:
-                raise store.index_unavailable(exc) from exc
-    return ForegroundExport(rows=n, counts=counts, degraded=tuple(degraded))
+        res, degraded = uc_chat.run_export_plan(plan, progress=progress)
+        with store.reading() as con:
+            counts = store.counts(con)
+    return ForegroundExport(rows=res.rows, counts=counts, degraded=degraded,
+                            skipped=res.skipped)
 
 
 def build_vectors_now(account: str | None, rebuild: bool, *,
@@ -55,8 +43,8 @@ def build_vectors_now(account: str | None, rebuild: bool, *,
     account = _core.norm_text("account", account)      # 空串不是「全部账号」
     if account:
         ensure_indexed_account(account)
-    elif not store.DB_PATH.exists():
-        raise errors.IndexMissing("本地索引还不存在", hint="先导出聊天记录，再构建向量索引")
+    else:
+        store.require_index(hint="先导出聊天记录，再构建向量索引")
     with tasks.claim("cli_vector", account=account):
         return vector.build_index(accounts=to_accounts(account), rebuild=rebuild,
                                   progress=progress)
@@ -66,7 +54,7 @@ def build_vectors_now(account: str | None, rebuild: bool, *,
 class IndexlessChatPurge:
     """`purge --chat` 在索引库不在时（`purge --index` 之后）的判定与结果。
 
-    活消息一条都没有，删除路线（`plan_chat` / `execute_chat`）又要开索引、会把刚删的 index.db
+    活消息一条都没有，删除路线（`execute_chat`）又要以写方式开索引、会把刚删的 index.db
     连 schema 建回来，所以这一支**不删导出物**，只说清楚还剩什么、清能清的痕迹。"""
     left: tuple[pathlib.Path, ...]     # 仍在盘上的导出物（各账号的会话导出目录 / 总目录页；跨账号授权时含旧布局）
     unknown: tuple[str, ...]           # 判不出还在不在的（附原因）
@@ -74,6 +62,8 @@ class IndexlessChatPurge:
     residue: tuple[str, ...] = ()      # 清痕迹后核查仍在的（只在真的清过时有）
     # 旧布局（`media/<md5>/`，归属不明）里本会话的目录——**不在本次授权范围内**，只提示、不算阻塞
     legacy: tuple[pathlib.Path, ...] = ()
+    # 真的清过时是这一次记下的销毁时刻（写完重读），否则（预览、被导出物挡住）是上一次的；None = 没有
+    destroyed_at: int | None = None
 
     @property
     def blocked(self) -> bool:
@@ -87,25 +77,30 @@ class IndexlessChatPurge:
 
 def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
                              cross_account: bool = False) -> IndexlessChatPurge:
-    """判据全走 purge 的那一份（`chat_export_dir` / `name_there` / `index_page_listing`）：
+    """判据与 `purge` 同一份（`chat_export_dir` / `index_page_listing` 与 `destroy.name_there`）：
     不跟随符号链接、不把 EACCES 吞成「不在」，入口不另写一套存活判据。
 
     只看**被选账号**（`targets` 的账号）的导出物；旧布局目录（归属不明）仅 `cross_account`
     （= `--all-accounts`）才算在内，否则放进 `legacy` 提示。
 
-    `apply` 且导出物都不在时，清掉任务注册表与翻页提示缓存里指名该会话的条目（USAGE「按会话
-    销毁」承诺的两处痕迹；都不开索引，过与有索引时同一道在飞任务闸门），再按 `verify_chat`
-    的口径重读一遍：`forget_chat_traces` 失败不抛，不核查就等于对着残留报成功。"""
+    `apply` 且导出物都不在时，记下销毁时刻（此后那之前的消息不再导入），清掉任务注册表与翻页
+    提示缓存里指名该会话的条目（USAGE「按会话销毁」承诺的两处痕迹；都不开索引，过与有索引时
+    同一道在飞任务闸门），再按 `verify_chat` 的口径重读一遍：`forget_chat_traces` 失败不抛，
+    不核查就等于对着残留报成功。"""
     from .. import purge      # 惰性：只有这一支要它，别让每个 usecases 使用者都载入销毁模块
     targets = list(targets)
     chat_ids = [t["chat_id"] for t in targets]
     accounts = {t["account"] for t in targets}
     left: list[pathlib.Path] = []
     unknown: list[str] = []
+    try:
+        purge.check_export_root()
+    except errors.PurgeRefused as exc:
+        unknown.append(str(exc))
     for t in targets:
         d = purge.chat_export_dir(t["account"], t["chat_id"])
         try:
-            if purge.name_there(d):
+            if destroy.name_there(d):
                 left.append(d)
         except OSError as exc:
             unknown.append(f"{d}（{exc}）")
@@ -135,9 +130,7 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
     res = IndexlessChatPurge(left=tuple(dict.fromkeys(left)),
                              unknown=tuple(dict.fromkeys(unknown)), applied=apply,
                              legacy=tuple(legacy))
-    if not apply or res.blocked:
-        return res
-    purge.forget_chat_traces_gated(chat_ids, accounts)
-    return IndexlessChatPurge(left=res.left, unknown=res.unknown, applied=True,
-                              residue=tuple(purge.chat_trace_residue(chat_ids, accounts)),
-                              legacy=res.legacy)
+    if apply and not res.blocked:
+        purge.forget_chat_traces_gated(chat_ids, accounts, targets=targets)
+        res = replace(res, residue=tuple(purge.chat_trace_residue(chat_ids, accounts)))
+    return replace(res, destroyed_at=purge.chat_destroyed_at(targets))

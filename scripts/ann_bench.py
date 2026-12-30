@@ -84,6 +84,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 import numpy as np  # noqa: E402
 
 from agent_wechat import messages, private, store, vector  # noqa: E402
+from agent_wechat.scope import UNRESTRICTED  # noqa: E402
 
 D = vector.DIM
 SYN_ACCT = "bench_acct"
@@ -259,7 +260,7 @@ def main() -> int:
                         qb = q.tobytes()
                         t = time.perf_counter()
                         rows, _ = vector._exact_candidates(con, qb, k, account=acct, chat_id=None,
-                                                           exclude_chats=())
+                                                           scope=UNRESTRICTED)
                         exact_lat[k].append(time.perf_counter() - t)
                         exact[k].append([r[0] for r in rows])
                 out["queries"] = len(queries)
@@ -285,7 +286,7 @@ def main() -> int:
                             t = time.perf_counter()
                             rows, _ = vector._ann_candidates(con, vector.AnnSet(view), q,
                                                              q.tobytes(), k, account=acct,
-                                                             exclude_chats=())
+                                                             scope=UNRESTRICTED)
                             lat[k].append(time.perf_counter() - t)
                             got = {r[0] for r in rows[:top]}
                             want = set(exact[k][qi][:top])

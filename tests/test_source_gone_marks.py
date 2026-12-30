@@ -42,10 +42,10 @@ def _without(rows: list[tuple], *drop: int) -> list[tuple]:
 
 def test_a_row_deleted_inside_the_audited_window_is_marked(tmp_path, monkeypatch):
     wx_root, _ = _base(tmp_path, monkeypatch, _rows(6))
-    assert export.run_export(ACCT, audit_rows=10) == 6
+    assert export.run_export(ACCT, audit_rows=10).rows == 6
     build_shard(wx_root, ACCT, SHARD, {FRIEND: _without(_rows(6), 3)}, [FRIEND])
     before = int(time.time())
-    assert export.run_export(ACCT, audit_rows=10) == 0
+    assert export.run_export(ACCT, audit_rows=10).rows == 0
     with store.open() as con:
         assert _marks(con) == {3}
         first = con.execute("SELECT source_gone_at FROM messages WHERE msg_key=?",
@@ -63,7 +63,7 @@ def test_a_row_deleted_inside_the_audited_window_is_marked(tmp_path, monkeypatch
 def test_rows_outside_the_audited_window_are_not_marked(tmp_path, monkeypatch):
     """回看每轮只读一段：删在段外的行这一轮不标，等游标走到那一段才标。"""
     wx_root, _ = _base(tmp_path, monkeypatch, _rows(6))
-    assert export.run_export(ACCT, audit_rows=2) == 6          # 游标 → 2
+    assert export.run_export(ACCT, audit_rows=2).rows == 6          # 游标 → 2
     build_shard(wx_root, ACCT, SHARD, {FRIEND: _without(_rows(6), 1, 5)}, [FRIEND])
 
     export.run_export(ACCT, audit_rows=2)                      # 读 3、4：区间 (2, 4]
@@ -97,7 +97,7 @@ def test_unreadable_missing_or_tableless_shards_mark_nothing(tmp_path, monkeypat
     wx_root, _ = _base(tmp_path, monkeypatch, _rows(2))
     build_shard(wx_root, ACCT, "message_1.db",
                 {FRIEND: [(1, 1, 1, T0 - 1, "分片一", 0)]}, [FRIEND])
-    assert export.run_export(ACCT, audit_rows=10) == 3
+    assert export.run_export(ACCT, audit_rows=10).rows == 3
     build_shard(wx_root, ACCT, SHARD, {FRIEND: _without(_rows(2), 1)}, [FRIEND])
     bad = wx_root / ACCT / "db_storage" / "message" / "message_1.db"
 
@@ -105,9 +105,8 @@ def test_unreadable_missing_or_tableless_shards_mark_nothing(tmp_path, monkeypat
     for suf in ("", "-wal", "-shm"):
         pathlib.Path(str(bad) + suf).unlink(missing_ok=True)
     bad.write_bytes(b"not a database")
-    seen: list = []
-    export.run_export(ACCT, audit_rows=10, on_reader=seen.append)
-    assert [rel for rel, _ in seen[0].skipped_shards] == ["message/message_1.db"]
+    res = export.run_export(ACCT, audit_rows=10)
+    assert [rel for rel, _ in res.skipped_shards] == ["message/message_1.db"]
     with store.open() as con:
         assert _marks(con) == {1}, "好分片里的删除照标"
         assert _marks(con, "message_1.db") == set()
@@ -138,7 +137,7 @@ def test_a_shard_that_fails_midway_discards_its_marks(tmp_path, monkeypatch):
     build_shard(wx_root, ACCT, SHARD, {FRIEND: _rows(3), other: other_rows}, [FRIEND])
     build_shard(wx_root, ACCT, "message_1.db",
                 {FRIEND: [(1, 1, 1, T0 - 1, "分片一", 0)]}, [FRIEND])
-    assert export.run_export(ACCT, audit_rows=10) == 5
+    assert export.run_export(ACCT, audit_rows=10).rows == 5
     build_shard(wx_root, ACCT, SHARD, {FRIEND: _without(_rows(3), 2), other: other_rows},
                 [FRIEND])
 
@@ -204,11 +203,56 @@ def test_a_recreated_table_marks_the_old_generation_only(tmp_path, monkeypatch):
     build_shard(wx_root, ACCT, SHARD,
                 {FRIEND: [(1, 1, 1, T0 + 101, "二代一", 0), (2, 1, 1, T0 + 102, "二代二", 0)]},
                 [FRIEND])
-    assert export.run_export(ACCT) == 2
+    assert export.run_export(ACCT).rows == 2
     with store.open() as con:
         got = {(r[0], r[1]) for r in con.execute(
             "SELECT ts, source_gone_at IS NOT NULL FROM messages")}
     assert got == {(T0 + 1, 1), (T0 + 2, 1), (T0 + 3, 1), (T0 + 101, 0), (T0 + 102, 0)}
+
+
+# ---------------------------------------------------------------- full 清掉水位线之后，表尾之外照样核对
+
+@pytest.mark.parametrize(("keep", "gone"), [(3, {4, 5, 6}), (0, {1, 2, 3, 4, 5, 6})],
+                         ids=["newest_three", "emptied"])
+def test_full_export_marks_rows_deleted_past_the_new_table_tail(tmp_path, monkeypatch, keep, gone):
+    """删掉的是最新几条（或整段清空）：它们的编号大于快照表尾，`full` 又清掉了水位线。"""
+    wx_root, _ = _base(tmp_path, monkeypatch, _rows(6))
+    assert export.run_export(ACCT).rows == 6
+    build_shard(wx_root, ACCT, SHARD, {FRIEND: _rows(6)[:keep]}, [FRIEND])
+    export.run_export(ACCT, full=True)
+    with store.open() as con:
+        assert _marks(con) == gone
+
+
+def test_a_rebuild_whose_first_read_fails_midway_is_marked_by_the_next_round(tmp_path, monkeypatch):
+    """识别出表重建时水位线当场清掉并提交，标记要等分片读完才落库：读到一半失败，下一轮看到的是
+    没有水位线的会话，旧一代里编号大于新表尾的行也得补标。"""
+    wx_root, _ = _base(tmp_path, monkeypatch, _rows(5))
+    assert export.run_export(ACCT).rows == 5
+    build_shard(wx_root, ACCT, SHARD,
+                {FRIEND: [(1, 1, 1, T0 + 101, "二代一", 0), (2, 1, 1, T0 + 102, "二代二", 0)]},
+                [FRIEND])
+    real = reader.MessageReader._batched
+    torn = {"fired": False}
+
+    def failing(self, *a, **kw):
+        torn["fired"] = True
+        raise errors.SourceUnreadable("模拟读到一半页校验失败")
+        yield                                                    # pragma: no cover
+
+    monkeypatch.setattr(reader.MessageReader, "_batched", failing)
+    with pytest.raises(errors.SourceUnreadable):                 # 唯一的分片失败：整趟报错
+        export.run_export(ACCT)
+    assert torn["fired"]
+    with store.open() as con:
+        assert _marks(con) == set(), "失败的分片整批不落"
+
+    monkeypatch.setattr(reader.MessageReader, "_batched", real)
+    export.run_export(ACCT)
+    with store.open() as con:
+        got = {(r[0], r[1]) for r in con.execute(
+            "SELECT ts, source_gone_at IS NOT NULL FROM messages")}
+    assert got == {(T0 + i, 1) for i in range(1, 6)} | {(T0 + 101, 0), (T0 + 102, 0)}
 
 
 # ---------------------------------------------------------------- 迁移

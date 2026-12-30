@@ -60,6 +60,8 @@ class _DriftingReader:
 def test_roster_refresh_with_drift_writes_names_but_keeps_it_stale():
     """修前：漂移下的不完整名册连同新时间戳一起写进去，此后 900 秒内每次查询都走早退分支，
     降级说明不再出现。修后：名册照写（有总比没有好），但不盖时间戳——下次查询重刷、再报一次。"""
+    with store.open():
+        pass
     rdr = _DriftingReader(drift=True)
     ctx = SimpleNamespace(account=ACCT, reader=rdr)
     _core._refresh_roster(ctx)
@@ -72,6 +74,8 @@ def test_roster_refresh_with_drift_writes_names_but_keeps_it_stale():
 
 
 def test_roster_refresh_without_drift_still_stamps():
+    with store.open():
+        pass
     rdr = _DriftingReader(drift=False)
     ctx = SimpleNamespace(account=ACCT, reader=rdr)
     _core._refresh_roster(ctx)
@@ -84,6 +88,8 @@ def test_roster_refresh_without_drift_still_stamps():
 def test_roster_refresh_counts_a_drift_recorded_before_this_call():
     """同一 reader 上之前已记过的 roster 漂移，`_check` 重抛时 `_record_drift` 不再追加——
     判据若只看「条数涨没涨」，第二次刷新会把时间戳盖上。"""
+    with store.open():
+        pass
     rdr = _DriftingReader(drift=False)
     rdr._drift.append(errors.SchemaDrift("roster", "contact/contact.db", "name2id"))
     _core._refresh_roster(SimpleNamespace(account=ACCT, reader=rdr))

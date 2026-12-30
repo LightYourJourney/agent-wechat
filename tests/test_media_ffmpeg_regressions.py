@@ -4,13 +4,18 @@
 """
 from __future__ import annotations
 
+import hashlib
+import os
+import subprocess
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 import test_media as tm
 import test_media_moments_regressions as r8
-from agent_wechat import media
+from agent_wechat import media, private
 from helpers import acct_root
 
 _REAL_FIND_FFMPEG = media._find_ffmpeg     # `make_media_tree` 会把它钉成 None，这里留一份原函数
@@ -205,3 +210,134 @@ def test_decoder_probe_failure_keeps_trying_conversion(monkeypatch):
     monkeypatch.setattr(media, "_ffmpeg_cache", False)
     monkeypatch.setattr(media.subprocess, "run", fake_run)
     assert media._find_ffmpeg() == media.FFMPEG_CANDIDATES[0]
+
+
+# ---------------------------------------------------------------- 没下完的 wxgf：dat 变新就重导
+
+def _wxgf_tree(tmp_path, monkeypatch):
+    """`make_media_tree` 里的 `c0de.dat` 换成半截的 wxgf；返回 (导出函数, dat, 产物目录, 补完函数)。"""
+    root, account, cm = tm.make_media_tree(tmp_path, monkeypatch)
+    dat = private.XWECHAT_FILES / account / "msg/attach" / cm / "2026-09" / "Img" / "c0de.dat"
+    aes = hashlib.md5(("999999" + private.bare_wxid(account)).encode()).hexdigest()[:16].encode()
+
+    def write(stream: bytes) -> None:
+        dat.write_bytes(tm.build_v2_dat(b"wxgf\x00\x00\x00\x01" + stream, b"\x22" * 20,
+                                        aes, tm.FAKE_XOR))
+
+    write(b"\x11" * 16)
+    out = root / "home" / "media"
+
+    def export():
+        return media.export_media(account, ["chatA@chatroom"], kinds=["image"],
+                                  months=["2026-09"], out_dir=out).image
+
+    def complete(newer_than) -> None:
+        write(b"\x11" * 400)
+        t = newer_than.stat().st_mtime_ns + 10**9       # 显式给时间：不赌文件系统的时间粒度
+        os.utime(dat, ns=(t, t))
+
+    return export, acct_root(out, account) / cm / "image" / "2026-09", complete
+
+
+def _truncation_tolerant_ffmpeg(monkeypatch):
+    """像真 ffmpeg 一样：半截的 HEVC 流照样返回 0、stderr 为空，只是画面不全（这里用长度代表）。"""
+    def run(argv, **kw):
+        jpeg = b"\xff\xd8\xff" + str(len(kw["input"])).encode() + b"\xff\xd9"
+        return SimpleNamespace(returncode=0, stdout=jpeg, stderr=b"")
+    monkeypatch.setattr(media, "_find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(media, "subprocess", SimpleNamespace(
+        run=run, TimeoutExpired=subprocess.TimeoutExpired))
+
+
+def test_a_wxgf_exported_half_downloaded_is_redone_once_the_dat_is_newer(tmp_path, monkeypatch):
+    """残图会落盘并计成功；微信下完之后 dat 比产物新，不带 `--force` 重跑就得换成完整的。"""
+    export, images, complete = _wxgf_tree(tmp_path, monkeypatch)
+    _truncation_tolerant_ffmpeg(monkeypatch)
+    assert export().ok == 2
+    half = (images / "c0de.jpg").read_bytes()
+
+    rep = export()
+    assert (rep.ok, rep.skipped) == (0, 2), rep          # 正对照：没变过的 dat 照旧跳过
+
+    complete(images / "c0de.jpg")
+    rep = export()
+    assert (rep.ok, rep.skipped) == (1, 1), rep
+    assert (images / "c0de.jpg").read_bytes() != half
+
+
+def test_a_half_stored_wxgf_container_is_rewritten_once_the_dat_is_newer(tmp_path, monkeypatch):
+    """转不了 JPEG 时存的是原容器：它同样可能是半截的，dat 变新后要重写。"""
+    export, images, complete = _wxgf_tree(tmp_path, monkeypatch)     # 夹具钉成无 ffmpeg
+    assert export().ok == 2
+    half = (images / "c0de.wxgf").read_bytes()
+    assert export().skipped == 2
+
+    complete(images / "c0de.wxgf")
+    rep = export()
+    assert (rep.ok, rep.skipped) == (1, 1), rep
+    assert len((images / "c0de.wxgf").read_bytes()) > len(half)
+
+
+@pytest.mark.parametrize("ext", ["jpg", "wxgf"])
+def test_a_dat_completed_while_it_was_being_exported_is_redone_next_round(tmp_path, monkeypatch, ext):
+    """读完 dat 之后、写出产物之前微信把它下完：产物里是半截的内容，时间却比 dat 新，
+    修前以后每一轮都当成已导出跳过。"""
+    export, images, complete = _wxgf_tree(tmp_path, monkeypatch)
+    dat = next(private.XWECHAT_FILES.rglob("c0de.dat"))
+    past = time.time_ns() - 60 * 10**9
+    os.utime(dat, ns=(past, past))
+    raced = []
+
+    def finish_download() -> None:
+        if not raced:
+            raced.append(dat.stat().st_size)
+            complete(dat)
+            os.utime(dat, ns=(past + 10**9, past + 10**9))   # 比读之前晚，仍早于随后写出的产物
+
+    if ext == "jpg":
+        _truncation_tolerant_ffmpeg(monkeypatch)
+        convert = media.subprocess.run
+        monkeypatch.setattr(media.subprocess, "run",
+                            lambda argv, **kw: (finish_download(), convert(argv, **kw))[1])
+    else:
+        save = media.save_artifact
+
+        def racing_save(out_root, rel_dir, kind, mon, stem, ext, data):
+            if stem == "c0de":
+                finish_download()
+            return save(out_root, rel_dir, kind, mon, stem, ext, data)
+        monkeypatch.setattr(media, "save_artifact", racing_save)
+
+    assert export().ok == 2
+    assert raced and dat.stat().st_size > raced[0]           # 夹具自证：dat 确实在半途变长了
+    assert dat.stat().st_mtime_ns == past + 10**9            # 改的是产物的时间，微信的文件一个字节都不动
+    half = (images / f"c0de.{ext}").read_bytes()
+
+    rep = export()
+    assert (rep.ok, rep.skipped) == (1, 1), rep
+    assert (images / f"c0de.{ext}").read_bytes() != half
+    rep = export()
+    assert (rep.ok, rep.skipped) == (0, 2), rep              # 换成完整的之后不再重导
+
+
+# ---------------------------------------------------------------- 探测进行中，别的线程不许读到「没有」
+
+def test_a_second_thread_never_sees_ffmpeg_missing_while_it_is_being_probed(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def run(argv, **kw):
+        if threading.current_thread().name == "first-probe":
+            entered.set()
+            release.wait(5)
+        return SimpleNamespace(returncode=0, stdout=b" V..... hevc", stderr=b"")
+    monkeypatch.setattr(media, "_ffmpeg_cache", False)
+    monkeypatch.setattr(media, "subprocess", SimpleNamespace(
+        run=run, TimeoutExpired=subprocess.TimeoutExpired))
+    first = threading.Thread(target=media._find_ffmpeg, name="first-probe")
+    first.start()
+    try:
+        assert entered.wait(5)
+        assert media._find_ffmpeg() == media.FFMPEG_CANDIDATES[0]
+    finally:
+        release.set()
+        first.join(5)

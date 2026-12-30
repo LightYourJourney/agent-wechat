@@ -5,8 +5,8 @@
 ——枚举产物目录与查索引库是用例层（`usecases.chat_index`）的事，本层只吃
 `ChatIndexEntry`、只吐字符串。
 
-**链接一律相对路径**（`{chat_md5}/chat/index.html`）：索引页与各会话产物同在 `{--out}`
-这一棵树下（`{--out}/index.html` 与 `{--out}/{chat_md5}/chat/…`），整棵树拷到别处/别的
+**链接一律相对路径**（`{chat_md5}/chat/index.html`）：索引页与各会话产物同在 `{--out}/<账号目录>`
+这一棵树下（其中的 `index.html` 与 `{chat_md5}/chat/…`），整棵树拷到别处/别的
 机器之后链接照常成立。页面上因此**不出现绝对路径**（也没有 `file://`）。
 
 **所有文本走 `_esc`**：`label` 来自索引库的 `chat_id` 列、`chat_md5` 来自目录名 —— 与
@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from . import chat_text
+from . import artifacts, chat_text
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -43,7 +43,7 @@ a.md{margin-left:8px;color:#576b95;font-size:12px}"""
 
 @dataclass(frozen=True)
 class ChatIndexEntry:
-    """一行：一个**已导出**的会话。`chat_md5` 是产物目录名（`{out}/{chat_md5}/chat/`）。"""
+    """一行：一个**已导出**的会话。`chat_md5` 是产物目录名（`{out}/<账号目录>/{chat_md5}/chat/`）。"""
 
     chat_md5: str
     chat_id: str            # 索引库里的会话 id；`""` = 索引里没有它（`messages` 那时为 None）
@@ -95,7 +95,7 @@ def render(entries: Sequence[ChatIndexEntry]) -> str:
     return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
             f"{chat_text.CSP_META}"
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            "<title>会话导出索引</title><style>" + _CSS + "</style></head><body>"
+            f"<title>{artifacts.CHAT_INDEX_TITLE}</title><style>" + _CSS + "</style></head><body>"
             f'<div class="notice">共 <b>{len(rows)}</b> 个会话；'
             "链接都是相对路径，整棵产物目录可以搬走。</div>"
             f'<ul class="chats">{"".join(rows)}</ul></body></html>')

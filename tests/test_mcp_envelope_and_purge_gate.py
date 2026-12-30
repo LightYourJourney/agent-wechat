@@ -10,8 +10,8 @@ import types
 
 import pytest
 
-from agent_wechat import (appmsg, bootstrap, cli, errors, keys, private, purge, reader, store,
-                          sync, tasks, vector, webui)
+from agent_wechat import (appmsg, bootstrap, cli, errors, keys, private, purge, shard_hints, store,
+                          strictfs, sync, tasks, vector, webui)
 
 
 def _redirect(home: pathlib.Path, monkeypatch) -> pathlib.Path:
@@ -42,6 +42,39 @@ def test_mcp_validation_errors_use_the_project_envelope():
 def test_mcp_missing_required_argument_is_named():
     payload = json.loads(_call("get_recent_messages", {}).content[0].text)
     assert payload["error"] == "参数不合法：contact：缺少必填参数"
+
+
+@pytest.mark.parametrize("name, args, bad", [
+    ("export_full_history", {"chat": "张三"}, "chat"),
+    ("build_vector_index", {"acount": "x", "rebuild": True}, "acount"),
+])
+def test_mcp_unknown_argument_is_refused_before_the_use_case(monkeypatch, name, args, bad):
+    """参数名写错被静默丢掉时，范围随之扩大：导出变成全部会话、重建变成全部账号。"""
+    calls = _spy_wide_usecases(monkeypatch)
+    payload = json.loads(_call(name, args).content[0].text)
+    assert payload["error"] == f"参数不合法：{bad}：不认识的参数"
+    assert "account" in payload["hint"]
+    assert calls == []
+
+
+def test_mcp_every_unknown_argument_is_listed_and_known_ones_reach_the_use_case(monkeypatch):
+    calls = _spy_wide_usecases(monkeypatch)
+    payload = json.loads(_call("build_vector_index", {"acount": "x", "force": True}).content[0].text)
+    assert payload["error"] == "参数不合法：acount：不认识的参数；force：不认识的参数"
+    assert payload["hint"].endswith("rebuild、account")
+    assert calls == []
+    _call("build_vector_index", {"account": "x", "rebuild": True})          # 正对照
+    _call("export_full_history", {"contact": "张三"})
+    assert [c[0] for c in calls] == ["build_vector_index", "export_history"]
+
+
+def _spy_wide_usecases(monkeypatch) -> list:
+    from agent_wechat import usecases
+    calls: list = []
+    for name in ("build_vector_index", "export_history"):
+        monkeypatch.setattr(usecases, name,
+                            lambda *a, _n=name, **k: (calls.append((_n, a, k)), {})[1])
+    return calls
 
 
 def test_mcp_unknown_tool_still_raises():
@@ -128,39 +161,42 @@ def test_status_has_no_csrf_field(monkeypatch):
 
 # ---------- 翻页提示：计数不归零 ----------
 
-_SIG = ("/x/message_0.db", 1, 2, 3)
+_SHARD = pathlib.Path("/x/message_0.db")      # 不存在的分片：签名稳定，读盘时不会被读回来
+
+
+def _learn(hints, md5: str, below: float) -> None:
+    """记一条提示而不读盘（`before=inf` 不读）。"""
+    hints.learn(hints.look(_SHARD, md5, float("inf")), below)
 
 
 def test_forget_on_a_missing_file_writes_a_fresh_epoch():
     """文件不在时也落一个新计数：否则「不在」= 0，与常驻进程记着的初始 0 相等。"""
     private.HOME_DIR.mkdir(parents=True)
-    reader.forget_hints(["a" * 32])
-    data = json.loads(reader.hints_path().read_text())
+    shard_hints.ShardHints().forget(["a" * 32])
+    data = json.loads(shard_hints.path().read_text())
     assert data["entries"] == [] and data["epoch"] > 10**15
 
 
 def test_unsaved_entries_of_a_purged_chat_are_not_written_back_when_no_file_existed():
     private.HOME_DIR.mkdir(parents=True)
     victim = "b" * 32
-    reader._empty_before[(_SIG, victim)] = 5          # 常驻进程学到、还没存盘（记着计数 0）
-    # 另一个进程 purge --chat：模拟为只动文件、不动本进程内存
-    saved = dict(reader._empty_before)
-    reader.forget_hints([victim])
-    reader._empty_before.update(saved)
-    reader._hints_epoch = None                        # 本进程从没见过文件：记的是 0
-    reader._save_hints()
-    assert victim not in reader.hints_path().read_text()
-    assert (_SIG, victim) not in reader._empty_before
+    resident = shard_hints.ShardHints()
+    _learn(resident, victim, 5)          # 常驻进程学到、还没存盘（从没见过文件：记的计数是 0）
+    shard_hints.ShardHints().forget([victim])         # 另一个进程 purge --chat
+    resident.flush()
+    assert victim not in shard_hints.path().read_text()
+    assert not resident.look(_SHARD, victim, 0).empty
 
 
 def test_save_hints_on_a_malformed_file_drops_unsaved_and_resets():
     private.HOME_DIR.mkdir(parents=True)
-    reader.hints_path().write_text("{ broken")
-    reader._empty_before[(_SIG, "c" * 32)] = 5
-    reader._save_hints()
-    data = json.loads(reader.hints_path().read_text())
+    shard_hints.path().write_text("{ broken")
+    hints = shard_hints.ShardHints()
+    _learn(hints, "c" * 32, 5)
+    hints.flush()
+    data = json.loads(shard_hints.path().read_text())
     assert data["entries"] == [] and data["epoch"] > 10**15
-    assert not reader._empty_before
+    assert not hints.look(_SHARD, "c" * 32, 0).empty
 
 
 # ---------- purge --all：先改名再删；遗留目录 ----------
@@ -278,36 +314,39 @@ def _tomb_db(tmp_path):
 
 
 def test_tombstone_filter_prefilters_by_chat(tmp_path):
-    from agent_wechat import search
+    from agent_wechat import readable
     con = _tomb_db(tmp_path)
-    assert search.tombstone_filter(con, "acct") == []
+    assert readable.tombstones(con, "acct") == ""
     md5 = "0" * 31 + "a"
     con.execute("INSERT INTO exclusions.excluded VALUES ('k', 'acct', ?, 0)", (md5,))
-    [cond] = search.tombstone_filter(con, "acct")
+    cond = readable.tombstones(con, "acct")
     assert cond.startswith(f"(m.chat_md5 NOT IN ('{md5}') OR NOT EXISTS")
 
 
 def test_tombstone_filter_falls_back_for_odd_md5s(tmp_path):
-    from agent_wechat import search
+    from agent_wechat import readable
     con = _tomb_db(tmp_path)
     con.execute("INSERT INTO exclusions.excluded VALUES ('k', 'acct', 'x'' OR 1=1 --', 0)")
-    assert search.tombstone_filter(con, "acct") == [search.not_tombstoned("m")]
+    assert readable.tombstones(con, "acct") == readable.not_tombstoned("m")
 
 
 def test_derived_search_translates_a_broken_exclusions_probe(monkeypatch):
     import sqlite3
 
-    from agent_wechat import derived, search
+    from agent_wechat import derived, readable
     private.HOME_DIR.mkdir(parents=True)
     with store.open():
         pass
+    hit = []
 
     def boom(*_a, **_kw):
+        hit.append(True)
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(search, "tombstone_filter", boom)
+    monkeypatch.setattr(readable, "tombstones", boom)
     with pytest.raises(errors.IndexUnavailable):
         derived.search_derived("hello", account="acct")
+    assert hit
 
 
 def test_an_index_without_tables_is_index_missing():
@@ -340,10 +379,11 @@ def test_frontend_takes_the_token_on_hashchange_and_tolerates_storage_errors():
 def test_hints_are_not_written_into_the_wechat_container(monkeypatch):
     private.HOME_DIR.mkdir(parents=True)
     monkeypatch.setattr(private, "_write_gate_refuses", lambda _p: True)
-    reader._empty_before[(_SIG, "d" * 32)] = 5
-    reader._save_hints()
-    reader.forget_hints(["d" * 32])
-    assert not reader.hints_path().exists() and not reader.hints_lock_file().exists()
+    hints = shard_hints.ShardHints()
+    _learn(hints, "d" * 32, 5)
+    hints.flush()
+    hints.forget(["d" * 32])
+    assert not shard_hints.path().exists() and not shard_hints.lock_path().exists()
 
 
 def test_flush_unsaved_does_not_recreate_a_purged_home(tmp_path, monkeypatch):
@@ -351,21 +391,21 @@ def test_flush_unsaved_does_not_recreate_a_purged_home(tmp_path, monkeypatch):
     home.mkdir()
     tasks.TASKS_FILE.write_text("{}")
     monkeypatch.setitem(tasks._unsaved, "t1", {"status": "done"})
-    real_exists = pathlib.Path.exists
+    real_exists = strictfs.exists
     calls = {"n": 0}
 
-    def racy_exists(self):
+    def racy_exists(p):
         # 锁外那次看到还在，随即 purge --all 删掉整个目录
-        if self == tasks.TASKS_FILE and calls["n"] == 0:
+        if p == tasks.TASKS_FILE and calls["n"] == 0:
             calls["n"] += 1
             import shutil
             shutil.rmtree(home)
             return True
-        return real_exists(self)
+        return real_exists(p)
 
-    monkeypatch.setattr(pathlib.Path, "exists", racy_exists)
+    monkeypatch.setattr(strictfs, "exists", racy_exists)
     tasks.flush_unsaved()
-    assert not real_exists(home), "补写不许把 purge 掉的数据目录建回来"
+    assert calls["n"] == 1 and not home.exists(), "补写不许把 purge 掉的数据目录建回来"
 
 
 def test_a_symlink_to_a_system_dir_is_not_reported_as_the_system_dir(tmp_path):

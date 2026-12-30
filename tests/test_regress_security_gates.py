@@ -20,7 +20,9 @@ from agent_wechat import (
     chat_text,
     cli,
     derived,
+    destroy,
     errors,
+    exclusions,
     mcp_server,
     messages,
     private,
@@ -93,20 +95,20 @@ def test_purge_escapes_roots_rejects_symlinked_root_to_outside_or_sibling(tmp_pa
     media_link = home / "media"
     media_link.symlink_to(outside)
     # 根本身是指向外部目录的符号链接：绝不可把它的 resolve 目标加入合法根集合
-    assert purge._escapes_roots(media_link, (media_link,)) is True
+    assert destroy._escapes_roots(media_link, (media_link,)) is True
 
     # 具名目录内的软链指向同 HOME 下的保留目录：必须判为逃逸
     real_tmp = home / "tmp"
     real_tmp.mkdir()
     cross = real_tmp / "leak"
     cross.symlink_to(kept)
-    assert purge._escapes_roots(cross, (real_tmp,)) is True
+    assert destroy._escapes_roots(cross, (real_tmp,)) is True
     # 同一子树内部链接放行
     inner = real_tmp / "sub"
     inner.mkdir()
     ok_link = real_tmp / "ok"
     ok_link.symlink_to(inner)
-    assert purge._escapes_roots(ok_link, (real_tmp,)) is False
+    assert destroy._escapes_roots(ok_link, (real_tmp,)) is False
 
 
 def test_purge_all_with_tasks_claim_does_not_recreate_home_dir(tmp_path, monkeypatch):
@@ -139,6 +141,8 @@ def test_purge_verify_chat_ignores_fresh_message_arrived_after_tombstone(tmp_pat
 
     with store.open() as con:
         store.upsert_batch(con, [_row("acct", "bob", 1, "旧消息", ts=1_700_000_001)])
+    # 销毁时刻落在两条消息之间
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 1_700_000_005))
     p = purge.plan_chat([{"account": "acct", "chat_id": "bob"}])
     purge.execute_chat(p)
 
@@ -159,7 +163,7 @@ def test_purge_tree_entries_fail_closed_on_unreadable_subdir(tmp_path):
     sub.chmod(0o000)
     try:
         with pytest.raises(OSError):
-            purge._tree_entries(root)
+            destroy._tree_entries(root)
     finally:
         sub.chmod(0o700)
 
@@ -236,7 +240,7 @@ def test_search_falls_back_to_like_on_broken_fts_for_long_query(tmp_path, monkey
     try:
         con.execute("DROP TABLE messages_fts")
         con.commit()
-        monkeypatch.setattr(store, "open", lambda: contextlib.nullcontext(con))
+        monkeypatch.setattr(store, "open", lambda *a: contextlib.nullcontext(con))
         res = search.search("会议纪要", account="acct")
         assert res["mode"] == "like"
         assert res["total"] == 1
@@ -359,23 +363,24 @@ def test_errors_redact_handles_truncated_key_and_url_tokens():
     assert "TOPSECRET" not in out
 
 
-def test_account_cached_pid_does_not_cache_none(monkeypatch):
+def test_account_cached_pids_does_not_cache_empty(monkeypatch):
     calls = {"n": 0}
 
     def fake_pid():
         calls["n"] += 1
-        return None if calls["n"] == 1 else 4321
+        return () if calls["n"] == 1 else (4321,)
 
     monkeypatch.setattr(account, "_pid_cache", None)
-    monkeypatch.setattr(account, "wechat_pid", fake_pid)
-    assert account._cached_pid() is None
-    assert account._cached_pid() == 4321
+    monkeypatch.setattr(account, "wechat_pids", fake_pid)
+    assert account._cached_pids() == ()
+    assert account._cached_pids() == (4321,)
     assert calls["n"] == 2
 
 
 def test_sync_launchd_plist_escapes_xml_special_chars(tmp_path, monkeypatch):
     odd = tmp_path / "a&b<c>"
     monkeypatch.setattr(private, "HOME_DIR", odd)
+    monkeypatch.setattr(account, "resolve_account", lambda a: a)     # 只看转义，不管账号在不在
     xml_text = sync.launchd_plist(account="acct&1<2>", interval_minutes=15)
     parsed = plistlib.loads(xml_text.encode("utf-8"))
     assert parsed["ProgramArguments"][-1] == "acct&1<2>"

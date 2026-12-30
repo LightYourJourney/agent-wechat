@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from agent_wechat import cli, errors, purge, store, tasks
+from agent_wechat import cli, errors, purge, store, sync, tasks
 
 from test_cli import ACCT, _isolate
 from test_purge_dir_gates import _seed_no_index
@@ -123,6 +123,34 @@ def test_unreadable_by_permission_is_the_same_refusal(home):
             tasks.running(strict=True)
     finally:
         (home / "tasks.json").chmod(0o600)
+
+
+@pytest.mark.parametrize("target", ["tasks.json", "gone"], ids=["locked", "dangling"])
+def test_a_quarantine_that_is_a_dead_link_still_refuses(home, tmp_path, capsys, target):
+    """注册表本来是条链接时，改名留底改的是链接。它指向的地方进不去、甚至已经不在，留底也还在：照样拒绝，
+    并说清删哪个文件。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    _seed_parts()
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    (disk / "tasks.json").write_bytes(CORRUPT)
+    kept = home / "tasks.json.unreadable"
+    kept.symlink_to(disk / target)
+    disk.chmod(0o000)
+    try:
+        with pytest.raises(SystemExit) as ei:
+            cli.main(["purge", "--parts", "--yes"])
+        err = capsys.readouterr().err
+        assert ei.value.code == 1 and "任务注册表读不出来" in err and f"rm {kept}" in err, err
+        assert _parts_rows() == 1
+        assert any("改名留底" in p for p in sync.diagnose()["problems"]), "doctor 与闸门同一个判据"
+    finally:
+        disk.chmod(0o700)
+    kept.unlink()                                                    # 正对照：确认过、删掉留底就放行
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["purge", "--parts", "--yes"])
+    assert ei.value.code == 0 and _parts_rows() == 0
 
 
 def test_missing_registry_is_an_empty_one_not_a_refusal(home):

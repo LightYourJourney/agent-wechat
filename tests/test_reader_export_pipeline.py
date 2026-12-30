@@ -17,6 +17,7 @@ import zstandard
 
 from agent_wechat import (errors, export, keys, messages, private, reader, search, store,
                           usecases, vector)
+from agent_wechat.scope import ReadScope
 
 from helpers import acct_root, ext_buffer, member, mk_row
 
@@ -445,11 +446,11 @@ def test_resolve_exact_hit_on_denied_chat_still_denied(env, monkeypatch):
          "alias": None, "kind": "direct"}])
     for name in ("同事1", "nick1"):
         with pytest.raises(errors.ContactNotFound) as ei:
-            usecases.recent_messages(name, account=ACCT, deny=frozenset({"wxid_a1"}))
+            usecases.recent_messages(name, account=ACCT, scope=ReadScope(("wxid_a1",)))
         assert "wxid_a1" not in str(ei.value) and "wxid_a10" not in str(ei.value)
         assert "同事10" not in str(ei.value)
     with pytest.raises(errors.ScopeDenied) as ei:
-        usecases.recent_messages("wxid_a1", account=ACCT, deny=frozenset({"wxid_a1"}))
+        usecases.recent_messages("wxid_a1", account=ACCT, scope=ReadScope(("wxid_a1",)))
     assert "wxid_a1" in str(ei.value)
 
 
@@ -678,7 +679,7 @@ def test_zstd_decoding_is_safe_across_threads():
 # ---------- export ----------
 
 def test_export_full_idempotent(env):
-    assert export.run_export(ACCT, full=True) == 8          # friend 5+2 + group 1
+    assert export.run_export(ACCT, full=True).rows == 8          # friend 5+2 + group 1
     with store.open() as con:
         c = store.counts(con)
         assert c["messages"] == 8 and c["chats"] == 2
@@ -686,10 +687,10 @@ def test_export_full_idempotent(env):
     assert wm[("message_0.db", md5(FRIEND))] == 5
     assert wm[("message_1.db", md5(FRIEND))] == 2
     assert wm[("message_0.db", md5("888@chatroom"))] == 1
-    assert export.run_export(ACCT, full=True) == 0           # 全是已有行：没有新写入
+    assert export.run_export(ACCT, full=True).rows == 0           # 全是已有行：没有新写入
     with store.open() as con:
         assert store.counts(con)["messages"] == 8            # 幂等
-    assert export.run_export(ACCT) == 0                      # 增量无新数据
+    assert export.run_export(ACCT).rows == 0                      # 增量无新数据
 
 
 def test_full_export_leaves_other_accounts_watermark_alone(env):
@@ -825,10 +826,10 @@ def test_incremental_export_covers_non_latest_shard(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     keys.save_cached_hex(SELF, PW.encode().hex())
 
-    assert export.run_export(ACCT, full=True) == 53
+    assert export.run_export(ACCT, full=True).rows == 53
     rows0[x].append((4, 1, 1, T0 + 4, "分片零四（新增）", 0))
     build_shard(wx, ACCT, "message_0.db", rows0, [x, SELF])   # 重建分片0（新盐无妨）
-    assert export.run_export(ACCT) == 1                        # 增量应只补这 1 条
+    assert export.run_export(ACCT).rows == 1                        # 增量应只补这 1 条
 
 
 # ---------- 显示名名册 ----------
@@ -1066,6 +1067,8 @@ def test_iter_all_still_emits_raw_usernames(env):
 
 def test_search_refreshes_roster_when_stale(env):
     """第一次查询时名册为空 → 自动填充。用户不需要任何初始化仪式（spec §7）。"""
+    with store.open():
+        pass
     usecases.search_history("开会", contact=GROUP, account=ACCT)
     with store.open() as con:
         n = con.execute("SELECT COUNT(*) FROM display_names").fetchone()[0]
@@ -1073,6 +1076,8 @@ def test_search_refreshes_roster_when_stale(env):
 
 
 def test_search_does_not_refresh_within_ttl(env, monkeypatch):
+    with store.open():
+        pass
     usecases.search_history("开会", contact=GROUP, account=ACCT)
     calls = []
     real = reader.MessageReader.roster
@@ -1190,6 +1195,8 @@ def test_refresh_does_not_write_when_roster_is_empty(env, monkeypatch):
 
     monkeypatch.setattr(store, "replace_roster", spy)
     monkeypatch.setattr(reader.MessageReader, "roster", lambda self: [])
+    with store.open():
+        pass
     usecases.search_history("开会", contact=GROUP, account=ACCT)
     assert calls == [], f"空名册不该触发写库：{calls}"
 
@@ -1561,6 +1568,8 @@ def test_semantic_search_survives_contact_table_drift(env, tmp_path, monkeypatch
         "hits": [{"chat_id": FRIEND, "ts": T0, "sender": "wxid_a", "is_self": 0,
                   "content": "你好", "distance": 0.1}]})
 
+    with store.open():
+        pass
     res = usecases.semantic_search("你好", account=ACCT)
     assert res["total"] == 1 and res["hits"][0]["display"] == FRIEND
     assert "contacts" in [d["capability"] for d in res["degraded"]]
@@ -1623,7 +1632,7 @@ def test_run_export_writes_media_refs_same_transaction(env, tmp_path, monkeypatc
         assert con.execute("SELECT count(*) FROM media_refs").fetchone()[0] == 0
 
     monkeypatch.setattr(store, "upsert_batch_counted", real_batch)
-    assert export.run_export(ACCT, full=True) == 3
+    assert export.run_export(ACCT, full=True).rows == 3
     with store.open() as con:
         assert con.execute("SELECT count(*) FROM messages").fetchone()[0] == 3
         assert con.execute("SELECT count(*) FROM media_refs").fetchone()[0] == 1
@@ -1686,7 +1695,7 @@ def test_iter_parts_input_keys_are_the_same_row_keys_messages_uses(env):
     再钉一条**字面量**（不调 `messages.row_key` 现算）：集合法对「两边一起漂移」是盲的
     ——两边都调同一个函数时，改坏它两边一起变、集合照样相等。
     """
-    assert export.run_export(ACCT, full=True) > 0
+    assert export.run_export(ACCT, full=True).rows > 0
     with store.open() as con:
         in_index = {r[0] for r in con.execute(
             "SELECT msg_key FROM messages WHERE account = ?", (ACCT,))}
@@ -1918,7 +1927,7 @@ def test_rewrites_are_caught_by_the_audit_pass_but_not_by_forward_scan(tmp_path,
     keys.save_cached_hex(SELF, PW.encode().hex())
     key = messages.row_key(ACCT, md5(FRIEND), "message_0.db", 1, T0 + 10)
 
-    assert export.run_export(ACCT) == 1
+    assert export.run_export(ACCT).rows == 1
     with store.open() as con:
         assert con.execute("SELECT content FROM messages WHERE msg_key=?",
                            (key,)).fetchone()[0] == "第一版正文"
@@ -1928,7 +1937,7 @@ def test_rewrites_are_caught_by_the_audit_pass_but_not_by_forward_scan(tmp_path,
                 [FRIEND])
 
     # ① 关掉回看 = 旧行为：前向扫描确实看不见已扫过的区间（EA-042 的现状）
-    assert export.run_export(ACCT, audit_rows=0) == 0
+    assert export.run_export(ACCT, audit_rows=0).rows == 0
     with store.open() as con:
         assert con.execute("SELECT content FROM messages WHERE msg_key=?",
                            (key,)).fetchone()[0] == "第一版正文", \
@@ -1936,7 +1945,7 @@ def test_rewrites_are_caught_by_the_audit_pass_but_not_by_forward_scan(tmp_path,
         assert con.execute("SELECT count(*) FROM pending_reembed").fetchone()[0] == 0
 
     # ② 默认回看：下一轮把改写拾取回来，FTS 跟随，重嵌标记投递
-    assert export.run_export(ACCT) == 0
+    assert export.run_export(ACCT).rows == 0
     with store.open() as con:
         assert con.execute("SELECT content FROM messages WHERE msg_key=?",
                            (key,)).fetchone()[0] == "第二版正文"
@@ -1952,7 +1961,7 @@ def test_rewrites_are_caught_by_the_audit_pass_but_not_by_forward_scan(tmp_path,
     # ③ `--full` 仍是即时核对手段：前向全量重扫会修正新改写（这一轮不做回看）
     build_shard(wx, ACCT, "message_0.db",
                 {FRIEND: [(1, 1, 1, T0 + 10, "第三版正文", 0)]}, [FRIEND])
-    assert export.run_export(ACCT, full=True) == 0           # 改写不是新行
+    assert export.run_export(ACCT, full=True).rows == 0           # 改写不是新行
     with store.open() as con:
         assert con.execute("SELECT content FROM messages WHERE msg_key=?",
                            (key,)).fetchone()[0] == "第三版正文"
@@ -1991,7 +2000,7 @@ def test_chat_export_renders_the_location_block_end_to_end(tmp_path, monkeypatch
     monkeypatch.setattr(store, "DB_PATH", home / "index.db")
     keys.save_cached_hex(SELF, PW.encode().hex())
 
-    assert export.run_export(ACCT) == 1
+    assert export.run_export(ACCT).rows == 1
     # **必须显式给 `--account`**：`resolve_account(None)` 走 `lsof` 判本机当前登录的微信账号，
     # 与 `private.XWECHAT_FILES` 的 patch 无关——不给就解析到**真实的那个账号**，然后
     # `KeyNotFound`（实测踩过；`run_export` 那条路是显式传 account 的，所以没暴露）。

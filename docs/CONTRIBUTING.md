@@ -19,7 +19,7 @@
 |---|---|
 | 这个词是什么意思（账号 / 会话 / 分片 / 水位线 / 用例…） | [CONTEXT.md](../CONTEXT.md) 领域词表 |
 | 整体怎么分层、数据怎么流 | [ARCHITECTURE.md](ARCHITECTURE.md) §1（原则）、§2（**模块逐个说明**）、§3（数据流） |
-| 为什么这么设计 | [docs/adr/](adr/)：0001 私有产物模块、0002 响应预算、0003 用例层接缝、0004 账号级产物目录、0005 同秒复合游标分页、0006 模块边界（Phase 06：哪些不拆、为什么） |
+| 为什么这么设计 | [docs/adr/](adr/)：0001 私有产物模块、0002 响应预算、0003 用例层接缝、0004 账号级产物目录、0005 同秒复合游标分页、0006 模块边界（Phase 06：哪些不拆、为什么）、0007 读取范围默认受限 |
 | 表结构、重建能力、人工数据 | [DATA_MODEL.md](DATA_MODEL.md)（§15 分类的唯一来源是 `retention.py`） |
 | 一个 MCP 工具的参数与返回 | [TOOLS.md](TOOLS.md)（`tests/test_tools_doc.py` 与 `mcp_server.py` 逐参数对账） |
 | 一个 CLI 子命令的参数 | `cli.py`（Phase 06 起参数声明在 `build_parser()`；`tests/cli_defaults.json` 是默认值快照）；说明见 [USAGE.md](USAGE.md) |
@@ -81,6 +81,9 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
 - **自验证门不可绕过**：任何密钥候选必须过 `keys.page1_hmac_ok`；禁止"看起来像就采用"
 - **路径注入**：模块不硬编码 `Path.home()`，通过 `private.HOME_DIR`（可被环境变量覆盖）
   引用，保证可测试性
+- **数据库文件只经 SQLite 打开**：`index.db` / `exclusions.db` 及其 `-wal` / `-shm` 不许 `open()`、不许复制，看大小、改权限按路径来。
+  POSIX 锁按进程计，关掉任何一个指向库文件的描述符，本进程的 SQLite 锁就全没了，别的进程随后会删掉正在用的 `-wal`
+  （`tests/test_index_locks.py`）
 
 ## 3. 测试策略
 
@@ -118,8 +121,8 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
 
 ### 3.2 CI 与本地门禁
 
-`.github/workflows/ci.yml` 三个 job：`gate`（`scripts/check.sh` 全量门禁 + 回退后端 `AGENT_WECHAT_DECRYPT=cli` 重跑全部用例）、
-`base-install`（不装 `[semantic]` 的基础安装跑全部用例）、`package`（`python scripts/check_package.py`）。
+`.github/workflows/ci.yml` 四个 job：`gate`（`scripts/check.sh` 全量门禁 + 回退后端 `AGENT_WECHAT_DECRYPT=cli` 重跑全部用例）、
+`base-install`（不装 `[semantic]` 的基础安装跑全部用例）、`python-3-14`（同一份 `uv.lock`，用 Python 3.14 跑全部用例）、`package`（`python scripts/check_package.py`）。
 
 `scripts/check_package.py` 本地同一入口，四步：① pyproject / `__version__` / `uv.lock` 版本一致且 `uv lock --check`；
 ② `uv build`（sdist → wheel）；③ 包内容（`src/agent_wechat/**/*.py` 一个不缺且与源码逐字节相同，没有 tests / docs / 数据库 /
@@ -138,7 +141,8 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
   的五态（未装 / 旧机制 / 配置指错 / 本地改动 / 正常）。提交拦截是唯一反复复发过的出口，
   而它的失效可以是完全静默的
 - **门禁的单一入口是 `scripts/check.sh`**（运行时 import 环 / vulture 候选集不超基线 / ruff（F 规则）/ pyright /
-  `pytest` / `scan --all` / allowlist 校验（`scan --verify-allowlist`，④′）/ 钩子自检；任一步失败即非 0 并指明是哪一步、哪一条）。
+  `pytest` / 性能基准门槛 / `scan --all` / allowlist 校验（`scan --verify-allowlist`，④′）/ 钩子自检 / 打包内容与版本一致性；
+  任一步失败即非 0 并指明是哪一步、哪一条）。
   `pre-commit` 跑 `--fast`（第①步，0.07 s）加 `security/scan.py --staged`（② 暂存区标识外流扫描），全量在 `pre-push`（本机实测 133–156 s，绝大部分是 pytest）。手工跑：`bash scripts/check.sh`
   （加 `--fast` 只做结构检查）。vulture 的基线在 `security/gate-baseline.txt`，
   **只许放存量条目**——新增候选要么修掉、要么走一次显式的基线更新（别在提交里顺手加行）
@@ -167,5 +171,10 @@ uv run --frozen --no-sync pytest tests/ -q  # 运行默认合成测试
 
 - Python 3.12+，类型注解齐全，模块级 docstring 说明职责与关键不变量
 - 注释密度向现有代码看齐：解释"为什么"，不复述"是什么"
+- 读会话内容的新接口收 `scope: ReadScope | None = None`，没传就按 `AGENT_WECHAT_DENY` 限制
+  （[ADR-0007](adr/0007-read-scope-defaults-to-restricted.md)）；用例层漏了这个参数，`tests/test_scope.py` 会红
+- 不直接问 `Path.exists()` / `is_dir()` / `is_file()` / `is_symlink()`：碰到进不去的目录，它们的答案随 Python 版本变。判不出来要停下的用 `strictfs`
+  （它会抛），进不去算没有的用 `os.path`；销毁与写入闸门所在的模块（`destroy` / `exclusions` / `private` / `purge` / `store` / `tasks`）只用
+  `strictfs`，解析路径也用 `strictfs.resolve`。写错了 `tests/test_strictfs.py` 会红
 - 错误信息一律中文并带下一步指引；用户可见输出不经由 print 散落在核心层
   （核心层抛异常/返回数据，展示归 CLI/MCP 层）

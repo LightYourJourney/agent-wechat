@@ -150,10 +150,17 @@ def test_execute_chat_continues_when_drop_ann_refuses(tmp_path, monkeypatch):
     export_dir = acct_root(home / "media", ACCT) / md5
     export_dir.mkdir(parents=True)
     (export_dir / "x.txt").write_text("x", encoding="utf-8")
-    monkeypatch.setattr(vector, "drop_ann", lambda acct: (_ for _ in ()).throw(
-        errors.PrivateArtifactRefused("拒绝写入")))
+    vector.ann_dir().mkdir()
+    vector.ann_files(ACCT)[0].write_bytes(b"x")          # 有 ANN 残留才轮得到 drop_ann
+    refused: list[str] = []
+
+    def refuse(acct: str) -> None:
+        refused.append(acct)
+        raise errors.PrivateArtifactRefused("拒绝写入")
+    monkeypatch.setattr(vector, "drop_ann", refuse)
     plan = purge.plan_chat([{"account": ACCT, "chat_id": CHAT}])
     reports = purge.execute_chat(plan)
+    assert refused == [ACCT]
     assert reports[0].export_removed is True
     assert not export_dir.exists()
 

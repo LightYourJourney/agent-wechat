@@ -1,4 +1,4 @@
-"""首次导出的 FTS 批量路径（store.fts_bulk_begin / fts_bulk_finish / _heal_fts_bulk）。
+"""首次导出的 FTS 批量路径（store.fts_bulk_begin / fts_bulk_finish / _ensure_fts_triggers）。
 
 不变量只有一条：**任何时候结束（成功、抛异常、被杀后再打开）FTS 都与消息表一致**，
 三条触发器都在、中断标记清空。批量路径只是把「逐行跟随」换成「最后一次 rebuild」。
@@ -55,7 +55,7 @@ def _dead_pid() -> int:
 
 def test_first_export_fills_without_fts_triggers_then_rebuilds(env, monkeypatch):
     seen = _spy_upserts(monkeypatch)
-    assert export.run_export(ACCT) == 8
+    assert export.run_export(ACCT).rows == 8
     assert seen and all(not (set(store.FTS_TRIGGER_NAMES) & t) for t in seen), \
         "首次导出灌库时 FTS 触发器应已拆掉"
     assert all("msg_reembed_au" in t for t in seen), "重嵌触发器不属于 FTS，不许一起拆"

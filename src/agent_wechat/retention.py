@@ -17,8 +17,10 @@
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
+import math
 import os
 import pathlib
 import sqlite3
@@ -27,7 +29,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from . import derived, errors, exclusions, messages, private, store, tasks
+from . import derived, errors, exclusions, messages, private, store, strictfs, tasks
 
 # ---------------------------------------------------------------- 分类
 
@@ -346,7 +348,8 @@ class ImportReport:
     identical 本来就在 / kept_existing 索引里已有不同的人工记录（保留现有，不覆盖）/
     skipped_excluded 被挡下（属于已被 purge --chat 销毁的内容，不让备份把它带回来）/
     skipped_orphan 证据的主张既不在备份里也不在索引里（不写孤儿证据）/
-    retracted_for_purge 证据全被销毁的主张，按 purge 的口径落成 retracted。"""
+    retracted_for_purge 证据全被销毁的主张，按 purge 的口径落成 retracted /
+    legacy_key_unresolved 4 段旧键换不成库里的键、原样写入（与上面几项重叠，不是另一类去向）。"""
     sha256: str
     tables: dict[str, Counter]
 
@@ -384,11 +387,15 @@ def export_manual(dest: str | pathlib.Path, *,
     if os.path.lexists(dest):
         raise errors.ManualBackupError(
             f"目标已存在，拒绝覆盖：{dest}", hint="换一个文件名，或确认不再需要后手工删除旧备份")
-    if not dest.parent.is_dir():
-        raise errors.ManualBackupError(f"目标目录不存在：{dest.parent}",
-                                       hint="先创建该目录，或换一个路径")
+    try:
+        if not strictfs.is_dir(dest.parent):
+            raise errors.ManualBackupError(f"目标目录不存在：{dest.parent}",
+                                           hint="先创建该目录，或换一个路径")
+    except OSError as exc:
+        raise errors.ManualBackupError(f"目标目录进不去：{dest.parent}",
+                                       hint=f"{exc}；检查它与上级目录的权限，或换一个路径") from exc
     db = pathlib.Path(db_path or store.DB_PATH)
-    if not os.path.lexists(db):
+    if not (os.path.islink(db) or store.index_exists(db)):   # 进不去要如实报，不能答「没有」
         raise errors.ManualBackupError("本地索引不存在：没有人工数据可导出",
                                        hint="索引还没建过（或已被 purge --index 删除）")
     try:
@@ -424,15 +431,31 @@ def export_manual(dest: str | pathlib.Path, *,
     return ExportReport(dest, counts, sha, dest.stat().st_size)
 
 
+def _int64(v: object) -> bool:
+    """SQLite 装得下的整数（超出的到写入时才抛 `OverflowError`）。"""
+    return type(v) is int and -(1 << 63) <= v < (1 << 63)
+
+
 def _column_ok(t: BackupTable, col: str, v: object) -> bool:
-    """值是否符合该列的类型（`None` 放行，必填与否由 `not_null` 另判；bool 不是 int）。"""
+    """值是否符合该列的类型与值域（`None` 放行，必填与否由 `not_null` 另判；bool 不是 int）。"""
     if v is None:
         return True
     if col in t.ints:
-        return type(v) is int
+        return _int64(v)
     if col in t.nums:
-        return type(v) in (int, float)
+        return _int64(v) or (type(v) is float and math.isfinite(v))
     return type(v) is str
+
+
+def _datable(v: object) -> int | None:
+    """顶层 `created_at` 只用来给人看：转不成日期的按「未知」。"""
+    if type(v) is not int:
+        return None
+    try:
+        datetime.datetime.fromtimestamp(v)
+    except (OverflowError, ValueError, OSError):
+        return None
+    return v
 
 
 def load_backup(src: str | pathlib.Path) -> Backup:
@@ -448,7 +471,7 @@ def load_backup(src: str | pathlib.Path) -> Backup:
                                        hint="检查路径与权限") from exc
     try:
         doc = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:              # RecursionError：嵌套极深
         raise errors.ManualBackupError("备份不是合法的 JSON（文件损坏或被改过）",
                                        hint="换一份备份") from exc
     if not isinstance(doc, dict) or doc.get("format") != FORMAT:
@@ -480,12 +503,15 @@ def load_backup(src: str | pathlib.Path) -> Backup:
             if name == "derived_text" and row["status"] not in derived.DERIVED_STATUSES:
                 raise errors.ManualBackupError(f"表 {name} 有未知状态：{row['status']!r}")
         clean[name] = rows
-    sha = _digest(clean)
+    try:
+        sha = _digest(clean)
+    except UnicodeEncodeError as exc:                        # 孤立的代理字符（`\ud800`）
+        raise errors.ManualBackupError("备份里的文本含无法编码的字符（文件损坏或被改过）",
+                                       hint="换一份备份") from exc
     if doc.get("sha256") != sha:
         raise errors.ManualBackupError("sha256 校验不符：备份被改动或已损坏", hint="换一份备份")
     created, sv = doc.get("created_at"), doc.get("schema_version")
-    return Backup(clean, dict(counts), sha,
-                  created if type(created) is int else None, sv if type(sv) is int else None)
+    return Backup(clean, dict(counts), sha, _datable(created), sv if type(sv) is int else None)
 
 
 def _restore(con: sqlite3.Connection, t: BackupTable, rows: list[dict], *,
@@ -524,11 +550,11 @@ class _Destroyed:
     """「这条人工记录属于已被 `purge --chat` 销毁的内容吗」——`import_manual` 的**唯一判据**，按时间判：
 
     - 键本身有墓碑（含 4 段旧墓碑）→ 已销毁；
-    - 否则该会话有墓碑，且键的 create_time 不晚于该会话**最晚**销毁时刻（墓碑的 `excluded_at`）→ 已销毁。
+    - 否则该会话销毁过，且键的 create_time 不晚于它的销毁时刻（`exclusions.destroyed_at`）→ 已销毁。
       这一支覆盖「备份之后消息在微信里删了、重导回不来、于是没有墓碑」的键（单按键判会让它复活）；
       4 段旧键没有 create_time，按已销毁处理；
-    - 会话在销毁**之后**才到的消息（create_time 晚于销毁时刻）及其上的人工数据，不受影响——「新消息照常
-      进索引」，在它们上面建的主张 / 人工 OCR 是合法数据，恢复时不能连坐（按整个会话判会误杀）；
+    - 会话在销毁**之后**才到的消息（create_time 晚于销毁时刻）及其上的人工数据，不受影响——「之后的
+      新消息照常进索引」，在它们上面建的主张 / 人工 OCR 是合法数据，恢复时不能连坐（按整个会话判会误杀）；
     - 主张按 `created_at` 同样与销毁时刻比。
 
     一次导入是一个写事务、且与 `purge` 互斥，墓碑在其间不变，所以每个会话的销毁时刻只查一次。"""
@@ -540,7 +566,7 @@ class _Destroyed:
     def _last(self, account: str, chat_md5: str) -> int | None:
         k = (account, chat_md5)
         if k not in self._cutoff:
-            self._cutoff[k] = exclusions.last_excluded_at(self._con, account, chat_md5)
+            self._cutoff[k] = exclusions.destroyed_at(self._con, account, chat_md5)
         return self._cutoff[k]
 
     def key(self, msg_key: str) -> bool:
@@ -559,6 +585,38 @@ class _Destroyed:
         return last is not None and created_at <= last
 
 
+def _legacy_key_account(msg_key: str) -> str | None:
+    """4 段旧键（schema v10 之前导出的备份里的形态，没有 create_time）里的账号；不是旧键为 None。"""
+    kp = messages.split_key(msg_key)
+    return kp.account if kp is not None and kp.create_time is None else None
+
+
+def _current_key_row(con: sqlite3.Connection, row: dict, dead: _Destroyed) -> dict:
+    """备份行里的 4 段旧键换成库里的 5 段键（`derived_text` 的主键内嵌着它，一起换）。原样返回的情形：
+
+    - 会话销毁过（`dead` 按旧键本身判）：会话表重建后编号从头数起，换到的可能是销毁之后的新消息，
+      换完再判就把销毁过的内容挂到它上面放行了；
+    - 找不到对应消息，或对应不止一条；
+    - 对应的那条比这条记录还新：会话表重建过，那是同编号的另一条消息。
+    """
+    key = row["msg_key"]
+    account = _legacy_key_account(key)
+    if account is None or dead.key(key):
+        return row
+    try:
+        new = store.resolve_msg_key(con, account, key)
+    except errors.SearchInputError:
+        return row
+    kp = messages.split_key(new)
+    made = row["created_at"] if "created_at" in row else row["deleted_at"]
+    if kp is None or kp.create_time is None or kp.create_time > made:
+        return row
+    row = dict(row, msg_key=new)
+    if "derivation_id" in row:
+        row["derivation_id"] = f"{new}|{row['kind']}"
+    return row
+
+
 def import_manual(src: str | pathlib.Path, *,
                   db_path: pathlib.Path | None = None) -> ImportReport:
     """把备份恢复进索引（索引不存在就按当前 schema 建一个新的）。**幂等**：再导一次全是 identical。
@@ -570,19 +628,23 @@ def import_manual(src: str | pathlib.Path, *,
     - **尊重排除清单**：被 `purge --chat` 销毁的内容，其证据 / 派生文本 / 墓碑 / 主张一律不恢复
       （销毁的承诺是「下次导出也回不来」，备份不能成为后门）；证据全部被销毁的主张按 purge 的口径落成
       `retracted`。「已销毁」按时间判（`_Destroyed`）：销毁之后新建的人工数据照常恢复；
+    - 旧备份里的 4 段键先换成库里的键（`_current_key_row`），否则恢复出来的记录对不上任何消息；
+      会话销毁过的不换，按已销毁处理；
     - 证据的 `claim_id` 既不在备份里、也不在索引里（孤儿）→ 不写，计 `skipped_orphan`；
     - 整个恢复在一个写事务里，任何一步失败整体回滚。
     登记在飞任务 `manual_import`：与 `purge` 双向互斥，销毁进行中不会把记录写回来。
     """
     back = load_backup(src)
-    ev_by_claim: dict[str, list[str]] = {}
-    for e in back.tables["fact_evidence"]:
-        ev_by_claim.setdefault(e["claim_id"], []).append(e["msg_key"])
     out: dict[str, Counter] = {}
     try:
         with tasks.claim("manual_import"), store.open(db_path) as con:
             store.begin_immediate(con)
             dead = _Destroyed(con)
+            keyed = {name: [_current_key_row(con, r, dead) for r in back.tables[name]]
+                     for name in ("fact_evidence", "derived_text", "derived_tombstone")}
+            ev_by_claim: dict[str, list[str]] = {}
+            for e in keyed["fact_evidence"]:
+                ev_by_claim.setdefault(e["claim_id"], []).append(e["msg_key"])
             skipped_claims: set[str] = set()
             stats: Counter = Counter()
             prepared: list[dict] = []
@@ -618,13 +680,16 @@ def import_manual(src: str | pathlib.Path, *,
                     return "skipped_orphan"      # 主张既不在备份里、也不在索引里：不写孤儿证据
                 return None
 
-            out["fact_evidence"] = _restore(
-                con, _BY_NAME["fact_evidence"], back.tables["fact_evidence"], skip=evidence_skip)
-            out["derived_text"] = _restore(
-                con, _BY_NAME["derived_text"], back.tables["derived_text"], skip=key_skip,
-                upgrade=lambda cur, new: cur["status"] == derived.STATUS_AUTO)
-            out["derived_tombstone"] = _restore(
-                con, _BY_NAME["derived_tombstone"], back.tables["derived_tombstone"], skip=key_skip)
+            def restore(name: str, skip: Callable[[dict], str | None], **kw) -> None:
+                out[name] = _restore(con, _BY_NAME[name], keyed[name], skip=skip, **kw)
+                if n := sum(1 for r in keyed[name]
+                            if _legacy_key_account(r["msg_key"]) is not None and not skip(r)):
+                    out[name]["legacy_key_unresolved"] = n
+
+            restore("fact_evidence", evidence_skip)
+            restore("derived_text", key_skip,
+                    upgrade=lambda cur, new: cur["status"] == derived.STATUS_AUTO)
+            restore("derived_tombstone", key_skip)
     except sqlite3.IntegrityError as exc:
         raise errors.ManualBackupError(
             f"备份里有违反索引约束的记录，已整体回滚：{errors.redact(str(exc))}",

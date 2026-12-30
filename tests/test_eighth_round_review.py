@@ -148,14 +148,22 @@ def test_harden_db_perms_tightens_whole_family_and_skips_missing(tmp_path):
     assert [_mode(p) for p in family] == [0o600] * 4
 
 
-def test_harden_db_perms_fchmod_failure_raises_index_unavailable(tmp_path, monkeypatch):
+def _chmod_refuses(monkeypatch, name: str) -> None:
+    """只让 `name` 这个文件改不了权限：数据目录自己的收紧照常。"""
+    real = private.os.chmod
+
+    def chmod(path, mode, **kw):
+        if pathlib.Path(path).name == name:
+            raise OSError(1, "Operation not permitted")
+        real(path, mode, **kw)
+
+    monkeypatch.setattr(private.os, "chmod", chmod)
+
+
+def test_harden_db_perms_chmod_failure_raises_index_unavailable(tmp_path, monkeypatch):
     db = tmp_path / "index.db"
     db.write_bytes(b"x")
-
-    def boom(_fd, _mode):
-        raise OSError(1, "Operation not permitted")
-
-    monkeypatch.setattr(private.os, "fchmod", boom)
+    _chmod_refuses(monkeypatch, "index.db")
     with pytest.raises(errors.PrivateArtifactRefused) as ei:
         private.harden_file_family(db, label="索引库")
     assert "0600" in str(ei.value) and ei.value.hint
@@ -173,12 +181,8 @@ def test_harden_db_perms_owner_mismatch_raises_index_unavailable(tmp_path, monke
 def test_connect_surfaces_harden_failure_as_index_unavailable(tmp_path, monkeypatch):
     with store.open():
         pass
-
-    def boom(_fd, _mode):
-        raise OSError(1, "Operation not permitted")
-
-    monkeypatch.setattr(private.os, "fchmod", boom)
-    with pytest.raises(errors.PrivateArtifactRefused):
+    _chmod_refuses(monkeypatch, "index.db")
+    with pytest.raises(errors.PrivateArtifactRefused, match="索引库文件权限收紧到 0600"):
         store.connect()
 
 
@@ -208,11 +212,7 @@ def test_standalone_write_tightens_perms_but_readonly_does_not(tmp_path, monkeyp
 def test_standalone_write_harden_failure_raises_index_unavailable(tmp_path, monkeypatch):
     _home, p = _exclusions_db(tmp_path, monkeypatch)
     p.chmod(0o644)
-
-    def boom(_fd, _mode):
-        raise OSError(1, "Operation not permitted")
-
-    monkeypatch.setattr(private.os, "fchmod", boom)
+    _chmod_refuses(monkeypatch, "exclusions.db")
     with pytest.raises(errors.PrivateArtifactRefused, match="收紧到 0600"):
         with exclusions.standalone(store.DB_PATH):
             pass
@@ -510,7 +510,7 @@ def test_purge_chat_targets_refuses_when_vec_tables_exist_but_extension_fails(
 
 def test_capture_mkstemp_oserror_becomes_capture_error(monkeypatch):
     monkeypatch.setattr(bootstrap, "shutil", SimpleNamespace(which=lambda name: "/usr/bin/lldb"))
-    monkeypatch.setattr(bootstrap.account, "wechat_pid", lambda: 4242)
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (4242,))
 
     def boom(*args, **kwargs):
         raise OSError(errno.ENOSPC, "No space left on device")

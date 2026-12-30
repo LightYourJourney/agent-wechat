@@ -6,9 +6,10 @@
 from __future__ import annotations
 
 import html
+import re
 from typing import Iterable
 
-from . import chat_text, moments
+from . import artifacts, chat_text, moments
 
 _CSS = """body{font-family:-apple-system,"PingFang SC",sans-serif;max-width:720px;
 margin:0 auto;padding:16px;background:#f7f7f7;color:#1a1a1a;line-height:1.6}
@@ -137,7 +138,7 @@ def _notice(report: moments.MomentsReport, n: int) -> str:
             hi = _when(report.window[1])[:10]
     rows = [
         f"本产物覆盖 <b>{lo} ~ {hi}</b>，共 <b>{n}</b> 条动态。",
-        "<b>这是微信本地缓存窗口，不是完整历史</b>——更早的动态不在本机。",
+        "<b>微信本地只有一段缓存窗口，这不是完整历史</b>——缓存里没有的动态导不出来。",
         (f"媒体：已下载 {report.media_downloaded} · "
          f"未下载 {report.media_not_downloaded} · 失败 {report.media_failed}。"),
         f"互动：评论 {report.comments} · 点赞 {report.likes}。",
@@ -159,6 +160,17 @@ def _notice(report: moments.MomentsReport, n: int) -> str:
     return '<div class="notice">' + "<br>".join(rows) + "</div>"
 
 
+# 每条动态的外层标签带它在微信库里的主键。正文等一律转义过，写不出这一串，仿冒不了
+_POST = '<div class="post"'
+_POST_ID = re.compile(_POST + r' data-tid="([^"]*)">')
+
+
+def post_ids(page: str) -> set[str] | None:
+    """一页里全部动态的主键。None：有动态却没带主键（旧版本写的页面），没法和别的页面比。"""
+    ids = set(_POST_ID.findall(page))
+    return None if not ids and _POST + ">" in page else ids
+
+
 def render(posts: Iterable[moments.SnsPost], report: moments.MomentsReport) -> str:
     items = sorted(posts, key=lambda p: p.create_time, reverse=True)
     body = []
@@ -168,7 +180,8 @@ def render(posts: Iterable[moments.SnsPost], report: moments.MomentsReport) -> s
         link = _link_block(p.link) if p.link else ""
         finder = _finder_block(p.finder) if p.finder else ""
         body.append(
-            f'<div class="post"><div><span class="who">{_esc(p.nickname or p.username)}</span>'
+            f'{_POST} data-tid="{_esc(p.tid)}"><div>'
+            f'<span class="who">{_esc(p.nickname or p.username)}</span>'
             f'<span class="when">{_when(p.create_time)}</span></div>'
             f"{text}{media}{link}{finder}{_comments_block(p.comments)}</div>")
     if not items:
@@ -176,5 +189,5 @@ def render(posts: Iterable[moments.SnsPost], report: moments.MomentsReport) -> s
     return ("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
             f"{chat_text.CSP_META}"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            f"<title>朋友圈导出</title><style>{_CSS}</style></head><body>"
+            f"<title>{artifacts.MOMENTS_TITLE}</title><style>{_CSS}</style></head><body>"
             f"{_notice(report, len(items))}{''.join(body)}</body></html>")

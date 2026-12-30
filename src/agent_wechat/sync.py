@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
 import json
 import os
 import pathlib
@@ -26,12 +25,15 @@ import shutil
 import sqlite3
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from typing import Any
 
 from . import account as account_mod
-from . import decrypt, errors, export, keys, migrations, private, store, tasks, vector
+from . import (decrypt, errors, exclusions, export, keys, migrations, private, store, strictfs, tasks,
+               vector)
 
 MIN_FREE_BYTES = 200 * 1024 * 1024        # 同步前至少留 200 MB
+MAX_INTERVAL_MINUTES = 525600             # 一年：再大多半是写错了单位，天文数字还会让 plist 序列化溢出
 LOCK_NAME = "sync.lock"
 LOG_NAME = "sync.log"
 LAUNCHD_LOGS = ("sync.launchd.out.log", "sync.launchd.err.log")
@@ -57,10 +59,27 @@ DISK_ERROR = "disk_error"
 CONCURRENT = "concurrent"
 FAILED = "failed"
 _OK_STATUSES = frozenset({OK, NO_NEW, VECTOR_BUSY, PARTIAL})
-# 最近一次同步没把活干完的终态（`partial` 跳过了分片，其余是中途失败）：`index_state` 据此答 `incomplete`，
-# 成功的整账号导出（`usecases.settle_sync_state`）据此清掉它
-INCOMPLETE_STATUSES = frozenset({PARTIAL, FAILED, SOURCE_UNAVAILABLE, INDEX_UNAVAILABLE,
-                                 DISK_LOW, DISK_ERROR})
+# 最近一次同步没把活干完的终态（`partial` 跳过了分片，其余没做完就停了）：判「干没干完」用
+# `is_incomplete`；成功的整账号导出（`usecases.settle_sync_state`）据此清掉终态行
+INCOMPLETE_STATUSES = frozenset({PARTIAL, FAILED, KEY_MISSING, KEY_INVALID, SOURCE_UNAVAILABLE,
+                                 INDEX_UNAVAILABLE, DISK_LOW, DISK_ERROR})
+
+
+def is_incomplete(state: Mapping[str, Any] | None) -> bool:
+    """最近一次同步（`store.load_sync_state` 的那一行）是否没干完。doctor 与 `index_state` 共用。
+
+    只看终态不够：向量阶段也失败时状态被 `vector_unavailable` 盖掉，跳过的库只留在 stats 里。
+    stats 是 JSON 文本，坏了 / 不是对象按「没有跳过」。"""
+    if not state:
+        return False
+    return state.get("status") in INCOMPLETE_STATUSES or _has_skipped_shards(state)
+
+
+def _has_skipped_shards(state: Mapping[str, Any]) -> bool:
+    try:
+        return bool((json.loads(state.get("stats") or "{}") or {}).get("skipped_shards"))
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 @dataclasses.dataclass
@@ -113,34 +132,15 @@ class _Abort(Exception):
 def _sync_lock() -> Iterator[None]:
     """**全局**非阻塞排他锁。被占用时抛 `SyncBusy`（不是故障，是并发）。"""
     private.ensure_home_dirs()
-    lock = private.HOME_DIR / LOCK_NAME
-    private.refuse_container_write(lock, what="同步锁")
-    try:
-        f = private.open_append_private(lock)
-    except OSError as exc:
-        raise errors.HomeUnavailable(
-            f"无法建立同步锁：{exc}",
-            hint="检查 AGENT_WECHAT_HOME 的权限与磁盘空间") from exc
-    try:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise errors.SyncBusy(
+    with private.file_lock(
+            private.home_path(LOCK_NAME), what="同步锁",
+            unavailable=lambda exc: errors.HomeUnavailable(
+                f"无法建立同步锁：{exc}",
+                hint="检查 AGENT_WECHAT_HOME 的权限与磁盘空间"),
+            busy=lambda: errors.SyncBusy(
                 "另一个同步正在运行",
-                hint="等它结束后重试；终态可用 `agent-wechat doctor` 查看") from exc
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
-    finally:
-        f.close()
-
-
-def _free_bytes() -> int:
-    try:
-        return shutil.disk_usage(private.HOME_DIR).free
-    except OSError:
-        return 0
+                hint="等它结束后重试；终态可用 `agent-wechat doctor --account <账号>` 查看")):
+        yield
 
 
 def _vector_ready(con: sqlite3.Connection) -> bool:
@@ -164,9 +164,25 @@ def _model_cache_ready() -> bool:
         return False
 
 
+def _unknown_account(account: str) -> str | None:
+    """账号既不在本机账号目录里、也不在索引里 → 问题文案；两边有一边读不出来就不下结论。"""
+    try:
+        known = set(private.account_dirs())
+        if account in known:
+            return None
+        if store.index_exists():
+            with store.open_readonly() as con:
+                known |= {a for (a,) in con.execute("SELECT DISTINCT account FROM messages")}
+    except (errors.AgentWeChatError, sqlite3.Error, OSError):
+        return None
+    if account in known:
+        return None
+    return f"账号目录不存在: {account}（已知: {sorted(known)}）"
+
+
 def _append_log(rec: dict) -> None:
     """JSONL 一行，只含计数与状态。文件 0600（含账号标识，不含内容）。"""
-    path = private.HOME_DIR / LOG_NAME
+    path = private.home_path(LOG_NAME)
     try:
         # `sync.log` 若被换成指向容器的符号链接，追加会写进只读的微信目录——写前拒绝，当作写不进去。
         private.refuse_container_write(path, what="同步日志")
@@ -184,9 +200,9 @@ def _record(result: SyncResult, stats: dict | None = None) -> None:
     """
     if result.status == CONCURRENT or not result.account:
         return
-    if not store.DB_PATH.exists():
-        return
     try:
+        if not store.index_exists():
+            return
         with store.open() as con:
             store.record_sync_state(
                 con, result.account, started_at=result.started_at,
@@ -198,13 +214,15 @@ def _record(result: SyncResult, stats: dict | None = None) -> None:
         pass
 
 
-def diagnose(account: str | None = None) -> dict:
-    """只读健康诊断。**不建库、不加载扩展、不联网。**"""
+def diagnose(account: str | None = None, *, last_sync: dict | None = None) -> dict:
+    """只读健康诊断。**不建库、不加载扩展、不联网。**
+
+    `last_sync` 只有 `run_sync` 传：它取快照时本轮终态还没落库，库里那一行是上一轮的。"""
     out: dict = {
         "account": account,
         "wechat": None,
         "key": {"cached": None},
-        "index": {"exists": store.DB_PATH.exists()},
+        "index": {"exists": None},
         "schema": {"latest": store.SCHEMA_VERSION, "version": None, "pending": None},
         "fts": {"messages": None, "indexed": None, "triggers_ok": None, "desync": None,
                 "bulk_pending": None, "short": None},
@@ -222,24 +240,28 @@ def diagnose(account: str | None = None) -> dict:
         "source": {"container": None, "accounts": None, "shards": None},
         "problems": [],
     }
-    st = account_mod.status()
-    out["wechat"] = {"running": st.running, "current": st.current,
-                     "accounts": len(st.accounts)}
-    try:
+    current: str | None = None
+    try:                    # 微信目录进不去时 `status()` 也抛：记成问题，本地这一侧照常诊断
+        st = account_mod.status()
+        current = st.current
+        out["wechat"] = {"running": st.running, "current": current,
+                         "accounts": len(st.accounts)}
         out["source"]["accounts"] = len(private.account_dirs())
         if account:
             out["source"]["shards"] = len(private.message_shards(account))
     except errors.AgentWeChatError as exc:
         out["problems"].append(f"源目录读不了：{exc}")
-    out["source"]["container"] = private.XWECHAT_FILES.exists()
+    out["source"]["container"] = os.path.exists(private.XWECHAT_FILES)    # 进不去算没有，上面已记过问题
+    if account and (unknown := _unknown_account(account)):
+        out["problems"].append(unknown)
     # 看**该账号**有没有缓存的密钥：缓存文件在、里面却没有这个账号（或文件损坏）时，导出照样要先
     # bootstrap。没给 --account 就按当前登录账号判（与其它子命令「省略即当前登录账号」同口径）；
     # 连登录账号都判不出时才退回只看文件在不在——没有账号可比对，只能说「有没有缓存」。
-    who = account or st.current
+    who = account or current
     try:
         out["key"]["cached"] = (keys.load_cached_hex(private.bare_wxid(who)) is not None
-                                if who else keys.CACHE_FILE.exists())
-    except errors.AgentWeChatError as exc:
+                                if who else strictfs.exists(keys.CACHE_FILE))
+    except (OSError, errors.AgentWeChatError) as exc:
         out["problems"].append(f"密钥缓存读不了：{exc}")
     # 解密后端（Phase 02）：进程内是默认；回退到 CLI 时没有 sqlcipher 命令就什么都读不了
     backend = decrypt.backend()
@@ -249,17 +271,18 @@ def diagnose(account: str | None = None) -> dict:
                                "（`uv sync` 装回 sqlcipher3-wheels，或 brew install sqlcipher）")
 
     try:
+        out["index"]["exists"] = store.index_exists()     # 数据目录进不去时抛，落到下面那句
         stat = os.stat(private.HOME_DIR)
         mode = stat.st_mode & 0o777
         out["permissions"] = {"home_mode": oct(mode), "private": mode & 0o077 == 0}
         if not out["permissions"]["private"]:
             out["problems"].append("数据目录权限不是 0700（其它用户可读）")
-    except OSError:
+    except (OSError, errors.HomeUnavailable):
         out["problems"].append("数据目录不存在或不可读")
 
-    free = _free_bytes()
+    free = store.free_bytes()
     out["disk"] = {"free_bytes": free}
-    if free and free < MIN_FREE_BYTES:
+    if free is not None and free < MIN_FREE_BYTES:
         out["problems"].append(f"磁盘可用空间低于 {MIN_FREE_BYTES // (1024 * 1024)} MB")
 
     # 走 `tasks.snapshot()`（读 + 解析 + 收割，**纯内存、无写入**），不走 `tasks.status()`：
@@ -273,12 +296,19 @@ def diagnose(account: str | None = None) -> dict:
             "running": sum(1 for r in recs.values() if r.get("status") == "running"),
             "failed": sum(1 for r in recs.values() if r.get("status") == "failed"),
         }
-    if tasks.quarantine_file().exists():
+    if tasks.quarantined():
         out["problems"].append(
             f"任务注册表曾损坏、已改名留底：{tasks.quarantine_file()}（确认没有任务在跑后删除它；"
             "它在时 purge 拒绝执行）")
 
-    if not store.DB_PATH.exists():
+    if os.path.exists(exclusions.path_for(store.DB_PATH)):      # 进不去算没有，同上
+        try:
+            with exclusions.standalone(store.DB_PATH, readonly=True) as con:
+                exclusions.count(con)
+        except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
+            out["problems"].append(f"排除清单读不出来：{errors.redact(str(exc.__cause__ or exc))}")
+
+    if not out["index"]["exists"]:
         return out
 
     try:
@@ -308,9 +338,9 @@ def diagnose(account: str | None = None) -> dict:
                 interrupted = store.fts_bulk_interrupted(con)
                 bulk_live = bool(out["fts"]["bulk_pending"]) and not interrupted
                 if interrupted:
-                    # 只读诊断不修：下一次以读写方式打开索引（任何检索 / 导出）时自动补建
+                    # 只读诊断不修：下一次以读写方式打开索引（导出 / 同步，检索不算）时自动补建
                     out["problems"].append("首次导出的 FTS 批量重建被中断"
-                                           "（下次打开索引时自动补建，约每 10 万条 1 秒）")
+                                           "（下次导出或同步时自动补建，约每 10 万条 1 秒）")
             if has("messages_fts_docsize") and out["fts"]["messages"] is not None:
                 out["fts"]["indexed"] = con.execute(
                     "SELECT count(*) FROM messages_fts_docsize").fetchone()[0]
@@ -347,7 +377,7 @@ def diagnose(account: str | None = None) -> dict:
                     f"重嵌队列有 {out['dirty']['pending']} 条积压（跑一次 vector-build 或 sync）")
             if (out["dirty"].get("failed") or 0) > 0:
                 out["problems"].append(
-                    f"{out['dirty']['failed']} 条重嵌失败（见 attempts / last_error）")
+                    f"{out['dirty']['failed']} 条重嵌失败（跑一次 vector-build，报错里有原因）")
             if has("vector_meta"):
                 row = con.execute(
                     "SELECT embedded FROM vector_meta WHERE model_id=?",
@@ -365,15 +395,12 @@ def diagnose(account: str | None = None) -> dict:
                     out["problems"].append(f"向量索引已建，但{vector.SEMANTIC_MISSING}"
                                            "（`uv sync --extra semantic`）")
             if has("sync_state") and account:
-                out["sync_state"] = store.load_sync_state(con, account)
+                out["sync_state"] = last_sync or store.load_sync_state(con, account)
                 last = out["sync_state"] or {}
-                try:
-                    skipped = (json.loads(last.get("stats") or "{}") or {}).get("skipped_shards")
-                except (ValueError, AttributeError):
-                    skipped = None
-                # 同一轮向量阶段也失败时状态被 `vector_unavailable` 盖掉，跳过的库仍在 stats 里
-                if last.get("status") == PARTIAL or skipped:
-                    out["problems"].append(f"上次同步不完整：{last.get('error') or '有消息库被跳过'}")
+                if is_incomplete(last):
+                    why = last.get("error") or ("有消息库被跳过" if _has_skipped_shards(last)
+                                                else "原因没有记下来，重跑一次同步")
+                    out["problems"].append(f"上次同步不完整：{why}")
     except (errors.AgentWeChatError, sqlite3.Error, OSError) as exc:
         out["problems"].append(f"索引库读取出错：{exc}")
     return out
@@ -421,6 +448,8 @@ def _sync_vector(acct: str) -> dict:
         # 索引库打不开 / 迁移失败 / 模型不可用：都算**向量阶段**失败——消息已经同步完了，
         # 归类成 vector_unavailable（部分成功），而不是把整次同步说成失败。
         return {"error": str(exc)}
+    except (sqlite3.Error, OSError) as exc:      # 读 `vector_meta` 那一句的裸错误，同上
+        return {"error": str(store.index_unavailable(exc))}
 
 
 def run_sync(account: str | None = None, *, full: bool = False,
@@ -429,7 +458,6 @@ def run_sync(account: str | None = None, *, full: bool = False,
     started = int(now if now is not None else time.time())
     res = SyncResult(account=account or "", status=FAILED, started_at=started)
     stats: dict = {}
-    skipped_rows = {"n": 0}
     record = True
     stack = contextlib.ExitStack()
 
@@ -452,8 +480,8 @@ def run_sync(account: str | None = None, *, full: bool = False,
         # 另一个同步时，本次在注册表里短暂占一条 running（拿锁失败即随 claim 退出删掉）。
         stack.enter_context(tasks.claim("sync", account=acct))
         stack.enter_context(_sync_lock())
-        free = _free_bytes()
-        if free and free < MIN_FREE_BYTES:
+        free = store.free_bytes()
+        if free is not None and free < MIN_FREE_BYTES:
             raise _Abort(DISK_LOW,
                          f"磁盘可用空间不足（{free // (1024 * 1024)} MB"
                          f" < {MIN_FREE_BYTES // (1024 * 1024)} MB）",
@@ -464,65 +492,49 @@ def run_sync(account: str | None = None, *, full: bool = False,
             raise _Abort(KEY_MISSING, str(exc),
                          "先完成一次性引导（见 INSTALL.md §5）") from exc
 
-        # 降级与「挡下行数」不丢：导出只返回行数，漂移/来源不可读记在 reader 上。
         from . import usecases                 # 函数内导入：core 不静态依赖入口层
 
         try:
             # 源侧的瞬时失败（页校验不过、快照期间主库被反复改写：微信正在写）本轮内再试一次，
-            # 不等下一轮。导出幂等、已提交的批次不重做；第一次读到的降级不重复计。
-            # 计数按各次尝试**累加**：失败的那次可能已提交了部分分片，重试时水位线已前进、
-            # 只返回剩下的行——只记最后一次会把「导进了 N 行」报成 no_new / exported=0。
-            # 失败的尝试拿不到返回值，它已提交/已跳过的行由 `on_partial` 报回来。行数一律累加：
-            # 口径是「真正新插入的行」，`full` 重试清水位线重扫时这些行已在库里、不会再数一遍。
-            # 跳过数在 `full` 下不累加：重扫会把被排除的行再挡一遍、再报一次。
-            base = len(res.degraded)
-            # 单个分片解不开时导出**跳过该库**照常返回（`reader.iter_all`，第十轮）；只有全部
-            # 分片都失败才抛。于是「源侧瞬时失败本轮内再试一次」要看两处：整体抛出的
-            # `SourceUnreadable`（下面的 except），以及成功返回、但有分片因 `SourceUnreadable`
-            # 被跳过（`reader.skipped_shards`）。后者重试用**增量**：`full` 那一趟已把整段历史
-            # 读完、被跳过的库水位线已清零，再全量重扫一遍只会白读其余分片、重复计跳过数。
-            # 被跳过的库若是「解不开」（`DecryptError` 本体）不重试——再试一次也一样。
+            # 不等下一轮。导出幂等、已提交的批次不重做。单个分片解不开时导出**跳过该库**照常返回
+            # （`reader._skip_bad`），只有全部分片都失败才抛，所以要看两处：整体抛出的
+            # `SourceUnreadable`，以及成功返回、但有分片因它被跳过。后者重试用**增量**：`full`
+            # 那一趟已把整段历史读完、被跳过的库水位线已清零，再全量重扫一遍只会白读其余分片、
+            # 重复计跳过数。被跳过的库若是「解不开」（`DecryptError` 本体）不重试——再试也一样。
+            #
+            # 计数按各次尝试**累加**：失败的那次可能已提交了部分分片，重试时水位线已前进、只读到
+            # 剩下的行——只记最后一次会把「导进了 N 行」报成 no_new / exported=0。行数口径是
+            # 「真正新插入的行」，`full` 重扫时这些行已在库里、不会再数一遍；跳过数会：被排除的行
+            # 重扫时再挡一遍，所以「`full` 失败且还要再试」的那一次不加。
             run_full = full
-
-            def _partial(rows: int, skipped: int) -> None:
-                res.exported += rows
-                if not run_full:
-                    skipped_rows["n"] += skipped
-
-            for attempt in range(1 + SOURCE_RETRIES):
-                readers: list[export.reader.MessageReader] = []
-
-                def _on_reader(r: export.reader.MessageReader) -> None:
-                    readers.append(r)
-                    res.degraded.extend(
-                        d.envelope() for d in usecases.collect_degradations(r))
-                try:
-                    res.exported += export.run_export(
-                        acct, full=run_full,
-                        on_reader=_on_reader,
-                        on_skipped=lambda n: skipped_rows.__setitem__(
-                            "n", skipped_rows["n"] + n),
-                        on_partial=_partial)
-                except errors.SourceUnreadable:
-                    if attempt == SOURCE_RETRIES:
-                        res.skipped = skipped_rows["n"]
-                        raise
-                    del res.degraded[base:]
+            try:
+                for attempt in range(1 + SOURCE_RETRIES):
+                    out = export.ExportResult()
+                    retrying = False                     # 这次失败了、接下来还要再试
+                    try:
+                        export.run_export(acct, full=run_full, out=out)
+                    except errors.SourceUnreadable:
+                        if attempt == SOURCE_RETRIES:
+                            raise
+                        retrying = True
+                    finally:
+                        res.exported += out.rows
+                        if not (retrying and run_full):
+                            res.skipped += out.skipped
+                    if not retrying:
+                        torn = any(isinstance(exc, errors.SourceUnreadable)
+                                   for _rel, exc in out.skipped_shards)
+                        if not torn or attempt == SOURCE_RETRIES:
+                            break
+                        run_full = False
                     time.sleep(SOURCE_RETRY_DELAY)
-                    continue
-                # `getattr`：测试里的 reader 桩只建模各自用到的状态（同 `collect_degradations`）
-                torn = any(isinstance(exc, errors.SourceUnreadable)
-                           for r in readers for _rel, exc in getattr(r, "skipped_shards", ()))
-                if not torn or attempt == SOURCE_RETRIES:
-                    break
-                del res.degraded[base:]
-                run_full = False
-                time.sleep(SOURCE_RETRY_DELAY)
-            res.skipped = skipped_rows["n"]
-            stats.update(exported=res.exported, skipped=res.skipped)
-            # 最后一次尝试仍被跳过的库（重试补上了的不算）：本轮记 `partial`，并落进终态与日志
-            res.skipped_shards = [rel for r in readers
-                                  for rel, _exc in getattr(r, "skipped_shards", ())]
+            finally:
+                stats.update(exported=res.exported, skipped=res.skipped)
+            # 降级与跳过的库只报最后一次成功的尝试：重试补上了的不算
+            res.degraded = [d.envelope()
+                            for d in usecases.degradations_of(out.drift, out.source_notes)]
+            # 仍被跳过的库：本轮记 `partial`，并落进终态与日志
+            res.skipped_shards = [rel for rel, _exc in out.skipped_shards]
             if res.skipped_shards:
                 stats["skipped_shards"] = res.skipped_shards
         except errors.KeyNotFound as exc:
@@ -549,11 +561,6 @@ def run_sync(account: str | None = None, *, full: bool = False,
                            ("embedded", "skipped_rows", "skipped")
                            if k in res.vector}
 
-        # 任务书 §2 的最后一步：健康快照（与 doctor 同源，只保留计数摘要）。
-        health = diagnose(acct)
-        res.health = _health_summary(health)
-        stats["health"] = res.health
-
         res.status = (NO_NEW if res.exported == 0 and res.skipped == 0
                       and (res.vector or {}).get("embedded", 0) == 0
                       else OK)
@@ -574,6 +581,11 @@ def run_sync(account: str | None = None, *, full: bool = False,
             res.detail = res.vector.get("detail")
             res.hint = "消息已同步；另一个向量构建正在进行，本轮跳过向量，下一轮会补上"
 
+        # 任务书 §2 的最后一步：健康快照（与 doctor 同源，只保留计数摘要）。排在定终态之后
+        res.health = _health_summary(diagnose(acct, last_sync={
+            "status": res.status, "error": res.detail, "stats": json.dumps(stats)}))
+        stats["health"] = res.health
+
     except _Abort as exc:
         res.status, res.detail, res.hint = exc.status, exc.detail, exc.hint
     except errors.SyncBusy as exc:
@@ -583,6 +595,11 @@ def run_sync(account: str | None = None, *, full: bool = False,
         # / `--index` 正在删的就是它，写一笔会把刚删的库建回来。
         res.status, res.detail, res.hint = CONCURRENT, str(exc), exc.hint
         record = False
+    except KeyboardInterrupt:
+        # 终态照常落盘（下面的 finally），但要记下为什么没干完：不然 doctor 只能猜。
+        # 终态已定、中断在最后的健康快照里时保留原说明
+        res.detail = res.detail or "被中断"
+        raise
     except errors.AccountNotFound as exc:
         res.status, res.detail = ACCOUNT_NOT_FOUND, str(exc)
     except errors.AgentWeChatError as exc:
@@ -612,7 +629,7 @@ def run_sync(account: str | None = None, *, full: bool = False,
 # ---------- 日志清理 ----------
 
 def log_path() -> pathlib.Path:
-    return private.HOME_DIR / LOG_NAME
+    return private.home_path(LOG_NAME)
 
 
 def clean_logs(*, yes: bool) -> dict:
@@ -622,9 +639,9 @@ def clean_logs(*, yes: bool) -> dict:
     与 `ensure_home_dirs` 共用数据目录位置闸门（相对路径 / 容器 / 系统或共享目录 / 非本工具目录拒绝）。
     """
     private.refuse_unsafe_home_location()
-    paths_ = [log_path(), *(private.HOME_DIR / n for n in LAUNCHD_LOGS)]
+    paths_ = [log_path(), *(private.home_path(n) for n in LAUNCHD_LOGS)]
     try:
-        existing = [p for p in paths_ if p.exists()]
+        existing = [p for p in paths_ if strictfs.exists(p)]
         size = sum(p.stat().st_size for p in existing)
         if not yes:
             return {"would_remove": len(existing), "bytes": size,
@@ -655,12 +672,18 @@ def launchd_plist(*, account: str | None = None,
         raise errors.SyncInputError(
             f"interval_minutes 至少 5 分钟（收到 {interval_minutes}）",
             hint="用 --interval-minutes 给一个 ≥5 的值（默认 360）")
+    if interval_minutes > MAX_INTERVAL_MINUTES:
+        raise errors.SyncInputError(
+            f"interval_minutes 至多 {MAX_INTERVAL_MINUTES} 分钟（一年）",
+            hint="用 --interval-minutes 给一个更小的值（默认 360）")
+    if account is not None:        # 装进定时任务后才发现账号写错，每一轮都会失败且没人看见
+        account_mod.resolve_account(account)
     # 数据目录的位置闸门与 `ensure_home_dirs` / `logs clean` 同一份：填进 plist 的
     # StandardOutPath / StandardErrorPath 由 launchd 在进程启动前自行打开，绕得过 Python
     # 侧任何写闸门——HOME 在容器 / 系统目录 / 相对路径时必须在生成 plist 之前拒绝。
     private.refuse_unsafe_home_location()
     for name in LAUNCHD_LOGS:
-        private.refuse_container_write(private.HOME_DIR / name, what="launchd 日志")
+        private.refuse_container_write(private.home_path(name), what="launchd 日志")
     args = [_program(), "sync", "--json"]
     if account:
         args += ["--account", account]
@@ -672,8 +695,8 @@ def launchd_plist(*, account: str | None = None,
         # launchd 在 Python 之外创建 StandardOutPath / StandardErrorPath；不写 Umask 时按默认
         # 0644 落盘，日志里的账号/错误信封会对同机其他用户可读。
         "Umask": 0o077,
-        "StandardOutPath": str(private.HOME_DIR / LAUNCHD_LOGS[0]),
-        "StandardErrorPath": str(private.HOME_DIR / LAUNCHD_LOGS[1]),
+        "StandardOutPath": str(private.home_path(LAUNCHD_LOGS[0])),
+        "StandardErrorPath": str(private.home_path(LAUNCHD_LOGS[1])),
     }
     # 自定义数据目录要带进定时任务：launchd 起的进程没有当前 shell 的环境变量，不写的话它会
     # 同步进默认的 `~/.agent-wechat`，而上面两个日志路径却指着自定义目录——安装时看着一切正常，
@@ -695,7 +718,7 @@ def schedule_install(*, account: str | None = None,
     # 否则会按自身默认（0644）创建。放在建目录/写 plist 之前，准备失败不留半截安装。
     # 容器写闸已由上面的 launchd_plist() 对这两个日志路径做过；这里只预建/收紧 0600。
     for name in LAUNCHD_LOGS:
-        log = private.HOME_DIR / name
+        log = private.home_path(name)
         try:
             with private.open_append_private(log):
                 pass
@@ -719,7 +742,7 @@ def schedule_uninstall() -> bool:
     # 卸载只删名字，但父目录若是指向容器的符号链接，unlink 仍会删到容器里的同名文件。
     private.refuse_container_write(private.launch_agents_dir(), what="LaunchAgents 目录")
     try:
-        if dest.is_symlink() or dest.exists():
+        if strictfs.is_symlink(dest) or strictfs.exists(dest):
             dest.unlink()
             return True
     except OSError as exc:

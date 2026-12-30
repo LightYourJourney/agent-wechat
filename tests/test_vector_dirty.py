@@ -547,3 +547,22 @@ def test_a_failing_row_does_not_keep_the_head_of_the_queue(con):
     assert got["embedded"] == 1
     left = [r[0] for r in c.execute("SELECT msg_key FROM pending_reembed")]
     assert left == [_key(1)], "失败的那条还在队列里等重试，别的已消费"
+
+
+def test_revoking_an_embedded_quote_removes_its_vector(con):
+    """撤回 = 同一行改成系统消息：类型变化投递重嵌，系统消息不可嵌入，向量随之删掉。"""
+    c = con
+    _seed(c, ["[appmsg: 好的]"])
+    store.upsert_msg_parts(c, [(_key(1), 57, None, None, b"x")],
+                           aux={_key(1): ("quote", "被引用的原话")})
+    c.commit()
+    fake = FakeEmbedder()
+    vector.build_index(accounts=[ACCT], embedder=fake)
+    assert _vec_count(c) == 1 and "被引用的原话" in _texts(fake)[0]
+    store.upsert_batch(c, [_row(ACCT, CHAT, 1, "对方撤回了一条消息",
+                                msg_type=messages.TYPE_SYSTEM)])
+    assert c.execute("SELECT count(*) FROM pending_reembed WHERE msg_key = ?",
+                     (_key(1),)).fetchone()[0] == 1
+    after = FakeEmbedder()
+    stats = vector.apply_dirty(c, accounts=[ACCT], embedder=after)
+    assert stats["dropped"] == 1 and _vec_count(c) == 0 and _texts(after) == []

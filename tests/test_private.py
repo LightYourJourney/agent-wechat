@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import errors, private
+from agent_wechat import account, errors, private
 from helpers import patch_atomic_failure
 
 ACC = "wxid_testacct01_ab12"
@@ -242,8 +242,8 @@ def test_ensure_home_dirs_raises_project_error_on_symlink_loop(tmp_path, monkeyp
 
 
 def test_every_home_dir_path_owner_goes_through_the_gate():
-    """EA-003 的收口项（T16 之后补）：**模块级的 `HOME_DIR` 派生常量**——那条路径的 owner
-    ——必须自己调用 `private.ensure_home_dirs()`。
+    """EA-003 的收口项（T16 之后补）：**模块级的 `HOME_DIR` 派生常量**（`private.home_path(…)`）
+    ——那条路径的 owner——必须自己调用 `private.ensure_home_dirs()`。
 
     判据是「谁拥有这条路径，谁负责过闸」：owner 是唯一知道该往哪写的人。此前 `vector`
     （`HOME_DIR/models` 的 owner）不调它，只靠 `store.open()` **间接**过关——相对
@@ -253,7 +253,7 @@ def test_every_home_dir_path_owner_goes_through_the_gate():
     **豁免只有一个**：`private.py` 自己（闸门的实现与 `HOME_DIR` 的定义处）。零豁免表是刻意的
     ——名单一旦要维护，「新 owner 忘了登记」就重新变成可能，而这条护栏要防的正是那个。
 
-    **它覆盖不到的面**（写清楚，免得被读成全覆盖）：就地拼 `private.HOME_DIR / "x"` 而**不**建
+    **它覆盖不到的面**（写清楚，免得被读成全覆盖）：就地调 `private.home_path("x")` 而**不**建
     模块常量的新写者。判据只认「模块级常量」这个形态——它是本仓四种 owner 的**共同**形态，
     而按行为驱动每个写入口成本高得多。
     """
@@ -278,7 +278,7 @@ def test_every_home_dir_path_owner_goes_through_the_gate():
     root = pathlib.Path(private.__file__).parent
     owners = {}
     for f in sorted(root.glob("*.py")):
-        m = re.search(r"^[A-Z_]+ = private\.HOME_DIR", f.read_text(), re.M)
+        m = re.search(r"^[A-Z_]+ = private\.(HOME_DIR\b|home_path\()", f.read_text(), re.M)
         if m:
             owners[f.name] = f
     # `private.py` 不在里面是对的：它**定义** `HOME_DIR`（`pathlib.Path(...)`），不是从它派生。
@@ -726,17 +726,36 @@ def test_harden_file_family_owner_mismatch_raises_private_refused(tmp_path, monk
         private.harden_file_family(base, label="索引库")
 
 
-def test_harden_file_family_fchmod_failure_raises_private_refused(tmp_path, monkeypatch):
+def test_harden_file_family_chmod_failure_raises_private_refused(tmp_path, monkeypatch):
     base = tmp_path / "index.db"
     base.write_bytes(b"x")
 
-    def boom(_fd, _mode):
+    def boom(_path, _mode, *, follow_symlinks):
         raise OSError(1, "Operation not permitted")
 
-    monkeypatch.setattr(private.os, "fchmod", boom)
+    monkeypatch.setattr(private.os, "chmod", boom)
     with pytest.raises(errors.PrivateArtifactRefused, match="收紧到 0600") as ei:
         private.harden_file_family(base, label="排除清单")
     assert ei.value.hint
+
+
+def test_harden_file_family_skips_a_wal_that_vanishes_after_the_check(tmp_path, monkeypatch):
+    """看完属主、还没改权限时，别的连接关库把 `-wal` 删了：没有东西可暴露，照常往下收紧其余的。"""
+    base = tmp_path / "index.db"
+    wal, shm = pathlib.Path(f"{base}-wal"), pathlib.Path(f"{base}-shm")
+    for f in (base, wal, shm):
+        f.write_bytes(b"x")
+        f.chmod(0o644)
+    real = os.chmod
+
+    def chmod(path, mode, **kw):
+        if path == wal:
+            wal.unlink()
+        real(path, mode, **kw)
+
+    monkeypatch.setattr(private.os, "chmod", chmod)
+    private.harden_file_family(base, label="索引库")
+    assert not wal.exists() and [_mode(base), _mode(shm)] == [0o600, 0o600]
 
 
 def test_open_append_private_owner_mismatch_raises_private_refused(tmp_path, monkeypatch):
@@ -831,3 +850,52 @@ def test_open_append_private_still_refuses_other_owner_under_sudo(tmp_path, monk
     _as_sudo_root(monkeypatch, os.getuid() + 1)
     with pytest.raises(errors.PrivateArtifactRefused, match="不归当前用户"):
         private.open_append_private(p)
+
+
+def test_sweep_stale_tmp_does_not_build_a_path_per_directory_entry(tmp_path, monkeypatch):
+    """每次原子写都走这里：目录里几千个文件时，逐个建 `Path` 比写文件本身还贵。"""
+    dest = tmp_path / "f.bin"
+    dead, other = tmp_path / "f.bin.111.tmp", tmp_path / "g.bin.111.tmp"
+    for p in (dead, other):
+        p.write_text("x")
+    monkeypatch.setattr(private, "pid_alive", lambda pid: False)
+
+    def no_iterdir(self):
+        raise AssertionError("不该逐个建 Path")
+    monkeypatch.setattr(pathlib.Path, "iterdir", no_iterdir)
+    private.sweep_stale_tmp(dest)
+    assert not dead.exists() and other.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 无视权限位")
+def test_one_unsearchable_account_dir_does_not_take_the_others_down(tmp_path, monkeypatch):
+    """一个进不去的旧账号目录：它自己列进「未识别」（只给形状），健康账号照常可用。"""
+    root = tmp_path / "xwechat_files"
+    old = "wxid_testcontact02_cd34"
+    for name in (ACC, old):
+        (root / name / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    assert private.account_dirs() == [ACC, old]                 # 正对照
+    assert private.unrecognized_dirs() == []
+    (root / old).chmod(0o000)
+    try:
+        assert private.account_dirs() == [ACC]
+        assert private.unrecognized_dirs() == ["aaaa_aaaaaaaaaaa00_aa00"]
+        assert account.resolve_account(ACC) == ACC
+    finally:
+        (root / old).chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 无视权限位")
+def test_a_listable_but_unsearchable_data_root_is_still_unavailable(tmp_path, monkeypatch):
+    """根目录读得出清单却进不去（缺 x 权限）同样是读不了，不能答成「没有账号」。"""
+    root = tmp_path / "xwechat_files"
+    (root / ACC / "db_storage").mkdir(parents=True)
+    monkeypatch.setattr(private, "XWECHAT_FILES", root)
+    root.chmod(0o600)
+    try:
+        for probe in (private.account_dirs, private.unrecognized_dirs):
+            with pytest.raises(errors.HomeUnavailable):
+                probe()
+    finally:
+        root.chmod(0o700)

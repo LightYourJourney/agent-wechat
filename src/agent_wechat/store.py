@@ -15,14 +15,17 @@ import os
 import pathlib
 import re
 import secrets
+import shutil
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
-from . import appmsg, errors, exclusions, messages, migrations, private
+from . import (appmsg, chat_copies, errors, exclusions, messages, migrations, private, readable,
+               strictfs)
+from .scope import UNRESTRICTED, ReadScope, or_env
 
-DB_PATH = private.HOME_DIR / "index.db"
+DB_PATH = private.home_path("index.db")
 
 
 def db_paths() -> tuple[pathlib.Path, ...]:
@@ -314,7 +317,7 @@ CREATE TABLE IF NOT EXISTS messages (
     ts          INTEGER NOT NULL,
     msg_type    INTEGER NOT NULL,          -- local_type & 0xffffffff
     sender_id   TEXT,                      -- 发送者 username（Name2Id 解析）
-    sender_name TEXT,                      -- 群聊时从 content 前缀解析的显示名
+    sender_name TEXT,                      -- 群聊时从 content 前缀解析的发送者 username（显示名在 display_names）
     is_self     INTEGER NOT NULL DEFAULT 0,
     content     TEXT,                      -- 展示用正文：文本是真文本，appmsg 是 "[appmsg: 标题]"（原始 XML 在 msg_parts.raw_xml）
     media_hint  TEXT,                      -- 非文本类型的简述
@@ -819,7 +822,7 @@ def record_vector_changes(con: sqlite3.Connection, account: str, op: str,
 
 def reset_vector_changes(con: sqlite3.Connection, account: str | None = None) -> None:
     """该账号（None = 全部）的变更日志整段作废：删日志、把 ANN 的「代」置空，下一次刷新只能
-    整份重建。用在一次删掉大批向量、不值得逐条记的地方（purge、按账号 / 整表重建）。
+    整份重建。用在一次删掉大批向量、不值得逐条记的地方（purge、按账号重建）；整表重建在自己的脚本里清。
     调用方负责事务；表不在就跳过。"""
     where, args = ("", ()) if account is None else (" WHERE account=?", (account,))
     if has_table(con, "vector_changes"):
@@ -846,13 +849,13 @@ def _refuse_unsafe_db_paths(db: pathlib.Path, ex_path: pathlib.Path | None = Non
         family = [base, pathlib.Path(f"{base}-wal"), pathlib.Path(f"{base}-shm"),
                   pathlib.Path(f"{base}-journal")]
         for f in family:
-            if f.is_symlink():
+            if strictfs.is_symlink(f):
                 raise errors.PrivateArtifactRefused(
                     f"{what}路径是符号链接，拒绝使用：{f}",
                     hint="把该符号链接换回普通文件或删掉；数据目录下的数据库文件不能是符号链接")
         private.refuse_container_write(base, what=what)
         for f in family[1:]:
-            if f.exists():
+            if strictfs.exists(f):
                 private.refuse_container_write(f, what=what)
 
 
@@ -878,6 +881,60 @@ def readonly_scope() -> Iterator[None]:
 def in_readonly_scope() -> bool:
     """当前线程是否处于 `readonly_scope()` 内（vector 建表/迁移也要跟着跳过）。"""
     return getattr(_readonly_state, "depth", 0) > 0
+
+
+def _index_missing(hint: str = "请先运行一次导出") -> errors.IndexMissing:
+    return errors.IndexMissing("本地索引还不存在", hint=hint)
+
+
+def free_bytes() -> int | None:
+    """数据目录所在卷的可用字节数；探测失败返回 None——0 是真的满了，不能拿它当「未知」。
+    连总量都报 0 的是不报容量的卷（部分 FUSE / 网络盘），也算探测失败。"""
+    try:
+        usage = shutil.disk_usage(private.HOME_DIR)
+    except OSError:
+        return None
+    return usage.free if usage.total else None
+
+
+def index_exists(path: pathlib.Path | None = None) -> bool:
+    """索引库文件在不在（默认 `DB_PATH`）。数据目录进不去时抛 `HomeUnavailable`：`Path.exists`
+    在那时抛裸 `PermissionError`（更新的解释器则答 False，会让人去重新导出）。"""
+    path = path or DB_PATH
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise errors.HomeUnavailable(f"读不了数据目录：{path.parent}",
+                                     hint="检查该目录的权限") from exc
+    return True
+
+
+def require_index(*, hint: str = "请先运行一次导出") -> None:
+    """索引库文件不在 → `IndexMissing`。只看文件在不在，不打开、不建库。"""
+    if not index_exists():
+        raise _index_missing(hint)
+
+
+@contextlib.contextmanager
+def _excluding() -> Iterator[None]:
+    """`connect()` 里只碰排除清单的那几步：失败点名排除清单，不落进「索引库损坏」那条。"""
+    try:
+        yield
+    except (sqlite3.Error, OSError) as exc:
+        if is_lock_error(exc):
+            raise index_unavailable(exc, what="排除清单不可用") from exc
+        raise exclusions.unavailable(exc) from exc
+
+
+def _attach_exclusions(con: sqlite3.Connection, target: str) -> None:
+    """ATTACH 排除清单并当场读它一次。坏文件往往到第一次读才报错，而 SQLite 装载结构是
+    「所有已挂的库一起来」：不在这里读，错误就会冒在后面某条查索引的语句上。"""
+    con.execute("SELECT 1 FROM main.sqlite_master LIMIT 1")     # 索引库自己的毛病先在外面报出来
+    with _excluding():
+        con.execute("ATTACH DATABASE ? AS exclusions", (target,))
+        con.execute("SELECT 1 FROM exclusions.sqlite_master LIMIT 1")
 
 
 def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
@@ -916,35 +973,35 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
     con = None
     try:
         if readonly:
-            if not db.exists():
-                raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
+            if not strictfs.exists(db):
+                raise _index_missing()
             con = sqlite3.connect(private.sqlite_rw_uri(db), uri=True)
         else:
             con = sqlite3.connect(db)
         con.row_factory = sqlite3.Row
         if readonly:
-            if ex_path.exists():
-                con.execute("ATTACH DATABASE ? AS exclusions", (private.sqlite_ro_uri(ex_path),))
+            if strictfs.exists(ex_path):
+                _attach_exclusions(con, private.sqlite_ro_uri(ex_path))
             else:
                 con.execute("ATTACH DATABASE ':memory:' AS exclusions")
                 con.executescript(exclusions.SCHEMA)
-            # 版本过新的库仍在任何读取之前拒绝；落后的库不在这里升级（只读入口不迁移）。
-            migrations.refuse_if_newer(con, scope=migrations.SCOPE_MAIN, latest=SCHEMA_VERSION)
-            migrations.refuse_if_newer(con, scope=migrations.SCOPE_EXCLUSIONS, latest=1,
-                                       table=migrations.EXCLUSIONS_TABLE)
         else:
             ex_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            con.execute("ATTACH DATABASE ? AS exclusions", (str(ex_path),))
-            # 先判版本、再写：`ensure` 里的 CREATE 也是写。版本过新的库必须在**任何写入之前**
-            # 停下——否则旧程序会先给新库补建对象，再声称「不碰库」。
-            migrations.refuse_if_newer(con, scope=migrations.SCOPE_MAIN, latest=SCHEMA_VERSION)
+            _attach_exclusions(con, str(ex_path))
+        # 先判版本、再写：`ensure` 里的 CREATE 也是写。版本过新的库必须在**任何写入之前**
+        # 停下——否则旧程序会先给新库补建对象，再声称「不碰库」。只读入口同样在任何读取之前
+        # 拒绝，且不升级落后的库。
+        migrations.refuse_if_newer(con, scope=migrations.SCOPE_MAIN, latest=SCHEMA_VERSION)
+        with _excluding():
             migrations.refuse_if_newer(con, scope=migrations.SCOPE_EXCLUSIONS, latest=1,
                                        table=migrations.EXCLUSIONS_TABLE)
+        if not readonly:
             # ensure：整套 DDL 每次连接都跑（自愈：缺表/缺索引就补建）。`CREATE … IF NOT EXISTS`
             # 的重建能力是既有行为，不能挪进「只跑一次」的迁移里。FTS 触发器在迁移之后单独判
             # （见 `_SCHEMA_SANS_FTS_TRIGGERS` 与 `_ensure_fts_triggers`）。
             con.executescript(_SCHEMA_SANS_FTS_TRIGGERS)
-            con.executescript(exclusions.SCHEMA)
+            with _excluding():
+                con.executescript(exclusions.SCHEMA)
             # migrate：只做 ensure 表达不了的变更。两个 scope 各自事务、各自版本；
             # **不假设跨库原子**（index.db 与 exclusions.db 是两个文件，两个都是 WAL）。
             migrations.apply(con, scope=migrations.SCOPE_MAIN, migrations=MIGRATIONS)
@@ -957,12 +1014,13 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
             _ensure_fts_triggers(con)
             _ensure_fts_secure_delete(con)
             private.harden_file_family(pathlib.Path(db), label="索引库")
-            private.harden_file_family(pathlib.Path(ex_path), label="排除清单")
+            with _excluding():
+                private.harden_file_family(pathlib.Path(ex_path), label="排除清单")
     except (errors.SchemaMigrationError, errors.IndexUnavailable,
             errors.PrivateArtifactRefused):
         # 迁移失败/库太新：**原样抛出**（它的文案已带 scope/version 与可执行动作），
         # 不翻成 IndexUnavailable——「库坏了」与「库太新/迁移没跑完」是两种病。
-        # IndexUnavailable 来自 `_heal_fts_bulk`（已是项目异常），同样只关连接、原样抛。
+        # IndexUnavailable 来自排除清单那几步与触发器补建（已是项目异常），同样只关连接、原样抛。
         if con is not None:
             con.close()
         raise
@@ -972,14 +1030,19 @@ def connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
         # 错误都会裸穿到 CLI（A 矩阵 26 格实测：`PermissionError`/`OSError`/`DatabaseError`）。
         if con is not None:
             con.close()
-        if readonly and not pathlib.Path(db).exists():
-            raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出") from exc
+        if readonly and not strictfs.exists(pathlib.Path(db)):
+            raise _index_missing() from exc
         raise index_unavailable(exc) from exc
     return con
 
 
-def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
-    """建立段 / 提交段的裸异常 → 项目异常（同一个出口，三处共用）。
+_UNREADABLE = "本地检索库不可用"
+
+
+def index_unavailable(exc: BaseException, *, what: str = _UNREADABLE) -> errors.IndexUnavailable:
+    """索引库的裸异常 → 项目异常（读、建立段、提交段同一个出口）。
+
+    `what` 只换文案开头，给写路径说清是哪件事没做成；类型与提示一律由这里挑。
 
     各模块散落的 `con.commit()` 是本根因类的高发点（A 矩阵实测 export / purge / vector 共 9 处
     ENOSPC / EACCES / EIO / locked / corrupt 裸异常）。**不要把它包成 `store.commit(con)` 之类
@@ -999,9 +1062,9 @@ def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
     elif "no such table: messages" in msg:
         # index.db 在、但连主表都没有（空文件 / 还没导出过）：与「文件不在」同一种成因，
         # 报 IndexMissing，好让适配层追加导出命令名（errors.IndexMissing 的「不存在或为空」）
-        return errors.IndexMissing(f"本地索引还没有建好：{errors.redact(msg)}",
-                                   hint="请先运行一次导出")
-    return errors.IndexUnavailable(f"本地检索库不可用：{errors.redact(msg)}", hint=hint)
+        head = "本地索引还没有建好" if what == _UNREADABLE else what
+        return errors.IndexMissing(f"{head}：{errors.redact(msg)}", hint="请先运行一次导出")
+    return errors.IndexUnavailable(f"{what}：{errors.redact(msg)}", hint=hint)
 
 
 def is_lock_error(exc: BaseException) -> bool:
@@ -1040,7 +1103,9 @@ _session = threading.local()
 
 @contextlib.contextmanager
 def shared_connection() -> Iterator[None]:
-    """一次用例调用内，`open()` 对同一个库共用一条连接，退出时统一关闭。
+    """一次用例调用内，`open()` 对同一个库、同一种打开方式共用一条连接，退出时统一关闭。
+
+    只读作用域里开出的连接不建库、不迁移、排除清单只读，不能顶替可写连接，反过来也不行，故各一条。
 
     `connect()` 每次都跑 DDL 自愈、迁移检查与 ATTACH（约 1.2 ms），而一次检索要开 3–5 次
     （名册刷新、正文检索、派生文本、会话命中统计）。这里不改任何事务语义：每个 `open()` 块仍然
@@ -1051,7 +1116,7 @@ def shared_connection() -> Iterator[None]:
     if getattr(_session, "slot", None) is not None:      # 嵌套的 shared_connection：沿用外层
         yield
         return
-    slot: dict[str, list] = {}                           # 库路径 -> [连接, 正被某个 open() 块占用]
+    slot: dict[tuple[str, bool], list] = {}     # (库路径, 只读作用域) -> [连接, 正被某个 open() 块占用]
     _session.slot = slot
     try:
         yield
@@ -1088,7 +1153,7 @@ def open(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
     if slot is None:
         con = connect(db_path)
     else:
-        key = str(db_path or DB_PATH)
+        key = (str(db_path or DB_PATH), in_readonly_scope())
         entry = slot.get(key)
         if entry is None:
             entry = slot[key] = [connect(db_path), False]
@@ -1122,7 +1187,8 @@ def open(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
             _scrub_shared(slot, key, con)
 
 
-def _scrub_shared(slot: dict[str, list], key: str, con: sqlite3.Connection) -> None:
+def _scrub_shared(slot: dict[tuple[str, bool], list], key: tuple[str, bool],
+                  con: sqlite3.Connection) -> None:
     """共用连接出块时不许带着未结束的事务走：commit 失败后调用方吞掉异常（`_refresh_roster`）时，
     挂起的写入会漏进同一 `shared_connection` 里的下一个块。回滚；回滚本身也失败就关掉这条连接并
     从槽里摘掉，后面的块重新打开。"""
@@ -1135,6 +1201,21 @@ def _scrub_shared(slot: dict[str, list], key: str, con: sqlite3.Connection) -> N
             con.close()
         except sqlite3.Error:
             pass
+
+
+@contextlib.contextmanager
+def reading(db_path: pathlib.Path | None = None) -> Iterator[sqlite3.Connection]:
+    """查询用的连接：只读作用域里的 `open()`（不建库、不迁移），块内与进出两端的裸
+    `sqlite3.Error` / `OSError` 一律翻成项目异常。
+
+    索引读不了就是什么都答不了：一个空结果只会把「库坏了」谎报成「没有匹配」。
+    `OSError` 也在翻译之列，所以读微信库、读媒体文件的语句不要放进块里。
+    """
+    try:
+        with readonly_scope(), open(db_path) as con:
+            yield con
+    except (sqlite3.Error, OSError) as exc:
+        raise index_unavailable(exc) from exc
 
 
 # INSERT 的列清单直接取自行契约（+ 本模块拥有的 exported_at），不再手抄一份
@@ -1446,8 +1527,8 @@ def require_fts_secure_delete(con: sqlite3.Connection) -> None:
 def _filter_excluded(con: sqlite3.Connection, keys: Sequence[str]) -> set[str]:
     """本批里被排除的 msg_key。**必须在调用方的事务内查**，与随后的写同事务：
     读在提交前、写在提交后的话，那份陈旧结果会把被删的行原样写回去（spec §5.4）。
-    判据本体在 `exclusions.excluded_keys`（含 v10 前的 4 段墓碑），这里只钉批大小。"""
-    return exclusions.excluded_keys(con, keys, batch=KEYS_BATCH)
+    判据本体在 `exclusions.blocked_keys`（逐条墓碑与会话的销毁时刻），这里只钉批大小。"""
+    return exclusions.blocked_keys(con, keys, batch=KEYS_BATCH)
 
 
 def _heal_degraded_chat_ids(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> None:
@@ -1459,6 +1540,7 @@ def _heal_degraded_chat_ids(con: sqlite3.Connection, rows: list[messages.Message
     方向只有「退化 → 真名」，与 `_INSERT_SQL` 的「只许修好、不许写坏」同一立场。
     `derived_text` 与 `fact_claim` 的 `chat_id` 都抄自 messages（`derived.add_claim` 未显式给
     会话时取证据行的），同批修正——否则那些行停在退化 id 上，按会话筛照样不可见。
+    改哪几张表看 `chat_copies` 的 `follows_chat_id`。
     """
     pairs: set[tuple[str, str, str]] = set()
     named: set[tuple[str, str]] = set()
@@ -1483,9 +1565,32 @@ def _heal_degraded_chat_ids(con: sqlite3.Connection, rows: list[messages.Message
             pairs.add((hit[0], acct, messages.degraded_chat_id(md5)))
     if not pairs:
         return
-    con.executemany("UPDATE messages SET chat_id=? WHERE account=? AND chat_id=?", pairs)
-    con.executemany("UPDATE derived_text SET chat_id=? WHERE account=? AND chat_id=?", pairs)
-    con.executemany("UPDATE fact_claim SET chat_id=? WHERE account=? AND chat_id=?", pairs)
+    for c in chat_copies.COPIES:
+        if c.follows_chat_id:
+            con.executemany(f"UPDATE {c.table} SET chat_id=? WHERE account=? AND chat_id=?", pairs)
+
+
+def _drop_side_rows(con: sqlite3.Connection, keys: Sequence[str]) -> None:
+    """系统 / 撤回消息不该留着旁表内容：撤回之后的库 = 撤回之后才第一次导入的库。
+
+    判据取**库里那一行现在的类型**（退化会话名的守卫可能挡下了本批的更新）。每次读到都删、
+    不只在类型刚变的那一次：存量靠历史回看与全量导出自愈。**不按「本批没产出部件」删**——
+    读失败、载荷为空同样没有部件。`derived_text`（含人工校正）不在此列。
+    辅助检索文本由 `msg_parts_aux_ad` 触发器连带删。
+    """
+    for i in range(0, len(keys), KEYS_BATCH):
+        chunk = keys[i:i + KEYS_BATCH]
+        revoked = (f"SELECT msg_key FROM messages WHERE msg_key IN ({','.join('?' * len(chunk))}) "
+                   f"AND msg_type IN ({messages.SYSTEM_TYPES_SQL})")
+        for table in ("msg_parts", "msg_extras", "media_refs"):
+            con.execute(f"DELETE FROM {table} WHERE msg_key IN ({revoked})", chunk)
+
+
+def not_revoked(table: str) -> str:
+    """旁表的读取条件：`messages` 里这一行已是系统 / 撤回的当作没有（存量自愈之前就不再给出）；
+    `messages` 里没有这一行的照给（只跑过回填命令的索引就是这样）。"""
+    return (f" AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.msg_key = {table}.msg_key "
+            f"AND m.msg_type IN ({messages.SYSTEM_TYPES_SQL}))")
 
 
 def upsert_batch(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> int:
@@ -1532,6 +1637,9 @@ def upsert_batch_counted(con: sqlite3.Connection,
                 " WHERE msg_key = ? AND source_gone_at IS NOT NULL",
                 [(r["msg_key"],) for r in keep])
             _heal_degraded_chat_ids(con, keep)
+            gone = [r["msg_key"] for r in keep if messages.is_system_type(r["msg_type"])]
+            if gone:
+                _drop_side_rows(con, gone)
     except (sqlite3.Error, OSError) as exc:
         raise index_unavailable(exc) from exc
     wm: dict[tuple[str, str, str], tuple[int, int]] = {}
@@ -1573,7 +1681,7 @@ def _vec_exec(con: sqlite3.Connection, sql: str, args: tuple = ()) -> sqlite3.Cu
     """在 `vec_messages` 上执行一条语句，把「这条连接没加载 sqlite-vec」翻成项目异常。
 
     **为什么必须翻**：`store.connect()` 从不加载扩展——加载是 `vector.connect()` 的职责
-    （`vector.py:31` 的 docstring 写着「sqlite-vec 的知识只留在本模块」）。于是装了向量索引的
+    （它的 docstring 写着「sqlite-vec 的知识只留在本模块」）。于是装了向量索引的
     机器上（表在、扩展没加载），本模块任何一句真碰 `vec_messages` 的 SQL 都抛裸
     `sqlite3.OperationalError: no such module: vec0`，违反「core 层只抛 AgentWeChatError 子类」
     （`errors.py:1`）。`has_table` 只证明「表在」，不证明「这条连接能用它」——两个判据的差
@@ -1598,139 +1706,62 @@ def _vec_exec(con: sqlite3.Connection, sql: str, args: tuple = ()) -> sqlite3.Cu
 
 def chat_row_counts(con: sqlite3.Connection, account: str, chat_id: str,
                     *, only_excluded: bool = False) -> dict[str, int]:
-    """该会话在各张表里的存活条数。核查与测试共用，避免各处各写一套判据。
+    """该会话在各张表里的存活条数（外加几个全局孤儿计数）；键与顺序即 `chat_copies.LABELS`。
+    核查与测试共用，避免各处各写一套判据。
 
     `only_excluded=True`（给 `purge.verify_chat` 用）：只统计「已被立碑但仍未删掉」的残留，
-    删除事务提交之后并发写入的新消息（不在墓碑里）不算残留；无 `msg_key` 的表（`display_names`、
-    `fact_claim`）仅在会话没有新到达的非排除消息时计为残留，`vec_messages` 统计对应消息在墓碑里
+    删除事务提交之后并发写入的新消息（不在墓碑里）不算残留；`rebuilt_when_fresh` 的表（认不到
+    单条消息）仅在会话没有新到达的非排除消息时计为残留，向量表统计对应消息在墓碑里
     或已无对应 `messages` 行的孤儿向量。
 
-    **`msg_parts` / `media_refs` 必须按 `msg_key` 前缀数，不能经 `messages` 子查询数。**
+    **各表按自己的列认行，不经 `messages` 子查询数。**
     子查询那版有个致命的盲区（Task 3 的实现者用变异证明了）：`messages` 一删，子查询立刻为空，
-    于是**这两张表里的孤儿行恒不被计数**——把 `DELETE FROM messages` 提到前面，四条测试全绿，
+    于是**旁表里的孤儿行恒不被计数**——把 `DELETE FROM messages` 提到前面，四条测试全绿，
     而两张表各留一行孤儿（`msg_parts.raw_xml` 里是完整的 appmsg 载荷）。**核查也会继承这个盲区**：
     一门自称「删干净了」的命令对着留了正文的孤儿行报 ✅。孤儿不是臆想：`appmsg rebuild` /
     `media rebuild-refs` 只写 parts/refs、不写 messages，生产上就会留下它们。
 
-    前缀里的 `chat_md5` **在这里就地派生**（`messages.chat_md5(chat_id)`，退化形态安全；
+    `chat_md5` **在这里就地派生**（`ChatIdentity.of` → `messages.chat_md5`，退化形态安全；
     用 `md5_of` 会对 `md5:<hex>` 再哈希一次、得到错的 md5）。就地派生而不是加一个参数，
-    是为了不动这个方法已有的全部调用点。**不能用 `LIKE`**：`account` 里含 `_` 与 `%`。
+    调用方就没法让它与删除端不一致。
     """
     def n(sql: str, args: tuple) -> int:
         return con.execute(sql, args).fetchone()[0]
+    chat_copies.register(con)
     ident = messages.ChatIdentity.of(account, chat_id)
-    md5 = ident.md5
-    acct_chat = messages.acct_chat(account, md5)
-    p = messages.msg_key_prefix(account, md5)
-    if not only_excluded:
-        return {
-            "messages": n(f"SELECT count(*) FROM messages WHERE account=? AND {ident.messages_where}",
-                          ident.messages_args),
-            # 主向量与长转发的分段向量（vector scope v4）合计：两者都是这个会话正文的嵌入
-            "vectors": sum(_vec_exec(con, f"SELECT count(*) FROM {t} WHERE acct_chat=?",
-                                     (acct_chat,)).fetchone()[0]
-                           for t in _VEC_TABLES if has_table(con, t)),
-            "parts": n("SELECT count(*) FROM msg_parts WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
-            # v13：引用原文 / 转发子消息正文的检索投影（随 msg_parts 的触发器连带删，这里照样单数）
-            "aux": n(f"SELECT count(*) FROM {AUX_TABLE} WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
-            "refs": n("SELECT count(*) FROM media_refs WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
-            "extras": n("SELECT count(*) FROM msg_extras WHERE substr(msg_key, 1, ?) = ?", (len(p), p)),
-            "display_names": n(
-                f"SELECT count(*) FROM display_names WHERE account=? AND {ident.chat_id_where}",
-                ident.chat_id_args),
-            # Phase 06：派生文本与事实记忆同属「删了就要核实真的没了」的那类数据。
-            "derived": n("SELECT count(*) FROM derived_text WHERE substr(msg_key, 1, ?) = ?",
-                         (len(p), p)),
-            "claims": n(
-                f"SELECT count(*) FROM fact_claim WHERE account=? AND {ident.chat_id_where}",
-                ident.chat_id_args),
-            "evidence": n("SELECT count(*) FROM fact_evidence WHERE substr(msg_key, 1, ?) = ?",
-                          (len(p), p)),
-            "derived_tombstones": n(
-                "SELECT count(*) FROM derived_tombstone WHERE substr(msg_key, 1, ?) = ?",
-                (len(p), p)),
-            # 全局不变量：FTS 行没有对应的 derived_text 行 = 触发器失效、正文可能已删而索引还在。
-            # 它不是「本会话」的计数（FTS 没有 msg_key 列），但 purge 的核查要求它恒为 0。
-            "derived_fts_orphans": n(
-                "SELECT count(*) FROM derived_fts_content c"
-                " LEFT JOIN derived_text d ON d.rowid = c.id WHERE d.rowid IS NULL", ()),
-            # 同一类全局不变量：辅助 FTS 行没有对应的辅助文本行 = 触发器失效、引用原文可能还在索引里
-            "aux_fts_orphans": n(_AUX_FTS_ORPHANS, ()),
-            # 同上（v14）：短词索引里有、消息表里没有的行 = 删除没跟上，被删正文的单字 / 双字还在
-            "short_fts_orphans": n(_SHORT_FTS_ORPHANS, ()),
-            # 进度元数据也按会话 md5 存：purge --chat 删它们，核查要看还有没有。
-            "watermark": n("SELECT count(*) FROM watermark WHERE account=? AND chat_md5=?",
-                           (account, md5)),
-            "audit_cursor": n("SELECT count(*) FROM audit_cursor WHERE account=? AND chat_md5=?",
-                              (account, md5)),
-        }
     ex_pred_msg = ("EXISTS (SELECT 1 FROM exclusions.excluded x WHERE x.msg_key IN "
                    f"(t.msg_key, {messages.LEGACY_KEY_SQL.format(p='t.')}))")
     # 旁路表只有 msg_key 列：精确命中 5 段新墓碑，或按 `旧4段|` 前缀命中 v10 前旧墓碑
     ex_pred_key = ("EXISTS (SELECT 1 FROM exclusions.excluded x WHERE x.msg_key = t.msg_key "
                    "OR substr(t.msg_key, 1, length(x.msg_key) + 1) = x.msg_key || '|')")
-    has_fresh = n(
+    has_fresh = only_excluded and n(
         f"SELECT count(*) FROM messages t WHERE t.account=? AND {ident.messages_where} "
         f"AND NOT {ex_pred_msg}", ident.messages_args) > 0
-    # 两张向量表都有 `msg_rowid` 列（分段的指回消息）：消息在墓碑里或已不在的都算残留
-    vec_cnt = sum(_vec_exec(
-        con,
-        f"SELECT count(*) FROM {t} v LEFT JOIN messages t ON t.id = v.msg_rowid "
-        f"WHERE v.acct_chat=? AND (t.id IS NULL OR {ex_pred_msg})",
-        (acct_chat,)).fetchone()[0] for t in _VEC_TABLES if has_table(con, t))
-    return {
-        "messages": n(
-            f"SELECT count(*) FROM messages t WHERE t.account=? AND {ident.messages_where} "
-            f"AND {ex_pred_msg}", ident.messages_args),
-        "vectors": vec_cnt,
-        "parts": n(f"SELECT count(*) FROM msg_parts t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                   (len(p), p)),
-        "aux": n(f"SELECT count(*) FROM {AUX_TABLE} t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                 (len(p), p)),
-        "refs": n(f"SELECT count(*) FROM media_refs t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                  (len(p), p)),
-        "extras": n(f"SELECT count(*) FROM msg_extras t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                    (len(p), p)),
-        "display_names": (0 if has_fresh else n(
-            f"SELECT count(*) FROM display_names WHERE account=? AND {ident.chat_id_where}",
-            ident.chat_id_args)),
-        "derived": n(f"SELECT count(*) FROM derived_text t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                     (len(p), p)),
-        "claims": (0 if has_fresh else n(
-            f"SELECT count(*) FROM fact_claim WHERE account=? AND {ident.chat_id_where}",
-            ident.chat_id_args)),
-        "evidence": n(f"SELECT count(*) FROM fact_evidence t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-                      (len(p), p)),
-        "derived_tombstones": n(
-            f"SELECT count(*) FROM derived_tombstone t WHERE substr(t.msg_key, 1, ?) = ? AND {ex_pred_key}",
-            (len(p), p)),
-        "derived_fts_orphans": n(
-            "SELECT count(*) FROM derived_fts_content c"
-            " LEFT JOIN derived_text d ON d.rowid = c.id WHERE d.rowid IS NULL", ()),
-        "aux_fts_orphans": n(_AUX_FTS_ORPHANS, ()),
-        "short_fts_orphans": n(_SHORT_FTS_ORPHANS, ()),
-        # 会话有删除后新到的消息时同步会合法地重建进度元数据，不算残留（同 display_names）。
-        "watermark": (0 if has_fresh else n(
-            "SELECT count(*) FROM watermark WHERE account=? AND chat_md5=?", (account, md5))),
-        "audit_cursor": (0 if has_fresh else n(
-            "SELECT count(*) FROM audit_cursor WHERE account=? AND chat_md5=?", (account, md5))),
-    }
-
-
-# 按 `acct_chat` 分区、存会话正文嵌入的两张 vec0 表：主向量与长转发的分段（vector scope v4）
-_VEC_TABLES = ("vec_messages", "vec_chunks")
-
-_AUX_FTS_ORPHANS = (f"SELECT count(*) FROM msg_aux_fts_content c"
-                    f" LEFT JOIN {AUX_TABLE} a ON a.id = c.id WHERE a.id IS NULL")
-# 无内容表没有 `_content`，「索引里有哪些行」看 `_docsize`（每行恰好一条，正文为空也有）
-_SHORT_FTS_ORPHANS = (f"SELECT count(*) FROM {SHORT_FTS}_docsize d"
-                      " LEFT JOIN messages m ON m.id = d.id WHERE m.id IS NULL")
-
-
-# 按 `msg_key` 存会话副本的表（`account|chat_md5|…` 前缀）。`messages` 不在其列：它有 account /
-# chat_md5 两列，走 `ChatIdentity.messages_where`。
-_MSG_KEY_TABLES = ("msg_parts", AUX_TABLE, "media_refs", "msg_extras", "derived_text",
-                   "derived_tombstone", "fact_evidence", "pending_reembed", "reembed_failures")
+    counts = dict.fromkeys(chat_copies.LABELS, 0)
+    for c in chat_copies.COPIES:
+        where, args = c.where(ident)
+        if c.by == "acct_chat":
+            if not has_table(con, c.table):        # 轻装安装上没有向量表
+                continue
+            sql = f"SELECT count(*) FROM {c.table} AS t WHERE {where}"
+            if only_excluded:
+                # 两张向量表都有 `msg_rowid` 列（分段的指回消息）：消息在墓碑里或已不在的都算残留
+                sql = (f"SELECT count(*) FROM {c.table} v LEFT JOIN messages t ON t.id = v.msg_rowid "
+                       f"WHERE v.acct_chat=? AND (t.id IS NULL OR {ex_pred_msg})")
+            counts[c.key] += _vec_exec(con, sql, args).fetchone()[0]
+            continue
+        if only_excluded:
+            # 有删除后新到的消息时，同步与名册刷新会合法地重建这些行，不算残留
+            if c.rebuilt_when_fresh and has_fresh:
+                continue
+            if c.by == "messages":
+                where += f" AND {ex_pred_msg}"
+            elif c.by == "msg_key":
+                where += f" AND {ex_pred_key}"
+        counts[c.key] += n(f"SELECT count(*) FROM {c.table} AS t WHERE {where}", args)
+    for key, _, _, sql in chat_copies.INVARIANTS:
+        counts[key] = n(sql, ())
+    return counts
 
 
 def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
@@ -1741,39 +1772,26 @@ def accounts_holding_chat(con: sqlite3.Connection, chat_id: str) -> list[str]:
     `msg_parts`（完整 appmsg 载荷）、`media_refs`、`display_names` 里有这个会话。只按消息找账号，
     这些行一行都不删，核查（它也只看给定账号）还报 ✅。
 
-    账号取 `msg_key` 的第一段（账号不含 `|`，见 `count_media_refs`）；第二段逐字比 `chat_md5`，
-    不用 LIKE（账号里的 `_` / `%` 是通配符）。全表扫——`purge --chat` 是罕见的人工操作。
+    逐表问 `chat_copies.COPIES`。全表扫——`purge --chat` 是罕见的人工操作。
     """
+    chat_copies.register(con)
     ident = messages.ChatIdentity.of("", chat_id)
-    key_md5 = ident.md5 + "|"
-    parts = [f"SELECT account FROM messages WHERE {ident.messages_where}"]
-    args: list[object] = [ident.md5, ident.chat_id, ident.degraded_id]
-    for t in _MSG_KEY_TABLES:
-        parts.append(f"SELECT substr(msg_key, 1, instr(msg_key, '|') - 1) FROM {t}"
-                     " WHERE substr(msg_key, instr(msg_key, '|') + 1, ?) = ?")
-        args += [len(key_md5), key_md5]
-    for t in ("display_names", "fact_claim"):
-        parts.append(f"SELECT account FROM {t} WHERE {ident.chat_id_where}")
-        args += [ident.chat_id, ident.degraded_id]
-    for t in ("watermark", "audit_cursor"):
-        parts.append(f"SELECT account FROM {t} WHERE chat_md5=?")
-        args.append(ident.md5)
-    for vt in _VEC_TABLES:
-        if not has_table(con, vt):
-            continue
-        # 孤儿向量也可能只留在向量表里（仅当连接加载了 sqlite-vec 时可读）。调用方
-        # （purge --chat / --undo 解析目标）用不加载扩展的 `store.open()`：`_vec_exec` 此时抛
-        # `PurgeRefused`，接不到扩展就跳过这一支，别的来源照常。
-        with contextlib.suppress(sqlite3.Error, errors.IndexUnavailable, errors.PurgeRefused):
-            suffix = "|" + ident.md5
-            for (acct,) in _vec_exec(
-                    con,
-                    "SELECT DISTINCT substr(acct_chat, 1, length(acct_chat) - ?) "
-                    f"FROM {vt} WHERE substr(acct_chat, -?) = ?",
-                    (len(suffix), len(suffix), suffix)):
-                if acct:
-                    parts.append("SELECT ?")
-                    args.append(acct)
+    parts: list[str] = []
+    args: list[object] = []
+    for c in chat_copies.COPIES:
+        sql, sql_args = c.holders(ident)
+        if c.by != "acct_chat":
+            parts.append(sql)
+            args += sql_args
+        elif has_table(con, c.table):
+            # 孤儿向量也可能只留在向量表里（仅当连接加载了 sqlite-vec 时可读）。调用方
+            # （purge --chat / --undo 解析目标）用不加载扩展的 `store.open()`：`_vec_exec` 此时抛
+            # `PurgeRefused`，接不到扩展就跳过这一支，别的来源照常。
+            with contextlib.suppress(sqlite3.Error, errors.IndexUnavailable, errors.PurgeRefused):
+                for (acct,) in _vec_exec(con, sql, sql_args):
+                    if acct:
+                        parts.append("SELECT ?")
+                        args.append(acct)
     return [r[0] for r in con.execute(" UNION ".join(parts) + " ORDER BY 1", args)]
 
 
@@ -1818,7 +1836,8 @@ def drop_aux_vectors(con: sqlite3.Connection) -> list[str]:
 
 
 def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[str, int]:
-    """删掉一个会话在本工具里的全部副本。**十三张表，一张不漏**（spec §5.1；v13 加了 `msg_aux_text`；另有四张 FTS（v14 加了短词索引）由触发器跟随、两张向量元数据表就地改写。EA-041 补的 `msg_extras` 与 `msg_parts` / `media_refs` 同属按 `msg_key` 前缀删的宽谓词那一类，孤儿行照样盖得住）。
+    """删掉一个会话在本工具里的全部副本：`chat_copies.COPIES` 登记的每一张表，一张不漏（spec §5.1）；
+    FTS 由触发器跟随、两张向量元数据表就地改写。
 
     **调用方负责**：① 事务边界（自己 `BEGIN IMMEDIATE` / `commit`）；
     ② `PRAGMA secure_delete=ON`——实测默认设置下被删消息的正文仍留在 index.db 的 freelist
@@ -1833,9 +1852,7 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     - **墓碑必须先落**（由调用方在本函数之前写，同一事务）：先删后挡的话，崩在中间就是
       「删了但没挡」，那批东西会复活；先挡后删最坏只是「挡住了但没删掉」，核查看得见、重跑能收口。
 
-    另**十**处**按宽谓词删**（`vec_messages` 与长转发的分段 `vec_chunks`（vector scope v4）用 `acct_chat`
-    分区键，其余九张用 `msg_key` 前缀：
-    见 `_MSG_KEY_TABLES`），不是经 `messages` 子查询删——所以它们与 `messages` 的先后不再有约束，
+    各表**按自己的列认行**，不是经 `messages` 子查询删——所以它们与 `messages` 的先后没有约束，
     而且消息行早就不在了的**孤儿行照样盖得住**（子查询版会漏掉孤儿，见 `chat_row_counts`）。
     """
     before = chat_row_counts(con, account, chat_id)
@@ -1849,45 +1866,48 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
 def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
                       before: dict[str, int]) -> None:
     """`delete_chat` 的删除段（顺序与谓词的约束见那里）。"""
-    # `ident` 是全部派生值的唯一来源：`md5` 不再单独算一遍（此前这里算两次）。
+    chat_copies.register(con)
+    # `ident` 是全部派生值的唯一来源。
     ident = messages.ChatIdentity.of(account, chat_id)
-    md5 = ident.md5
-    acct_chat = messages.acct_chat(account, md5)
-    p = messages.msg_key_prefix(account, md5)
     # 空账号是 `purge_chat_targets` 为「索引与清单里都没有活行、只剩导出物」造的目标：
     # 没有任何账号级向量状态可改，跳过全部向量表的写操作，避免写出 account='' 的幽灵行。
-    if account and has_table(con, "vec_messages"):     # 轻装安装上不存在——见 has_table
+    vectors = [c for c in chat_copies.COPIES if c.by == "acct_chat" and has_table(con, c.table)]
+    if account and vectors:                           # 轻装安装上不存在——见 has_table
         # 按 **`acct_chat` 分区键**删，而不是按 `msg_rowid IN (SELECT id FROM messages …)`：
         # 后者会漏掉孤儿向量（消息行已经不在了的那些），而孤儿正是隐私删除最该清的东西。
         # 实测（sqlite-vec 0.1.9，两个分区各 100 行）：`DELETE … WHERE acct_chat=?` 成立，
         # 200→100、被删分区残留 0、另一分区完整；`SELECT count(*) … WHERE acct_chat=?` 同样成立。
-        _vec_exec(con, "DELETE FROM vec_messages WHERE acct_chat=?", (acct_chat,))
-        if has_table(con, "vec_chunks"):              # 长转发的分段向量（vector scope v4）同一分区键
-            _vec_exec(con, "DELETE FROM vec_chunks WHERE acct_chat=?", (acct_chat,))
+        for c in vectors:
+            where, args = c.where(ident)
+            _vec_exec(con, f"DELETE FROM {c.table} AS t WHERE {where}", args)
         # 同一事务里让该账号的 ANN 失效（ANN 文件本身由 purge 删除并核查）、向量数扣掉删的这些；
         # 变更日志整段作废而不是逐条记删：ANN 文件反正要删（int8 向量是被删内容的派生物，增量
         # remove 只是打删除标记、数据还在文件里），下一次构建整份重建。
-        bump_vector_state(con, account, -before["vectors"])
-        reset_vector_changes(con, account)
-    # `msg_parts` / `media_refs` 按 **`msg_key` 前缀**删，同样为了盖住孤儿行（见 chat_row_counts）。
-    # 不能用 LIKE：account 里含 `_` 与 `%`，两个都是通配符。
-    con.execute("DELETE FROM msg_parts WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    # 辅助文本已由 msg_parts 的触发器连带删掉；再按前缀删一遍，盖住触发器之外留下的孤儿
-    # （手工改库、旧版本留下的行）。辅助 FTS 由它自己的触发器跟随，secure-delete 由 `connect()` 核过（`_ensure_fts_secure_delete`）。
-    con.execute(f"DELETE FROM {AUX_TABLE} WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    con.execute("DELETE FROM media_refs WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    con.execute("DELETE FROM msg_extras WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    # Phase 06：派生文本、它的删除墓碑、以及事实记忆的证据/主张。派生 FTS 由触发器跟随。
-    con.execute("DELETE FROM derived_text WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    con.execute("DELETE FROM derived_tombstone WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
+        # **只在真删到向量时做**：换 token 等于作废整个账号的近似索引。重跑时（上次提交了删除、
+        # 没来得及删 ANN 文件）这里删到 0 条，旧文件记的 token 仍与当前对不上，`vector.ann_residue`
+        # 照样认得出它。
+        if before["vectors"]:
+            bump_vector_state(con, account, -before["vectors"])
+            reset_vector_changes(con, account)
     # 本会话主张的**全部证据**都要删：证据可能挂在别的会话的消息上（跨会话引用），
     # 只按 msg_key 前缀删会留下孤儿证据，而主张一删就再也没人能定位它们。
+    claims = next(c for c in chat_copies.COPIES if c.table == "fact_claim")
+    where, args = claims.where(ident)
     con.execute("DELETE FROM fact_evidence WHERE claim_id IN"
-                f" (SELECT claim_id FROM fact_claim WHERE account=? AND {ident.chat_id_where})",
-                ident.chat_id_args)
-    con.execute("DELETE FROM fact_evidence WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    con.execute(f"DELETE FROM fact_claim WHERE account=? AND {ident.chat_id_where}",
-                ident.chat_id_args)
+                f" (SELECT t.claim_id FROM fact_claim AS t WHERE {where})", args)
+    # 其余各表按登记的判据删（FTS 与短词索引由触发器跟随；secure-delete 见 `_ensure_fts_secure_delete`）。
+    # - 辅助文本已由 msg_parts 的触发器连带删掉，这里按前缀再删一遍，盖住触发器之外留下的孤儿
+    #   （手工改库、旧版本留下的行）。
+    # - 进度元数据（水位线 / 回看游标）删掉后，下次同步从 0 重扫该会话（旧行由墓碑挡住，新的照常
+    #   进）。若随后 --undo 且期间没有新同步重建水位线，普通 export 会因水位线缺失从 0 重扫并带回
+    #   旧消息；若水位线已被重建，则需历史回看或 export --full。全局的 aux_backfill 游标不属于
+    #   单个会话，不动。
+    # - 重嵌队列与失败账本是**工作清单**：留着会让消费者对着已销毁的 msg_key 空转（消费侧也有排除
+    #   判据兜底）。
+    for c in chat_copies.COPIES:
+        if c.by != "acct_chat":
+            where, args = c.where(ident)
+            con.execute(f"DELETE FROM {c.table} AS t WHERE {where}", args)
     # 证据被销毁后，**没有证据的主张不得继续成立**：标记为 retracted（保留审计痕迹）。
     con.execute(
         f"UPDATE fact_claim SET status='{CLAIM_RETRACTED}',"
@@ -1895,20 +1915,6 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
         " updated_at=CAST(strftime('%s','now') AS INTEGER)"
         " WHERE account=? AND status!='retracted'"
         " AND claim_id NOT IN (SELECT claim_id FROM fact_evidence)", (account,))
-    con.execute(f"DELETE FROM messages WHERE account=? AND {ident.messages_where}",
-                ident.messages_args)  # FTS 与短词索引跟随（触发器；secure-delete 见 `_ensure_fts_secure_delete`）
-    con.execute(f"DELETE FROM display_names WHERE account=? AND {ident.chat_id_where}",
-                ident.chat_id_args)
-    # 进度元数据（水位线 / 回看游标）带该会话的 md5，一并删；下次同步从 0 重扫该会话
-    # （旧行由墓碑挡住，新的照常进）。若随后 --undo 且期间没有新同步重建水位线，普通
-    # export 会因水位线缺失从 0 重扫并带回旧消息；若水位线已被重建，则需历史回看或
-    # export --full。全局的 aux_backfill 游标不属于单个会话，不动。
-    con.execute("DELETE FROM watermark WHERE account=? AND chat_md5=?", (account, md5))
-    con.execute("DELETE FROM audit_cursor WHERE account=? AND chat_md5=?", (account, md5))
-    # 重嵌队列与失败账本：它们是**工作清单**，不是用户数据。删掉与删除同一事务——
-    # 留着会让 Phase 03 的消费者对着已销毁的 msg_key 空转（消费侧也有排除判据兜底）。
-    con.execute("DELETE FROM pending_reembed WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
-    con.execute("DELETE FROM reembed_failures WHERE substr(msg_key, 1, ?) = ?", (len(p), p))
     # 向量水位线：min 而非 max。**不要复用 vector._set_vector_watermark**——它的 upsert 写的是
     # max(...)（单调不减），这一行 min 会被它当场吃掉、静默无效（spec §5.2 第 1 条）。
     # 取**该账号自己的** max 即可（与那条 WHERE account=? 天然配对）。
@@ -1944,27 +1950,22 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
 def chat_md5_in_index(con: sqlite3.Connection, account: str) -> set[str]:
     """该账号在索引里**仍有存活消息**的 chat_md5 集合。
 
-    一次扫描（不是每个会话一次 NOT EXISTS）：`messages` 上没有 chat_md5 的索引，
-    逐个查会退化成 N 次全表扫，而这里是 O(一次扫)。
+    一次扫完（走覆盖索引 `idx_msg_chat_md5`），不是每个会话一次 NOT EXISTS。
     """
     return {r[0] for r in con.execute(
         "SELECT DISTINCT chat_md5 FROM messages WHERE account=?", (account,))}
 
 
 def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
-                   limit: int = 50, deny: frozenset[str] = frozenset()) -> list[dict]:
+                   limit: int = 50, scope: ReadScope | None = None) -> list[dict]:
     """索引里出现过的会话（有界），供工作台的会话选择器使用。**不读微信库、不要密钥。**
 
     计数只算未立碑的消息（`purge --chat` 两段式的中间态里行还在），全部立碑的会话不出现。
     """
-    from . import search      # 惰性：search 顶层依赖本模块（判据只在 search 一处）
     limit = max(1, min(int(limit), 100))
     needle = (query.strip().replace("\\", "\\\\")
               .replace("%", "\\%").replace("_", "\\_"))
-    # 账号没有墓碑就不带墓碑谓词：这条聚合读全行，逐行查排除清单慢一个量级（见 tombstone_filter）
-    tomb = "".join(f" AND {t}" for t in search.tombstone_filter(con, account))
-    blocked = [messages.chat_md5(c) for c in deny]
-    scope = f" AND m.chat_md5 NOT IN ({','.join('?' * len(blocked))})" if blocked else ""
+    cond, args = readable.where(con, account, scope=or_env(scope))   # 省略 scope = 按 AGENT_WECHAT_DENY
     # 同一会话在索引里可能同时有真名与退化 `md5:<hex>` 两种 `chat_id`（见 `ChatIdentity`）；
     # 按 `chat_md5` 归并、优先取真名作 `chat_id`，否则会话选择器会出现两行、计数劈成两半。
     # 过滤里的 `m.chat_id LIKE` 仍按行判（查询词可能命中真名或退化形态），组级只输出一个规范 id。
@@ -1977,11 +1978,11 @@ def chats_in_index(con: sqlite3.Connection, account: str, *, query: str = "",
         " FROM messages m LEFT JOIN display_names dn"
         "   ON dn.account = m.account AND dn.chat_id = m.chat_id"
         "  AND dn.member_key = m.chat_id"
-        " WHERE m.account = ?" + tomb + scope +
+        " WHERE " + cond +
         " AND (m.chat_id LIKE ? ESCAPE '\\'"
         "   OR COALESCE(dn.display_name, '') LIKE ? ESCAPE '\\')"
         " GROUP BY m.chat_md5 ORDER BY last_ts DESC, chat_id LIMIT ?",
-        (account, *blocked, f"%{needle}%", f"%{needle}%", limit)).fetchall()
+        (*args, f"%{needle}%", f"%{needle}%", limit)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -1993,11 +1994,11 @@ def message_page(con: sqlite3.Connection, account: str, chat_id: str, *,
     不读微信库：工作台时间线只回索引里的行（purge 过的会话这里自然为空）。
     已立碑的消息不返回（删行事务未提交的窗口里行还在），口径同三路检索。
     """
-    from . import search      # 惰性：理由见 `chats_in_index`
     limit = max(1, min(int(limit), 100))
-    chat_sql, chat_args = search.chat_filter(con, account, chat_id)
-    where = ["m.account = ?", chat_sql, *search.tombstone_filter(con, account)]
-    args: list[object] = [account, *chat_args]
+    # 读取范围：调用方已拒读
+    cond, bound = readable.where(con, account, scope=UNRESTRICTED, chat_id=chat_id)
+    where = [cond]
+    args = list(bound)
     if before_ts is not None and before_local_id is not None:
         # 旧客户端的两段游标仍跳过整个并列组。新游标只跳过实际看过的行。
         where.append("(m.ts, m.local_id, m.msg_key) < (?, ?, ?)")
@@ -2115,19 +2116,19 @@ def media_refs_by_chat(con: sqlite3.Connection, account: str,
     所以「有 refs 但消息没进索引」的索引同样在这里返回空。要分清这两种空，用不 join 的
     `count_media_refs`（它按 msg_key 前缀计数）。
 
-    「这个会话」按 `search.chat_filter` 判：真名与退化 `md5:<hex>` 两种 `chat_id` 都算（与按
+    「这个会话」按 `readable.of_chat` 判：真名与退化 `md5:<hex>` 两种 `chat_id` 都算（与按
     md5 计数的 `count_media_refs` 同口径）；结果按**调用方传入的 id** 归组。此前只字面匹配
     `chat_id IN (…)`，退化形态的那批行静默少导。
     """
-    from . import search      # 惰性：理由见 `chats_in_index`
     out: dict[str, list[tuple[str, int, str]]] = {}
-    # 逐会话一条查询：`chat_filter` 的片段是按会话生成的，真名入参时走 `idx_msg_chat_ts`。
+    # 逐会话一条查询：`of_chat` 的片段是按会话生成的，真名入参时走 `idx_msg_chat_ts`。
     for chat_id in dict.fromkeys(chat_ids):
-        chat_sql, chat_args = search.chat_filter(con, account, chat_id)
+        chat_sql, chat_args = readable.of_chat(con, account, chat_id)
         sql = ("SELECT m.msg_key, m.ts, r.file_key FROM media_refs r "
                "JOIN messages m ON m.msg_key = r.msg_key "
-               f"WHERE m.account = ? AND {chat_sql} AND r.file_key IS NOT NULL")
-        args: list[str] = [account, *chat_args]
+               f"WHERE m.account = ? AND {chat_sql} AND r.file_key IS NOT NULL"
+               f" AND m.msg_type NOT IN ({messages.SYSTEM_TYPES_SQL})")
+        args: list[object] = [account, *chat_args]
         if kind is not None:
             sql += " AND r.media_kind = ?"
             args.append(kind)
@@ -2205,7 +2206,7 @@ def extras_by_keys(con: sqlite3.Connection,
     for i in range(0, len(keys), KEYS_BATCH):
         chunk = keys[i:i + KEYS_BATCH]
         sql = ("SELECT msg_key, msg_type, payload FROM msg_extras WHERE msg_key IN ("
-               + ",".join("?" * len(chunk)) + ")")
+               + ",".join("?" * len(chunk)) + ")" + not_revoked("msg_extras"))
         out.update({k: (t, p_) for k, t, p_ in con.execute(sql, chunk)})
     return out
 
@@ -2231,8 +2232,8 @@ def upsert_msg_parts(con: sqlite3.Connection,
 
     `aux`（v13）：`{msg_key: (kind, text) 或 None}`——辅助检索文本，**与载荷同一事务**替换
     （None = 这条没有可索引的文字，旧的删掉）；被排除的 key 两样都不写。不给（None）时不碰
-    辅助文本（只有测试夹具这样调）。引用原文真的变了就投递重嵌（不看向量水位线：在飞的构建可能已读过旧文本，
-    与正文触发器同口径；`doc_text` 含引用原文，见 `vector.doc_text`）。
+    辅助文本（只有测试夹具这样调）。引用原文或转发记录真的变了（第一次写进来也算）就投递重嵌（不看向量水位线：在飞的构建可能已读过旧文本，
+    与正文触发器同口径；`doc_text` 含这两样，见 `vector.doc_text`）。
     """
     return _upsert_unexcluded(
         con, rows,
@@ -2384,6 +2385,52 @@ def short_index_progress(con: sqlite3.Connection) -> dict:
     return {"ready": short_index_ready(con), "indexed": indexed, "total": total}
 
 
+# 全文索引与各自的正文表：`(索引, 正文表, rowid 列, 建表 DDL)`。`messages_fts` 是外部内容表，
+# `rebuild` 就是按正文表重灌；另两张自带内容副本（DDL 非 None），得丢掉重建再灌。
+_TEXT_INDEXES: tuple[tuple[str, str, str, str | None], ...] = (
+    ("messages_fts", "messages", "id", None),
+    ("msg_aux_fts", AUX_TABLE, "id", AUX_FTS_DDL),
+    ("derived_fts", "derived_text", "rowid", DERIVED_FTS_DDL),
+)
+
+
+def repair_text_indexes(con: sqlite3.Connection) -> None:
+    """全文索引与正文表行数对不上（库损坏后用 `.recover` 抢救、表丢了又被 `connect()` 建回空表）
+    就按正文表重建。由导出调用：检索与 doctor 的提示说的「重跑一次导出即可重建」靠的就是这里。
+
+    每张表一个短写事务、在写锁下核账；对得上时只花两次计数，什么都不写。批量灌库进行中跳过
+    `messages_fts`——那时它本来就是空的，收口时整体 rebuild。
+    """
+    for fts, source, rowid, ddl in _TEXT_INDEXES:
+        try:
+            begin_immediate(con)
+            if (fts == "messages_fts" and not fts_bulk_interrupted(con)
+                    and con.execute("SELECT 1 FROM fts_bulk_pending LIMIT 1").fetchone()):
+                con.commit()
+                continue
+            expected = con.execute(f"SELECT count(*) FROM {source}").fetchone()[0]
+            try:        # 数 `_docsize` 影子表：外部内容表本身会回读正文表，空索引照样"有"行
+                indexed = con.execute(f"SELECT count(*) FROM {fts}_docsize").fetchone()[0]
+            except sqlite3.DatabaseError as exc:
+                if is_lock_error(exc):
+                    raise
+                indexed = None                  # 索引这一侧读不出来：同样重建
+            if indexed != expected:
+                if ddl is None:
+                    con.execute(f"INSERT INTO {fts}({fts}) VALUES('rebuild')")
+                else:
+                    con.execute(f"DROP TABLE IF EXISTS {fts}")
+                    con.execute(ddl)
+                    if FTS_SECURE_DELETE_SUPPORTED:     # 配置随表一起丢了
+                        con.execute(f"INSERT INTO {fts}({fts}, rank) VALUES('secure-delete', 1)")
+                    con.execute(f"INSERT INTO {fts}(rowid, text) SELECT {rowid}, text FROM {source}")
+            con.commit()
+        except (sqlite3.Error, OSError) as exc:
+            if con.in_transaction:
+                con.rollback()
+            raise index_unavailable(exc) from exc
+
+
 def short_backfill_step(con: sqlite3.Connection, batch: int) -> int:
     """补建一页（**一个短写事务**），返回这一页切进索引的消息行数；窗口已关时返回 0。
 
@@ -2443,7 +2490,7 @@ def msg_parts_by_keys(con: sqlite3.Connection, keys: Sequence[str]
     for i in range(0, len(uniq), batch):
         chunk = uniq[i:i + batch]
         sql = ("SELECT msg_key, appmsg_type, ref_svrid, ref_msg_key, raw_xml FROM msg_parts "
-               f"WHERE msg_key IN ({','.join('?' * len(chunk))})")
+               f"WHERE msg_key IN ({','.join('?' * len(chunk))})" + not_revoked("msg_parts"))
         for k, kind, svrid, ref, blob in con.execute(sql, chunk):
             out[k] = (kind, svrid, ref, blob)
     return out
@@ -2894,12 +2941,18 @@ def record_sync_state(con: sqlite3.Connection, account: str, *,
 
 
 def clear_sync_state(con: sqlite3.Connection, account: str, statuses: Iterable[str]) -> None:
-    """删掉该账号的同步终态——仅当它的状态在 `statuses` 里（成功的整账号导出补齐了「没干完」的那次）。
-    不 commit（调用方收口）。"""
+    """成功的整账号导出补齐了缺的消息之后收掉「没干完」的记录：终态在 `statuses` 里 → 删掉那一行；
+    其余终态（如 `vector_unavailable`）仍成立、行要留着，只去掉 stats 里的 `skipped_shards`
+    （stats 不是合法 JSON 就不动）。不 commit（调用方收口）。"""
     wanted = list(statuses)
     ph = ",".join("?" * len(wanted))
     con.execute(f"DELETE FROM sync_state WHERE account=? AND last_status IN ({ph})",
                 (account, *wanted))
+    # `CASE` 保证求值顺序：`json_type` 碰到坏 JSON 会抛，不能指望 `AND` 短路
+    con.execute(
+        "UPDATE sync_state SET stats_json = json_remove(stats_json, '$.skipped_shards') "
+        "WHERE account=? AND CASE WHEN json_valid(stats_json) "
+        "THEN json_type(stats_json, '$.skipped_shards') IS NOT NULL ELSE 0 END", (account,))
 
 
 def load_sync_state(con: sqlite3.Connection, account: str) -> dict | None:
@@ -2919,9 +2972,10 @@ def clear_audit_cursors(con: sqlite3.Connection, account: str) -> None:
 
 
 def counts(con: sqlite3.Connection) -> dict:
-    """索引规模。三项一次扫描取回（同步结束与 status 都会调，大库上比三次全表扫省）。"""
+    """索引规模。三项一次扫描取回（同步结束与 status 都会调，大库上比三次全表扫省）。
+    会话按 `chat_md5` 数：同一会话的真名与退化 id 是一个。"""
     n, chats, last = con.execute(
-        "SELECT count(*), count(DISTINCT chat_id), max(ts) FROM messages").fetchone()
+        "SELECT count(*), count(DISTINCT chat_md5), max(ts) FROM messages").fetchone()
     return {"messages": n, "chats": chats, "last_ts": last}
 
 
@@ -2953,7 +3007,7 @@ def roster_skip_chat_md5(con: sqlite3.Connection, account: str) -> set[str]:
     第二个条件是必须的——`SENDER_EXPR` 是 COALESCE(dn.display_name, m.sender_name,
     m.sender_id)，而 `sender_name` 只在群聊有值（DDL 注释：「群聊时从 content 前缀解析」），
     **私聊的 `sender_name` 是 NULL**。只按第一个条件拦，被删的私聊将来收到的新消息会显示成
-    裸 wxid，直到 --undo——那等于把「只清当时已有的」偷偷扩成「把这个会话弄瘸」。
+    裸 wxid，直到 --undo——销毁时刻之后的新消息本该照常进索引，这样等于把这个会话弄瘸。
     加上第二个条件之后它自愈：一旦有新消息入库，名册就照常重建这个名字。
 
     **调用点必须在 `replace_roster` 的 DELETE 之后**（那里才拿得到写锁），理由见那里的注释。

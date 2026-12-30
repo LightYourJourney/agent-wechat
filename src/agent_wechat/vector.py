@@ -6,7 +6,6 @@ pre-v1，存在已知崩溃/内存泄漏 bug），便于回归测试与将来整
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -22,6 +21,7 @@ from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
 from . import appmsg, errors, exclusions, messages, migrations, private, search, store
 from .errors import SearchInputError, VectorError, VectorIndexEmpty, redact
+from .scope import ReadScope, or_env
 
 
 def _sqlite_vec() -> Any:
@@ -30,11 +30,21 @@ def _sqlite_vec() -> Any:
     import sqlite_vec
     return sqlite_vec
 
+
+def _text_embedding() -> Any:
+    """fastembed 的 `TextEmbedding` 类。**只许从这里载入 fastembed**：它会带出 onnxruntime，而官方包默认开着遥测
+    ——一载入就在 `~/Library/Application Support/Microsoft` 下建设备标识与待发队列，再经 HTTPS 发给微软。
+    这个变量要在载入之前设好才管用；设好了，标识、队列与上传线程都不会建。"""
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    from fastembed import TextEmbedding
+    return TextEmbedding
+
+
 MODEL_NAME = "BAAI/bge-small-zh-v1.5"
 DIM = store.VECTOR_DIM                      # 单一真值在 store；本模块只做短别名
 MODEL_ID = f"fastembed:{MODEL_NAME}:{DIM}"
 QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："   # BGE 官方 s2p 指令，仅查询侧加
-MODEL_CACHE_DIR = private.HOME_DIR / "models"   # 固定目录：不用 $TMPDIR（重启即清）
+MODEL_CACHE_DIR = private.home_path("models")   # 固定目录：不用 $TMPDIR（重启即清）
 BATCH = 256                                  # 一次 flush（分页 + 排序窗口）的行数
 # 送进 fastembed 的**推理**批大小，与 BATCH 分开（Phase 02）。此前整组 256 条作一个推理批：
 # 组内按长度排了序，却仍被 padding 到组里最长的那条，注意力张量随之膨胀——真实数据均匀抽样
@@ -379,7 +389,7 @@ class FastEmbedEmbedder:
     def _ensure(self) -> Any:
         if self._model is None:
             try:
-                from fastembed import TextEmbedding
+                TextEmbedding = _text_embedding()
             except ImportError as exc:
                 # 语义检索是可选安装项（pyproject `[semantic]`）：没装就明确报「没装」，
                 # 而不是让裸 ImportError 穿出去（检索侧会据此降级成只有关键词）。
@@ -422,7 +432,8 @@ class FastEmbedEmbedder:
                         # 坏文件，此前原样穿出、CLI 打 traceback。
                         raise VectorError(
                             f"嵌入模型加载失败（模型缓存可能已损坏）：{redact(str(exc))}",
-                            hint=f"删除 {MODEL_CACHE_DIR} 后重跑一次 vector-build（联网）重新下载模型",
+                            hint=f"删除 {MODEL_CACHE_DIR} 里除 ggml-*.bin（自己放的语音识别模型）"
+                                 "以外的内容，联网重跑一次 vector-build 重新下载模型",
                         ) from exc
                     pass                       # 目录不存在或读得了 → 按「缓存缺失」回退下载
             # 显式 local_files_only=True 的调用方要求「失败即报错」，不做下载回退。
@@ -434,7 +445,7 @@ class FastEmbedEmbedder:
                 raise VectorError(
                     f"嵌入模型不可用：{exc}",
                     hint=f"模型缓存缺失或损坏；联网环境可先跑一次 vector-build 下载模型，"
-                         f"离线环境请准备 {private.HOME_DIR / 'models'}") from exc
+                         f"离线环境请准备 {private.home_path('models')}") from exc
         return self._model
 
     def warm_up(self) -> None:
@@ -444,9 +455,8 @@ class FastEmbedEmbedder:
         """
         with self._lock:
             if self._model is None:
-                from fastembed import TextEmbedding
-                self._model = TextEmbedding(model_name=MODEL_NAME, cache_dir=str(MODEL_CACHE_DIR),
-                                            local_files_only=True)
+                self._model = _text_embedding()(model_name=MODEL_NAME, cache_dir=str(MODEL_CACHE_DIR),
+                                                local_files_only=True)
             next(iter(self._model.query_embed([query_text("预热")])))
 
     def embed(self, texts: list[str]) -> list[Sequence[float]]:
@@ -494,7 +504,7 @@ def default_embedder() -> FastEmbedEmbedder:
 def warm_up_if_ready() -> bool:
     """装了 fastembed、已有向量索引、模型已在本地时，预先载好默认嵌入器的模型：首次语义 /
     混合检索省掉约 4 s 的载入。条件不满足返回 False；载入失败照常抛（调用方决定吞不吞）。"""
-    if not semantic_installed() or not store.DB_PATH.exists():
+    if not semantic_installed() or not store.index_exists():
         return False
     try:
         if not any(MODEL_CACHE_DIR.iterdir()):
@@ -831,7 +841,7 @@ def build_index(accounts: Sequence[str] | None = None, rebuild: bool = False,
 
 def lock_file() -> pathlib.Path:
     """向量构建的跨进程互斥锁文件。**调用时求值**（测试会重定向 HOME_DIR）。"""
-    return private.HOME_DIR / "vector_build.lock"
+    return private.home_path("vector_build.lock")
 
 
 @contextlib.contextmanager
@@ -844,29 +854,20 @@ def _build_lock() -> Iterator[None]:
     增量与 rebuild 并发时，rebuild 清表后增量把水位线推高（`_set_vector_watermark` 取 max），
     rebuild 撞键回滚——低段行永久缺向量，重跑也补不上。
 
-    `flock` 打在独立锁文件上（同 `tasks._file_lock` 的理由），非阻塞：构建一跑几小时，排队等
-    不如当场说清楚。flock 按打开的文件描述归属，同一进程里的两个线程也互斥。
+    非阻塞：构建一跑几小时，排队等不如当场说清楚。
     """
     private.ensure_home_dirs()             # 闸门先于 mkdir（同 `_ensure` 对模型目录的做法）
     lock = lock_file()
-    private.refuse_container_write(lock, what="向量构建锁")
-    try:
-        f = private.open_append_private(lock)
-    except OSError as exc:
-        raise VectorError(f"向量构建锁不可用：{lock}",
-                          hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写") from exc
-    with f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:           # BlockingIOError：别人持锁
-            raise errors.VectorBusy(
+    with private.file_lock(
+            lock, what="向量构建锁",
+            unavailable=lambda exc: VectorError(
+                f"向量构建锁不可用：{lock}",
+                hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可写"),
+            busy=lambda: errors.VectorBusy(
                 "向量索引正被另一条构建写入，本次未执行",
                 hint="另一个向量构建正在进行（MCP build_vector_index / CLI vector-build / sync 的"
-                     "向量阶段）：等它结束后再跑（不带 rebuild 会从水位线续跑）") from exc
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+                     "向量阶段）：等它结束后再跑（不带 rebuild 会从水位线续跑）")):
+        yield
 
 
 def _drop_all(con: sqlite3.Connection) -> None:
@@ -1570,7 +1571,7 @@ def _hits(con: sqlite3.Connection, rows: list[tuple[int, float]], *,
         msgs.update((m["id"], m) for m in con.execute(
             _SELECT_MSGS.format(ph=",".join("?" * len(chunk))), chunk))
     # 回表后剔掉已立碑的消息：purge 的删行事务未提交（或第二段失败）期间行还在、向量还在，
-    # 不剔就会返回 `get_context` 已报「已销毁」的消息。按消息判（同 `search.not_tombstoned`），
+    # 不剔就会返回 `get_context` 已报「已销毁」的消息。按消息判（同 `readable.not_tombstoned`），
     # 不按会话——purge 之后新到的消息照常可检索。被剔掉的空位由调用方加大 k 补取。
     tombstoned = exclusions.excluded_keys(con, [m["msg_key"] for m in msgs.values()])
     hits = []
@@ -1607,7 +1608,7 @@ _DENY_PUSHDOWN_MAX = 8
 
 def _exact_candidates(con: sqlite3.Connection, qvec: bytes, k: int, *, account: str,
                       chat_id: str | None,
-                      exclude_chats: Collection[str]) -> tuple[list[tuple[int, float]], bool]:
+                      scope: ReadScope) -> tuple[list[tuple[int, float]], bool]:
     """sqlite-vec 精确 KNN 的候选 (msg_rowid, 距离)，按 (距离, rowid) 升序、每条消息一次（取它最近的那个
     向量）。第二个返回值：有一张表取满了 k（加大 k 后面可能还有）。
 
@@ -1617,24 +1618,23 @@ def _exact_candidates(con: sqlite3.Connection, qvec: bytes, k: int, *, account: 
     严格小于 `edge` 的那些就是全部向量里离得最近的消息、距离也是各自最近的那个，与 k 无关；恰好等于
     `edge` 的交给 `semantic_search` 的同距规则（留到下一轮整批进）。两张表都没取满时全部返回。
 
-    拒读会话（`exclude_chats`）：限定会话时不下推（入口已 `ensure_allowed`；点名的就是被拒的则返回空）。
+    读取范围（`scope`）：限定会话时不下推（入口已拒读；点名的就是被拒的则返回空）。
     全局时只看本账号确实有消息的那几个，不超过 `_DENY_PUSHDOWN_MAX` 个就每个一条 `acct_chat != ?` 下推，
     多了改成取回之后在这里滤掉（同 ANN 路径）——sqlite-vec 0.1.9 的 KNN 约束一多（实测约 14 条 `!=`
     起，且不单调）就报 `unable to use function MATCH in the requested context`。滤掉的只是候选，`edge`
     仍按取回的第 k 名算，所以留下的照样是不拒读的向量里最近的那些；不够一页由调用方加大 k 补取。"""
     where = " AND account = ?"
     args: list = [account]
-    denied_md5 = {messages.chat_md5(c) for c in exclude_chats}
     denied: set[str] = set()                            # 取回之后再滤的分区键
     if chat_id:
         # 特判 reader 的 "md5:<hex>" 退化 id（见 messages.chat_md5），
         # 否则该会话永远过滤不到任何消息（静默返回空）
-        if messages.chat_md5(chat_id) in denied_md5:
+        if not scope.allows(chat_id):
             return [], False
         where += " AND acct_chat = ?"
         args.append(messages.acct_chat(account, messages.chat_md5(chat_id)))
     else:
-        denied = {messages.acct_chat(account, m) for m in denied_md5 if con.execute(
+        denied = {messages.acct_chat(account, m) for m in scope.denied_md5 if con.execute(
             "SELECT 1 FROM messages WHERE account = ? AND chat_md5 = ? LIMIT 1",
             (account, m)).fetchone()}
         if len(denied) <= _DENY_PUSHDOWN_MAX:
@@ -1694,7 +1694,7 @@ def usearch_installed() -> bool:
 
 def ann_dir() -> pathlib.Path:
     """ANN 文件目录，与 index.db 同在数据目录下。**调用时求值**（测试会重定向 HOME_DIR）。"""
-    return private.HOME_DIR / "vector_ann"
+    return private.home_path("vector_ann")
 
 
 def ann_files(account: str) -> tuple[pathlib.Path, pathlib.Path]:
@@ -1905,7 +1905,7 @@ def ann_residue(con: sqlite3.Connection, account: str) -> list[pathlib.Path]:
 
 def _ann_note(why: str | AnnReason) -> dict:
     return {"capability": ANN_NOTE_CAPABILITY,
-            "effect": f"全局语义检索没用上近似索引（{why}）；本次改走精确扫描，结果不变、只是更慢"}
+            "effect": f"全局语义检索没用上近似索引（{why}）；本次改走精确扫描，结果完整、只是更慢"}
 
 
 def _with_last_error(con: sqlite3.Connection, account: str, why: AnnReason) -> str:
@@ -1929,22 +1929,23 @@ class AnnSet:
         self.delta = delta if delta is not None and len(delta) else None
         self.tombstones = frozenset(tombstones)
 
-    def candidates(self, query: Any, want: int) -> tuple[list[int], bool]:
-        """两边各取最多 `want` 个候选（主文件的去掉墓碑），返回 (rowid 列表, 加大 `want` 是否可能多出候选)。
+    def candidates(self, query: Any, want: int) -> list[tuple[list[int], bool]]:
+        """两个来源（主文件、增量）各取最多 `want` 个候选（主文件的去掉墓碑），**分开**返回，每个来源
+        一项 (rowid 列表, 这个来源是否还有没取的)。分开是因为各来源取到了多远互不相干（见
+        `_ann_candidates`），混成一批就说不清了。
 
         要的就是整个索引时改用暴力扫（`exact=True`）：图搜索不保证走到每个节点，而「取尽了」要据此
         成立。门槛之上 `want` ≤ 8192 远小于主文件条数，生产上主文件走不到这一支（增量小，常走到）。"""
-        keys: list[int] = []
-        more = False
+        out: list[tuple[list[int], bool]] = []
         for ix, drop in ((self.main, self.tombstones), (self.delta, frozenset())):
             if ix is None:
                 continue
             n = min(want, len(ix))
-            if n:
-                keys += [k for k in (int(x) for x in ix.search(query, n, exact=n >= len(ix)).keys)
-                         if k not in drop]
-            more = more or n < len(ix)
-        return keys, more
+            keys = [] if not n else [
+                k for k in (int(x) for x in ix.search(query, n, exact=n >= len(ix)).keys)
+                if k not in drop]
+            out.append((keys, n < len(ix)))
+        return out
 
 
 def _restore_view(p: pathlib.Path, info: Mapping) -> Any:
@@ -2008,12 +2009,23 @@ AnnCache = dict[int, "tuple[float, str, str, int] | None"]
 
 
 def _ann_candidates(con: sqlite3.Connection, ann: AnnSet, query_vec: Sequence[float], qvec: bytes,
-                    k: int, *, account: str, exclude_chats: Collection[str],
+                    k: int, *, account: str, scope: ReadScope,
                     cache: AnnCache | None = None) -> tuple[list[tuple[int, float]], bool]:
-    """ANN（主文件 + 增量，去掉墓碑，见 `AnnSet.candidates`）取 k × `ANN_OVERFETCH` 个 rowid，回
+    """ANN（主文件 + 增量，去掉墓碑，见 `AnnSet.candidates`）各取 k × `ANN_OVERFETCH` 个 rowid，回
     `vec_messages` 用 sqlite-vec 的 `vec_distance_cosine`（与 KNN 的 `distance` 同一个函数，实测逐位
-    相等）精确重算距离，按账号与拒读会话过滤，按 (距离, rowid) 升序返回**全部**取到的候选。ANN 只决定
-    「看哪些行」，返回的距离与精确路径完全一致；ANN 里有、表里已经没有的行自然被丢掉。
+    相等）精确重算距离，按账号与读取范围过滤，按 (距离, rowid) 升序返回次序已经定得下来的那些。ANN
+    只决定「看哪些行」，返回的距离与精确路径完全一致；ANN 里有、表里已经没有的行自然被丢掉。
+
+    **不变式**：一个来源还有没取的时，它没取的行离查询都不比它这一轮取到的最远那个近（近似检索下是
+    近似成立）。所以只返回距离不超过 `edge`（各个未取尽来源取到的最远距离里最小的那个）的消息，更远的
+    可能排在某个还没取到的行后面，留到下一轮（k 翻倍）再给。取尽的来源不限制 `edge`，都取尽了就全部
+    返回。两个来源不能混着看最远距离：增量很小，它取到的最远一个几乎总是很远，拿它当「已经看到多远」
+    会让主文件里没取到的近处命中再也不被取。
+    - 「取到的最远距离」在账号 / 读取范围过滤**之前**算：被滤掉的行同样说明这个来源取到了多远。
+    - 表里已经没有的行说明不了距离。未取尽的来源这一轮一个现存行都没取到（全是墓碑或刚被删掉的）时，
+      说不出它取到了多远，`edge` 取负无穷：这一轮什么都不给，由调用方接着取。
+    - 恰好等于 `edge` 的直接给，不像精确路径那样留到下一轮：这条路径的 k 序列与 offset / limit 无关，
+      各页走同一串批次，等距的行分在两批里也不重不漏、距离不倒退。
 
     `cache`（ANN 键 → (距离, acct_chat, account, msg_rowid) 或 None）跨轮复用：补取时 k 翻倍，前一轮
     点查过的行不再查一遍（此前每轮从头查，窄时间窗的全局检索要查上万次、2–5 s）。
@@ -2024,26 +2036,36 @@ def _ann_candidates(con: sqlite3.Connection, ann: AnnSet, query_vec: Sequence[fl
     第二个返回值：加大 k 可能多出候选（ANN 还有没取的）。"""
     import numpy as np
     cache = {} if cache is None else cache
-    keys, more = ann.candidates(np.asarray(query_vec, dtype=np.float32), k * ANN_OVERFETCH)
-    denied = {messages.acct_chat(account, messages.chat_md5(c)) for c in exclude_chats}
+    sources = ann.candidates(np.asarray(query_vec, dtype=np.float32), k * ANN_OVERFETCH)
+    denied = {messages.acct_chat(account, m) for m in scope.denied_md5}
     best: dict[int, float] = {}
-    for key in keys:
-        if key not in cache:
-            # 逐条按主键取，**不能**写成 `msg_rowid IN (...)`：sqlite-vec 0.1.9 对 IN 不下推，规划成
-            # 整表扫描（EXPLAIN：`INDEX 0:1`），50 万向量上取 60 行要 ~280 ms；`=` 是点查（`INDEX 1:2`），
-            # 每行 ~0.35 ms（scripts/ann_bench.py 实测）。
-            if key >= CHUNK_KEY_BASE:
-                r = con.execute("SELECT vec_distance_cosine(embedding, ?), acct_chat, account, msg_rowid "
-                                "FROM vec_chunks WHERE chunk_rowid = ?", (qvec, key)).fetchone()
-            else:
-                r = con.execute("SELECT vec_distance_cosine(embedding, ?), acct_chat, account, msg_rowid "
-                                "FROM vec_messages WHERE msg_rowid = ?", (qvec, key)).fetchone()
-            cache[key] = (r[0], r[1], r[2], r[3]) if r is not None else None
-        c = cache[key]
-        if c is not None and c[2] == account and c[1] not in denied and c[0] < best.get(c[3], math.inf):
-            best[c[3]] = c[0]
-    rows = sorted(best.items(), key=lambda r: (r[1], r[0]))
-    return rows, more
+    edge = math.inf
+    for keys, unfetched in sources:
+        reach = -math.inf                               # 这个来源这一轮取到的最远距离
+        for key in keys:
+            if key not in cache:
+                # 逐条按主键取，**不能**写成 `msg_rowid IN (...)`：sqlite-vec 0.1.9 对 IN 不下推，规划成
+                # 整表扫描（EXPLAIN：`INDEX 0:1`），50 万向量上取 60 行要 ~280 ms；`=` 是点查
+                # （`INDEX 1:2`），每行 ~0.35 ms（scripts/ann_bench.py 实测）。
+                if key >= CHUNK_KEY_BASE:
+                    r = con.execute(
+                        "SELECT vec_distance_cosine(embedding, ?), acct_chat, account, msg_rowid "
+                        "FROM vec_chunks WHERE chunk_rowid = ?", (qvec, key)).fetchone()
+                else:
+                    r = con.execute(
+                        "SELECT vec_distance_cosine(embedding, ?), acct_chat, account, msg_rowid "
+                        "FROM vec_messages WHERE msg_rowid = ?", (qvec, key)).fetchone()
+                cache[key] = (r[0], r[1], r[2], r[3]) if r is not None else None
+            c = cache[key]
+            if c is None:
+                continue
+            reach = max(reach, c[0])
+            if c[2] == account and c[1] not in denied and c[0] < best.get(c[3], math.inf):
+                best[c[3]] = c[0]
+        if unfetched:
+            edge = min(edge, reach)
+    rows = sorted(((m, d) for m, d in best.items() if d <= edge), key=lambda r: (r[1], r[0]))
+    return rows, any(unfetched for _, unfetched in sources)
 
 
 def _recount_vectors(con: sqlite3.Connection, accounts: Sequence[str], total: int) -> dict[str, int]:
@@ -2559,11 +2581,14 @@ def ann_overview(con: sqlite3.Connection, account: str | None = None) -> dict:
     return out
 
 
+# 只读作用域（不建库、不迁移），但**不走** `store.reading()`：本函数要往连接里装扩展，`_attach_vec` 失败时
+# 会关掉它——这条连接得是本函数自己的，不能借一次检索里几路共用的那条（`store.shared_connection`）。
+@store.readonly_scope()
 def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
                     account: str = "", embedder: FastEmbedEmbedder | None = None, *,
                     after_ts: int | None = None,
                     before_ts: int | None = None,
-                    exclude_chats: Collection[str] = (), offset: int = 0,
+                    scope: ReadScope | None = None, offset: int = 0,
                     max_distance: float | None = None, page_size: int | None = None) -> dict:
     """KNN 语义检索。account 必传（多账号隔离，与 search.search 规则一致）。
 
@@ -2577,9 +2602,9 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     （传 2 才是不过滤）。默认上限把候选全丢光时返回空结果与 `hint`（`SEMANTIC_THRESHOLD_HINT`）；
     显式给的上限丢光了不提示——那是调用方自己选的。
 
-    `exclude_chats`（`AGENT_WECHAT_DENY`）：全局精确 KNN 里本账号确实有的拒读会话不超过 8 个时下推
-    （每个一条 `acct_chat != ?`；**不能写成 `NOT IN`**——实测 sqlite-vec 对分区键的 `NOT IN` 静默返回
-    空集），多了取回之后过滤；限定会话时不下推。见 `_exact_candidates`。
+    `scope`（读取范围，省略 = 按 `AGENT_WECHAT_DENY`）：全局精确 KNN 里本账号确实有的拒读会话
+    不超过 8 个时下推（每个一条 `acct_chat != ?`；**不能写成 `NOT IN`**——实测 sqlite-vec 对分区键的
+    `NOT IN` 静默返回空集），多了取回之后过滤；限定会话时不下推。见 `_exact_candidates`。
 
     先 KNN 取 rowid 与 distance，再单独查 messages —— 不用 JOIN+LIMIT
     （sqlite-vec issue #96：JOIN 与标准 LIMIT 子句在 KNN 下不兼容）。
@@ -2595,7 +2620,8 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     **前面的位置从不改动**——所以同一份索引上，不论 offset / limit 怎么取、补取了几轮，第 i 名
     恒是同一条；耗时预算只会让一页变短（并标 `candidates_capped`），不会让翻页重复或漏条。
     精确路径上这与整体按距离排序完全相同（与第 k 名等距的几条留到下一轮整批进，见循环里的注释）；
-    ANN 路径上后一批里偶尔有比前一批更近的（近似检索取多了才看到），它排在后面。
+    ANN 路径按主文件与增量各自取到的最远距离截取（见 `_ann_candidates`），后一批里只偶尔有比前一批
+    更近的（近似检索取多了才看到），它排在后面。
 
     **全局**查询（不限会话）且该账号向量数 ≥ `ANN_MIN_VECTORS` 时，候选改由 usearch 的 ANN
     给出、再回 sqlite-vec 精确重算距离（见 `_ann_candidates`），补取与上限规则相同；每轮候选数
@@ -2618,6 +2644,7 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
     if not query.strip():
         raise SearchInputError("检索串不能为空（或全空白）")
     search.check_text(query)     # 孤立代理字符：与关键词检索同一闸，别让嵌入器抛裸编码错误
+    scope = or_env(scope)
     con = store.connect()
     try:
         if limit < 1:
@@ -2667,9 +2694,9 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         def fetch(k: int) -> tuple[list[tuple[int, float]], bool]:
             if ann is not None:
                 return _ann_candidates(con, ann, vec, qvec, k, account=account,
-                                       exclude_chats=exclude_chats, cache=cache)
+                                       scope=scope, cache=cache)
             return _exact_candidates(con, qvec, k, account=account, chat_id=chat_id,
-                                     exclude_chats=exclude_chats)
+                                     scope=scope)
 
         need = offset + limit
         initial = min(need * 3, K_MAX)                  # 不算过滤时这一页要看的候选数
@@ -2683,7 +2710,9 @@ def semantic_search(query: str, chat_id: str | None = None, limit: int = 10,
         while True:
             rows, more = fetch(k)
             got_any = got_any or bool(rows)
-            # 候选按距离升序：最远的一个已经超过上限，再多取也只会更远——不是「候选不够」
+            # 两条路径给出的候选都不比还没取到的远（按各来源取到的最远距离截过，见
+            # `_exact_candidates` / `_ann_candidates`）：最远的一个已经超过上限，再多取也只会更远
+            # ——不是「候选不够」。这一轮一个都没给（全被滤掉、或还定不下次序）不算，接着取
             beyond = bool(rows) and rows[-1][1] > cutoff
             far = far or beyond
             band = [r for r in rows if r[0] not in seen]

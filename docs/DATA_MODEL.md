@@ -11,7 +11,7 @@
 ├── passphrase.json.lock    # 缓存读-改-写的跨进程锁（空文件）；缓存损坏时另会留一份 passphrase.json.corrupt（同样装着密钥）；`purge --keys` 把缓存、`.corrupt`、这把锁与写缓存时被杀留下的 `passphrase.json*.tmp` 一起删
 ├── index.db                # 本地检索库（SQLite, WAL 模式，明文 + FileVault）
 ├── index.db-wal / -shm / -journal  # WAL 与回滚日志伴生文件
-├── exclusions.db           # 排除清单：被销毁会话的墓碑；**唯一不可重建的产物**（见 §3、§9）
+├── exclusions.db           # 排除清单：被销毁会话的墓碑；**删了就不可重建的独立文件**（见 §3、§9；`index.db` 里另有不可重建的人工记录，见 §15）
 ├── exclusions.db-wal / -shm / -journal # 排除清单也是 WAL（`-wal` 里可能有还没 checkpoint 的墓碑，与基库同样不可重建）
 ├── tasks.json              # 导出长任务的状态与进度（已结束的最多留 200 条、30 天；purge --chat 删掉指名该会话的已结束记录）
 ├── tasks.json.lock         # tasks.json 的跨进程锁（空文件）
@@ -19,17 +19,20 @@
 ├── sync.lock               # sync 的全局互斥锁（空文件）
 ├── derived.lock            # 本地 OCR/ASR 识别（derived ingest）的互斥锁（空文件）
 ├── vector_build.lock       # 向量构建的跨进程互斥锁（MCP build_vector_index / CLI vector-build / sync 向量阶段；空文件）
-├── media/                  # 媒体导出产物（图片/语音 WAV/视频 + 会话 HTML/MD，0700，明文）。**按账号分目录**：`media/<账号目录>/<会话md5>/…`，`<账号目录>` = `acct-` + sha256(账号)[:16]（ADR-0004，唯一来源 `artifacts.py`）；旧版 `media/<会话md5>/` 归属不明，只提示不读不删
-├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）：`moments/<账号目录>/index.html` + `media/…`
-├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）
+├── media/                  # 媒体导出产物（图片/语音 WAV/视频 + 会话 HTML/MD，0700，明文）。**按账号分目录**：`media/<账号目录>/<会话md5>/…`，`<账号目录>` = `acct-` + sha256("agent-wechat/artifact-account/v1\0" + 账号) 的前 16 位 hex（ADR-0004，唯一来源 `artifacts.py`）；旧版 `media/<会话md5>/` 归属不明，导出与定位只提示、不读不改，会删它的只有 `purge --media` / `--all` / `--chat … --all-accounts`
+├── moments/                # 朋友圈导出产物（单文件 HTML + 媒体，0700，明文）：`moments/<账号目录>/index.html` + `media/…`；新页缺旧页的动态时，旧页留作 `index-<旧页写成的时间>.html`
+├── models/                 # 向量模型缓存（fastembed，0700；首次构建索引时下载约 95 MB，之后离线）；语音识别默认也在这里找 whisper 模型 `ggml-base.bin`（自己放进来的，`purge --all` 一起删）
 ├── vector_ann/             # 全局语义检索的近似近邻索引（usearch，int8；0700）。每账号一份**主文件** `<md5(账号)>.usearch` / `.json`（元数据：格式 2、模型、维度、写成时的向量状态 token、向量数、文件字节数、sha256、gen / seq（增量的底子）、写入方式 full / consolidated 与时间——这个时间也是「上次合并」）与可选的**增量** `<md5>.delta.usearch` / `.delta.json`（增量格式 1：`base_gen` = 建在哪一份主文件上、墓碑 `tombstones` = 主文件写成之后变过的全部 rowid、其余字段同主文件）。主文件只在合并 / 整份重建时重写，平时只读 mmap；增量每次刷新从头建、只含墓碑里现存行的当前向量。向量数 ≥ 5 万的账号才有，由向量构建在末尾建 / 刷新；最近写的那一份的 token 对不上 `vector_state` 即过期不用，sha256 或条数对不上、增量的 `base_gen` 对不上主文件即作废；写到一半被杀留下的 `<…>.usearch.<pid>.tmp` 由下一次构建清掉（只清死 pid 的）；`purge --chat` 删该账号的（含增量）、`purge --parts` 删受辅助文本影响账号的、`purge --index` / `--all` 整个删
 ├── shard_hints.json.lock   # 翻页缓存读-改-写的跨进程锁（空文件；数据目录存在时才建）
 ├── shard_hints.json        # 翻页缓存：「这个分片里没有早于 X 的消息」按分片签名；每条含分片绝对路径、会话 md5、签名摘要与时间界，不存正文（0600；签名一变即作废，不是数据源；purge --chat 剔掉该会话的条目并递增 `epoch`——常驻进程见到 epoch 变了就丢弃自己还没存盘的条目，被删会话不会被写回；文件不在或读不出来时写空表 + 新 `epoch`（纳秒时间戳，任何进程都不可能记着）；数据目录不在或落在微信容器里时不保存、不重建目录；整个文件随 purge --all 删）
 ├── sync.log                # 同步日志（JSONL，只记计数：不写正文、密钥、媒体路径；见 sync.py）
 ├── sync.launchd.out.log    # launchd 定时同步的 stdout / stderr（schedule install 之后才会有）
 ├── sync.launchd.err.log
-└── tmp/                    # 解密临时目录（默认只放密文快照；CLI 回退时是单分片明文；用后即焚）
+└── tmp/                    # 解密临时目录（默认只放密文快照；用后即焚）。有明文的三种情形：CLI 回退后端（单分片明文）、`decrypt --out`（整库明文，再复制到目标）、语音导出（解码中的 `v.silk` / `v.pcm`）
 ```
+
+代码里的唯一清单是 `private.HOME_ENTRIES`：各模块经 `private.home_path(名字)` 取路径，`purge` 的产物表由它补全。
+新增一个产物先在那里登记，再更新上面这张表。
 
 ## 2. messages 主表
 
@@ -49,12 +52,13 @@ CREATE TABLE messages (
     sender_name TEXT,                     -- 导出时从内容前缀取的原值（群聊为 <sender> 原文）；
                                           -- 查询时优先用 display_names 名册覆盖，本列是
                                           -- join 不上时的兜底
-    is_self     INTEGER NOT NULL,         -- 1 = 本人发送
-    content     TEXT,                     -- 文本正文；非文本为 [image] 等提示
+    is_self     INTEGER NOT NULL DEFAULT 0,  -- 1 = 本人发送
+    content     TEXT,                     -- 文本正文；非文本为 [image] 等提示；系统 / 撤回消息存原文，
+                                          -- 整段是 XML 才是 [system] / [revoke]；正文解压失败存 [解压失败]
                                           -- **贴纸例外**：msg_type=47 时为可读标识
                                           -- [贴纸:名称] / [贴纸#md5前8位]，源 XML 无
                                           -- 合法 md5 时回落 [sticker]（见 §5）
-    media_hint  TEXT,                     -- 非文本类型的提示串；**贴纸恒为 [sticker]**
+    media_hint  TEXT,                     -- 非文本类型的提示串（系统 / 撤回为 NULL）；**贴纸恒为 [sticker]**
                                           -- （与上面那列分叉是刻意的，见 §5）
     exported_at INTEGER NOT NULL,         -- 入库时间
     source_gone_at INTEGER                -- v12：源库里已找不到这条的**首次发现**时间（unix 秒）；
@@ -65,15 +69,14 @@ CREATE TABLE messages (
 **`source_gone_at`（源库删除：标记，不删）**：微信里删掉或被缓存淘汰的消息**留在索引里**，照样被检索，
 只是读路径据此标「微信里已删除」（MCP / JSON 里是 `source_deleted: true`，只在为真时出现）。
 - **谁写**：导出管道（`reader.MessageReader.iter_all` → `store.mark_source_gone`）。每读完一段**完整的**
-  local_id 区间——前向扫描的 `(水位线, 表尾]`（`--full`、表重建、首次时即整表）、回看的
-  `(游标, 本段最后一行]`（本段不足回看行数即读到表尾）——就取索引里这段区间内尚未标记的行
-  （`store.source_gone_candidates`，走 `idx_msg_src`），按 `(local_id, create_time)` 回源表逐条查，查不到的标上。
+  local_id 区间——前向扫描的 `(水位线, ∞)`（`--full`、表重建、首次时即整表）、回看的
+  `(游标, 本段最后一行]`（本段不足回看行数即读到表尾，同样不设上界）——就取索引里这段区间内尚未标记的行
+  （`store.source_gone_candidates`，走 `idx_msg_src`），按 `(local_id, create_time)` 分批（每批 500 条）回源表查，查不到的标上。前向那段在扫描之前核对：同一份快照，先后结果一样，放在后面本轮刚写的行也会白查一遍。
 - **不标**：分片文件不在、该会话表在这个分片里不在（分不清删了还是搬走了）、分片解不开或读到一半
-  失败（那个分片本轮核对出的结果整批丢掉）。区间外的行不动。「表尾」是本轮分片快照里该表的最大
-  local_id（与本轮开始时的水位线取大）：并发的另一个导出从更新的快照写进来的行在快照之外，不核对。
-  候选还只取本轮取任何分片快照**之前**就已提交的行（`id` 不超过导出开头读的 `store.max_message_id`）：
-  并发的导出之后写进来的行可能来自更新的快照——微信删表重建后的新一代与旧快照里的同号行 create_time
-  对不上，回查「找不到」不等于删了；它们留给下一轮核对。
+  失败（那个分片本轮核对出的结果整批丢掉）。区间外的行不动。
+  候选只取本轮取任何分片快照**之前**就已提交的行（`id` 不超过导出开头读的 `store.max_message_id`）：
+  并发的导出之后写进来的行可能来自更新的快照（新消息，或微信删表重建后的新一代），这份快照里回查「找不到」
+  不等于删了；它们留给下一轮核对。区间不设上界靠的就是这一条：被判的行都来自更早的源状态，这份快照里没有就是真没了。
 - **清**：之后任何一次写入（前向或回看）又在源里读到同一 `msg_key`，`upsert_batch_counted` 当场置回 NULL。
 - **只动这一列**：FTS 与重嵌触发器都不监听它，正文、向量、检索排序一概不变；已标记的行再被发现不刷新时间。
 - 表重建时旧一代的键确实不在源里了，标上；新一代是另一批键，不标（判据详见 ARCHITECTURE.md §7）。
@@ -93,6 +96,7 @@ CREATE TABLE messages (
 ```sql
 CREATE INDEX idx_msg_chat_ts ON messages(account, chat_id, ts);  -- 会话内时间序（最常用）
 CREATE INDEX idx_msg_ts      ON messages(account, ts);           -- 全局时间线
+CREATE INDEX idx_msg_chat_md5 ON messages(account, chat_md5, chat_id, ts);  -- 同一会话的真名与退化 id 两种行一起取
 CREATE INDEX idx_msg_sender  ON messages(account, sender_id);    -- 预留、零消费者（照 server_id 先例）
 CREATE INDEX idx_msg_src     ON messages(account, chat_md5, shard, local_id);  -- v12：按源表区间取行核对删除
 ```
@@ -107,7 +111,7 @@ CREATE VIRTUAL TABLE messages_fts USING fts5(
 );
 ```
 
-配三个触发器（AI/AD/AU）保持虚表与主表同步。**首次导出例外**：消息表为空时会先删掉触发器
+配三个触发器（AI/AD/AU）保持虚表与主表同步。**首次导出例外**：消息表为空、且导出整个账号时，会先删掉触发器
 批量灌库，结束时整表 `rebuild` FTS 再装回触发器；进行中由 `fts_bulk_pending` 表标记，此期间
 关键词检索退化为 LIKE（结果只含已入库的部分）。**选 trigram 的理由**：无词典、
 天然支持中文子串与专名/人名匹配；代价是无法匹配 <3 字符的查询——由下面的短词索引补上
@@ -173,8 +177,8 @@ ARCHITECTURE.md §3.6，全在 `VECTOR_SCHEMA` 里（`vector.connect()` 每次 `
 - `vector_changes(seq AUTOINCREMENT, account, msg_rowid, op)`：向量变更日志（`op` = `add` / `del`；重嵌是先删后插，
   记两行）。`msg_rowid` 列存的是 ANN 的键：主向量是消息 rowid，长转发的分段是 `chunk_rowid`（v4，区间不相交）。
   写 `vec_messages` / `vec_chunks` 的地方都在同一事务里经 `store.record_vector_changes`（它同时换 token、调
-  `vectors`），一次删掉大批向量的地方（`purge --chat`、按账号 / 整表重建）改用 `store.reset_vector_changes`
-  整段作废；`test_semantic_search_ann.py` 的静态守卫两样都查。近似索引刷新成功后删掉已并入的那段
+  `vectors`），一次删掉大批向量的地方（`purge --chat`、`purge --parts`、按账号重建）改用 `store.reset_vector_changes`
+  整段作废，整表重建在同一段脚本里直接清空；`test_semantic_search_ann.py` 的静态守卫两样都查。近似索引刷新成功后删掉已并入的那段
   （`seq ≤` 该代的 seq）；低于门槛、或没装 usearch 而积压已超出增量上限的账号整段清掉。
 - `vector_ann(account, gen, seq, built_at, error, error_at)`：每账号 ANN 文件的「代」——`gen` 与**最近写的那一份**
   （有增量就是增量，否则主文件）元数据里的一致时，`seq` 之前的变更都已反映在主文件 + 增量里、之后的在日志里，
@@ -225,12 +229,11 @@ CREATE TABLE IF NOT EXISTS media_refs (
   `file_key` 位（`xml_md5` 位留 `None`）——它不指向任何文件名，只是这个 kind 的身份键。
   它与图片/视频的 `file_key` 同列不同义，是刻意的。
   **这一类行现在有读路径了**（2026-09-23）：`media export --kinds sticker` 按它判定归属。
-  **但 `_state_of` 的贴纸支仍然不看 `ref`**——`kind` 由 `msg_type` 判定，状态只可能是
-  `gone` 或 `exported`（`exported` 由 `exported_path` 探测得出，与 `ref` 无关），
-  **永不 `exportable`**。别把这张表里的 sticker 行读成「贴纸状态是它算出来的」。
+  四态判定（`_state_of`）里 `kind` 由 `msg_type` 判，不看这张表；状态只可能是 `gone` 或 `exported`，**永不 `exportable`**。
+  `exported` 要靠这里的 md5 去探测产物，所以没有对应的行时，已经导出过的贴纸也报 `gone`。
 - 填充两条路径：导出管道与消息写入**同事务**顺带 upsert；本次功能之前的存量历史用
   `agent-wechat media rebuild-refs` 全量重扫回填（幂等，不重写 `messages`）。
-- **读路径有三条**（`store.media_refs_by_keys` / `media_refs_by_chat` / `count_media_refs`）：
+- **读路径**（`store.media_refs_by_keys` / `media_refs_by_chat` / `count_media_refs`；另有 OCR / ASR 的候选查询 `derived` 直接 LEFT JOIN 它取 `file_key`）：
   「按消息定位媒体」（`media locate` / `get_message_media` 的四态判定）按 msg_key 批量查；
   **视频导出的会话归属**按会话查（join `messages` 取 ts 与会话名）——视频树
   `msg/video/{月份}/` 没有会话维度，只有经此表才知道某条视频属于哪个会话（多会话归属由此成立）。
@@ -300,7 +303,8 @@ CREATE INDEX IF NOT EXISTS idx_parts_ref ON msg_parts(ref_msg_key)
   微信库里已有的 appmsg」（全部分片的 `Msg_%` 表，载荷为 NULL 的除外）。所以导出写 `msg_parts` 之前就进了
   索引的**历史** appmsg 要跑一次回填才有行；之后新到的导出即有。
 - **陈旧规则（必须写进文档，不能只活在代码里）**：`ref_msg_key` 是**回填那一刻的快照**。
-  被引用的消息若**后来才**导出进索引，`ref_msg_key` 不会自己变——**重跑 `appmsg rebuild`
+  回指是拿微信库全部分片的 `server_id` 解的，与目标进没进索引无关。解不出有三种情形：这一行是导出写的（恒为 NULL）、
+  回填那一刻微信库里没有目标、目标所在的分片读不了被跳过（保留上一次解出的值）。不会自己变——**重跑 `appmsg rebuild`
   即刷新**（幂等；本机实测 37.5–38.7 s）。**渲染从不依赖回指成功**：被引用的原文一直带在
   `raw_xml` 的 `<refermsg><content>` 里，回指只决定「能不能跳到原消息」。
 - **计数不 join `messages`**：`store.count_msg_parts` 按 `msg_key` 前缀计数，理由与
@@ -336,32 +340,32 @@ CREATE TABLE IF NOT EXISTS aux_backfill (id INTEGER PRIMARY KEY CHECK (id = 1),
   转发子项的 `[图片]`）不入表，带标题的只留标题（`appmsg.strip_placeholder`，第十轮审查）。没有可索引
   文字的 appmsg（链接、转账、引用了一张图…）没有行。
 - **写入**跟着 `store.upsert_msg_parts` 走（`aux=` 参数，导出与回填都传），与载荷**同一事务**；只改真的变了的行。
-  引用原文变了、且这条消息已在 `messages` 里时，同一事务里投递一条 `pending_reembed`（原因 `quote`；已在
-  队列里的不改原因）——不看向量水位线（与正文的 `msg_reembed_au` 同口径）：在途的构建可能已读过这一行、
-  水位线还没走过它，只投水位线以内的会让它的旧引用向量永远留着。
+  这段文字（引用原文或转发记录）变了、没了，且这条消息已在 `messages` 里时，同一事务里投递一条 `pending_reembed`
+  （原因 `aux`；已在队列里的不改原因）——不看向量水位线（与正文的 `msg_reembed_au` 同口径）：在途的构建可能已读过
+  这一行、水位线还没走过它，只投水位线以内的会让它的旧向量永远留着。
 - **删除**由 `msg_parts` 上的触发器连带：`purge --chat` / `purge --parts` / 任何删 `msg_parts` 的路径都不会
   漏掉它；`delete_chat` 另按 `msg_key` 前缀再删一遍（盖住触发器之外的孤儿），`chat_row_counts` 计 `aux` 与
   全局不变量 `aux_fts_orphans`（计划与核查都看得见）。`purge --parts` 的计划多一行这张表，并在同一事务里删掉
   全部 `vec_chunks`、把有辅助文本的消息投进重嵌队列（原因 `aux`），见 USAGE `purge --parts`。迁移 v13 给
   `msg_aux_fts` 开了 FTS5 `secure-delete`（同 v8；之后每次写连接还核一遍、缺就补，只读入口不补），被删的引用原文不留 trigram（SQLite < 3.42 除外）。
 - **检索**：`search.search` 的关键词一路同时查它（同一组 WHERE：账号 / 会话 / 时间窗 / DENY / 墓碑），只在
-  这里命中的 hit 带 `matched_in`；向量文档文本经 LEFT JOIN 取 kind=quote 的那段（`vector.doc_text`）。
+  这里命中的 hit 带 `matched_in`；向量文档文本经 LEFT JOIN 取它：引用原文拼成「回复「…」：」，转发记录拼成「转发内容「…」」（`vector.doc_text`）。
 - **存量补建**：迁移 v13 只建表并插一行进度（`done=0`），**不在迁移里逐行解析**（几万行解压 + 解析会长时间
   持写锁，而每次 `connect()` 都可能撞上迁移）。补建由 `export.backfill_aux` 在每次导出开始时做：按主键序
   每页 2000 行，解析在锁外、写入一页一个短写事务（写之前在锁内复查这一页的 key 还在 `msg_parts`、没立碑），
   进度与那一页同一笔提交；补完不再扫。中途被杀从断点续。`done` 记的是**推导口径的版本**
   （`store.AUX_BACKFILL_VERSION`）：`done = 版本` 补完、`done = -版本` 补到一半，其余（v13 写的 `0` / `1`、
   进度行不在）按旧口径从头重推一遍——口径变了（如第十轮审查去掉合成占位）不必加迁移，升级后第一次
-  导出就把存量重推成新口径，只改真的变了的行、只为引用原文变了的投递重嵌。
+  导出就把存量重推成新口径，只改真的变了的行、只为文字真的变了的投递重嵌。
 
 **排除清单表 `excluded`**——**它在另一个库文件里**（`exclusions.db`，不是 `index.db`），
 DDL 归 `exclusions.py` 的 `exclusions.SCHEMA`，由 `store.connect()` 把它 `ATTACH` 成
-`exclusions` 之后与索引同事务读写（`purge` 的删除路径就靠这个 ATTACH 把墓碑与删除放进
-两个库）：
+`exclusions`，一条连接就能同时读写两个库。`purge --chat` 分两次提交：先单独提交墓碑，再在第二个事务里补一遍墓碑
+（盖住两次提交之间别人写进来的行）并删除：
 
 ```sql
 CREATE TABLE IF NOT EXISTS exclusions.excluded (
-    msg_key     TEXT PRIMARY KEY,   -- 与 messages.msg_key 逐字相同（v10 之前写下的是 4 段旧键）
+    msg_key     TEXT PRIMARY KEY,   -- 与 messages.msg_key 逐字相同（v10 之前写下的是 4 段旧键）；会话级那一行只有前两段
     account     TEXT NOT NULL,      -- 从 msg_key 派生，存下来只为能建索引
     chat_md5    TEXT NOT NULL,      -- 同上
     excluded_at INTEGER NOT NULL
@@ -369,7 +373,8 @@ CREATE TABLE IF NOT EXISTS exclusions.excluded (
 CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, chat_md5);
 ```
 
-- 一行 = 一条「被用户明确要求销毁过」的消息。**它是本工具唯一删了就不可重建的独立文件**（`index.db` 里的人工记录见 §15）：
+- 一行 = 一条「被用户明确要求销毁过」的消息；另外每个销毁过的（账号，会话）有**会话级的一行**：`msg_key` 只有前两段
+  （`账号|会话md5|`），`excluded_at` 就是**销毁时刻**。**它是本工具唯一删了就不可重建的独立文件**（`index.db` 里的人工记录见 §15）：
   `index.db` 能重扫微信库重建、`media/` 能从本机重新导出（仅贴纸在显式开启 `--with-cdn` 时联网取件；历史媒体可能已被微信清理）、密钥能重新 bootstrap，而这张表没了，
   被删的会话会在下一次全量导出时**整批复活**（见 §9）。
 - `account` / `chat_md5` 两列是 `msg_key` 前两段的投影，存下来只为能建上面那条索引：
@@ -384,8 +389,18 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
   同一轮还会由 `exclusions.add_from_side_tables` 把该会话在 `msg_parts` / `media_refs` /
   `msg_extras` 里的**孤儿** `msg_key` 也写进清单（`messages` 里有的那些已由
   `add_from_messages` 写过，`OR IGNORE` 跳过）——不挡的话，下次回填命令会把刚删掉的
-  载荷原样写回来。读出端是那五条复活路径上的拦截判据（模块职责见 ARCHITECTURE.md 的
-  模块清单）与 `purge --excluded`。
+  载荷原样写回来。最后写会话级那一行，并把该会话**全部**行的 `excluded_at` 刷成这一次的时间（`exclusions.mark_chat`）：再次销毁时若没有新消息可立碑，
+  时间停在上一次，两次之间记下的主张就会从备份里复活（§15「恢复时的『已销毁』判据」）。
+- **写入侧的判据**（`exclusions.blocked_keys`，五条复活路径都经过它）：键立过碑，或者所在会话销毁过、`create_time` 不晚于销毁时刻、
+  `messages` 里又没有这个键，就不写。按时间挡的那一半管两种：重装微信、换电脑、迁移聊天记录之后换了编号的旧消息；销毁时还没导出过的旧消息。
+  索引里已有的照常更新：0.8.0 之前销毁的会话，销毁之后补同步到的旧消息可能已经导进来了。0.8.0 之前写下的清单没有会话级那一行，
+  换回旧版本再销毁也不会刷新它，所以销毁时刻一律取该会话最晚的 `excluded_at`（`exclusions.destroyed_at`）。理由与代价见 [ADR-0008](adr/0008-purge-blocks-by-time.md)。
+- **读取侧只按键判**：所有返回消息内容的查询（检索、时间线、上下文、语义、派生文本、事实记忆）都不返回立了碑的行，删除没做完时行还在也一样。
+  另外读这份清单的有 `manual import`（§15）与 `purge --excluded`。
+
+**一个会话在哪些表里**：唯一来源是 `chat_copies.COPIES`——每张表一行，写明按哪一列认这个会话（`msg_key` 前缀 /
+`chat_md5` / `chat_id` / 向量分区键）、`purge --chat` 的计划里叫什么、删完之后会不会被新消息合法重建。计数、删除、核查、
+给孤儿行立碑、把退化 id 改回真名都遍历它；`tests/test_chat_copies.py` 对着真实 schema 逐表核对，漏登记就红。
 
 ## 4. 去重主键与增量策略
 
@@ -411,7 +426,7 @@ msg_key = "<account>|<chat_md5>|<shard>|<local_id>|<create_time>"
   4 段那行再也对不上）由 **v11 删掉**——这部分消息导出后，重跑一次 `appmsg rebuild` /
   `media rebuild-refs` / `extras rebuild` 即补回；派生文本墓碑等其余孤儿保持 4 段，判据照认。
 - **`exclusions.db` 不迁移**（被销毁的消息已不在索引里，补不出第五段）：判据把 4 段旧墓碑当前缀，
-  挡住前四段相同的所有消息——宁可多挡，不让被删内容回来。新墓碑写 5 段。
+  挡住前四段相同的所有消息——宁可多挡，不让被删内容回来。新墓碑写 5 段（会话级那一行只有前两段，见 §3）。
 - **旧键输入**：工具与 CLI 收到 4 段键时，库里恰好一条匹配就换成它的新键（结果里返回新键）；
   没有匹配按「找不到」；多条（表确实重建过）报参数错误，请重新检索拿新键。
 - 导出的 HTML 锚点由整个键取哈希，升级后重新导出的页面锚点会变。
@@ -426,9 +441,9 @@ msg_key = "<account>|<chat_md5>|<shard>|<local_id>|<create_time>"
 
 ```sql
 CREATE TABLE watermark (
-    account TEXT, shard TEXT, chat_md5 TEXT,
-    max_local_id INTEGER,          -- 该 (账号,分片,会话) 已导到的最大 local_id
-    updated_at INTEGER,
+    account TEXT NOT NULL, shard TEXT NOT NULL, chat_md5 TEXT NOT NULL,
+    max_local_id INTEGER NOT NULL DEFAULT 0,  -- 该 (账号,分片,会话) 已导到的最大 local_id
+    updated_at INTEGER NOT NULL,
     anchor_ts INTEGER,             -- v10：max_local_id 那一行的 create_time（识别表重建）
     PRIMARY KEY (account, shard, chat_md5)
 );
@@ -442,14 +457,20 @@ CREATE TABLE watermark (
   源表 max(local_id) ≥ 水位线、且抽查索引里一条更早的行（local_id 与 create_time）在源表里仍对得上，
   就不归零、不重扫——被删的那条标 `source_gone_at`，新消息照常增量；任一条不满足仍按重建处理。
 - **断点续传**：水位线与消息写入在**同一事务**；任意时刻被杀，重跑自动从断点继续，
-  最多重复处理一批（被幂等 upsert 吸收），不丢数据
+  最多重复处理一批（被幂等 upsert 吸收），不丢数据。只有把水位线**归零**的两处先单独提交（识别到表重建、`--full` 开始时）：
+  崩在中间最坏是多扫一遍
 - **销毁**：`purge --chat` 会删掉该会话的 watermark 行（按 `account` + `chat_md5`）；下次同步
-  重扫该会话历史，旧行由排除清单墓碑挡住，新的照常进索引
+  重扫该会话历史，不晚于销毁时刻的由排除清单挡住（§3），之后的照常进索引
 - **幂等修正**：`ON CONFLICT(msg_key) DO UPDATE ... WHERE` `content` / `sender_name` /
   `msg_type` / `chat_id` 任一不同——重扫时只有这几列变化的行被更新（吸收撤回/编辑、
   发送者名与会话名的修正），无写放大。`chat_id` 有一条单向约束：退化名 `md5:<hex>`
   **只许修好、不许写坏**——库里已是真名时，退化的来行**整行都不写**（名字源读不出来的那一轮，
-  群消息的 `<wxid>:\n` 前缀也剥不掉、发送者为空，正文同样不可信）
+  群消息的 `<wxid>:\n` 前缀也剥不掉、`sender_name` 为空，正文同样不可信）
+- **撤回**：微信把**同一行**就地改成系统消息（10000），`msg_key` 不变。写入时库里那一行已是系统 / 撤回消息的，
+  同一事务里删掉它在 `msg_parts`（触发器连带 `msg_aux_text`）、`msg_extras`、`media_refs` 的行：撤回之后的库与撤回
+  之后才第一次导入的库相同。升级前留下的旧行在被重读到之前，读取侧也当作没有；`export --full` 一次清完，
+  日常增量靠历史回看逐轮清（§11，默认每会话每轮 100 行）。`derived_text`（图片 / 语音识别文本，可能含人工校正）留着，
+  但检索与 `derived list` 不再给出；按编号 `derived show` 仍取得到，人工改过的照样进 `manual export`，`purge --chat` 照删
 
 ## 5. 数据解码规则（微信原始数据 → 本地字段）
 
@@ -458,14 +479,15 @@ CREATE TABLE watermark (
 | `WCDB_CT_message_content=4`（zstd 压缩） | 解压为 UTF-8 文本 |
 | `WCDB_CT_message_content=0`（明文） | 直接 UTF-8 |
 | `local_type` 高位含标志位（如 244813135921） | `& 0xffffffff` 取真实类型 |
-| 群消息正文 `<sender_wxid>:\n<正文>` | 前缀拆出 `sender_id`/`sender_name`，正文归 content（`sender_name` 是原值，展示时由 `display_names` 名册覆盖） |
+| 群消息正文 `<sender_wxid>:\n<正文>` | 发送者先由 `real_sender_id` 解出；前缀与它相同就剥掉（存进 `sender_name`，展示时由 `display_names` 名册覆盖），解不出时才按前缀认。自己发的不带前缀，也不剥。系统消息里残留的 `<群 id>@chatroom:\n` 只剥掉、不当发送者 |
+| 系统消息（10000）/ 撤回（10002） | 纯文本原样进 content；整段是 XML 才换成 `[system]` / `[revoke]`；`media_hint` 为 NULL |
 | 非文本消息（图片/语音/appmsg XML…） | content = `[image]` / `[appmsg: 标题]` 等提示；**appmsg 的原始 XML 另存 `msg_parts.raw_xml`**（导出时写，见 §3），引用原文 / 合并转发子消息的过滤后文字另存 `msg_aux_text`（检索投影）；位置（48）/ 名片（42）的原始 XML 存 `msg_extras.payload`（`extras rebuild` 写，见 §3）；其余类型的原始载荷不入库 |
 | 贴纸 `msg_type=47` 的 `<emoji>` XML | 解析**只保留两样**：`md5` 与名称——**原始 XML 不入库**（它满是凭据）。`content` = `[贴纸:名称]` / `[贴纸#md5前8位]`；名称先取 XML 的 `desc/emojiattr`，取不到再按 md5 查本机 `emoticon.db`（见 §7）；源 XML 无合法 md5 时不改 `content`，`media_hint` 与 `content` 都保持 `[sticker]`。解析器还会返回 `pack_id`（包归属），但**解析后即丢弃、不落库**——没有任何列存它 |
 | `real_sender_id`（整数） | 经同库 `Name2Id` 表解析为 username |
 | 表 md5 无法反查会话名 | `chat_id = "md5:<hash>"`（数据不丢，展示降级） |
-| 图片 dat（V2：15B 头 + AES-128-ECB 段 + XOR 尾段） | `media export` 解密为明文图片，扩展名按解密后魔数判定（jpg/png/gif/webp/wxgf），落 `media/<账号目录>/<会话md5>/image/<月份>/`（按 `msg/attach/<md5(会话)>/<月份>/Img/` 目录枚举定位） |
-| 语音 `VoiceInfo.voice_data`（明文 SILK，`\x02#!SILK_V3` 开头） | pilk 解码 + 自封 44B RIFF 头 → 24kHz 单声道 WAV；pilk 缺失时回退存原始 `.slk`（`\x02` 前缀保留） |
-| 视频（`msg/video/{YYYY-MM}/{file_key}.mp4`，本身是明文，微信按需下载） | 按 `media_refs` 的 `file_key` 定位后复制为 `.mp4`；本体不在时回退缩略图 `{file_key}_thumb.jpg`（视频树是账号级的，只能靠引用归属到会话；索引打不开时本次不导视频，并在 `degraded` 里说明） |
+| 图片 dat（V2：15B 头 + AES-128-ECB 段 + 不加密的中段 + XOR 尾段；V0 / V1：单字节 XOR） | `media export` 解密为明文图片，扩展名按解密后魔数判定（jpg/png/gif/webp/wxgf；有可用的 ffmpeg 时 wxgf 转成 jpg），落 `media/<账号目录>/<会话md5>/image/<月份>/`（按 `msg/attach/<md5(会话)>/<月份>/Img/` 目录枚举定位） |
+| 语音 `VoiceInfo.voice_data`（明文 SILK，`\x02#!SILK_V3` 开头） | pilk 解码 + 自封 44B RIFF 头 → 24kHz 单声道 WAV；pilk 缺失或解码失败时存原始 `.slk`（`\x02` 前缀保留），下次再试 |
+| 视频（`msg/video/{YYYY-MM}/{file_key}.mp4`，本身是明文，微信按需下载） | 按 `media_refs` 的 `file_key` 定位（先 `{file_key}.mp4` 后 `{file_key}_raw.mp4`，当月找不到看相邻月份）后复制为 `.mp4`；本体不在或还没下完时回退缩略图 `{file_key}_thumb.jpg`（视频树是账号级的，只能靠引用归属到会话；索引打不开时本次不导视频，并在 `degraded` 里说明） |
 
 ## 6. 朋友圈数据源（sns.db）
 
@@ -528,7 +550,7 @@ SnsTimeLine(tid, user_name, content, pack_info_buf)
 
 `createTime` 覆盖的只是微信**滚动缓存**的窗口，不是好友的完整历史：本机实测 1,923 条
 覆盖 2013-02 ~ 2026-09，但密度极不均（2013–2023 多数月份仅 1–13 条，2026-01 单月 348 条）。
-产物页首固定写明「这是微信本地缓存窗口，不是完整历史」。
+产物页首固定写明「微信本地只有一段缓存窗口，这不是完整历史」。
 
 媒体**全部是远程的**：每个媒体项只有远程 URL，需联网下载并解密
 （默认关闭，见 SECURITY.md §1「零网络例外」）。本机 `cache/*/Sns/Img/` 里的朋友圈缓存图
@@ -562,7 +584,7 @@ SELECT md5_, caption_ FROM kStoreEmoticonCaptionsTable WHERE language_ = 'defaul
 两种取用方式：
 
 **MCP/CLI 即取即用**：`get_recent_messages`（近期上下文）、`search_history`
-（按时间从新到旧召回，带 snippet 高亮）。`shard`/`local_id` 是索引库里的上下文定位列；
+（按时间从新到旧召回；3 字及以上的查询带 snippet 高亮，1–2 字只有命中引用原文 / 转发记录时才有）。`shard`/`local_id` 是索引库里的上下文定位列；
 MCP 返回短键 `msg_key`、去掉 `id`/`shard`/`local_id`（见 TOOLS.md「通用约定」与 §6）。
 
 **批量转 JSONL**（按对话分块喂给 LLM）：
@@ -579,7 +601,7 @@ for chat, in con.execute("SELECT DISTINCT chat_id FROM messages"):
 ```
 
 > 📌 按对话窗口自动切片（如 30 分钟静默切段）的蒸馏导出格式为**规划中功能**，
-> 当前需按上述方式自行组织。非文本消息在 `messages` 里以提示占位，媒体本体不入 `index.db`
+> 当前需按上述方式自行组织。非文本消息在 `messages` 里以提示占位（系统 / 撤回消息是原文），媒体本体不入 `index.db`
 > ——需要本体时走 `agent-wechat media export`（见 USAGE.md §7），产物在 `~/.agent-wechat/media/`；
 > appmsg（引用/链接/文件/转账）的结构化正文在 `msg_parts`（见 §3），要读成可读时间线走
 > `agent-wechat chat export`（见 USAGE.md §7）。
@@ -614,7 +636,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
   版本迁移：`main v2` 把 FTS 三条触发器重建为代码里的最新定义（EA-077 的旧体漂移）；
   `main v3`（Phase 02）建立历史回看游标与重嵌队列（`audit_cursor` / `pending_reembed`）
   并重建重嵌触发器；`main v4`（Phase 03）新增重嵌失败账本 `reembed_failures`；
-  `main v5`（Phase 03）给队列加 `reason` 列（表重建）；`main v6`（Phase 04）新增同步终态表 `sync_state`；`main v7`（Phase 06）新增派生文本（`derived_text` / `derived_tombstone` / `derived_fts`）与事实记忆（`fact_claim` / `fact_evidence`）；`main v8` 给 `messages_fts` / `derived_fts` 开 FTS5 `secure-delete`（删除时连倒排索引里的 trigram 一起抹掉；SQLite < 3.42 时为空迁移，只记版本）；`main v9` 换掉重嵌触发器，会话名（`chat_id`）变化不再入队（向量文本与向量行都不含它，此前自愈一次就整会话重嵌）。`main v10` 给 `msg_key` 追加第五段 `create_time` 并就地改写各表的键、`watermark` 加 `anchor_ts` 列（识别微信删表重建，见 §4）；`main v11` 删掉 v10 改不了的回填缓存孤儿（见 §4）；`main v12` 给 `messages` 加 `source_gone_at` 列（源库删除的标记，老行为 NULL，见 §2）并建 `idx_msg_src`。`main v13` 新建引用原文 / 合并转发子消息的检索投影 `msg_aux_text` + `msg_aux_fts`（含触发器、`msg_parts` 删除连带、FTS5 `secure-delete`）与存量补建进度 `aux_backfill`——存量不在迁移里补，由之后的导出分批补（见 §3）。`main v14` 新建 1–2 字查询的短词索引 `msg_short_fts`（无内容表，单字 + 相邻双字，含三条触发器与 FTS5 `secure-delete`）与补建窗口 `short_backfill`——存量同样不在迁移里切词，由导出 / 同步开始时分批补（见 §2「短词索引」）。
+  `main v5`（Phase 03）给队列加 `reason` 列（表重建）；`main v6`（Phase 04）新增同步终态表 `sync_state`；`main v7`（Phase 06）新增派生文本（`derived_text` / `derived_tombstone` / `derived_fts`）与事实记忆（`fact_claim` / `fact_evidence`）；`main v8` 给 `messages_fts` / `derived_fts` 开 FTS5 `secure-delete`（删除时连倒排索引里的 trigram 一起抹掉；SQLite < 3.42 时为空迁移，只记版本）；`main v9` 换掉重嵌触发器，会话名（`chat_id`）变化不再入队（向量文本与向量行都不含它，此前自愈一次就整会话重嵌）。`main v10` 给 `msg_key` 追加第五段 `create_time` 并就地改写各表的键、`watermark` 加 `anchor_ts` 列（识别微信删表重建，见 §4）；`main v11` 删掉 v10 改不了的回填缓存孤儿（见 §4）；`main v12` 给 `messages` 加 `source_gone_at` 列（源库删除的标记，老行为 NULL，见 §2）并建 `idx_msg_src`。`main v13` 新建引用原文 / 合并转发子消息的检索投影 `msg_aux_text` + `msg_aux_fts`（含触发器、`msg_parts` 删除连带、FTS5 `secure-delete`）与存量补建进度 `aux_backfill`——存量不在迁移里补，由之后的导出分批补（见 §3）。`main v14` 新建 1–2 字查询的短词索引 `msg_short_fts`（无内容表，单字 + 相邻双字，含三条触发器与 FTS5 `secure-delete`）与补建窗口 `short_backfill`——存量同样不在迁移里切词，由导出 / 同步开始时分批补（见 §3「短词索引」）。
 - **整次升级 = 一笔事务**：`BEGIN IMMEDIATE; <本次全部待执行迁移的 DDL>; <逐条写版本行>;
   COMMIT`。任一句失败整次回滚（版本停在升级前），抛 `SchemaMigrationError`；下次连接重做。
   已是最新的库走只读快路径，**不拿写锁**；重复执行是 no-op（`applied_at` 都不变）。
@@ -642,12 +664,13 @@ CREATE TABLE IF NOT EXISTS audit_cursor (
 ```
 
 它与导出水位线 `watermark` **分表分键、互不推进**：水位线问「新消息扫到哪」，游标问
-「旧消息回看到哪」。每轮导出在每个会话上回看 `store.audit_rows()`（默认 100，环境变量 `AGENT_WECHAT_AUDIT_ROWS` 可调）行，游标
+「旧消息回看到哪」。每轮导出在每个会话上回看 `store.audit_rows()`（默认 100，环境变量 `AGENT_WECHAT_AUDIT_ROWS` 可调，只收 1–10000 的整数，写错时增量导出 / 同步报错，`--full` 不读它）行，
+`--full` 已把整段读完，不回看并把游标清零；游标
 走到表尾绕回 0——`ceil(行数 / 100)` 轮覆盖整段历史。游标**只在数据提交之后**才落盘
 （先游标后数据会丢历史；反过来最坏只是重看一遍，upsert 幂等）。`purge --chat` 按
 `account` + `chat_md5` 一并删掉该会话的 `audit_cursor` 行。
 回看读过的那段区间同时用来核对源库删除（`messages.source_gone_at`，见 §2）：区间是
-`(游标, 本段最后一行]`，本段不足回看行数时上界取本轮分片快照的表尾。
+`(游标, 本段最后一行]`，本段不足回看行数时不设上界。
 
 **`pending_reembed`**——内容/发送者/类型被改写、等待重嵌的消息：
 
@@ -687,7 +710,7 @@ CREATE TABLE IF NOT EXISTS reembed_failures (
 （比正文而非秒级 `changed_at`，同一秒内的第二次改写也会重嵌）。
 `prefix` 还有第三个来源：前向扫描遇到**乱序入库**的行（比本会话已见的消息更早、却后入库）时，它自己的上文
 按时间回查（与重嵌同口径），并把它在时间上**已嵌入**的后继以 `prefix` 投进队列。
-`purge --chat` 会在删除事务里连这两张表一起清（它们是工作清单，不是用户数据）。
+`purge --chat` 会在删除事务里连这两张表一起清（它们是工作清单，不是用户数据），计划与报告里各占一行（「重嵌队列」「重嵌失败记录」）。
 `vector.build_index` 按批（每批 64 条）消费：手动构建消费到队列清空，`sync` 里限时 60 s（至少一批），`rebuild=True` 清空队列（指定账号时只清该账号的向量、水位线与队列行；指定的账号覆盖向量侧出现的全部账号时
 按整库重建处理）。`vector_meta.embedded` 在按账号清除的同一事务里按实际行数重算；`skipped` 是自上次整库重建以来的
 累计值，按账号重建时先扣掉该账号原先的估计跳过数，免得重扫时再算一遍。
@@ -700,17 +723,23 @@ CREATE TABLE IF NOT EXISTS sync_state (
     account          TEXT PRIMARY KEY,
     last_started_at  INTEGER,
     last_finished_at INTEGER,
-    last_status      TEXT,        -- ok|no_new|partial|wechat_not_running|key_missing|…
+    last_status      TEXT,        -- ok|no_new|partial|vector_unavailable|key_missing|…（全部状态见 TROUBLESHOOTING.md §9）
     last_error       TEXT,
     stats_json       TEXT         -- 只含计数，不含正文/密钥/媒体路径
 ) WITHOUT ROWID;
 ```
 
-由 `sync` 在终态写入（upsert），`doctor` 只读展示。它记录的是**最近一次**同步，不是历史；
-日志（`sync.log`，JSONL）才保留多条。`purge --all` 会随整个数据目录一起清掉。
-`partial`（有消息分片读不了、被跳过）时 `last_error` 点名是哪几个库、`stats_json` 带 `skipped_shards`
-（库的相对路径），日志那一行同样带 `skipped_shards`；`doctor` 见到最近一次是 `partial` 就在 `problems`
-里报一条，下一次完整的同步之后消失。
+由 `sync` 在终态写入（upsert）；账号判不出（`wechat_not_running`）、撞上另一个同步（`concurrent`）时不写。它记录的是**最近一次**同步，
+不是历史；日志（`sync.log`，JSONL）才保留多条。读它的有 `doctor --account`（不带 `--account` 时不看这张表）、检索 0 命中时的
+`index_state` 和工作台的诊断页。`purge --all` 会随整个数据目录一起清掉。
+有消息分片读不了、被跳过时 `last_error` 点名是哪几个库、`stats_json` 带 `skipped_shards`（库的相对路径），日志那一行同样带
+`skipped_shards`。中途失败的终态 `stats_json` 也有 `exported` / `skipped`：失败之前已经提交的那部分。
+
+**「上次没干完」只有一个判据**（`sync.is_incomplete`）：终态是 `partial` / `failed` / `key_missing` / `key_invalid` / `source_unavailable` /
+`index_unavailable` / `disk_low` / `disk_error`，或者 `stats_json` 里有 `skipped_shards`（向量阶段也失败时状态记成 `vector_unavailable`，
+跳过的库只留在这里）。
+`doctor --account` 据此在 `problems` 里报「上次同步不完整」，0 命中时的 `index_state` 据此答 `incomplete`。下一次完整的同步之后消失；
+一次成功、没有跳过任何库的**整账号**导出也会消除它：前一类终态整行删掉，后一类只去掉 `skipped_shards`（向量没建成仍是事实，状态保留）。
 
 
 ## 13. 派生文本（Phase 06）
@@ -718,9 +747,9 @@ CREATE TABLE IF NOT EXISTS sync_state (
 OCR/ASR 结果只写 `derived_text`，**不覆盖 `messages.content`**：
 
 - `derivation_id = f"{msg_key}|{kind}"`（确定性）；`kind ∈ {ocr, asr}`。
-- 记录 `engine` / `engine_version` / `source`（本机媒体路径）/ `quality` / `created_at`。
+- 记录 `engine` / `engine_version` / `source`（本机媒体路径）/ `quality` / `created_at` / `edited_at`。
 - `status`：`auto`（引擎产出）/ `edited`（用户改过）/ `deleted`（正文已清空）。
-- `derived_tombstone(msg_key, kind)`：删除后重扫**不得复活**。它住在 `index.db` 里，随
+- `derived_tombstone(msg_key, kind, deleted_at)`：删除后重扫**不得复活**。它住在 `index.db` 里，随
   `purge --chat` / `purge --index` 一起销毁——撤销销毁并重新导出后，删过的派生文本会被重新识别出来。
 - `purge --chat` 对原消息立碑后，派生列表、详情、编辑与检索立即排除该消息，兼容四段旧墓碑。
   编辑与删除在写事务内检查状态，防止并发编辑重新写回已删除的文字。
@@ -749,8 +778,9 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 
 ## 15. 数据分类与重建能力（单一来源：`retention.py`）
 
-`index.db` 不只有「导出就能重建的索引」。**分类的唯一来源是 `retention.CATALOG`**；`purge` 的预览与执行提示、
-错误提示（`errors.INDEX_REPAIR_HINT`）、`manual export` 的备份范围、本节都从它来。
+`index.db` 不只有「导出就能重建的索引」。**分类的唯一来源是 `retention.CATALOG`**，`purge` 的预览与执行提示从它来。
+`manual export` 的备份范围是另一张表 `retention.BACKUP_TABLES`，错误提示 `errors.INDEX_REPAIR_HINT` 是写死的一句话：
+新增一类不可重建的数据时，这两处与本节要一起改。
 `tests/test_retention.py` 钉住两件事：真实 schema 里每张表都在清单里分过类；备份表的列与真实 schema 逐列一致。
 
 | 类别 | 内容（表 / 条件） | 重建能力 |
@@ -762,9 +792,10 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 | | `derived_tombstone` | 没了，重扫会让用户删过的识别结果复活 |
 | **只能部分重建** | `messages` 中 `source_gone_at` 非空（微信里已删除、源库已无）及其连带的 `msg_parts` / 辅助文本 / 向量 | 重导读不到；只在索引里还有一份 |
 | | 机器识别的 `derived_text`（`status='auto'`） | 可重算，但要 `media/` 里的原文件与本机引擎 |
-| **可重建** | `messages` 及全文 / 短词索引、`msg_parts` / `msg_extras` / `msg_aux_text` / `media_refs` | `export --full`、`appmsg rebuild`、`extras rebuild`、`media rebuild-refs` |
+| **可重建** | `messages` 及全文 / 短词索引（`messages_fts`、`msg_short_fts`、`short_backfill`）、`msg_parts` / `msg_extras` / `msg_aux_text`（含 `msg_aux_fts`、`aux_backfill`）/ `media_refs` | `export --full`、`appmsg rebuild`、`extras rebuild`、`media rebuild-refs` |
+| | OCR / ASR 的检索索引 `derived_fts` | 由 `derived_text` 上的触发器维护；行数对不上时下一次导出重建 |
 | | 向量与近似索引元数据（`vec_*`、`vector_*`、`pending_reembed`、`reembed_failures`） | `vector-build`（约 2.5–3 小时 / 68 万向量） |
-| | 水位线 / 回看游标 / 同步终态 / 名册（`watermark`、`audit_cursor`、`sync_state`、`display_names`、`roster_meta`） | 下一次导出 / 同步自动重建 |
+| | 水位线 / 回看游标 / 同步终态 / 名册 / 批量灌库标记 / 版本表（`watermark`、`audit_cursor`、`sync_state`、`display_names`、`roster_meta`、`fts_bulk_pending`、`schema_version`） | 下一次导出 / 同步自动重建 |
 | 另一个文件 | `exclusions.db`（被销毁会话的墓碑） | **不可重建**；`purge --index` 不动，`purge --all` 会删 |
 
 **三种行为**（预览里印一次，`retention.BEHAVIORS`）：索引修复（`export` / `sync`，不丢）、索引重建（
@@ -778,11 +809,15 @@ fact_evidence(claim_id, msg_key, role, created_at)   -- 至少一条
 `{format, version, created_at, schema_version, counts, sha256, tables}`，`tables` 含 `fact_claim`、`fact_evidence`、
 `derived_text`（只含 `edited` / `deleted`）、`derived_tombstone` 四张表的全部列；`sha256` 对
 `{format, version, tables}` 的规范化 JSON（键排序、无空白、UTF-8）计算。校验按列类型认值（与表的列亲和性一致：
-TEXT 列只能是字符串，INTEGER 列只能是整数，`derived_text.quality`（REAL）可为整数或浮点；布尔、嵌套值一律拒绝），
-`counts` 只认这四张表且值为整数。
+TEXT 列只能是字符串，INTEGER 列只能是 64 位整数，`derived_text.quality`（REAL）可为整数或有限的浮点；布尔、嵌套值一律拒绝），
+`counts` 只认这四张表且值为整数。顶层 `created_at` 只用来给人看，转不成日期时按「未知」。
+
+**旧备份里的 4 段键**（schema v10 之前导出的）在写入前换成库里的 5 段键（`derived_text.derivation_id` 里内嵌的那份一起换）；
+会话销毁过的不换，按下面的判据处理。索引里找不到对应消息、对应不止一条、或对应的那条比记录还新
+（会话表重建过，是同编号的另一条消息）时原样写入，另记一个数。
 
 **恢复时的「已销毁」判据**（`retention._Destroyed`，唯一实现）：键本身有墓碑（含 4 段旧墓碑），或该会话有墓碑且
-键的 create_time（第 5 段）≤ 该会话墓碑 `excluded_at` 的最大值；4 段旧键无时间，按已销毁处理；主张按
+键的 create_time（第 5 段）≤ 该会话墓碑 `excluded_at` 的最大值；会话有墓碑而键是 4 段旧键（没有时间）时按已销毁处理；主张按
 `created_at` 与同一时刻比。销毁之后新建的数据不受影响。证据的 `claim_id` 须在备份或索引中存在，否则不写。
 
 **是否把人工状态拆成独立数据库**：评估后**本轮不拆**——理由与风险见 `docs/audit/quality-01a-data-retention.md`。

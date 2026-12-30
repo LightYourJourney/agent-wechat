@@ -9,9 +9,9 @@
 红线：code/aesKey/xorKey 是推导材料，视同密钥——不进日志、错误消息、repr。
 依赖方向（单向，不得反向）：**media 可以 import store；store 不得 import media**；本模块**不在顶层** import reader（reader 顶层可以 import 本模块）；唯一的反向使用是
 贴纸回源里**函数内惰性** import `reader.MessageReader` 现取原始 XML（文档化的例外，
-理由见 `sticker_cdn_urls`）。唯一的 store 调用点是视频导出的 refs 驱动归属
-（`store.media_refs_by_chat` / `count_media_refs`）——视频树是账号级的，没有索引就无从知道
-某条视频属于哪个会话（spec §4.7）。
+理由见 `sticker_cdn_urls`）。对 store 只读 `media_refs`（`media_refs_by_chat` / `count_media_refs`）：
+视频与贴纸靠它判归属——视频树是账号级的，没有索引就无从知道某条视频属于哪个会话（spec §4.7）；
+图片只用它数「消息在、本体不在」的条数。
 """
 from __future__ import annotations
 
@@ -139,7 +139,7 @@ def _kvcomm_codes() -> list[str]:
     for base in (private.CONTAINER, private.CONTAINER.parent):
         for sub in _KVCOMM_SUBDIRS:
             d = base / sub
-            if not d.is_dir():
+            if not os.path.isdir(d):      # 读微信目录的判断一律用 os.path：进不去按「没有」，不抛
                 continue
             try:
                 entries = list(d.iterdir())      # 先落地：生成器迭代中途也可能抛 OSError
@@ -284,11 +284,12 @@ def derive_keys(account: str) -> MediaKeys:
 
 # ---------- 定位 ----------
 
-def month_of(ts: int) -> str:
+def month_of(ts: int | None) -> str:
     """时间戳 → 本地时区 YYYY-MM。微信按**本机本地月**建目录，用 UTC 会在月初/月末错位。
-    源表 `create_time` 可为 NULL（与消息 ts 归 0 同口径），None 也落 1970-01 而不是裸 TypeError。"""
+    源表 `create_time` 可为 NULL：与消息 ts 归 0 同口径，None 落在 0 那一刻的本地月份
+    （UTC 以西是 1969-12，写死 1970-01 就与写盘的目录对不上）。"""
     try:
-        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m")
+        return datetime.datetime.fromtimestamp(ts or 0).strftime("%Y-%m")
     except (TypeError, ValueError, OverflowError, OSError):
         return "1970-01"
 
@@ -340,6 +341,7 @@ def month_bounds(months: list[str]) -> list[tuple[int, int]]:
 
 
 _SUFFIX_PRIORITY = ("_hd", "_h", "", "_b", "_t")
+_LOW_SUFFIXES = _SUFFIX_PRIORITY[_SUFFIX_PRIORITY.index("") + 1:]     # 低清 / 缩略图
 
 
 def resolve_image(account: str, chat_md5: str, ts: int, file_key: str) -> pathlib.Path | None:
@@ -347,11 +349,11 @@ def resolve_image(account: str, chat_md5: str, ts: int, file_key: str) -> pathli
     mon = month_of(ts)
     for m in (mon, _shift_month(mon, -1), _shift_month(mon, 1)):
         d = private.XWECHAT_FILES / account / "msg/attach" / chat_md5 / m / "Img"
-        if not d.is_dir():
+        if not os.path.isdir(d):
             continue
         for suf in _SUFFIX_PRIORITY:
             p = d / f"{file_key}{suf}.dat"
-            if p.exists():
+            if os.path.exists(p):
                 return p
     return None
 
@@ -402,17 +404,16 @@ def resolve_video(account: str, ts: int, file_key: str) -> tuple[pathlib.Path, b
 
     本体的顶层 box 链不完整（微信还没下完）按「本体不在」处理（`_mp4_incomplete`）：
     回退缩略图，导出侧不会把半截视频当本体、被 `already(accept_thumb=False)` 永久占位。"""
-    mon = month_of(ts)
-    for m in (mon, _shift_month(mon, -1), _shift_month(mon, 1)):
-        d = private.XWECHAT_FILES / account / "msg/video" / m
-        if not d.is_dir():
-            continue
+    dirs = [private.XWECHAT_FILES / account / "msg/video" / m for m in _month_window(ts)]
+    # 三个月里先找本体、再找缩略图（与产物侧 `_exported_in` 同序）：本体可能落在相邻月
+    for d in dirs:
         for name in (f"{file_key}.mp4", f"{file_key}_raw.mp4"):
             p = d / name
-            if p.exists() and not _mp4_incomplete(p):
+            if os.path.exists(p) and not _mp4_incomplete(p):
                 return (p, False)
+    for d in dirs:
         t = d / f"{file_key}_thumb.jpg"
-        if t.exists():
+        if os.path.exists(t):
             return (t, True)
     return None
 
@@ -433,10 +434,10 @@ def resolve_sticker(account: str, md5: str) -> tuple[pathlib.Path, bool] | None:
     """
     root = private.XWECHAT_FILES / account / "business/emoticon"
     p = root / "Persist" / md5[:2] / md5
-    if p.is_file():
+    if os.path.isfile(p):
         return (p, False)
     t = root / "Thumb" / md5[:2] / f"{md5}.thumb"
-    if t.is_file():
+    if os.path.isfile(t):
         return (t, True)
     return None
 
@@ -596,7 +597,7 @@ class Counts:
     raw_only: int = 0      # voice 专属：pilk 缺失时导出原始 .slk 的数量
     decode_failed: int = 0  # voice 专属：pilk 在、但解码失败而存成 .slk 的数量（下次导出重试）
     thumb: int = 0         # video 专属：回退缩略图数量
-    skipped: int = 0       # 本次因产物**已存在**或**本轮内重复**（EA-084：同一个贴纸 md5 只取一次件）而跳过的**文件**数（有本体的视频，其缩略图不再另写，故不另计）；不吃 --limit 预算
+    skipped: int = 0       # 本次因产物**已存在**或**本轮内重复**（EA-084：同一个贴纸 md5 只取一次件）而跳过的数量：图片、语音按文件，视频、贴纸按消息引用（三条消息引用同一个已导出的视频计 3）；有本体的视频，其缩略图不再另写，故不另计；不吃 --limit 预算
     remaining: int = 0     # 撞上 --limit 后本会导出的条数（只计数，不落盘）
 
 
@@ -608,7 +609,7 @@ class MediaReport:
     sticker: Counts = field(default_factory=Counts)
     degraded: list[str] = field(default_factory=list)
     truncated: bool = False
-    out_dir: str = ""      # 实际使用的输出根（export_media 赋值；CLI/MCP 信封从这取，不重算）
+    out_dir: str = ""      # 实际写入的账号目录 `{--out}/<账号目录>`（export_media 赋值；CLI/MCP 信封从这取，不重算）
 
     def to_dict(self) -> dict:
         return {"image": {"ok": self.image.ok, "failed": self.image.failed,
@@ -651,15 +652,17 @@ def _find_ffmpeg() -> str | None:
     报 degraded，`already()` 也把已存的 .wxgf 算作完成。"""
     global _ffmpeg_cache
     if _ffmpeg_cache is False:
-        _ffmpeg_cache = None
+        # 探完才写全局：探测要几百毫秒，期间并行的导出读到中间值会当成「没有 ffmpeg」
+        found = None
         for c in FFMPEG_CANDIDATES:
             try:
                 r = subprocess.run([c, "-version"], capture_output=True, timeout=10)
                 if r.returncode == 0 and not _lacks_hevc(c):
-                    _ffmpeg_cache = c
+                    found = c
                     break
             except (OSError, subprocess.TimeoutExpired):
                 continue
+        _ffmpeg_cache = found
     return _ffmpeg_cache
 
 
@@ -675,6 +678,9 @@ def _wxgf_to_jpeg(data: bytes, dest: pathlib.Path) -> bool | None:
     前置红线）。转不了（无 ffmpeg 或其不含 HEVC 解码器 / 找不到 HEVC 起始码 / 超时 / 落盘失败）→ False，调用方退回存
     .wxgf 原容器。**ffmpeg 报了解码错误**（退出码非 0，或 `-loglevel error` 下 stderr 有输出）→ None：
     调用方计 failed、不落盘、下次重试——流可能是半截的，产出的首帧不可信（第八轮用户选定照此处理）。
+    半截的流**不一定**报错（真 ffmpeg 对截断的首帧可以返回 0、stderr 为空），那时残图照样落盘、
+    计成功；靠 `_ExportState.already` 兜住：微信下完后 dat 比产物新，下一轮重导（正好在读与写
+    之间下完的，见 `_age_if_rewritten`）。
     第八轮实测的「约 1 成带 `missing picture in access unit`」来自从头部的假起始码起读，
     改从 VPS 起读后真机 317 张全部无报错（第十轮）。
     """
@@ -721,7 +727,7 @@ def export_root() -> pathlib.Path:
     存在的第二个理由：路径的唯一来源必须在拥有它的模块里。`purge.py` 与用例层
     各拼一遍 `HOME_DIR / "media"` 就是第二份来源——拥有者演进时它不会跟着演进。
     """
-    return private.HOME_DIR / "media"
+    return private.home_path("media")
 
 
 def _safe_iter(d: pathlib.Path, pattern: str | None = None) -> list[pathlib.Path]:
@@ -817,6 +823,21 @@ def _month_window(ts: int) -> tuple[str, str, str]:
     return (mon, _shift_month(mon, -1), _shift_month(mon, 1))
 
 
+def better_image_source(account: str, chat_md5: str, ts: int, file_key: str,
+                        artifact: pathlib.Path) -> bool:
+    """`artifact` 只是低清那份（`_b` / `_t`），而本机现在有更清晰的源 dat——原图后来才下到。
+
+    产物是裸名或更清晰的直接答 False、不探盘：一次导出可能上万张。
+    """
+    suffix = artifact.stem.removeprefix(file_key)
+    if suffix not in _LOW_SUFFIXES:
+        return False
+    better = _SUFFIX_PRIORITY[:_SUFFIX_PRIORITY.index(suffix)]
+    base = private.XWECHAT_FILES / account / "msg/attach" / chat_md5
+    return any(os.path.exists(base / m / "Img" / f"{file_key}{suf}.dat")
+               for m in _month_window(ts) for suf in better)
+
+
 def is_thumbnail(path: str | pathlib.Path) -> bool:
     """产物是不是**视频缩略图**（`{stem}_thumb.jpg`）——它不是视频本体（EA-036）。
 
@@ -849,7 +870,8 @@ def _exported_in(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
     布局与 `_dest` 同源：`{账号根}/{chat_md5}/{kind}/{YYYY-MM}/{stem}.{ext}`，
     而**月份窗口与候选名都按写盘方的原样**枚举（导出从不改名：写盘用的就是源文件的
     stem），月份外层、候选内层，首个命中即返回：
-    - image: 月份 `_month_window(ts)`；`file_key` + `_SUFFIX_PRIORITY`（与 `resolve_image` 同序），扩展名逐个试 `_EXPORT_EXTS`
+    - image: 月份 `_month_window(ts)`；`file_key` + `_SUFFIX_PRIORITY`，扩展名逐个试 `_EXPORT_EXTS`。
+      三个月里先找裸名及更清晰的，再依次找各低清后缀：当月的缩略图不盖住相邻月已导出的原图
     - video: 月份 `_month_window(ts)`；`{K}.mp4` > `{K}_raw.mp4`（真实语料里的变体）> `{K}_thumb.jpg`（无缝体时落的就是它）
     - voice: 月份恒 `month_of(ts)`（写盘用的就是它，与消息 ts 同源，**无 ±1**）；
       stem=f"{ts}_{local_id}"，.wav 优先（pilk 缺失时落的是 .slk）
@@ -865,22 +887,26 @@ def _exported_in(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
         if local_id is None:
             return None
         months = (month_of(ts),)          # 语音写盘用的就是 month_of(create_time)，无需 ±1
-        cands = _out_candidates(kind, f"{ts}_{local_id}")
+        groups = (_out_candidates(kind, f"{ts}_{local_id}"),)
     elif kind == "image":
         if file_key is None:
             return None
         months = _month_window(ts)
         # 与 resolve_image 的后缀优先级一致：写盘用的是**源文件**的 stem（`save_artifact(..., dat.stem, ...)`），
         # 而源文件可能是 K_hd.dat —— 只探裸 K 会漏掉真正存在的那份产物。
-        cands = [c for suf in _SUFFIX_PRIORITY
-                 for c in _out_candidates(kind, f"{file_key}{suf}")]
+        high = tuple(c for suf in _SUFFIX_PRIORITY if suf not in _LOW_SUFFIXES
+                     for c in _out_candidates(kind, f"{file_key}{suf}"))
+        groups = (high, *(_out_candidates(kind, f"{file_key}{suf}") for suf in _LOW_SUFFIXES))
     elif kind == "video":
         if file_key is None:
             return None
         months = _month_window(ts)
         # 与 resolve_video / 视频导出分支一致：mp4 优先，_raw 变体次之，
-        # 最后才是同一目录里的 _thumb.jpg（无缝体时导出写下的就是它）。
+        # 最后才是 _thumb.jpg（无缝体时导出写下的就是它）。先全月窗找本体，
+        # 避免当月 _thumb.jpg 盖住相邻月已导出本体。
         cands = _out_candidates(kind, file_key)
+        groups = (tuple(c for c in cands if not c[0].endswith("_thumb")),
+                  tuple(c for c in cands if c[0].endswith("_thumb")))
     elif kind == "sticker":
         if file_key is None:                 # file_key 就是 md5，没有它无从定位
             return None
@@ -889,31 +915,18 @@ def _exported_in(out_root: pathlib.Path, *, chat_md5: str, kind: str, ts: int,
         # 贴纸的源不按月分区，写入月份就是我们自己的 `month_of(ts)`。
         # 套用窗口会让探测去相邻月找永不可能存在的文件。**voice 同此先例。**
         months = (month_of(ts),)
-        cands = _out_candidates(kind, file_key)
+        groups = (_out_candidates(kind, file_key),)
     else:
         return None
-    if kind == "video":
-        # 视频类优先全月窗找本体（.mp4 / _raw.mp4），避免当月 _thumb.jpg 盖住相邻月已导出本体
-        body_cands = tuple(c for c in cands if not c[0].endswith("_thumb"))
-        thumb_cands = tuple(c for c in cands if c[0].endswith("_thumb"))
-        for group in (body_cands, thumb_cands):
-            for mon in months:
-                for stem, ext in group:
-                    try:
-                        p = out_path(out_root, chat_md5, kind, mon, stem, ext)
-                    except errors.MediaOutputError:
-                        return None
-                    if p.exists():
-                        return p
-        return None
-    for mon in months:                     # 月份外层、候选内层 —— 与 resolve_* 的嵌套顺序一致
-        for stem, ext in cands:
-            try:
-                p = out_path(out_root, chat_md5, kind, mon, stem, ext)
-            except errors.MediaOutputError:
-                return None
-            if p.exists():
-                return p
+    for group in groups:
+        for mon in months:                 # 组内月份外层、候选内层
+            for stem, ext in group:
+                try:
+                    p = out_path(out_root, chat_md5, kind, mon, stem, ext)
+                except errors.MediaOutputError:
+                    return None
+                if os.path.exists(p):
+                    return p
     return None
 
 
@@ -948,7 +961,7 @@ def _refs_absence_note(kind: str, con: sqlite3.Connection, account: str,
 
 
 def _refuse_purged(account: str, chat_ids: list[str]) -> None:
-    """被 `purge --chat` 立过碑的会话拒绝重导媒体（SECURITY「不会因重导复活」）。
+    """被 `purge --chat` 销毁过的会话拒绝重导媒体（SECURITY「不会因重导复活」）。
 
     媒体按磁盘目录与 `media_*.db` 取件、不经排除清单，放行就会把刚删掉的图片/语音明文从
     微信本机副本原样写回来。逐条过滤做不到（图片按目录枚举，没有 msg_key），所以按会话
@@ -962,11 +975,11 @@ def _refuse_purged(account: str, chat_ids: list[str]) -> None:
         with exclusions.standalone(store.DB_PATH, readonly=True) as xcon:
             for chat_id in chat_ids:
                 # `ScopeDenied` 不是 sqlite 错误，下面的 except 不收它——留在 try 里不必
-                # 先把所有会话的条数查完再判。
-                tombs = exclusions.count_chat(xcon, account, messages.chat_md5(chat_id))
-                if tombs:
+                # 先把所有会话查完再判。
+                when = exclusions.destroyed_at(xcon, account, messages.chat_md5(chat_id))
+                if when is not None:
                     raise errors.ScopeDenied(
-                        f"会话 {chat_id} 已被 purge --chat 销毁（排除清单 {tombs} 条），"
+                        f"会话 {chat_id} 已被 purge --chat 销毁（{exclusions.when_text(when)}），"
                         "拒绝重新导出它的媒体",
                         hint="确需导出：先 `agent-wechat purge --chat <会话> --undo --yes`"
                              " 解除墓碑")
@@ -977,9 +990,7 @@ def _refuse_purged(account: str, chat_ids: list[str]) -> None:
         # 连接/ATTACH，查询失败它兜不住）。
         raise errors.IndexUnavailable(
             f"排除清单读不出来，拒绝导出媒体：{errors.redact(str(exc))}",
-            hint="检查数据目录下的 exclusions.db 是否可读；它损坏时可先 `purge --excluded` "
-                 "看一眼，必要时删掉它并重跑一次导出重建（会丢失已销毁会话的墓碑）"
-        ) from exc
+            hint=exclusions.unavailable(exc).hint) from exc
 
 
 def export_media(account: str, chat_ids: list[str], *, kinds: list[str],
@@ -1065,12 +1076,31 @@ def _discard_if_purged_meanwhile(account: str, chat_ids: list[str], out_root: pa
     if out_root.resolve() == export_root().resolve():
         for chat_id in gone:
             d = artifacts.chat_dir(out_root, account, messages.chat_md5(chat_id))
-            if not d.is_symlink():
+            if not os.path.islink(d):
                 shutil.rmtree(d, ignore_errors=True)
     raise errors.ScopeDenied(
         f"导出期间会话 {gone[0]} 被 purge --chat 销毁，本次写出的媒体已作废"
         + (f"（另有 {len(gone) - 1} 个会话）" if len(gone) > 1 else ""),
         hint="确需导出：先 `agent-wechat purge --chat <会话> --undo --yes` 解除墓碑")
+
+
+def _written_after(source: pathlib.Path, artifact: pathlib.Path) -> bool:
+    """源文件在产物落盘之后又被写过。任一方 stat 不到 → False（按「产物仍有效」处理）。"""
+    try:
+        return source.stat().st_mtime_ns > artifact.stat().st_mtime_ns
+    except OSError:
+        return False
+
+
+def _age_if_rewritten(source: pathlib.Path, read_at: int, artifact: pathlib.Path) -> None:
+    """读源文件（读之前它的修改时间是 `read_at`，ns）到写出产物之间，源又被写过：产物里是旧内容，
+    时间却比源新，`_written_after` 看不出来。把产物的时间改到源之前，下一轮就会重导。"""
+    try:
+        now = source.stat().st_mtime_ns
+        if now != read_at:
+            os.utime(artifact, ns=(now - 1, now - 1))
+    except OSError:
+        pass
 
 
 class _ExportState:
@@ -1093,13 +1123,15 @@ class _ExportState:
         self.produced = 0
 
     def already(self, cm: str, kind: str, mon: str, base: str, *,
-                accept_thumb: bool = True) -> bool:
+                accept_thumb: bool = True, source: pathlib.Path | None = None) -> bool:
         """目标文件已在 → 本轮跳过。**在解密之前判**——省掉的正是真正的开销。
 
         候选名与读侧 `exported_path` 同源（见 `_out_candidates`）：判定比读侧严格就会
         出现「读侧说已导出、写侧说没有」的漂移。
         `accept_thumb=False`：视频只认本体（mp4）——缩略图是本体不在时的**降级**产物，
         本体后来出现时必须能升级，不能被它永久占位。
+        `source`：给了就要求产物不比它旧。只有图片传——没下完的 wxgf 能转出残缺的 JPEG 而
+        不报任何错，微信把 dat 补完后只有时间戳看得出来。
         """
         if self.force:
             return False
@@ -1110,14 +1142,17 @@ class _ExportState:
             # pilk 在时 `.slk` 只是**解码失败**留下的回退产物，不算完成：每轮重试转 WAV
             # （pilk 升级后自动补回）。读侧（`exported_path`）照旧认 `.slk`——文件确实在那儿。
             cands = tuple(c for c in cands if c[1] != "slk")
-        hit = next((e for s, e in cands
-                    if out_path(self.out_root, cm, kind, mon, s, e).exists()), None)
+        hit, artifact = next(
+            ((e, p) for s, e in cands
+             if os.path.exists(p := out_path(self.out_root, cm, kind, mon, s, e))), (None, None))
         if hit == "wxgf" and _find_ffmpeg() is not None:
             # 与上面的 `.slk` 同一立场：`.wxgf` 是没转成 JPEG 时存的原容器（浏览器打不开），
             # 有 ffmpeg 时不算完成、每轮重试转码。没有 ffmpeg 时照旧算完成——重跑也只会再存
             # 一份同样的容器。`wxgf` 在候选里排最后（MAGICS 序），命中它说明没有别的产物。
             return False
-        return hit is not None
+        if artifact is None:
+            return False
+        return source is None or not _written_after(source, artifact)
 
     def full(self) -> bool:
         return self.produced >= self.max_files
@@ -1242,19 +1277,19 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
         for chat in chat_ids:
             cm = messages.chat_md5(chat)
             base = private.XWECHAT_FILES / st.account / "msg/attach" / cm
-            if not base.is_dir():
+            if not os.path.isdir(base):
                 continue
             for month_dir in _safe_iter(base):
-                if not month_dir.is_dir():
+                if not os.path.isdir(month_dir):
                     continue
                 mon = month_dir.name
                 if st.want is not None and mon not in st.want:
                     continue
                 img_dir = month_dir / "Img"
-                if not img_dir.is_dir():
+                if not os.path.isdir(img_dir):
                     continue
                 for dat in _safe_iter(img_dir, "*.dat"):
-                    if st.already(cm, "image", mon, dat.stem):
+                    if st.already(cm, "image", mon, dat.stem, source=dat):
                         st.report.image.skipped += 1
                         continue
                     if st.full():
@@ -1262,6 +1297,7 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                         st.report.image.remaining += 1
                         continue
                     try:
+                        read_at = dat.stat().st_mtime_ns
                         dat_bytes = dat.read_bytes()
                         buf = decrypt_dat(dat_bytes, mk)
                     except (errors.DecryptError, OSError):
@@ -1280,30 +1316,35 @@ def _export_images(st: _ExportState, chat_ids: list[str]) -> None:
                         # `decrypt_dat` 不报错**（末 xorSize 字节被当成尾巴解出乱码），故同样要验。
                         st.report.image.failed += 1
                         continue
+                    saved = None
                     if ext == "wxgf":
                         # 转码成功时 jpeg 已原子落到 out_root 下的终路径（ffmpeg 出 stdout →
                         # `atomic_write`，见 `_wxgf_to_jpeg`）
-                        converted = _wxgf_to_jpeg(
-                            buf, _dest(st.out_root, cm, "image", mon, dat.stem, "jpg"))
-                    else:
-                        converted = False
-                    if converted is None:
-                        st.report.image.failed += 1     # ffmpeg 报了解码错误：不落盘、下次重试
-                        continue
-                    if not converted:
+                        jpg = _dest(st.out_root, cm, "image", mon, dat.stem, "jpg")
+                        converted = _wxgf_to_jpeg(buf, jpg)
+                        if converted is None:
+                            st.report.image.failed += 1     # ffmpeg 报了解码错误：不落盘、下次重试
+                            continue
+                        saved = jpg if converted else None
+                    if saved is None:
                         if ext == "wxgf" and not wxgf_warned:
                             st.report.degraded.append(
                                 "wxgf 图未转 JPEG（无 ffmpeg 或转码失败），存原容器")
                             wxgf_warned = True
-                        if (ext == "wxgf" and not st.force and out_path(
-                                st.out_root, cm, "image", mon, dat.stem, "wxgf").exists()):
+                        if (ext == "wxgf" and not st.force
+                                and os.path.exists(kept := out_path(st.out_root, cm, "image", mon,
+                                                                    dat.stem, "wxgf"))
+                                and not _written_after(dat, kept)):
                             # 上一轮已存过原容器、这次重试又没转成：不重写、**不占 limit**
-                            # （同语音 `.slk` 的重试，见 `_export_voice`）
+                            # （同语音 `.slk` 的重试，见 `_export_voices_from`）。dat 变新过的要重写：
+                            # 存下的那份可能是半截的。
                             st.report.image.skipped += 1
                             continue
-                        if save_artifact(st.out_root, cm, "image", mon, dat.stem, ext, buf) is None:
+                        saved = save_artifact(st.out_root, cm, "image", mon, dat.stem, ext, buf)
+                        if saved is None:
                             st.report.image.failed += 1     # 落盘失败（Ruling 20）
                             continue
+                    _age_if_rewritten(dat, read_at, saved)
                     st.report.image.ok += 1
                     st.bump()
 
@@ -1374,7 +1415,7 @@ class _ImageProbe:
             d, got = self._list(False, cm, m)
             for suf in _SUFFIX_PRIORITY:
                 name = f"{file_key}{suf}.dat"
-                if (got is None or f"{fk}{suf}.dat" in got[0]) and (d / name).exists():
+                if (got is None or f"{fk}{suf}.dat" in got[0]) and os.path.exists(d / name):
                     return True
         return False
 
@@ -1390,7 +1431,7 @@ class _ImageProbe:
                     continue
                 for stem, ext in _out_candidates("image", f"{file_key}{suf}"):
                     if ((got is None or _fold(f"{stem}.{ext}") in got[0])
-                            and (d / f"{stem}.{ext}").exists()):
+                            and os.path.exists(d / f"{stem}.{ext}")):
                         return True
         return False
 
@@ -1445,8 +1486,8 @@ def _export_videos(st: _ExportState, chat_ids: list[str],
     #   `out_root/{chat_md5}/video/{月}/`。
     # - 没给（`con=None`）→ 退回**账号级枚举**（下面的实现，本任务之前唯一的路）：整个调用
     #   只枚举一次，恰好一个会话时才归属；多会话无从归属——按会话循环会把同一批文件重复
-    #   写进 N 个目录、计数翻 N 倍。用例层只在**索引打不开**时走到这里（并带一条 degraded
-    #   公告）；tests/test_media.py 的 15 处直接调用是这条路的回归网。
+    #   写进 N 个目录、计数翻 N 倍。用例层走不到这里（索引打不开时它把视频整个摘掉，并带一条
+    #   degraded 公告）；留给不带索引直接调 `export_media` 的场合，tests/test_media.py 是它的回归网。
     if con is not None:
         _export_videos_from_refs(st, chat_ids, con)
     else:
@@ -1545,9 +1586,9 @@ def _export_videos_by_account_scan(st: _ExportState, chat_ids: list[str], *,
     # 不在入口判 full()：此刻只是「上限已到」，还没看见任何条目——真要有视频被跳过，
     # 下面两个循环里的逐项检查会如实置位 truncated（此处置位会把「一个视频都没剩」
     # 也说成「已提前收手」）。
-    if vbase.is_dir():
+    if os.path.isdir(vbase):
         for month_dir in _safe_iter(vbase):
-            if not month_dir.is_dir():
+            if not os.path.isdir(month_dir):
                 continue
             mon = month_dir.name
             if st.want is not None and mon not in st.want:
@@ -2016,8 +2057,8 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
             continue
         if md5 in outcome:
             prior, prior_why = outcome[md5]
-            if prior_why == kept_wxgf and out_path(
-                    st.out_root, cm, "sticker", mon, md5, "wxgf").exists():
+            if prior_why == kept_wxgf and os.path.exists(out_path(
+                    st.out_root, cm, "sticker", mon, md5, "wxgf")):
                 st.report.sticker.skipped += 1      # 与下方那条 skipped 分支同一约定
                 continue
             if prior is not None:
@@ -2080,7 +2121,7 @@ def _export_stickers(st: _ExportState, chat_ids: list[str],
                 st.report.degraded.append("wxgf 贴纸未转 JPEG（无 ffmpeg 或转码失败），存原容器")
                 wxgf_warned = True
             prev = out_path(st.out_root, cm, "sticker", mon, md5, "wxgf")
-            if ext == "wxgf" and not st.force and prev.exists():
+            if ext == "wxgf" and not st.force and os.path.exists(prev):
                 outcome[md5] = (prev, kept_wxgf)
                 st.report.sticker.skipped += 1      # 重试又没转成：不重写、不占 limit（同图片分支）
                 continue
@@ -2277,7 +2318,7 @@ def _decode_voice(worker: _VoiceWorker, td: pathlib.Path, blob: bytes) -> bytes 
     try:
         tmp_pcm.unlink(missing_ok=True)   # 上一条的 pcm 不许被当成这一条的结果
         tmp_silk.write_bytes(blob)
-        if worker.decode(tmp_silk, tmp_pcm) and tmp_pcm.exists():
+        if worker.decode(tmp_silk, tmp_pcm) and os.path.exists(tmp_pcm):
             if tmp_pcm.stat().st_size > _MAX_PCM_BYTES:
                 return None
             return _wav_bytes(tmp_pcm.read_bytes())
@@ -2327,7 +2368,7 @@ def _export_voices_from(st: _ExportState, con: decrypt.ReadConnection,
                     continue
                 st.report.voice.ok += 1
             elif (_PILK is not None and not st.force
-                  and out_path(st.out_root, cm, "voice", mon, f"{ts}_{lid}", "slk").exists()):
+                  and os.path.exists(out_path(st.out_root, cm, "voice", mon, f"{ts}_{lid}", "slk"))):
                 # 上一轮已存过 `.slk`、这次重试又失败：不重写、**不占 limit**——否则最老的
                 # 一批坏语音每轮都把名额用光，后面的永远轮不到（truncated 恒真）。
                 st.report.voice.decode_failed += 1

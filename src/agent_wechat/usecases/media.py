@@ -1,17 +1,17 @@
 """媒体用例：导出、按消息查媒体状态、appmsg 部件解码。"""
 from __future__ import annotations
 
-import base64
 import contextlib
 import dataclasses
-import json
 import pathlib
 import sqlite3
 import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .. import appmsg, artifacts, errors, media, messages, msgextra, private, retrieval, search, store, tasks
+from .. import (appmsg, artifacts, errors, media, messages, msgextra, private, readable, store,
+                strictfs, tasks)
+from ..scope import ReadScope
 from . import _core
 from ._core import (MEDIA_KINDS, ChatContext, Degradation, NeedConfirm, validate_months)
 
@@ -20,8 +20,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class MediaExportResult:
-    """media_export 的成功返回（CLI 与 MCP 共用，T7 消费）。out_dir 取自 report——
-    实际使用的输出根（--out 省略时是 HOME_DIR/media），由 export_media 赋值，不重算。"""
+    """media_export 的成功返回（CLI 与 MCP 共用）。out_dir 取自 report——实际写入的账号目录
+    `{--out}/<账号目录>`（--out 省略时是 HOME_DIR/media），由 export_media 赋值，不重算。"""
 
     chat_id: str
     out_dir: str
@@ -32,7 +32,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
                  out_dir: str | None = None, limit: int = 500, force: bool = False,
                  account: str | None = None,
                  with_cdn: bool = False,
-                 deny: frozenset[str] = frozenset()) -> MediaExportResult | NeedConfirm:
+                 scope: ReadScope | None = None) -> MediaExportResult | NeedConfirm:
     """媒体导出用例：会话消歧 + 交 media.export_media。kinds/months 由入口解析成列表。
 
     chat_ids 恒为单元素——当前调用方一次只导一个会话，重复无从发生，故**不去重**；
@@ -53,7 +53,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     `AGENT_WECHAT_HOME` 落在同一范围时同样拒绝：本用例的默认产物根是 `HOME_DIR/media`，
     而 `media.export_media` 在语音分支之前就先 `ensure_tree(export_root())`——不在这里
     先过闸，`--kinds image`（默认根）就会把图片写进容器的 `media/`（整支复审实测）。
-    `deny`：读取范围（MCP 入口传 `AGENT_WECHAT_DENY`，CLI 不传）。
+    `scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`。
     """
     contact = _core.need_text("contact", contact)
     if out_dir:
@@ -70,11 +70,10 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
     # 不能等 `store.open()` 把刚被 purge --index 删掉的空索引库已建出来才发现。
     with tasks.claim("media_export", account=account) as in_flight_id:
         private.ensure_home_dirs()
-        ctx = _core.ChatContext(account, fresh=True)
-        chat_id = ctx.resolve(contact, deny=deny)
+        ctx = _core.ChatContext(account, fresh=True, scope=scope)
+        chat_id = ctx.resolve(contact)
         if isinstance(chat_id, NeedConfirm):
             return chat_id
-        retrieval.ensure_allowed(chat_id, deny, shown=contact)
         tasks.update(in_flight_id, account=ctx.account, chat_id=chat_id)
         index_note = None
         kinds_to_export = list(kinds)
@@ -83,7 +82,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
             if "video" in kinds or "sticker" in kinds:
                 # 视频与贴纸的**归属**需要索引（语音走 media_*.db）。索引不存在时先摘掉它们：
                 # 不能走 `store.open()`——那会在空数据目录里凭空建出空 index.db。
-                if not store.DB_PATH.exists():
+                if not store.index_exists():
                     index_note = "本地索引还不存在"
                     kinds_to_export = [k for k in kinds if k not in ("video", "sticker")]
                 else:
@@ -98,7 +97,7 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
             elif "image" in kinds:
                 # 只导图片时仍要读 `media_refs` 计 `image.missing`：只读连接，索引不存在就不打开
                 # （不在空目录里建库），按「计数不可用」降级。
-                if not store.DB_PATH.exists():
+                if not store.index_exists():
                     index_note = "本地索引还不存在"
                 else:
                     try:
@@ -129,33 +128,28 @@ def media_export(contact: str, *, kinds: list[str], months: list[str] | None = N
 
 LIMIT_MEDIA = (1, 500)
 
-# 翻页游标：`m1.` + base64url(JSON `[ts, msg_key 去掉会话前缀的部分]`)。编码的是本页**最后一条**
+# 翻页游标：`_core.seal_cursor` 封装的 `[ts, msg_key 去掉会话前缀的部分]`。编码的是本页**最后一条**
 # 的排序键，与 SQL 的 `ORDER BY ts DESC, msg_key DESC` 同一个全序（同一会话里前缀恒同，比后缀
 # 与比整键等价）；续取只要排在它后面的，两页之间增删了消息也不重不漏（offset 做不到）。
-# 前缀 `m1.` 是版本号，也让游标不以 `-` 开头（CLI 的 `--cursor` 不会被当成选项）。
-_CURSOR_TAG = "m1."
+# 前缀 `m2.` 是版本号，也让游标不以 `-` 开头（CLI 的 `--cursor` 不会被当成选项）。
+_CURSOR_TAG = "m2."
 _INT64 = (-(1 << 63), (1 << 63) - 1)
 
 
 def _encode_cursor(state: MediaRefState) -> str:
     suffix = state.msg_key.split("|", 2)[2]     # 去掉 `account|chat_md5|`：不必把账号放进游标
-    raw = json.dumps([state.ts, suffix], ensure_ascii=False, separators=(",", ":"))
-    return _CURSOR_TAG + base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+    return _core.seal_cursor(_CURSOR_TAG, [state.ts, suffix])
 
 
 def _decode_cursor(cursor: str, prefix: str) -> tuple[int, str]:
     """→ `(ts, 完整 msg_key)`。不是本函数编出来的形状一律报参数错误（不抛裸异常）。"""
     try:
-        if not cursor.startswith(_CURSOR_TAG):
-            raise ValueError
-        body = cursor[len(_CURSOR_TAG):]
-        raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
-        ts, suffix = json.loads(raw.decode())
+        ts, suffix = _core.open_cursor(_CURSOR_TAG, cursor)
         if (type(ts) is not int or not _INT64[0] <= ts <= _INT64[1]
                 or not isinstance(suffix, str) or not suffix):
             raise ValueError
         suffix.encode()                          # 孤立代理字符绑不进 SQLite
-    except (ValueError, TypeError):              # 含 binascii.Error / UnicodeError / JSONDecodeError
+    except (ValueError, TypeError, RecursionError):  # 含 binascii.Error / UnicodeError / JSONDecodeError
         raise errors.SearchInputError(
             "cursor 无效：请原样传上一页返回的 next_cursor",
             hint="从第一页重新翻：不传 cursor 即可") from None
@@ -180,7 +174,8 @@ class MediaRefState:
     ts: int
     kind: str | None
     status: str                # 'none' | 'exported' | 'exportable' | 'gone'
-    path: str | None           # 仅 'exported'：产物绝对路径
+    # 产物绝对路径：'exported' 必有；'exportable' 只在图片已导出过低清那份时有（就是那一份）
+    path: str | None
 
 
 @dataclass(frozen=True)
@@ -252,7 +247,13 @@ def _state_of(row: dict, ref: tuple[str, str | None] | None, *,
         # EA-036：命中的可能是**视频缩略图**（`{stem}_thumb.jpg`）——它不是本体，报
         # `exported` 会让渲染端产出指向 jpg 的 `<video>`（坏播放器）。四态契约**不加第五态**：
         # 缩略图命中时按「本体不在」继续往下判（`exportable` / `gone`）。
-        return MediaRefState(row["msg_key"], row["ts"], kind, "exported", str(p))
+        #
+        # 只导出过低清图、原图后来才到的是 `exportable`，手头这份的路径照给：原图可能还没下完、
+        # 或者解不开，那时重导也换不上。
+        sharper = kind == "image" and file_key is not None and media.better_image_source(
+            account, row["chat_md5"], row["ts"], file_key, p)
+        return MediaRefState(row["msg_key"], row["ts"], kind,
+                             "exportable" if sharper else "exported", str(p))
     if kind == "voice":
         # 语音库读不到（None）时不能当成空集合：那会把「读不到」谎报成「本机没有」。
         # 键带 ts：local_id 只在单个分片内唯一，跨分片同 local_id 的另一条不得借用本体
@@ -290,7 +291,7 @@ def _month_clause(months: list[str] | None) -> tuple[str, list[int]]:
     命中月份的消息挤出答案，于是 `counts` 全 0，而「那个月真没有媒体」与「我只看了最新
     的 N 条」完全无法区分。空 months 返回空片段，SQL 一字不多。
 
-    **调用方仍必须先校验格式**（`message_media` 里的 `bad_months`）：要的是那句点名的
+    **调用方仍必须先校验格式**（`_core.validate_months`）：要的是那句点名的
     「月份格式应为 YYYY-MM：`2026-13`」——用户看得见是**哪个**字符串写错了。
     `media.month_bounds` 对**形状**仍不校验，但它已经不再把 `datetime` 的 `ValueError`
     漏出去（越界的年份会翻成 `SearchInputError`，见该函数）；本函数不再背
@@ -309,7 +310,7 @@ def _month_clause(months: list[str] | None) -> tuple[str, list[int]]:
 def _resolve_out(out_dir: str | None) -> pathlib.Path:
     """`--out` 的绝对化。**解析期的两类失败都必须在这里接住。**
 
-    - 符号链接环：`Path.resolve()` 在 3.12 抛的是 `RuntimeError`（**不是** `OSError`）；
+    - 符号链接环：抛的是 `RuntimeError`（**不是** `OSError`，见 `strictfs`）；
     - 单段名超过文件系统上限（255 字节）：抛 `OSError` / `ENAMETOOLONG`（errno 63）。
 
     两种都会一路穿到 CLI，印一整屏 traceback，破坏「项目错误 → 单行中文 + 退出码 1」；
@@ -322,7 +323,7 @@ def _resolve_out(out_dir: str | None) -> pathlib.Path:
     走下面同一条翻译。
     """
     try:
-        root = (pathlib.Path(out_dir).expanduser() if out_dir else media.export_root()).resolve()
+        root = strictfs.resolve(pathlib.Path(out_dir).expanduser() if out_dir else media.export_root())
     except (RuntimeError, ValueError) as exc:
         # ValueError：路径含 NUL（`UnicodeEncodeError` 是它的子类）。不接的话 MCP 上成了
         # 不可操作的「内部错误」。
@@ -364,7 +365,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
                   _con: sqlite3.Connection | None = None,
                   _voice_memo: dict | None = None,
                   _chat_id: str | None = None,
-                  deny: frozenset[str] = frozenset()) -> MessageMediaResult | NeedConfirm:
+                  scope: ReadScope | None = None) -> MessageMediaResult | NeedConfirm:
     """消息 → 媒体状态（spec §4.1 的四态）。
 
     keys=None → 该会话**所有媒体类型的消息**（msg_type ∈ {3,43,34,47}），受 limit 约束
@@ -383,17 +384,17 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
     if cursor is not None:
         _decode_cursor(cursor, "")               # 形状先验（在解析会话之前叫停）
     validate_months(months)         # 与 media_export / moments_export 同一口径
-    if _con is None and not store.DB_PATH.exists():
-        raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-    ctx = _ctx or _core.ChatContext(account)
+    if _con is None:
+        store.require_index()
+    ctx = _ctx or _core.ChatContext(account, scope=scope)
     if _chat_id is not None:
-        # 批量调用方（chat_export）已解析并校验过会话，直接复用，省掉每批重复解析 contact.db。
+        # 批量调用方（chat_export）已解析会话、并按它 `_ctx` 的读取范围校验过，直接复用，
+        # 省掉每批重复解析 contact.db。
         chat_id = _chat_id
     else:
-        chat_id = ctx.resolve(contact, deny=deny)
+        chat_id = ctx.resolve(contact)
         if isinstance(chat_id, NeedConfirm):
             return chat_id
-    retrieval.ensure_allowed(chat_id, deny, shown=contact)   # 读取范围（MCP 入口传入，CLI 不传）
     cm = messages.chat_md5(chat_id)
     prefix = messages.msg_key_prefix(ctx.account, cm)
     after = _decode_cursor(cursor, prefix) if cursor is not None else None
@@ -407,11 +408,10 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
 
     with contextlib.ExitStack() as stack:
         try:
-            if _con is None and not store.DB_PATH.exists():
-                raise errors.IndexMissing("本地索引还不存在", hint="请先运行一次导出")
-            con = _con if _con is not None else stack.enter_context(store.open())
+            con = _con if _con is not None else stack.enter_context(store.reading())
             # 两阶段销毁时已立碑的行可能尚未删除。两条查询都要先排除，再做分页和媒体探测。
-            live = "".join(f" AND {term}" for term in search.tombstone_filter(con, ctx.account))
+            tomb = readable.tombstones(con, ctx.account)
+            live = f" AND {tomb}" if tomb else ""
             if keys is not None:
                 # 分批查（与 store.media_refs_by_keys 同一批大小）：`keys` 是调用方给的，
                 # 一条 `IN (?,…)` 塞下几千个 key 时抛的 OperationalError 会以裸 sqlite3
@@ -474,7 +474,7 @@ def message_media(contact: str, *, keys: Sequence[str] | None = None,
             # ——那条路降级成「本次不导视频」还有意义，这里没有索引就什么都答不了，一个零
             # 只会把「库坏了」谎报成「这个会话没有媒体」。重新抛成项目异常，让入口层按既有
             # 的翻译路径给出单行中文（CLI）/ 错误信封（MCP），而不是一整个 traceback。
-            raise _core.index_unavailable(exc) from exc
+            raise store.index_unavailable(exc) from exc
 
     # 语音本体集合**按需**取：这个会话一条语音都没有时，不值得去开 media_*.db
     voice_keys = None

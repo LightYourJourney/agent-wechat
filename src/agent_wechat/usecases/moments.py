@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import pathlib
+import time
 from typing import TYPE_CHECKING
 
-from .. import artifacts, errors, private
+from .. import artifacts, errors, private, strictfs
+from ..scope import ReadScope
 from . import _core
 from ._core import NeedConfirm, in_flight, validate_months
 from .media import _resolve_out
@@ -26,7 +30,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
                    with_media: bool = False, limit: int = 500, out_dir: str | None = None,
                    account: str | None = None,
                    fetch: Callable[[moments.SnsMedia], bytes] | None = None,
-                   deny: frozenset[str] = frozenset(),
+                   scope: ReadScope | None = None,
                    ) -> "MomentsExportResult | NeedConfirm":
     """朋友圈导出用例：解析 →（可选）下载解密 → 渲染 HTML。
 
@@ -40,16 +44,14 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     if out_dir:
         private.refuse_container_out(out_dir)
     # F1 的同族入口（review-T9 复验条件 3）：默认产物根在 HOME 下（`HOME_DIR/moments`），
-    # 而本入口此前不过任何闸——相对 AGENT_WECHAT_HOME 下会经 `media.ensure_tree` 在 CWD 里
+    # 而本入口此前不过任何闸——相对 AGENT_WECHAT_HOME 下会经 `private.ensure_tree` 在 CWD 里
     # 建出整棵树（EA-003 的后果换了个入口）。同 `store.connect` / `keys.save_cached_hex` 的立场。
     private.ensure_home_dirs()
-    from .. import messages, moments, moments_html, retrieval, sns_media
-    ctx = _core.ChatContext(account, fresh=True)
-    author = ctx.resolve_optional(contact, deny=deny)
+    from .. import moments, moments_html, sns_media
+    ctx = _core.ChatContext(account, fresh=True, scope=scope)
+    author = ctx.resolve_optional(contact)
     if isinstance(author, NeedConfirm):
         return author
-    retrieval.ensure_allowed(author, deny, shown=contact)
-    denied_md5 = {messages.chat_md5(c) for c in deny}
     cap = _core.clamp_limit(limit)          # 不再硬卡 2000
     do_fetch = fetch if fetch is not None else sns_media.fetch
 
@@ -57,19 +59,23 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         _resolve_out(out_dir) if out_dir else moments.export_root())
     # 账号根：页面与媒体都在 `{朋友圈根}/{ns}` 之下（ADR-0004），另一个账号的朋友圈页不会被覆盖
     out_root = artifacts.ensure_account_root(base_root, ctx.account)
+    # 在取件之前拒绝：别下载完几百 MB 再说这一页写不得
+    artifacts.refuse_other_page(artifacts.index_page_in(out_root), artifacts.MOMENTS_TITLE)
     report = moments.MomentsReport()
     if note := artifacts.legacy_moments_notice(base_root, ctx.account):
         report.degraded.append(note)
     emoji_seen: dict[str, sns_media.EmojiOutcome] = {}   # 本次导出里各表情地址的取件结果（见 `sns_media`）
     kept: list[moments.SnsPost] = []
+    hidden: set[str] = set()                # 被读取范围滤掉的动态
     lo: int | None = None
     hi: int | None = None
     for p in moments.iter_posts(ctx.account, chat_filter=author, months=months,
                                 report=report):
-        if denied_md5 and p.username and messages.chat_md5(p.username) in denied_md5:
+        if not ctx.scope.allows(p.username):
+            hidden.add(p.tid)
             continue
-        if denied_md5:
-            p = _drop_denied_comments(p, denied_md5)
+        if ctx.scope.entries:
+            p = _drop_denied_comments(p, ctx.scope)
         if len(kept) >= cap:
             report.truncated = True
             report.remaining += 1
@@ -101,6 +107,7 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
     doc = moments_html.render(kept, report)
     index = artifacts.index_page_in(out_root)
     try:
+        kept_note = _keep_old_page(index, {p.tid for p in kept} | hidden)
         private.atomic_write(index, doc.encode("utf-8"))   # 并发/中断不留半截页
     except OSError as exc:
         raise errors.MediaOutputError(f"写产物失败：{index}") from exc
@@ -110,24 +117,59 @@ def moments_export(contact: str | None = None, *, months: list[str] | None = Non
         index.chmod(0o600)
     except OSError:
         pass
+    if kept_note:                   # 渲染之后才记：这句是说给这一次运行的，不进页面
+        report.degraded.append(kept_note)
     return MomentsExportResult(out_dir=str(out_root), report=report)
 
 
-def _drop_denied_comments(p: "moments.SnsPost", denied_md5: set[str]) -> "moments.SnsPost":
+def _keep_old_page(index: pathlib.Path, new_ids: set[str]) -> str | None:
+    """新页缺旧页的动态时，先把旧页改名成 `index-<旧页写成的时间>.html` 留下，返回要告诉用户的一句话。
+
+    页面每次整页重写，而微信本地只缓存一段朋友圈：换个筛选条件重导，上一页里的旧动态可能再也
+    导不回来。已经在别的留下的页里的不算缺，不然窗口每滚动一次就多一页。旧页读不了、或是没带
+    动态主键的旧版本页面，比不出缺了什么，也留下。
+
+    `new_ids` 要连同被读取范围滤掉的那些：它们源里还在，为它们留下的旧页里正是被拒者的动态。
+    """
+    if not strictfs.exists(index):
+        return None
+    old_ids = _post_ids(index)
+    lost: set[str] = set()
+    if old_ids is not None:
+        lost = old_ids - new_ids
+        for page in index.parent.glob(f"{index.stem}-*{index.suffix}") if lost else ():
+            lost -= _post_ids(page) or set()
+        if not lost:
+            return None
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(index.stat().st_mtime))
+    target = index.with_stem(f"{index.stem}-{stamp}")
+    n = 1
+    while os.path.lexists(target):
+        n += 1
+        target = index.with_stem(f"{index.stem}-{stamp}-{n}")
+    index.rename(target)
+    what = f"有 {len(lost)} 条动态这次没有" if lost else "比不出这次少了哪些动态"
+    return f"上一次的页面{what}，已改名留在同一目录：{target.name}"
+
+
+def _post_ids(page: pathlib.Path) -> set[str] | None:
+    from .. import moments_html
+    try:
+        return moments_html.post_ids(page.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _drop_denied_comments(p: "moments.SnsPost", scope: ReadScope) -> "moments.SnsPost":
     """去掉被拒者的评论与点赞（连同其表情 / 图片评论——在取件之前去掉，被拒者的东西一件都不联网）。
 
     「A 回复 X」里 X 被拒：回复本身是 A 的，留下；但把 `ref_nickname` 清空，走解析层「被回复者
     昵称查不到」的同一条渲染路径（只显示「A：…」）。不换成占位符：「回复 [已屏蔽]」本身就泄露了
-    「这里有个被拒的人参与过」。判据与作者过滤同一个（`chat_md5`）。
+    「这里有个被拒的人参与过」。判据与作者过滤同一个（`ReadScope.allows`）。
     """
-    from .. import messages
-
-    def denied(u: str | None) -> bool:
-        return bool(u and messages.chat_md5(u) in denied_md5)
-
     kept = tuple(
-        dataclasses.replace(c, ref_nickname=None, ref_username=None)
-        if denied(c.ref_username) else c
-        for c in p.comments if not denied(c.username))
+        c if scope.allows(c.ref_username)
+        else dataclasses.replace(c, ref_nickname=None, ref_username=None)
+        for c in p.comments if scope.allows(c.username))
     return p if kept == p.comments else dataclasses.replace(p, comments=kept)
 

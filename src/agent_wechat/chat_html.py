@@ -7,8 +7,8 @@
 **单文件自包含**：CSS 内联在 `<style>` 里，不引任何外部资源（无 CDN、无字体、无脚本）。
 媒体以**相对路径**引用同级的既有媒体树，**不 base64 内联**——乙的实测理由：产物体积会爆。
 
-**相对路径的契约（T9 必须照此接线）**：`view.out_dir` 是**本会话的媒体树根**
-`{--out}/{chat_md5}`，其下并列 `image/` / `voice/` / `video/` 与甲新增的 `chat/`；
+**相对路径的契约**：`view.out_dir` 是**本会话的媒体树根**
+`{--out}/<账号目录>/{chat_md5}`，其下并列 `image/` / `voice/` / `video/` 与甲新增的 `chat/`；
 产物写在 `chat/` 子目录里，于是默认 `media_prefix=".."` 恰好从 `chat/` 回到那个根，
 得到 `../image/2026-09/x.jpg`。**传错层级不会报错，只会让所有媒体引用静默 404**，
 故 `test_media_src_is_relative_to_the_session_media_root` 把这个字符串钉住。
@@ -80,20 +80,23 @@ def _media_block(m: MediaRefState, prefix: str, out_dir: str) -> str:
     """`MediaRefState` 四态 → HTML。`none` 不印任何东西（那条消息本来就没有媒体）。"""
     kind = m.kind or ""
     label = chat_text.KIND_LABEL.get(kind, kind)
+    src = _esc(chat_text.media_src(m.path, out_dir, prefix)) if m.path else ""
+    img = f'<div class="media"><img loading="lazy" src="{src}" alt="{_esc(label)}"></div>'
     if m.status == "exported":
         if not m.path:
             # 状态说「导出了」却没有路径：这是上游的不一致，**不能静默成空白**
             # （空白看起来与「这条消息没有媒体」一模一样）。
             return f'<div class="ph">[{chat_text.INCONSISTENT_EXPORTED}]</div>'
-        src = _esc(chat_text.media_src(m.path, out_dir, prefix))
         if kind in ("image", "sticker"):    # 贴纸导出的就是图片（gif/png/jpg…），按图显示
-            return f'<div class="media"><img loading="lazy" src="{src}" alt="{_esc(label)}"></div>'
+            return img
         if kind == "voice":
             return f'<div class="media"><audio controls src="{src}"></audio></div>'
         if kind == "video":
             return f'<div class="media"><video controls src="{src}"></video></div>'
         return f'<div class="media"><a href="{src}">{_esc(label or "媒体")}</a></div>'
     if m.status == "exportable":
+        if m.path:                          # 图片已导出过低清那份
+            return f'{img}<div class="ph">[{_esc(label)} · {_esc(chat_text.EXPORTABLE_SHARPER)}]</div>'
         why = chat_text.EXPORTABLE.get(kind, chat_text.EXPORTABLE_OTHER)
         return f'<div class="ph">[{_esc(label)} · {_esc(why)}]</div>'
     if m.status == "gone":
@@ -148,6 +151,8 @@ def _appmsg_block(a: AppMsg, ref_anchor: str | None) -> str:
                              f'<span class="host">{_esc(chat_text.link_host(url))}</span></div>')
             else:
                 inner.append(f'<div>[链接：{_esc(url)}]</div>')
+        elif a.link.url_withheld:
+            inner.append(f"<div>{chat_text.URL_WITHHELD_NOTE}</div>")
         if a.link.des:
             inner.append(f"<div>{_esc(a.link.des)}</div>")
     if a.file is not None:

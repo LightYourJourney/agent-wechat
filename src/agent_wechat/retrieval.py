@@ -16,13 +16,14 @@
 """
 from __future__ import annotations
 
+import contextlib
 import math
-import os
 import re
 import sqlite3
 import time
 
-from . import appmsg, derived, errors, exclusions, messages, private, search, store, vector
+from . import appmsg, derived, errors, exclusions, messages, private, readable, search, store, vector
+from .scope import UNRESTRICTED, ReadScope, from_env
 
 RRF_K = 60                     # RRF 常数：k 越大，头部排名差的影响越小
 DEFAULT_LIMIT = 20
@@ -68,40 +69,6 @@ _SYSTEM_USERNAMES = frozenset({
 })
 
 
-def denied_chat_ids() -> frozenset[str]:
-    """用户声明的**读取范围**：`AGENT_WECHAT_DENY` 里的会话一律不返回。
-
-    逗号分隔；用户写的是 `chat_id`（wxid / `*@chatroom`），判据按 **`chat_md5` 取并集**——
-    同一会话在索引里可能同时有真名与退化 id `md5:<hex>` 两种 `chat_id`，只比 `chat_id`
-    会漏掉退化那一批（见 `denied_chat_md5s`）。这是本地配置，不是安全边界——数据仍在本机
-    索引里，它只约束「本工具的检索结果」。
-    """
-    raw = os.environ.get("AGENT_WECHAT_DENY", "")
-    return frozenset(x.strip() for x in raw.split(",") if x.strip())
-
-
-def _denied_md5(chat_id: str, denied: frozenset[str] | None = None) -> bool:
-    """这个 `chat_id` 的会话是否被拒读（`denied` 省略 = 读环境变量）。
-
-    **按 `chat_md5` 判，不按 `chat_id` 字面比**：同一会话在索引里可以同时有真名与退化 id
-    `md5:<hex>` 两种 `chat_id`，而两者共享同一个 `chat_md5`（`messages.chat_md5` 两侧共用
-    同一个解析）——只比 `chat_id` 时退化那一批照常返回，读取范围就静默漏掉半个会话。
-    """
-    return messages.chat_md5(chat_id) in {
-        messages.chat_md5(c) for c in (denied_chat_ids() if denied is None else denied)}
-
-
-def ensure_allowed(chat_id: str | None, denied: frozenset[str] | None = None, *,
-                   shown: str | None = None) -> None:
-    """会话被拒读就抛 `ScopeDenied`。`denied` 省略 = 读环境变量（本模块两个工具的口径）；
-    usecases 的其它用例由 MCP 入口显式传入，CLI 不传（空集合 = 不限）。`shown` 是错误文案
-    里回显的会话标识（调用方传用户原样输入，避免把解析后的规范 username 写进错误）。"""
-    if chat_id and _denied_md5(chat_id, denied):
-        raise errors.ScopeDenied(
-            f"会话 {shown or chat_id} 不在读取范围内（AGENT_WECHAT_DENY）",
-            hint="从 AGENT_WECHAT_DENY 里去掉它，或改用其它会话")
-
-
 def custom_id_pattern(account: str) -> re.Pattern[str] | None:
     """本账号名册里**不以 `wxid_` 开头**的个人微信号（自定义微信号）外加本账号自己的，
     编成一条整词匹配的正则；一个都没有返回 None。
@@ -127,7 +94,10 @@ def custom_id_pattern(account: str) -> re.Pattern[str] | None:
     if not keep:
         return None
     alts = "|".join(map(re.escape, keep))
-    return re.compile(rf"(?<![A-Za-z0-9])(?:{alts})(?![A-Za-z0-9])", re.IGNORECASE)
+    # 前瞻只看首字符：不加它，正文的每个位置都要把全部备选试一遍（耗时 ≈ 号的个数 × 正文字数），中文正文
+    # 里绝大多数位置本来就不可能开头。`keep` 都过了 `_ID_TOKEN_RE`、首字符必是字母；前瞻与备选同在
+    # IGNORECASE 之下，备选能匹配到的非 ASCII 字母（ſ、开尔文符号等）它也放行，不会少遮。
+    return re.compile(rf"(?<![A-Za-z0-9])(?=[A-Za-z])(?:{alts})(?![A-Za-z0-9])", re.IGNORECASE)
 
 
 def mask_snippet(text: str | None, custom_ids: re.Pattern[str] | None) -> str:
@@ -248,10 +218,10 @@ def fuse(keyword_hits: list[dict], semantic_hits: list[dict],
 
 def _keyword(query: str, *, account: str, chat_id: str | None, limit: int,
              after_ts: int | None, before_ts: int | None,
-             exclude_chats: frozenset[str]) -> tuple[list[dict], list[dict]]:
+             scope: ReadScope) -> tuple[list[dict], list[dict]]:
     res = search.search(query, chat_id=chat_id, limit=limit, account=account,
                         after_ts=after_ts, before_ts=before_ts,
-                        exclude_chats=exclude_chats)
+                        scope=scope)
     return res.get("hits", []), res.get("degraded", [])
 
 
@@ -264,15 +234,13 @@ _SEMANTIC_RELAY = ("candidates_capped", "capped_hint", "hint")
 
 def _semantic(query: str, *, account: str, chat_id: str | None, limit: int,
               after_ts: int | None, before_ts: int | None,
-              exclude_chats: frozenset[str]) -> tuple[list[dict], list[dict], dict]:
+              scope: ReadScope) -> tuple[list[dict], list[dict], dict]:
     """语义一路：(命中, 降级说明, 要带到顶层的键（见 `_SEMANTIC_RELAY`）)。"""
-    # 向量路按 `acct_chat`（= account|chat_md5）分区，`exclude_chats` 进去就是按 md5 排的，
-    # 已覆盖真名与退化 id 两种形态，所以不需要额外的 md5 集合。
     try:
         res = vector.semantic_search(query, chat_id=chat_id, limit=limit,
                                      account=account,
                                      after_ts=after_ts, before_ts=before_ts,
-                                     exclude_chats=exclude_chats)
+                                     scope=scope)
         # 向量层的降级（ANN 没用上的原因）随语义一路带出来
         extra = {k: res[k] for k in _SEMANTIC_RELAY if k in res}
         if extra.get("hint") not in (None, vector.SEMANTIC_CHAT_EMPTY_HINT):
@@ -315,6 +283,11 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
     search.check_text(query)                 # 孤立代理字符：semantic 模式不经关键词一路的闸
     search.check_ts("after_ts", after_ts)     # 语义一路也要绑定它，不能只靠关键词一路的闸
     search.check_ts("before_ts", before_ts)
+    if after_ts is not None and before_ts is not None and after_ts > before_ts:
+        # 写反的时间窗照查只会得 0 条，读起来是「确实没有匹配」
+        raise errors.SearchInputError(
+            f"时间窗写反了：after_ts（{after_ts}）大于 before_ts（{before_ts}）",
+            hint="after_ts 是起点（含）、before_ts 是终点（不含），都是 unix 秒；让 after_ts 小于 before_ts 后重试")
     if len(query) > MAX_QUERY_CHARS:
         raise errors.SearchInputError(
             f"检索串过长（{len(query)} > {MAX_QUERY_CHARS} 字符）",
@@ -323,14 +296,13 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         raise errors.SearchInputError(
             f"未知检索模式：{mode}（可用：{', '.join(MODES)}）")
     limit = max(1, min(int(limit), MAX_LIMIT))
-    ensure_allowed(chat_id)
+    scope = from_env()
+    scope.ensure(chat_id)
     window = min(limit * CANDIDATE_FACTOR, MAX_LIMIT)
     probe = window + 1               # 每路多取 1 条：取到了就证实窗口外还有命中
     # 拒读会话在**三路取数的 SQL / KNN 里**就排除：取回后再滤（哪怕在截断之前），被拒会话
     # 的命中也会先占满每路 limit×4 的候选窗，把放行会话挤出去；`candidates` 还会把它们
     # 数进去——等于透露「那个会话里有几条匹配」。
-    denied = denied_chat_ids()
-
     keyword_hits: list[dict] = []
     semantic_hits: list[dict] = []
     semantic_extra: dict = {}
@@ -338,12 +310,12 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
     if mode in ("keyword", "hybrid"):
         keyword_hits, notes = _keyword(query, account=account, chat_id=chat_id,
                                        limit=probe, after_ts=after_ts,
-                                       before_ts=before_ts, exclude_chats=denied)
+                                       before_ts=before_ts, scope=scope)
         degraded.extend(notes)
     if mode in ("semantic", "hybrid"):
         semantic_hits, notes, semantic_extra = _semantic(
             query, account=account, chat_id=chat_id, limit=probe, after_ts=after_ts,
-            before_ts=before_ts, exclude_chats=denied)
+            before_ts=before_ts, scope=scope)
         degraded.extend(notes)
     derived_hits: list[dict] = []
     if mode == "hybrid":
@@ -351,7 +323,7 @@ def search_messages(query: str, *, account: str, chat_id: str | None = None,
         try:
             dres = derived.search_derived(query, account=account, chat_id=chat_id,
                                           after_ts=after_ts, before_ts=before_ts,
-                                          limit=probe, exclude_chats=denied)
+                                          limit=probe, scope=scope)
             derived_hits = dres["hits"]
         except errors.DerivedInputError:
             derived_hits = []
@@ -528,28 +500,24 @@ def get_context(msg_key: str, *, account: str, before: int = 2, after: int = 2) 
             hint="msg_key 需来自本账号的检索结果（search_*，或 get_recent_messages 里非文字消息的键）")
     before, after = _clamp_context(before, after)
     select = _context_select()
-    try:
-        with store.open() as con:
-            # MCP 的短键与 v10 前的 4 段旧键：唯一时换成库里的完整键（短键找不到时下面答「找不到」）
-            msg_key = store.resolve_msg_key(con, account, msg_key)
-            if exclusions.is_excluded(con, msg_key):
-                raise errors.DataNotFound(
-                    "该消息已被销毁（排除清单里有墓碑），不会返回内容",
-                    hint="这是 purge --chat 的承诺；如需恢复该会话请用 --undo")
-            row = con.execute(select + " WHERE m.msg_key=?", (msg_key,)).fetchone()
-            if row is None:
-                raise errors.DataNotFound(
-                    f"找不到消息 {msg_key}",
-                    hint="它可能还没导出：先运行一次 export_full_history / export")
-            ensure_allowed(row["chat_id"])
-            # 同会话的真名 / 退化 id 一并算，邻居同样避开已立碑的消息。
-            chat_sql, chat_args = search.chat_filter(con, account, row["chat_id"])
-            base = select + f" WHERE m.account=? AND {chat_sql} AND {search.not_tombstoned()}"
-            prev_rows, next_rows = _neighbours(
-                con, base, (account, *chat_args), row, row, before, after)
-    except sqlite3.DatabaseError as exc:
-        # 库损坏不许裸穿 core（MCP 会报「内部错误」）；走 store 的分类出口（锁与损坏分开给 hint）
-        raise store.index_unavailable(exc) from exc
+    with store.reading() as con:
+        # MCP 的短键与 v10 前的 4 段旧键：唯一时换成库里的完整键（短键找不到时下面答「找不到」）
+        msg_key = store.resolve_msg_key(con, account, msg_key)
+        if exclusions.is_excluded(con, msg_key):
+            raise errors.DataNotFound(
+                "该消息已被销毁（排除清单里有墓碑），不会返回内容",
+                hint="这是 purge --chat 的承诺；如需恢复该会话请用 --undo")
+        row = con.execute(select + " WHERE m.msg_key=?", (msg_key,)).fetchone()
+        if row is None:
+            raise errors.DataNotFound(
+                f"找不到消息 {msg_key}",
+                hint="它可能还没导出：先运行一次 export_full_history / export")
+        from_env().ensure(row["chat_id"])
+        # 同会话的真名 / 退化 id 一并算，邻居同样避开已立碑的消息。
+        # 读取范围：上面已拒读
+        cond, args = readable.where(con, account, scope=UNRESTRICTED, chat_id=row["chat_id"])
+        prev_rows, next_rows = _neighbours(
+            con, f"{select} WHERE {cond}", args, row, row, before, after)
 
     return {
         "chat_id": row["chat_id"],
@@ -567,13 +535,22 @@ AT_MAX_ANCHORS = 50
 _AT_FORMAT = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
 
 
-def parse_at(at: str) -> int:
-    """`YYYY-MM-DD HH:MM`（本机时间，与 MCP 的 `when` 同一格式）→ 该分钟起点的 unix 秒。"""
+def parse_at(at: str) -> list[int]:
+    """`YYYY-MM-DD HH:MM`（本机时间，与 MCP 的 `when` 同一格式）→ 这个钟面时间对应的每个分钟起点（unix 秒，
+    升序）。通常一个；夏令时回拨时重复的那一小时有两个——只取一个会让另一遍的消息定位不到。"""
     text = at.strip() if isinstance(at, str) else ""
     try:
         if not _AT_FORMAT.fullmatch(text):
             raise ValueError(text)
-        return int(time.mktime(time.strptime(text, "%Y-%m-%d %H:%M")))
+        wall = time.strptime(text, "%Y-%m-%d %H:%M")
+        starts = set()
+        for dst in (0, 1):
+            with contextlib.suppress(OverflowError):    # 从没有过夏令时的时区，按夏令时算不出来
+                t = int(time.mktime((*wall[:8], dst)))
+                if time.localtime(t)[:5] == wall[:5]:   # 这一遍真的走过这个钟面时间
+                    starts.add(t)
+        # 春天跳过的那一小时两遍都对不上：按 `mktime` 归一化后的时刻找，不当成格式错
+        return sorted(starts) or [int(time.mktime(wall))]
     except (ValueError, OverflowError, OSError):
         raise errors.SearchInputError(
             f"at 格式不对：{at!r}",
@@ -586,6 +563,8 @@ def get_context_at(chat_id: str, at: str, *, account: str,
                    resume: tuple[int, int, str] | None = None) -> dict:
     """按**分钟**定位的上下文：`at` 那一分钟 `[t0, t0+60)` 内该会话的**每一条**消息都是目标
     （带 `target: true`），前 `before` 条从第一条目标往前数、后 `after` 条从最后一条目标往后数。
+    夏令时回拨时这一分钟出现两次（`parse_at`），两个窗口里的都是目标；两边都有消息时，两次之间的消息
+    不在结果里，顶层 `hint` 说明这一点。
 
     与 `get_context` 同一套边界：账号隔离、`AGENT_WECHAT_DENY`（查询前就拒）、墓碑消息不返回、
     会话按真名 / 退化 id 两种形态并算。返回顶层没有 `msg_key`；没有目标抛 `DataNotFound`。
@@ -595,38 +574,42 @@ def get_context_at(chat_id: str, at: str, *, account: str,
     （ADR-0005）。`resume`（位置三元组，含）：从这个位置起取目标——续读页，不再给 `before` 邻居；
     位置不在 `at` 这一分钟里按参数错误拒。
     """
-    t0 = parse_at(at)
-    ensure_allowed(chat_id)
+    starts = parse_at(at)
+    from_env().ensure(chat_id)
     before, after = _clamp_context(before, after)
-    if resume is not None and not t0 <= resume[0] < t0 + 60:
+    if resume is not None and not any(t0 <= resume[0] < t0 + 60 for t0 in starts):
         raise errors.SearchInputError(
             "cursor 不属于这个 at（位置不在那一分钟里）",
             hint="续取要带首次调用的同一个 at 和 contact，cursor 原样用上一页的 next_cursor")
     select = _context_select()
-    try:
-        with store.open() as con:
-            chat_sql, chat_args = search.chat_filter(con, account, chat_id)
-            alive = search.not_tombstoned()
-            base = f" WHERE m.account=? AND {chat_sql} AND {alive}"
-            from_pos, from_args = (("", ()) if resume is None else
-                                   (" AND (m.ts, m.local_id, m.msg_key) >= (?, ?, ?)", resume))
-            anchors = con.execute(
-                select + base + " AND m.ts >= ? AND m.ts < ?" + from_pos +
-                " ORDER BY m.ts, m.local_id, m.msg_key LIMIT ?",
-                (account, *chat_args, t0, t0 + 60, *from_args, AT_MAX_ANCHORS + 1)).fetchall()
-            if not anchors:
-                raise errors.DataNotFound(
-                    f"该会话在 {at.strip()} 这一分钟没有消息",
-                    hint="核对 at：when 是本机时间、精确到分钟，at = 组的 date + 空格 + 条目的 when；"
-                         "也可能是还没导出：先运行 export_full_history")
-            capped = len(anchors) > AT_MAX_ANCHORS
-            next_anchor = anchors[AT_MAX_ANCHORS] if capped else None
-            anchors = anchors[:AT_MAX_ANCHORS]
-            prev_rows, next_rows = _neighbours(
-                con, select + base, (account, *chat_args), anchors[0], anchors[-1],
-                0 if resume is not None else before, 0 if capped else after)
-    except sqlite3.DatabaseError as exc:
-        raise store.index_unavailable(exc) from exc
+    with store.reading() as con:
+        # 读取范围：上面已拒读
+        cond, args = readable.where(con, account, scope=UNRESTRICTED, chat_id=chat_id)
+        base = f" WHERE {cond}"
+        from_pos, from_args = (("", ()) if resume is None else
+                               (" AND (m.ts, m.local_id, m.msg_key) >= (?, ?, ?)", resume))
+        window = "m.ts >= ? AND m.ts < ?"
+        in_minute = window if len(starts) == 1 else f"({window} OR {window})"
+        bounds = [edge for t0 in starts for edge in (t0, t0 + 60)]
+        anchors = con.execute(
+            select + base + " AND " + in_minute + from_pos +
+            " ORDER BY m.ts, m.local_id, m.msg_key LIMIT ?",
+            (*args, *bounds, *from_args, AT_MAX_ANCHORS + 1)).fetchall()
+        if not anchors:
+            raise errors.DataNotFound(
+                f"该会话在 {at.strip()} 这一分钟没有消息",
+                hint="核对 at：when 是本机时间、精确到分钟，at = 组的 date + 空格 + 条目的 when；"
+                     "也可能是还没导出：先运行 export_full_history")
+        capped = len(anchors) > AT_MAX_ANCHORS
+        next_anchor = anchors[AT_MAX_ANCHORS] if capped else None
+        anchors = anchors[:AT_MAX_ANCHORS]
+        prev_rows, next_rows = _neighbours(
+            con, select + base, args, anchors[0], anchors[-1],
+            0 if resume is not None else before, 0 if capped else after)
+        # 按两个窗口各自有没有消息判，不看本页取到了哪些：目标分页后，某一页可能只落在其中一遍里
+        twice = len(starts) == 2 and all(
+            con.execute(select + base + " AND " + window + " LIMIT 1",
+                        (*args, t0, t0 + 60)).fetchone() for t0 in starts)
 
     out: dict = {
         "chat_id": chat_id,
@@ -639,4 +622,7 @@ def get_context_at(chat_id: str, at: str, *, account: str,
     }
     if next_anchor is not None:
         out["next_anchor"] = [next_anchor["ts"], next_anchor["local_id"], next_anchor["msg_key"]]
+    if twice:
+        messages.append_hint(out, "这一分钟因夏令时回拨出现过两次：两次的消息都列为目标，"
+                                  "两次之间的消息没有列出")
     return out

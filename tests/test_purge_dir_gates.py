@@ -14,9 +14,10 @@ import time
 
 import pytest
 
-from agent_wechat import (cli, errors, exclusions, messages, private, purge, reader, store, sync,
-                          tasks)
+from agent_wechat import (cli, destroy, errors, exclusions, messages, private, purge, shard_hints,
+                          store, sync, tasks)
 
+from helpers import acct_root
 from test_cli import ACCT, _contact_tree, _isolate
 from test_purge_registry import _redirect
 
@@ -77,7 +78,7 @@ def test_remove_home_tree_still_deletes_everything_with_registry_last(tmp_path, 
 
     monkeypatch.setattr(os, "unlink", spy)
     failed: list = []
-    purge._remove_home_tree(home, failed)
+    destroy.remove_tree(home, failed, last=[tasks.TASKS_FILE.name, tasks.lock_file().name])
 
     assert not failed, failed
     assert not os.path.lexists(home)
@@ -113,7 +114,7 @@ def test_tmp_scope_under_a_system_parent_is_refused(raw, monkeypatch):
     if not (pathlib.Path(raw) / "tmp").is_dir():
         pytest.skip("本机没有这种拼写")
     monkeypatch.setattr(private, "HOME_DIR", pathlib.Path(raw))
-    monkeypatch.setattr(purge, "_tree_size", lambda p: 0)    # 修前别去量整个系统 tmp
+    monkeypatch.setattr(destroy, "tree_size", lambda p: 0)    # 修前别去量整个系统 tmp
     with pytest.raises(errors.PurgeRefused, match="系统或共享目录"):
         purge.plan(frozenset({"tmp"}))
 
@@ -169,11 +170,61 @@ def test_purge_chat_without_index_refuses_while_a_task_is_running(
 
 def test_purge_chat_without_index_and_clean_traces_still_exits_0(tmp_path, monkeypatch):
     _, md5 = _seed_no_index(tmp_path, monkeypatch)
-    reader.hints_path().write_text(json.dumps({"version": 1, "entries": [
+    shard_hints.path().write_text(json.dumps({"version": 1, "entries": [
         ["/x/message_0.db", md5, "d", 1]]}))
     with pytest.raises(SystemExit) as ei:
         cli.main(["purge", "--chat", "小李", "--account", ACCT, "--yes"])
     assert ei.value.code == 0
+
+
+def test_purge_chat_without_index_does_not_vouch_for_an_unplugged_disk(tmp_path, monkeypatch, capsys):
+    """导出物放在外置盘上、盘没插：判不出还在不在，不许退 0，痕迹也先留着。"""
+    home, md5 = _seed_no_index(tmp_path, monkeypatch)
+    disk = tmp_path / "disk"
+    (home / "media").symlink_to(disk, target_is_directory=True)
+    shard_hints.path().write_text(json.dumps({"version": 1, "entries": [
+        ["/x/message_0.db", md5, "d", 1]]}))
+
+    def run(*yes: str) -> int:
+        with pytest.raises(SystemExit) as ei:
+            cli.main(["purge", "--chat", "小李", "--account", ACCT, *yes])
+        return ei.value.code
+
+    assert run() == 0                          # 预览不算失败，但也得说
+    assert "导出目录现在够不着" in capsys.readouterr().err
+    assert run("--yes") == 1
+    assert "导出目录现在够不着" in capsys.readouterr().err
+    assert md5 in shard_hints.path().read_text()
+
+    disk.mkdir()                               # 接上（里面没有这个会话）：照常清痕迹、退 0
+    assert run("--yes") == 0
+    assert md5 not in shard_hints.path().read_text()
+
+
+def test_purge_chat_names_a_listing_page_it_cannot_reach(tmp_path, monkeypatch, capsys):
+    """总目录页是一条指进「进不去的目录」的链接：判不出它列没列着这个会话。点名它、不动手，不印 traceback。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    home, md5 = _seed_no_index(tmp_path, monkeypatch)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "page.html").write_text(md5, encoding="utf-8")
+    page = acct_root(home / "media", ACCT) / "index.html"
+    page.parent.mkdir(parents=True)
+    page.symlink_to(locked / "page.html")
+    locked.chmod(0o000)
+    try:
+        for yes, code in ([], 0), (["--yes"], 1):
+            with pytest.raises(SystemExit) as ei:
+                cli.main(["purge", "--chat", "小李", "--account", ACCT, *yes])
+            err = capsys.readouterr().err
+            assert ei.value.code == code and f"总目录页读不出来，未生成销毁计划：{page}" in err, err
+        # 有索引时走同一个判据：说的也是这一页，不是「读取索引失败」
+        with pytest.raises(errors.PurgeRefused, match="总目录页读不出来"):
+            purge.index_page_listing(ACCT, ["victim"])
+    finally:
+        locked.chmod(0o700)
+    assert purge.index_page_listing(ACCT, ["victim"]) == page       # 正对照：够得着时认得出来
 
 
 # ---------- D4 / F6. 任务终态的记账 ----------
@@ -241,90 +292,101 @@ def test_a_failing_runner_is_still_failed(monkeypatch):
 
 # ---------- D3. 翻页提示缓存：purge 计数、目录不在不存、文件锁 ----------
 
-def _shard(tmp_path: pathlib.Path) -> tuple:
+def _shard(tmp_path: pathlib.Path) -> pathlib.Path:
     shard = tmp_path / "message_0.db"
     shard.write_bytes(b"x")
-    return reader._file_sig(shard)
+    return shard
+
+
+def _learn(hints, shard, md5: str, below: float) -> None:
+    """记一条提示而不读盘（`before=inf` 不读）。"""
+    hints.learn(hints.look(shard, md5, float("inf")), below)
+
+
+def _on_disk() -> list[str]:
+    return [e[1] for e in json.loads(shard_hints.path().read_text())["entries"]]
 
 
 def test_save_hints_drops_unsaved_entries_after_a_purge_elsewhere(tmp_path, monkeypatch):
     """常驻进程在 purge --chat（另一进程）之后才把被删会话的提示学进内存：修前照样写回。"""
+    monkeypatch.setattr(shard_hints, "_HINTS_SAVE_SECONDS", 0.0)
     private.HOME_DIR.mkdir(parents=True)
-    sig = _shard(tmp_path)
+    shard = _shard(tmp_path)
     victim, keeper = "a" * 32, "b" * 32
-    reader._empty_before[(sig, keeper)] = 100
-    reader._save_hints()
+    resident = shard_hints.ShardHints()
+    _learn(resident, shard, keeper, 100)
+    resident.flush()
     # 另一个进程的 purge --chat：只改文件（剔条目 + epoch 递增），本进程内存不知情
-    data = json.loads(reader.hints_path().read_text())
-    data["epoch"] = data.get("epoch", 0) + 1
-    reader.hints_path().write_text(json.dumps(data))
+    shard_hints.ShardHints().forget([victim])
 
-    reader._empty_before[(sig, victim)] = 200               # 本进程旧内存表里的未存盘条目
-    monkeypatch.setattr(reader, "_hints_saved_at", None)
-    reader._save_hints()
+    _learn(resident, shard, victim, 200)                    # 本进程旧内存表里的未存盘条目
+    resident.flush()
 
-    kept = [e[1] for e in json.loads(reader.hints_path().read_text())["entries"]]
+    kept = _on_disk()
     assert victim not in kept, kept
-    assert (sig, victim) not in reader._empty_before
+    assert not resident.look(shard, victim, 0).empty
 
     # 之后学到的照常存（已与文件的 epoch 对齐）
-    reader._empty_before[(sig, "c" * 32)] = 300
-    monkeypatch.setattr(reader, "_hints_saved_at", None)
-    reader._save_hints()
-    kept = [e[1] for e in json.loads(reader.hints_path().read_text())["entries"]]
-    assert "c" * 32 in kept
+    _learn(resident, shard, "c" * 32, 300)
+    resident.flush()
+    assert "c" * 32 in _on_disk()
 
 
-def test_an_old_hints_file_without_epoch_still_works(tmp_path, monkeypatch):
+def test_an_old_hints_file_without_epoch_still_works(tmp_path):
     private.HOME_DIR.mkdir(parents=True)
-    sig = _shard(tmp_path)
-    reader.hints_path().write_text(json.dumps({"version": 1, "entries": [
-        [sig[0], "a" * 32, reader._sig_digest(sig), 100]]}))
-    reader._load_hints()
-    assert reader._empty_before == {(sig, "a" * 32): 100}
-    reader._empty_before[(sig, "b" * 32)] = 200
-    reader._save_hints()
-    kept = sorted(e[1] for e in json.loads(reader.hints_path().read_text())["entries"])
-    assert kept == ["a" * 32, "b" * 32]
+    shard = _shard(tmp_path)
+    digest = shard_hints._sig_digest(private.file_sig(shard))
+    shard_hints.path().write_text(json.dumps({"version": 1, "entries": [
+        [str(shard), "a" * 32, digest, 100]]}))
+    hints = shard_hints.ShardHints()
+    assert hints.look(shard, "a" * 32, 100).empty
+    assert not hints.look(shard, "a" * 32, 101).empty
+    _learn(hints, shard, "b" * 32, 200)
+    hints.flush()
+    assert sorted(_on_disk()) == ["a" * 32, "b" * 32]
 
 
 def test_forget_hints_bumps_the_epoch_without_discarding_its_own_entries(tmp_path, monkeypatch):
+    monkeypatch.setattr(shard_hints, "_HINTS_SAVE_SECONDS", 0.0)
     private.HOME_DIR.mkdir(parents=True)
-    sig = _shard(tmp_path)
-    reader._empty_before[(sig, "a" * 32)] = 100
-    reader._save_hints()
-    before = json.loads(reader.hints_path().read_text()).get("epoch", 0)
-    reader.forget_hints(["a" * 32])
-    assert json.loads(reader.hints_path().read_text())["epoch"] == before + 1
+    shard = _shard(tmp_path)
+    hints = shard_hints.ShardHints()
+    _learn(hints, shard, "a" * 32, 100)
+    hints.flush()
+    before = json.loads(shard_hints.path().read_text()).get("epoch", 0)
+    hints.forget(["a" * 32])
+    assert json.loads(shard_hints.path().read_text())["epoch"] == before + 1
 
-    reader._empty_before[(sig, "b" * 32)] = 200
-    monkeypatch.setattr(reader, "_hints_saved_at", None)
-    reader._save_hints()
-    assert [e[1] for e in json.loads(reader.hints_path().read_text())["entries"]] == ["b" * 32]
+    _learn(hints, shard, "b" * 32, 200)
+    hints.flush()
+    assert _on_disk() == ["b" * 32]
 
 
 def test_save_hints_does_not_recreate_a_missing_data_dir(tmp_path):
     """purge --all 删掉数据目录之后，常驻进程的下一次保存不许把它建回来（连锁文件也不建）。"""
     assert not private.HOME_DIR.exists()
-    reader._empty_before[(_shard(tmp_path), "a" * 32)] = 100
-    reader._save_hints()
-    reader.forget_hints(["b" * 32])
+    hints = shard_hints.ShardHints()
+    _learn(hints, _shard(tmp_path), "a" * 32, 100)
+    hints.flush()
+    hints.forget(["b" * 32])
     assert not private.HOME_DIR.exists()
 
 
 @pytest.mark.parametrize("op", ["save", "forget"])
 def test_hints_read_modify_write_holds_the_file_lock(tmp_path, monkeypatch, op):
+    monkeypatch.setattr(shard_hints, "_HINTS_SAVE_SECONDS", 0.0)
     private.HOME_DIR.mkdir(parents=True)
-    sig = _shard(tmp_path)
-    reader._empty_before[(sig, "a" * 32)] = 100
+    shard = _shard(tmp_path)
+    hints = shard_hints.ShardHints()
+    _learn(hints, shard, "a" * 32, 100)
     if op == "forget":
-        reader._save_hints()
+        hints.flush()
     held: list[bool] = []
     real = private.atomic_write
 
     def spy(dest, *a, **kw):
-        if pathlib.Path(dest) == reader.hints_path():
-            with open(reader.hints_lock_file(), "a") as other:
+        if pathlib.Path(dest) == shard_hints.path():
+            with open(shard_hints.lock_path(), "a") as other:
                 try:
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     fcntl.flock(other, fcntl.LOCK_UN)
@@ -334,19 +396,18 @@ def test_hints_read_modify_write_holds_the_file_lock(tmp_path, monkeypatch, op):
         return real(dest, *a, **kw)
 
     monkeypatch.setattr(private, "atomic_write", spy)
-    monkeypatch.setattr(reader, "_hints_saved_at", None)
-    reader._empty_before[(sig, "b" * 32)] = 200
+    _learn(hints, shard, "b" * 32, 200)
     if op == "save":
-        reader._save_hints()
+        hints.flush()
     else:
-        reader.forget_hints(["a" * 32])
+        hints.forget(["a" * 32])
     assert held == [True], held
 
 
 def test_the_hints_lock_file_is_a_known_artifact(tmp_path, monkeypatch):
     _redirect(tmp_path / "home", monkeypatch)
-    assert reader.hints_lock_file() in {a.path for a in purge.known_artifacts()}
-    assert reader.hints_lock_file().parent == private.HOME_DIR
+    assert shard_hints.lock_path() in {a.path for a in purge.known_artifacts()}
+    assert shard_hints.lock_path().parent == private.HOME_DIR
 
 
 # ---------- D17. 向量构建正忙：vector_busy，不算 sync 失败 ----------

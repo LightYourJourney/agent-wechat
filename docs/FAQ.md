@@ -52,10 +52,11 @@
 解密、索引和嵌入推理在本机完成。**使用云端模型时，Agent 客户端可能把 MCP 返回的聊天内容
 发往云端**。本地 stdio 只覆盖客户端到 MCP 服务端这一段。使用前请确认客户端的数据处理设置。
 
-本工具有四类按需发起的下载请求。
+本工具有三类按需发起的下载请求（编号同 SECURITY.md §1「零网络例外」）。
 
 1. 首次构建向量索引时下载约 95MB 的模型文件（fastembed + `bge-small-zh-v1.5`）到
-   `~/.agent-wechat/models`；模型就位后嵌入与检索完全离线（见 Q15）。
+   `~/.agent-wechat/models`；模型就位后嵌入与检索完全离线（见 Q15）。嵌入运行时 onnxruntime 自带的遥测从 0.8.0 起关掉；
+   之前的版本没有关，会发什么、留下什么文件见 SECURITY.md §1。
 2. **朋友圈媒体下载**：只有显式指定 `--with-media`（CLI）/ `with_media=True`
    （MCP `export_moments`）时才发起请求，且**只连微信 CDN**——后缀 `*.qpic.cn` /
    `*.video.qq.com`，加精确主机 `wxapp.tc.qq.com`（**不含子域**）；不指定则一个网络
@@ -63,18 +64,15 @@
    （`MicroMessenger Client`）与 `Accept: */*`，**不含本机任何聊天 / 索引内容**，无请求体；
    **不使用代理**，一律直连。⚠️ 目标主机受白名单约束，端口也同样约束——**只放行缺省或 80/443**，
    其余端口与畸形端口写法一律不请求（首跳与每一跳重定向同一判据，见 SECURITY.md §1）。
+   **评论表情**由同一个开关控制，但走贴纸 CDN 的取件函数——允许后缀 `*.tc.qq.com` / `*.qpic.cn` / `*.wechat.com`，
+   端口同样只放行缺省或 80/443。它可能是**明文 HTTP**（URL 查询串携带 `filekey`，按凭据对待，
+   不进入产物/日志）；同一表情地址一次导出至多取一次件（含重试），不上传聊天 / 索引内容，不使用代理。
 
 3. **贴纸 CDN 取件**：只有显式指定 `--with-cdn`（CLI `media export`）/ `with_cdn=True`
    （MCP `export_chat_media`）时才把该贴纸的 `filekey` 发往腾讯 CDN——后缀 `*.tc.qq.com`
    / `*.qpic.cn` / `*.wechat.com`（`wxapp.tc.qq.com` 由第一个后缀覆盖，贴纸侧**没有**
    朋友圈那套「精确主机」机制）；不上传任何聊天 / 索引内容；端口同样**只放行缺省或 80/443**
    （见 SECURITY.md §1）。
-
-4. **朋友圈评论表情**：只有 `agent-wechat moments export --with-media`（MCP `export_moments(with_media=True)`）时才取件，
-   走贴纸 CDN 的同一个取件函数——允许后缀 `*.tc.qq.com` / `*.qpic.cn` / `*.wechat.com`，
-   端口同样只放行缺省或 80/443。它可能是**明文 HTTP**（URL 查询串携带 `filekey`，按凭据对待，
-   不进入产物/日志）；同一表情地址一次导出至多取一次件（含重试），不上传聊天 / 索引内容，不使用代理。
-   详见 SECURITY.md §1「零网络例外」第 2 条。
 
 请求携带的参数与网络限制详见 [SECURITY.md](SECURITY.md) §1。
 
@@ -104,13 +102,13 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 
 只删某一个会话：`agent-wechat purge --chat 小李`（预览）→ `--yes`（执行）——它删的是**本工具里的
 副本**（索引行、向量、appmsg 部件、位置/名片载荷 `msg_extras`、媒体引用、群成员显示名、派生文本与墓碑、
-同会话事实主张与证据、该会话的导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行）、
+同会话事实主张与证据、该会话的导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行）、重嵌队列与失败记录里该会话的消息键、
 `media/<账号目录>/<会话md5>/`、`tasks.json` 里指名该会话的已结束任务记录、翻页提示缓存 `shard_hints.json` 里该会话的条目），**不是微信里
 的记录**（微信目录只读）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，那个人的
-动态与互动仍可能留在其中）。**缺省只清一个账号**（`--account` 或当前登录账号），别的账号里的同一会话不动，要跨账号加 `--all-accounts`。那批内容的 `msg_key` 会写进 `~/.agent-wechat/exclusions.db`，
-所以重跑 `export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建都不会把它们带回来，而删除
-之后新来的消息照常进索引。**删除是永久的，但保证的是「索引里没有存活行 + `msg_key` 已入排除
-清单」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`（它是数据销毁，会同时删掉
+动态与互动仍可能留在其中）。**缺省只清一个账号**（`--account` 或当前登录账号），别的账号里的同一会话不动，要跨账号加 `--all-accounts`。那批内容的 `msg_key` 与销毁时刻会写进 `~/.agent-wechat/exclusions.db`：
+这个会话里不晚于那一刻的消息，重跑 `export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建都不会带回来，
+重装微信、换电脑之后换了编号的也一样；之后的新消息照常进索引（电脑离线时别人发来、销毁之后才同步到的，时间早于那一刻，也进不来）。
+**删除是永久的，但保证的是「索引里没有存活行 + 销毁时刻之前的消息不再导入」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`（它是数据销毁，会同时删掉
 人工编辑的 OCR/ASR 文本、事实记忆等不可重建的记录：先 `agent-wechat manual export <文件>`，预览会列出数量）。
 `--undo` 只解除排除、**不直接恢复数据**：`purge --chat` 同时删掉了该会话的水位线，若之后未再同步，
 下一次普通 `export` 会从 0 重扫该会话并带回旧消息；若水位线已被新同步重建，旧消息要靠历史回看或
@@ -158,7 +156,7 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
    索引库的 `msg_parts` 表里。第十轮起 `export` 在写 `messages` 的同一事务里一并写入它（新到的 appmsg
    导出即有）；第十轮之前导出的那些要靠 CLI `agent-wechat appmsg rebuild` 回填一次（本机实测 37.5–38.7 s，
    幂等）。没回填时，`chat export` 的产物里那些 appmsg 只显示 `[appmsg: 标题]`，MCP 的
-   `get_message_parts` 答不出对应的 key——两者的信封都会带 `degraded` + `hint` 指出这件事。
+   `get_message_parts` 答不出对应的 key——两者都会带 `degraded` 指出这件事，后者另带 `hint`。
    （位置 / 名片的 `msg_extras` 仍不由 `export` 写，见 DATA_MODEL.md。）
 2. **解不开（`unparsed`）**：载荷解压失败（半拷贝的 WAL / 手工改过的索引库），或三步规范化后
    仍不是合法 XML。**设计期那次全量普查**里，规范化把 appmsg 的可解析率从 32.8% 提到
@@ -171,13 +169,14 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 2 与 3 **分开计数**（合成一个数会让人以为数据坏了）：**真机实测两者都是 0**。最近一次全量
 重扫（2026-09-17，只读）的 **66,669** 条 appmsg **全部解析成功**（`unparsed=0`、`rejected=0`），
 回填落库 **66,663** 行（差值是重扫之后新到微信的那些——回填扫的是微信库，得重跑）。
-明细印在 `chat export` 产物顶部，MCP 信封装 `unparsed` / `rejected`。**还有第三个计数
+这两种导出与回填都**不落库**：条数由 `appmsg rebuild` 打印，`chat export` 与 `get_message_parts` 把它们算进「没有内容」的
+`degraded`；信封里的 `unparsed` / `rejected`（`chat export` 另印在产物顶部）只数已入库、后来又坏掉的载荷。**还有第三个计数
 `dropped_blobs`**（只在 `get_message_parts` 的信封里）：它数的是**解析成功**的消息里被
 形状规则剔掉的**长 Base64 块**（`emojiinfo` / `cdnthumburl` 这类凭据载体，对模型是纯噪声）
 ——那是「按规则剔掉了」，**不是「读不出来」**，所以它与上面两个不许并成一个数。
 
-另有一条**陈旧规则**：引用的**跳转目标**（`ref_msg_key`）只反映回填那一刻的索引状态——目标
-后来才导出进索引时，重跑回填才能跳转（**被引用的原文不受影响**，它一直带在 appmsg 里，见
+另有一条**陈旧规则**：引用的**跳转目标**（`ref_msg_key`）只由回填解出，反映的是那一刻**微信库**里的情况，与目标有没有
+导进索引无关——此后新导出的引用、当时读不了的分片，要重跑回填才能跳转（**被引用的原文不受影响**，它一直带在 appmsg 里，见
 DATA_MODEL.md §3）。
 
 **空答案有三种成因，信封分得开**（判据与文案见 TOOLS.md §13，这里只说要点）：**表里一行都没有**
@@ -188,7 +187,7 @@ DATA_MODEL.md §3）。
 用法见 USAGE.md §7 的 `appmsg` 与 `chat` 两节。
 
 **Q18：怎么升级、卸载？数据怎么备份、恢复？**
-都在 [INSTALL.md](INSTALL.md)：§8 升级（含 0.6.x → 后续改动：**不用重建索引**，只有导出产物布局要手工归位）、§9 卸载（先停 MCP，数据最后删）、
+都在 [INSTALL.md](INSTALL.md)：§8 升级（**不用重建索引**；从 0.7.x 升级后查一次索引，见 §8.3；从 0.6.x 升级还要手工归位导出产物，见 §8.2）、§9 卸载（先停 MCP，数据最后删）、
 §10 数据位置、清理有几档、备份什么（**人工记录要 `manual export`**，消息可重导，密钥不建议备份）与恢复。项目没有发布到 PyPI，只有 `git pull` 一条升级路径。
 
 **Q19：装了语义检索，为什么还报「未安装语义检索组件」？**

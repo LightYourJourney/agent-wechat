@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hmac
 import ipaddress
@@ -28,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import account as account_mod
 from . import derived, errors, private, retrieval, store, sync, usecases
+from .scope import from_env
 
 DEFAULT_PORT = 8765
 MAX_LIMIT = 100
@@ -224,12 +226,18 @@ async function doSearch(signal) {
   const items = res.hits.map((h) => {
     const li = el('li');
     li.append(el('div', h.snippet));
-    li.append(el('div', fmt(h.ts) + ' · ' + h.sender + ' · ' + h.sources.join('+') +
+    li.append(el('div', fmt(h.ts) + ' · ' + (h.sender || '?') + ' · ' + h.sources.join('+') +
                  deletedNote(h), 'meta'));
     li.addEventListener('click', () => showEvidence(h.msg_key));
     return li;
   });
   $('hits').replaceChildren(...items);
+  if (!items.length) $('hits').append(el('li', '没有命中', 'meta'));
+  // 没给全要说出来：只列出条数上限内的几条时，页面上看不出后面还有
+  if (res.truncated) {
+    $('hits').append(el('li', '结果没有给全：调大条数（最多 100），或缩小时间范围、换更具体的关键词', 'meta'));
+  }
+  if (res.hint) $('hits').append(el('li', res.hint, 'meta'));
   if (res.degraded.length) $('hits').append(el('li', '降级：' + JSON.stringify(res.degraded), 'meta'));
 }
 function showEvidence(msgKey) {
@@ -244,7 +252,7 @@ async function loadEvidence(msgKey, signal) {
   const box = $('evidence');
   box.replaceChildren(...res.messages.map((m) => {
     const d = el('div');
-    d.append(el('div', fmt(m.time) + ' · ' + m.sender + ' · ' + m.msg_key + deletedNote(m), 'meta'));
+    d.append(el('div', fmt(m.time) + ' · ' + (m.sender || '?') + ' · ' + m.msg_key + deletedNote(m), 'meta'));
     d.append(el('div', m.content));
     return d;
   }));
@@ -273,7 +281,7 @@ async function loadTimeline(signal) {
   if (stale(account)) return;
   const rows = res.messages.map((m) => {
     const d = el('div');
-    d.append(el('div', fmt(m.ts) + ' · ' + m.sender + deletedNote(m), 'meta'));
+    d.append(el('div', fmt(m.ts) + ' · ' + (m.sender || '?') + deletedNote(m), 'meta'));
     d.append(el('div', m.content || m.media_hint || ''));
     d.addEventListener('click', () => showEvidence(m.msg_key));
     return d;
@@ -360,30 +368,34 @@ def _same(given: str, expect: str) -> bool:
 
 def _json(handler: BaseHTTPRequestHandler, code: int, obj: object) -> None:
     raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    handler.send_response(code)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Content-Length", str(len(raw)))
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.send_header("Referrer-Policy", "no-referrer")
-    handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
-    handler.end_headers()
-    handler.wfile.write(raw)
+    with contextlib.suppress(ConnectionError):      # 对端已断开，见 `_text`
+        handler.send_response(code)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Referrer-Policy", "no-referrer")
+        handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        handler.end_headers()
+        handler.wfile.write(raw)
 
 
 def _text(handler: BaseHTTPRequestHandler, code: int, text: str,
           ctype: str) -> None:
     raw = text.encode("utf-8")
-    handler.send_response(code)
-    handler.send_header("Content-Type", ctype)
-    handler.send_header("Content-Length", str(len(raw)))
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.send_header("Referrer-Policy", "no-referrer")
-    handler.send_header("Content-Security-Policy", _CSP)
-    handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
-    handler.end_headers()
-    handler.wfile.write(raw)
+    # 浏览器换会话 / 重搜时会中止在途请求：对端断开是常事，安静放弃。不接住的话它在请求处理里
+    # 落进兜底分支，再写一次 500、再抛一次，终端刷两段 traceback。
+    with contextlib.suppress(ConnectionError):
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Referrer-Policy", "no-referrer")
+        handler.send_header("Content-Security-Policy", _CSP)
+        handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        handler.end_headers()
+        handler.wfile.write(raw)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -480,10 +492,10 @@ class _Handler(BaseHTTPRequestHandler):
         if path.path != "/api/derived/delete":
             _json(self, 404, {"error": "not found"})
             return
-        if not store.DB_PATH.exists():
-            _json(self, 400, {"error": "索引库不存在"})
-            return
         try:
+            if not store.index_exists():
+                _json(self, 400, {"error": "本地索引还不存在"})
+                return
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0 or length > 4096:
                 raise errors.DerivedInputError("请求体缺失或过大")
@@ -497,8 +509,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if not isinstance(acct_raw, str) or not acct_raw.strip():
                     raise errors.DerivedInputError("account 必须是非空字符串")
                 acct = _account({"account": [acct_raw.strip()]})
-            _json(self, 200, derived.delete_derived(
-                derivation_id, deny=retrieval.denied_chat_ids(), account=acct))
+            _json(self, 200, derived.delete_derived(derivation_id, account=acct))
         except (ValueError, errors.AgentWeChatError) as exc:
             payload = (errors.to_payload(exc) if isinstance(exc, errors.AgentWeChatError)
                        else {"error": errors.redact(str(exc))})
@@ -625,19 +636,16 @@ def _route_impl(path: str, qs: dict) -> dict:
     if path == "/api/status":
         return _status()
     acct = _account(qs)
-    if not store.DB_PATH.exists():
-        # 只读工作台不得顺手建库：没有索引就如实说，不制造一个空库。
-        raise errors.DataNotFound(
-            "索引库不存在", hint="先运行一次 `agent-wechat sync` 或导出")
-    denied = retrieval.denied_chat_ids()
+    # 只读工作台不得顺手建库：没有索引就如实说，不制造一个空库。
+    store.require_index(hint="先运行一次 `agent-wechat sync` 或导出")
+    # 读取范围（AGENT_WECHAT_DENY）由被调函数按默认值执行
     if path == "/api/chats":
         limit = _limit(qs, 50)
-        return {"chats": usecases.chats(acct, query=_one(qs, "q"), limit=limit, deny=denied)}
+        return {"chats": usecases.chats(acct, query=_one(qs, "q"), limit=limit)}
     if path == "/api/timeline":
         chat = _one(qs, "chat")
         if not chat:
             raise errors.SearchInputError("timeline 需要 chat")
-        retrieval.ensure_allowed(chat, denied)
         return usecases.timeline(chat, account=acct, before_ts=_int(qs, "ts"),
                                  before_local_id=_int(qs, "local_id"),
                                  before_msg_key=_opt(qs, "msg_key"),
@@ -659,20 +667,15 @@ def _route_impl(path: str, qs: dict) -> dict:
             raise errors.SearchInputError("evidence 只按 msg_key 取，不做名字解析")
         return res
     if path == "/api/derived":
-        chat = _opt(qs, "chat")
-        if chat:
-            retrieval.ensure_allowed(chat, denied)
-        # 拒读会话在 SQL 里排除：先截断再滤，被拒会话占满窗口时结果变少、total 少报
-        return derived.list_derived(acct, chat=chat, limit=_limit(qs, 100),
-                                    exclude_chats=denied)
+        return derived.list_derived(acct, chat=_opt(qs, "chat"), limit=_limit(qs, 100))
     if path == "/api/media":
         # 注意：语音消息四态探测会解密本机 media_*.db（与 CLI `media locate` 同源）
         key = _one(qs, "key")
         chat = _one(qs, "chat")
         if not (key and chat):
             raise errors.SearchInputError("media 需要 key 与 chat")
-        retrieval.ensure_allowed(chat, denied)
-        res = usecases.message_media(chat, keys=[key], account=acct, limit=1, deny=denied)
+        from_env().ensure(chat)          # 先拒再解析会话：否则要先解密 contact.db 才拒
+        res = usecases.message_media(chat, keys=[key], account=acct, limit=1)
         return dataclasses.asdict(res) if dataclasses.is_dataclass(res) else dict(res)
     if path == "/api/diagnostics":
         info = sync.diagnose(acct)
@@ -710,15 +713,21 @@ def _status() -> dict:
         default = accounts[0]
     else:
         default = None
-    return {
+    out = {
         "accounts": accounts,
         "wechat_running": st.running,
         "current": st.current,
         "default_account": default,
         "choose_account": default is None and len(accounts) > 1,
-        "index_exists": store.DB_PATH.exists(),
+        "index_exists": None,
         "notice": "本页面只读且只监听本机；检索结果会进入你的浏览器，不要截图外传。",
     }
+    # 数据目录进不去时账号照样列出来，页面的状态区如实写原因（不能答成「没有索引」）
+    try:
+        out["index_exists"] = store.index_exists()
+    except errors.HomeUnavailable as exc:
+        out["problem"] = _scrub_abs_paths(errors.to_text(exc))
+    return out
 
 
 def create_server(host: str = "127.0.0.1", port: int = DEFAULT_PORT
@@ -756,7 +765,8 @@ def serve(port: int = DEFAULT_PORT, *, host: str = "127.0.0.1",
     addr = f"[{host}]" if ":" in host else host
     # 带访问令牌的链接只印在这里：凭它进门，别贴给别人（同 Jupyter）。令牌放 fragment，不发给服务器。
     url = f"http://{addr}:{httpd.server_address[1]}/#token={httpd.aw_state.token}"  # type: ignore[attr-defined]
-    print(f"本地工作台：{url}（仅本机；链接含访问令牌，勿外传；Ctrl-C 停止）")
+    # flush：stdout 是管道 / 文件时默认整块缓冲，链接要到进程退出才写出来
+    print(f"本地工作台：{url}（仅本机；链接含访问令牌，勿外传；Ctrl-C 停止）", flush=True)
     if open_browser:
         import webbrowser
         webbrowser.open(url)

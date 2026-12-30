@@ -25,13 +25,12 @@ def test_sync_retry_counts_rows_committed_by_the_failed_attempt(tmp_path, monkey
 
     def commits_then_tears(*a, **k):
         calls.append(1)
-        n = real(*a, **k)                    # 真导出：行已提交、水位线已前进
+        res = real(*a, **k)                  # 真导出：行已提交、水位线已前进
         if len(calls) == 1:
-            # 失败的尝试按 `run_export` 的契约经 `on_partial` 报回已提交的行（第二阶段起
+            # 失败的尝试拿不到返回值，已提交的行在调用方传进来的 `out` 里（第二阶段起
             # sync 不再按 max(id) 推算；真管线里的失败见 test_cross_module_regressions）
-            k["on_partial"](n, 0)
             raise errors.SourceUnreadable("读取微信库时页校验失败（页无法解密或已损坏）")
-        return n
+        return res
     monkeypatch.setattr(sync.export, "run_export", commits_then_tears)
     res = sync.run_sync(ACCT, skip_vector=True)
     with store.open() as con:
@@ -41,18 +40,18 @@ def test_sync_retry_counts_rows_committed_by_the_failed_attempt(tmp_path, monkey
 
 
 def test_sync_retry_accumulates_skipped_across_attempts(tmp_path, monkeypatch):
-    """`skipped` 同理：各次尝试回调的行数累加，不是最后一次覆盖前一次。"""
+    """`skipped` 同理：各次尝试挡下的行数累加，不是最后一次覆盖前一次。"""
     _env(tmp_path, monkeypatch)
     monkeypatch.setattr(sync, "SOURCE_RETRY_DELAY", 0)
     calls = []
 
-    def skip_then_tear(*a, on_skipped=None, **k):
+    def skip_then_tear(*a, out=None, **k):
         calls.append(1)
-        assert on_skipped is not None
-        on_skipped(1 if len(calls) == 1 else 2)
+        assert out is not None
+        out.skipped += 1 if len(calls) == 1 else 2
         if len(calls) == 1:
             raise errors.SourceUnreadable("读取微信库时页校验失败（页无法解密或已损坏）")
-        return 0
+        return out
     monkeypatch.setattr(sync.export, "run_export", skip_then_tear)
     res = sync.run_sync(ACCT, skip_vector=True)
     assert (res.status, res.exported, res.skipped) == ("ok", 0, 3)

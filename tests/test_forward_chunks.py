@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 
 from agent_wechat import appmsg, exclusions, messages, migrations, purge, store, vector
+from agent_wechat.scope import ReadScope
 
 from helpers import mk_row, requires_usearch
 from test_ann_delta import full_builds  # noqa: F401
@@ -158,7 +159,7 @@ def test_a_hit_on_a_later_chunk_returns_the_forward_once_with_the_best_distance(
 def test_chunk_hits_respect_denied_chats_and_destroyed_messages(env):
     emb, key = _forward_env(env, {"子消息10": unit(0.95, 10)})
     res = vector.semantic_search("问", account=ACCT, embedder=emb, max_distance=2,
-                                 exclude_chats=[CHAT_A])
+                                 scope=ReadScope((CHAT_A,)))
     assert key not in keys_of(res) and len(res["hits"]) == 2
     exclusions.add(env, [(key, ACCT, messages.chat_md5(CHAT_A))])
     env.commit()

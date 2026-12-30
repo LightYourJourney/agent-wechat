@@ -24,7 +24,7 @@ appmsg 的链接过**两道**判据：`chat_text.url_is_safe`（与 HTML、朋�
 ——换行 / 空格 / `)` 这几种形态是修轮 2 才堵上的（见 `_md_dest_ok`）。
 
 **相对路径的契约（与 HTML 侧逐字一致）**：`view.out_dir` 是**本会话的媒体树根**
-`{--out}/{chat_md5}`，产物写在它的 `chat/` 子目录里，于是默认 `media_prefix=".."`
+`{--out}/<账号目录>/{chat_md5}`，产物写在它的 `chat/` 子目录里，于是默认 `media_prefix=".."`
 恰好回到那个根。传错层级不会报错，只会让引用静默断掉。
 
 **与 `chat_html` 共用的措辞与纯函数全在 `chat_text`**（时间格式化、媒体相对路径、四态文案、
@@ -95,13 +95,11 @@ def _md_dest_ok(url: str) -> bool:
     """这个 URL 能**原样**写进 `](…)` 吗——问的不是「它是不是一个安全的 URL」。
 
     安全与否是 `chat_text.url_is_safe` 的事（与 HTML 侧共用）；这里问的是「把它原样拼进
-    目的地之后，**目的地在哪结束**还由我们说了算吗」。两者会分叉，实测三条：
-      · `urlsplit` 会**静默删掉** `\\t` `\\r` `\\n` 再解析（CPython 的
-        `_UNSAFE_URL_BYTES_TO_REMOVE`），于是 `url_is_safe` 压根看不见它们，而产物里落的是
-        **带真换行**的字符串——`[点我](https://ok.example/promo<换行>![](http://evil/x))`，
-        pandoc 的 gfm 与 commonmark **都**渲染出 `<img src="http://evil/x" />`（实测）；
-      · `)` 直接终止目的地、空格亦然，其后的 `![](...)` 就落回正文（同上，两种 reader 都实测出图）；
-      · 载具是真的：appmsg 的 `<url>` 值经 `appmsg.parse` 原样带出（凭据过滤不拦它）。
+    目的地之后，**目的地在哪结束**还由我们说了算吗」。两者会分叉（载具是真的：appmsg 的 `<url>`
+    值经 `appmsg.parse` 原样带出，凭据过滤不拦它），实测两条：
+      · `)` 直接终止目的地，其后的 `![](http://evil/x)` 就落回正文，pandoc 的 gfm 与 commonmark
+        **都**渲染出图。换行与空格同样会终止它——那两类 `url_is_safe` 已经先拒了，这里仍列着，
+        本函数不靠调用次序成立；
       · CommonMark 会**解码**目的地里的 HTML 实体：`https://evil.example&sol;@mp.weixin.qq.com/s/abc`
         在 `url_is_safe` / `link_host` 眼里主机是 mp.weixin.qq.com，渲染后却是
         `https://evil.example/@…`（pandoc gfm / commonmark 实测）——含实体形态的一律判否。
@@ -112,7 +110,9 @@ def _md_dest_ok(url: str) -> bool:
     这里只决定「要不要把它做成**可点**链接」：判否就退成纯文本 `[链接：…]`——URL 仍看得见，
     只是不可点，与 HTML 侧不安全的那些同一个处置。
     """
-    return not any(ch in _MD_DEST_UNSAFE for ch in url) and not _MD_DEST_ENTITY.search(url)
+    return (not any(ch in _MD_DEST_UNSAFE for ch in url) and not _MD_DEST_ENTITY.search(url)
+            # 目的地是原样拼进去的、不过转义：带双向控制符的也退成纯文本（那条路会抹掉它们）
+            and chat_text.scrub_controls(url) == url)
 
 
 def _indent_width(line: str) -> int:
@@ -187,15 +187,18 @@ def _media_block(m: MediaRefState, prefix: str, out_dir: str) -> str:
     """`MediaRefState` 四态 → Markdown。`none` 不印任何东西。"""
     kind = m.kind or ""
     label = chat_text.KIND_LABEL.get(kind, kind)
+    src = chat_text.media_src(m.path, out_dir, prefix) if m.path else ""
+    img = f"![{_t(label)}]({src})"
     if m.status == "exported":
         if not m.path:
             return "〔{}〕".format(_t(chat_text.INCONSISTENT_EXPORTED))
-        src = chat_text.media_src(m.path, out_dir, prefix)
         if kind in ("image", "sticker"):    # 贴纸导出的就是图片，按图嵌入
-            return f"![{_t(label)}]({src})"
+            return img
         # 音视频没有原生语法（模块头的固有损失 1）：给链接。
         return f"[{_t(label) or '媒体'}]({src})"
     if m.status == "exportable":
+        if m.path:                          # 图片已导出过低清那份
+            return "{}〔{} · {}〕".format(img, _t(label), _t(chat_text.EXPORTABLE_SHARPER))
         return "〔{} · {}〕".format(_t(label), _t(chat_text.EXPORTABLE.get(kind, chat_text.EXPORTABLE_OTHER)))
     if m.status == "gone":
         why = chat_text.STICKER_GONE if kind == "sticker" else chat_text.GONE
@@ -254,6 +257,8 @@ def _appmsg_lines(a: AppMsg, ref_anchor: str | None) -> list[str]:
                 out.append(f"[{_esc_md_inline(title)}]({url})（{_esc_md_inline(chat_text.link_host(url))}）")
             else:
                 out.append(f"[链接：{_esc_md_inline(url)}]")
+        elif a.link.url_withheld:
+            out.append(chat_text.URL_WITHHELD_NOTE)
         if a.link.des:
             out.append(_esc_md(a.link.des))
     if a.file is not None:
@@ -279,10 +284,14 @@ def _appmsg_lines(a: AppMsg, ref_anchor: str | None) -> list[str]:
 def _message_lines(m: ViewMsg, prefix: str, out_dir: str) -> list[str]:
     """单条消息。`is_self` 决定「我（自己）」与「别人」的标题 —— 与 HTML 的
     `self` / `other` 同一件事（Markdown 没有对齐，只能用标记）。"""
-    who = chat_text.sender_label(m.is_self, m.sender)
+    who = _esc_md_inline(chat_text.sender_label(m.is_self, m.sender))
+    # 本人的「我」加粗：别人把昵称改成「我（自己）」时标题行仍分得开——昵称里的 `*` 会被转义，
+    # 仿不出来
+    if m.is_self:
+        who = f"**{who}**"
     tag = "（自己）" if m.is_self else ""
     gone = f" · {chat_text.SOURCE_DELETED_NOTE}" if m.source_deleted else ""
-    out = [f"## {_esc_md_inline(who)}{tag} · {chat_text.when(m.ts)} · {_t(m.kind)}{gone}", ""]
+    out = [f"## {who}{tag} · {chat_text.when(m.ts)} · {_t(m.kind)}{gone}", ""]
     # appmsg 的 `text` 是 `[appmsg: 标题]` 形态的提示，解析成功时与下面的结构化块逐字重复。
     # 位置/名片同理：`[location]` / `[type42]` 占位（`content` 契约不变）在结构化块出现时
     # 也是重复的一句，故一并收进同一个条件。

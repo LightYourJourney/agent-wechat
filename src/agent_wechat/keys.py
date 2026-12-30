@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import contextlib
-import fcntl
 import hmac as hmac_mod
 import json
 import os
@@ -38,7 +37,7 @@ SALT_SZ = 16
 RESERVE = 80          # IV(16) + HMAC-SHA512(64)
 HMAC_SZ = 64
 
-CACHE_FILE = private.HOME_DIR / "passphrase.json"
+CACHE_FILE = private.home_path("passphrase.json")
 
 
 # ---------- 缓存 ----------
@@ -83,7 +82,7 @@ def _deprivilege(path: pathlib.Path) -> str | None:
     uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
     if not (uid and gid):
         return None
-    if path.is_symlink():
+    if os.path.islink(path):
         return f"跳过符号链接的属主归还（{path}）"
     try:
         os.chown(path, int(uid), int(gid))
@@ -107,24 +106,22 @@ def leftover_tmp_files() -> list[pathlib.Path]:
     """`atomic_write` 写缓存或 `.corrupt` 副本时被 SIGKILL 留下的半成品（`passphrase.json.<pid>.<tid>.tmp`
     / `passphrase.json.corrupt.<pid>.<tid>.tmp`）。**装着全部账号的密钥**，`purge --keys` 要一并删。
     调用时求值（同 `lock_file`）；目录读不了按「没有」答，删不删得掉由 purge 的核查去报。"""
-    return sorted(CACHE_FILE.parent.glob(CACHE_FILE.name + ".*.tmp"))
+    try:
+        return sorted(CACHE_FILE.parent.glob(CACHE_FILE.name + ".*.tmp"))
+    except OSError:
+        return []
 
 
 @contextlib.contextmanager
 def _cache_lock(lock_path: pathlib.Path) -> Iterator[None]:
-    """缓存读-改-写的跨进程互斥：`flock` 打在单独的锁文件上（缓存本身每次被 `os.replace`
-    换掉 inode，锁在它上面没有意义）。同进程的两个线程各开各的 fd，flock 照样互斥。"""
-    private.refuse_container_write(lock_path, what="密钥缓存锁")
-    with private.open_append_private(lock_path) as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)   # 关文件即释放；显式解锁与其它锁同一写法
+    """缓存读-改-写的跨进程互斥。"""
+    with private.file_lock(lock_path, what="密钥缓存锁"):
+        yield
 
 
 def _corrupt_raw() -> bytes | None:
-    """既有缓存**非空**却解析不出合法形状（`_load_cache` 会把它当空缓存）时返回原始字节，否则 None。"""
+    """既有缓存**非空**、且有内容会被 `_load_cache` 丢掉（整份当空缓存，或某个账号的条目不是对象）
+    时返回原始字节，否则 None。"""
     try:
         data = CACHE_FILE.read_bytes()
     except OSError:
@@ -136,7 +133,8 @@ def _corrupt_raw() -> bytes | None:
     except ValueError:        # JSONDecodeError 与 UnicodeDecodeError 都是它的子类
         return data
     accounts = raw.get("accounts") if isinstance(raw, dict) else None
-    return None if isinstance(accounts, dict) else data
+    intact = isinstance(accounts, dict) and all(isinstance(v, dict) for v in accounts.values())
+    return None if intact else data
 
 
 def save_cached_hex(bare: str, passphrase_hex: str) -> str | None:
@@ -181,7 +179,7 @@ def save_cached_hex(bare: str, passphrase_hex: str) -> str | None:
             f"无法写入密钥缓存：{CACHE_FILE}",
             hint=f"{exc}；请检查 AGENT_WECHAT_HOME 指向的位置是否可用") from exc
     # 锁文件也要归还属主：sudo 下它是 root 建的 0600，不还的话之后普通用户保存缓存时打不开它
-    side = [corrupt_copy()] if corrupt_copy().exists() else []
+    side = [corrupt_copy()] if os.path.exists(corrupt_copy()) else []
     warns = [w for w in (_deprivilege(CACHE_FILE), _deprivilege(lock_path),
                          *(_deprivilege(x) for x in side),
                          _deprivilege(private.HOME_DIR)) if w]

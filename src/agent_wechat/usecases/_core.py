@@ -6,16 +6,20 @@
 """
 from __future__ import annotations
 
+import base64
 import functools
+import json
 import pathlib
 import re
 import sqlite3
+import zlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar
 
 from .. import account as acc_mod
-from .. import artifacts, errors, messages, reader, store, tasks
+from .. import artifacts, errors, reader, store, tasks
+from ..scope import ReadScope, or_env
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -34,6 +38,34 @@ def in_flight(kind: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
                 return fn(*args, **kwargs)
         return inner
     return deco
+
+
+# ---------- 翻页游标的封装 ----------
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def seal_cursor(tag: str, payload: object) -> str:
+    """游标 = 版本标签 + base64url(JSON) + `.` + 这段 JSON 字节的 crc32。
+
+    游标要经模型原样抄回来，抄错一个字符多半仍能解出合法的内容，只是换了位置或丢一条；校验和让它
+    当场报错。它只防抄错，不是签名。"""
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    return f"{tag}{_b64(raw)}.{zlib.crc32(raw):08x}"
+
+
+def open_cursor(tag: str, cursor: str) -> Any:
+    """`seal_cursor` 的逆。标签不符、编码不是原样、校验不符都是 `ValueError`；嵌套过深是
+    `RecursionError`。"""
+    if not cursor.startswith(tag):
+        raise ValueError("标签不符")
+    body, _, check = cursor[len(tag):].rpartition(".")
+    raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+    # 再编一遍比对：base64 末位的填充比特改了也解出同样的字节，解码器还会跳过字母表外的字符
+    if _b64(raw) != body or f"{zlib.crc32(raw):08x}" != check:
+        raise ValueError("校验不符")
+    return json.loads(raw.decode())
 
 
 # ---------- 参数归一化 ----------
@@ -125,20 +157,6 @@ LIMIT_UNBOUNDED = (1, None)
 _UNBOUNDED_CEIL = (1 << 31) - 1
 
 
-def index_unavailable(exc: BaseException) -> errors.IndexUnavailable:
-    """读索引时的裸 `sqlite3.Error` / `OSError` → 项目异常（用例层四处共用）。
-
-    索引读不了就是什么都答不了：一个空产物 / 零计数只会把「库坏了」谎报成「这个会话没有消息 / 媒体」，
-    裸异常也不许逃出 core 层（CLI 印 traceback、MCP 落 generic_payload 兜底）。
-    **不是** `store.index_unavailable`（那条还管缺表 → IndexMissing）；但锁判据同源（`store.is_lock_error`）：
-    库只是被别的写者锁住时不能说「可能损坏」，那会把人引向销毁类修复。"""
-    if store.is_lock_error(exc):
-        hint = "数据库被锁住——稍后重试，或确认没有其它导出 / 向量构建在跑"
-    else:
-        hint = "索引库可能损坏；" + errors.INDEX_REPAIR_HINT
-    return errors.IndexUnavailable(f"本地检索库不可用：{errors.redact(str(exc))}", hint=hint)
-
-
 def clamp_limit(n: int, bounds: tuple[int, int | None] = LIMIT_UNBOUNDED) -> int:
     lo, hi = bounds
     return max(lo, min(n, _UNBOUNDED_CEIL if hi is None else hi))
@@ -213,13 +231,16 @@ class ChatContext:
     （contact.db 只解密一次），两个入口也不再各自构造 MessageReader。
     """
 
-    def __init__(self, account: str | None = None, *, fresh: bool = False) -> None:
+    def __init__(self, account: str | None = None, *, fresh: bool = False,
+                 scope: ReadScope | None = None) -> None:
+        # `scope`：读取范围，省略 = 按 `AGENT_WECHAT_DENY`。
         # `fresh`：会写盘 / 导出 / 重建 / 销毁的用例传 True——启动前现探一次当前账号，不信
         # 进程内缓存（同 pid 切号时缓存会滞后至 `ACCOUNT_TTL`）；只读检索沿用缓存。
         account = norm_text("account", account)
         if fresh and account is None:       # 显式给了账号就不探测当前账号，也不清别人在用的缓存
             acc_mod.invalidate()
         self.account = acc_mod.resolve_account(account)
+        self.scope = or_env(scope)
         self._reader: reader.MessageReader | None = None
 
     @property
@@ -229,28 +250,28 @@ class ChatContext:
         return self._reader
 
     def resolve(self, contact: str, *, prefer_exact: bool = True,
-                deny: frozenset[str] = frozenset()) -> str | NeedConfirm:
-        """contact → 唯一 chat_id；歧义返回候选，未命中抛 ContactNotFound。
+                named_ok: bool = False) -> str | NeedConfirm:
+        """contact → 唯一 chat_id；歧义返回候选，未命中抛 ContactNotFound。读取范围在这里拒：
 
-        `deny`（`AGENT_WECHAT_DENY`）命中的候选从列表里排除，且不计入 `total`；全部被拒时
-        按找不到处理，不泄露被拒联系人的元数据（显示名 / username / 数量）。
+        点名（用户给的就是会话 id / 规范 chat_id）不许读的会话抛 `ScopeDenied`；由展示名 /
+        备注 / 昵称唯一解析到的按找不到处理。不许读的候选从列表里排除、不计入 `total`，全部
+        被拒时同样按找不到处理，不泄露被拒联系人的元数据（显示名 / username / 数量）。
+        `named_ok=True` 只给 `export_plan`（文档承诺：点名仍可导出，只滤候选）。
         """
         contact = need_text("contact", contact)
         chat_id, cands = self.reader.resolve_one(contact, prefer_exact=prefer_exact)
         if chat_id:
-            if deny and messages.chat_md5(chat_id) in {
-                    messages.chat_md5(c) for c in deny}:
+            if not self.scope.allows(chat_id):
                 # 只有用户显式给出的会话 id / 规范 chat_id（含自定义 username 整串相等）才算
-                # 「点名拒读」，交由调用方的 ensure_allowed 回显用户输入；由展示名 / 备注 / 昵称
-                # 或子串唯一解析到被拒会话时按找不到处理，不确认其存在、也不泄露规范 username。
+                # 「点名拒读」，错误里回显用户输入；由展示名 / 备注 / 昵称或子串唯一解析到
+                # 被拒会话时按找不到处理，不确认其存在、也不泄露规范 username。
                 explicit = reader.is_chat_id(contact) or contact.lower() == chat_id.lower()
                 if not explicit:
                     raise errors.ContactNotFound(f"找不到联系人「{contact}」")
+                if not named_ok:
+                    self.scope.ensure(chat_id, shown=contact)
             return chat_id
-        if deny and cands:
-            denied_md5 = {messages.chat_md5(c) for c in deny}
-            cands = [c for c in cands
-                     if messages.chat_md5(c["username"]) not in denied_md5]
+        cands = [c for c in cands if self.scope.allows(c["username"])]
         if not cands:
             # 文案保持中立于入口：CLI 该提示 `contacts`、MCP 该提示 `list_contacts`，
             # 后缀由各自的适配层追加——本层不产生展示文案。
@@ -260,15 +281,14 @@ class ChatContext:
                            total=len(cands))
 
     def resolve_optional(self, contact: str | None, *,
-                         deny: frozenset[str] = frozenset()
-                         ) -> str | None | NeedConfirm:
+                         named_ok: bool = False) -> str | None | NeedConfirm:
         """可选 contact：`None` → None（不限会话）；空串 / 全空白报错（不是「不限」）；
         否则同 resolve（歧义给候选、未命中抛错）。
 
         「可选 contact」的用例共用，省得同一段判断在每处重写。
         """
         contact = norm_text("contact", contact)
-        return self.resolve(contact, deny=deny) if contact is not None else None
+        return self.resolve(contact, named_ok=named_ok) if contact is not None else None
 
     def drift(self) -> tuple[Degradation, ...]:
         """本次调用见过的降级（`Degradation` 元组——结果类型里装的是它，转成信封归入口层）。
@@ -327,21 +347,22 @@ def legacy_degraded(out_root: pathlib.Path, account: str | None, chat_md5s=None,
                         drift=False, effect=note),)
 
 
-def skipped_shards(readers: Iterable[reader.MessageReader]) -> list[str]:
-    """这些 reader 上被跳过的（解不开 / 读不了的）消息库的相对路径。`getattr`：测试里的 reader 桩只建模
-    各自用到的状态（同 `sync.run_sync`）。"""
-    return [rel for r in readers for rel, _exc in getattr(r, "skipped_shards", ())]
-
-
 def collect_degradations(rdr: reader.MessageReader) -> tuple[Degradation, ...]:
-    """从 reader 实例收集降级，按 `(capability, table)` 去重（spec §7）。
+    """从 reader 实例收集降级。`_source_notes` 用 getattr 取：测试里的 reader 桩只建模各自路径
+    用到的那部分状态（真实 reader 在 `__init__` 恒有）。"""
+    return degradations_of(rdr._drift, getattr(rdr, "_source_notes", ()))
+
+
+def degradations_of(drift: Iterable[errors.SchemaDrift],
+                    source_notes: Iterable[tuple[str, str]] = ()) -> tuple[Degradation, ...]:
+    """漂移与源级降级 → `Degradation`，按 `(capability, table)` 去重（spec §7）。
 
     `reader._record_drift`（T4）已经用同一把键去过重，所以在**今天的** reader 上这里
     是兜底：`_drift` 的类型是 list，「进来就是去重的」不是它对外保证的东西——将来多一个
     来源（或某条直接 append 的路径）带进重复，用户就会看到几十行一模一样的提示。
     """
     seen: dict[tuple[str, str], Degradation] = {}
-    for d in rdr._drift:
+    for d in drift:
         key = (d.capability, d.table)
         if key not in seen:
             seen[key] = Degradation(
@@ -349,11 +370,10 @@ def collect_degradations(rdr: reader.MessageReader) -> tuple[Degradation, ...]:
                 missing_columns=d.missing_columns,
                 effect=DEGRADE_EFFECT.get(d.capability, "部分功能降级"))
     # F2（T8 复审）：非漂移成因的源级降级（reader._source_notes）——`drift=False` 让
-    # CLI 不加「结构不符」后缀（成因是「读不出来」而不是「结构对不上」）。用 getattr
-    # 取：测试里的 reader 桩只建模各自路径用到的那部分状态（真实 reader 在 __init__ 恒有）。
+    # CLI 不加「结构不符」后缀（成因是「读不出来」而不是「结构对不上」）。
     # F7（T8 复验）：把**哪个库**烘进 effect——信封只带 {capability, effect}，不写进
     # effect 的话两个名字源都坏时 CLI/MCP 各看到两条逐字相同的说明，谁都不知道去修哪个。
-    for capability, db in getattr(rdr, "_source_notes", ()):
+    for capability, db in source_notes:
         key = (capability, db)
         if key not in seen:
             effect = DEGRADE_EFFECT.get(capability, "部分功能降级")
@@ -379,16 +399,17 @@ def _refresh_roster(ctx: ChatContext) -> None:
     照写、不记刷新时间（下次查询再刷，降级说明不会在 TTL 内静默）。
 
     `contact.db` 读不到（没 bootstrap、权限坏了）不该让检索也查不了——那是两条独立的
-    能力（spec §7）。这里吞掉 `AgentWeChatError` 与裸 `sqlite3.Error`：名册旧总比查不了好。
+    能力（spec §7）。这里吞掉 `AgentWeChatError`：名册旧总比查不了好。
 
-    为什么连裸 sqlite 错误一起吞：`roster()` 自己没有宽 except（spec §5：自家 bug 与库损坏
+    块内的裸 `sqlite3.Error` / `OSError` 由 `store.reading()` 翻成项目异常，一并吞掉。
+    为什么连 sqlite 错误一起吞：`roster()` 自己没有宽 except（spec §5：自家 bug 与库损坏
     都不该被吞成「名册为空」），于是**探测覆盖不到**的失败会原样穿到这里——`name2id` 变成
     `WITHOUT ROWID` 时 `JOIN ... ON n.rowid` 抛 `OperationalError`（`rowid` 是隐式列，
     `PRAGMA table_info` 不列它，声明覆盖不到），半拷贝的 WAL 抛 `DatabaseError`。安全网该
     落在「尽力而为」这句承诺所在的那一层。
     """
     try:
-        with store.open() as con:
+        with store.reading() as con:
             if not store.roster_is_stale(con, ctx.account, ROSTER_TTL):
                 return
             rows = ctx.reader.roster()
@@ -405,7 +426,7 @@ def _refresh_roster(ctx: ChatContext) -> None:
                 # `_record_drift` 去重不再追加，条数不变。
                 drifted = any(d.capability == "roster" for d in ctx.reader._drift)
                 store.replace_roster(con, ctx.account, rows, stamp=not drifted)
-    except (errors.AgentWeChatError, sqlite3.Error):
+    except errors.AgentWeChatError:
         pass
 
 

@@ -80,7 +80,7 @@ def test_core_never_raises_systemexit():
     import ast
 
     offenders: dict[str, int] = {}
-    for p in sorted(SRC.glob("*.py")):
+    for p in sorted(SRC.rglob("*.py")):
         hits = 0
         for node in ast.walk(ast.parse(p.read_text())):
             if isinstance(node, ast.Raise):
@@ -94,14 +94,14 @@ def test_core_never_raises_systemexit():
                         and isinstance(f.value, ast.Name) and f.value.id == "sys"):
                     hits += 1
         if hits:
-            offenders[p.name] = hits
+            offenders[str(p.relative_to(SRC))] = hits
     assert offenders == {"cli.py": 1}, f"SystemExit 只允许出现在 cli.main: {offenders}"
 
 
 def test_core_does_not_import_mcp_sdk():
     """硬约束：除适配层 mcp_server.py 外，core 不得 import MCP SDK。"""
     bad = []
-    for p in sorted(SRC.glob("*.py")):
+    for p in sorted(SRC.rglob("*.py")):
         if p.name == "mcp_server.py":
             continue
         if any(line.strip().startswith(("import mcp", "from mcp"))

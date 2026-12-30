@@ -44,6 +44,10 @@ SETTLE_SECONDS = 20.0
 MAX_CANDIDATES = 12
 
 _MIN_HEXDUMP_LINE = re.compile(r"\s*0x[0-9a-f]+:\s+((?:0x[0-9a-f]{2}\s*)+)$")
+# 出现这两种行之后断点不会再命中，而 lldb 自己不退出（继续等 stdin）。要求行尾换行：
+# 半行时原因还没写完。
+_PROCESS_EXITED = re.compile(r"^Process \d+ exited[^\n]*\n", re.M)
+_CAPTURE_OVER = re.compile(r"^(?:error: attach failed|Process \d+ exited)[^\n]*\n", re.M)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -113,7 +117,10 @@ def _read_capture(proc: subprocess.Popen, deadline: float,
     远超 `timeout`。`os.read` 有多少读多少，循环每次都回到 deadline 判断。
     （`text=True` 只是给调用方方便；这里绕开 TextIOWrapper 直接读 fd。）
 
-    lldb 提前退出（attach 失败、微信没重签名）时管道等不到 EOF——喂 stdin 的 `sleep` 还占着
+    attach 失败、或微信在捕获期间整个退出时，lldb 打印一行就停在那里等 stdin：读到这样的行
+    （`_CAPTURE_OVER`）就返回。同一批里的候选先交给 `on_hit`。
+
+    lldb 提前退出时管道等不到 EOF——喂 stdin 的 `sleep` 还占着
     stderr——所以读不到新数据时还要看进程是否已退出，退出了就立刻返回，不等满 deadline。
     """
     buf = ""
@@ -147,6 +154,8 @@ def _read_capture(proc: subprocess.Popen, deadline: float,
             last_hit = time.time()        # 校验是秒级的，不算进静默窗口
             if len(hits) >= MAX_CANDIDATES:
                 return hits, buf
+        if _CAPTURE_OVER.search(buf):
+            break
         if hits and time.time() - last_hit >= settle:
             break
     return hits, buf
@@ -186,7 +195,8 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT,
     调用方边收边校验，认出正确的就返回 True 提前收手。一个候选都没有就抛 CaptureError。"""
     if not shutil.which("lldb"):
         raise CaptureError("未检测到 lldb，请先: xcode-select --install")
-    pid = account.wechat_pid()
+    pids = account.wechat_pids()
+    pid = pids[0] if pids else None
     if not pid:
         raise CaptureError("未找到微信进程，请先启动微信")
 
@@ -272,8 +282,10 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT,
         except OSError:
             pass
 
+    if not hits and _PROCESS_EXITED.search(buf):
+        raise CaptureError("微信在捕获期间退出了——请在微信里「退出登录」再重新登录，不要退出整个 App。")
     if not hits and time.time() < deadline:
-        # `_read_capture` 没有候选时只在 lldb 已退出（或管道 EOF）时提前返回：这是 lldb 自己退了。
+        # `_read_capture` 没有候选时只在 attach 失败、lldb 已退出（或管道 EOF）时提前返回。
         # 只回显 lldb 的 error 行（attach 失败的原因），hexdump 片段不进消息。
         err = next((ln.strip() for ln in buf.splitlines() if ln.strip().startswith("error:")), "")
         raise CaptureError(f"lldb 在捕获完成前就退出了（多半是 attach 微信失败）{'：' + err if err else ''}。"
@@ -293,7 +305,14 @@ def bootstrap(timeout: int = DEFAULT_TIMEOUT,
     才落缓存，并在通过时停止捕获。进度经 progress 回调外发；本层不打印（用户可见输出归入口层）。
     """
     emit = progress or (lambda _ev: None)
+    # 数据目录不可用要在用户退出登录之前说，而不是口令验过、落缓存时才拒绝。只检查、不建目录：
+    # sudo 下中途放弃会留下 root 属主的目录
+    private.refuse_unsafe_home_location()
     account.invalidate()                # 取密钥前现探：账号判错会拿别的账号的库当校验对象
+    # 早于账号判定：几个微信各登录一个账号时判不出账号，但用户要做的是关掉多余的微信，不是登录
+    running = len(account.wechat_pids())
+    if running > 1:
+        raise CaptureError(f"同时开着 {running} 个微信，不知道该接哪一个；引导前只留要引导的那个")
     st = account.status()
     if not st.logged_in:
         raise CaptureError("无法确定当前登录账号，请先登录微信")

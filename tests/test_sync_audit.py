@@ -76,31 +76,31 @@ def test_audit_reaches_old_rows_over_several_runs(tmp_path, monkeypatch):
     编辑第 1 条 → 第 1 轮看 3-4、第 2 轮 5-6、第 3 轮绕回 0、第 4 轮才看 1-2。
     """
     wx, _ = _base(tmp_path, monkeypatch, _rows(6))
-    assert export.run_export(ACCT, audit_rows=2) == 6
+    assert export.run_export(ACCT, audit_rows=2).rows == 6
     with store.open() as con:
         assert _cursors(con) == {(SHARD, md5(FRIEND)): 2}
 
     build_shard(wx, ACCT, SHARD,
                 {FRIEND: [(1, 1, 1, T0 + 1, "改过的正文", 0)] + _rows(6)[1:]}, [FRIEND])
 
-    assert export.run_export(ACCT, audit_rows=2) == 0
+    assert export.run_export(ACCT, audit_rows=2).rows == 0
     with store.open() as con:
         assert _cursors(con)[(SHARD, md5(FRIEND))] == 4
         assert _content(con) == "第1版正文", "这一轮还没轮到它"
-    assert export.run_export(ACCT, audit_rows=2) == 0      # → 6
-    assert export.run_export(ACCT, audit_rows=2) == 0      # 空段 → 绕回 0
+    assert export.run_export(ACCT, audit_rows=2).rows == 0      # → 6
+    assert export.run_export(ACCT, audit_rows=2).rows == 0      # 空段 → 绕回 0
     with store.open() as con:
         assert _cursors(con)[(SHARD, md5(FRIEND))] == 0
-    assert export.run_export(ACCT, audit_rows=2) == 0      # 1-2：终于看见改写
+    assert export.run_export(ACCT, audit_rows=2).rows == 0      # 1-2：终于看见改写
     with store.open() as con:
         assert _content(con) == "改过的正文"
 
 
 def test_repeated_audit_is_idempotent(tmp_path, monkeypatch):
     _base(tmp_path, monkeypatch, _rows(3))
-    assert export.run_export(ACCT) == 3
+    assert export.run_export(ACCT).rows == 3
     for _ in range(3):
-        assert export.run_export(ACCT) == 0
+        assert export.run_export(ACCT).rows == 0
     with store.open() as con:
         assert con.execute("SELECT count(*) FROM messages").fetchone()[0] == 3
         assert con.execute("SELECT count(*) FROM pending_reembed").fetchone()[0] == 0, \
@@ -113,14 +113,14 @@ def test_same_local_id_in_two_shards_is_tracked_separately(tmp_path, monkeypatch
     wx, _ = _base(tmp_path, monkeypatch, [(1, 1, 1, T0 + 1, "分片零正文", 0)])
     build_shard(wx, ACCT, "message_1.db",
                 {FRIEND: [(1, 1, 1, T0 - 1, "分片一正文", 0)]}, [FRIEND])
-    assert export.run_export(ACCT, audit_rows=10) == 2
+    assert export.run_export(ACCT, audit_rows=10).rows == 2
 
     # 两个分片里同名 local_id 各自改写
     build_shard(wx, ACCT, SHARD,
                 {FRIEND: [(1, 1, 1, T0 + 1, "分片零改后", 0)]}, [FRIEND])
     build_shard(wx, ACCT, "message_1.db",
                 {FRIEND: [(1, 1, 1, T0 - 1, "分片一改后", 0)]}, [FRIEND])
-    assert export.run_export(ACCT, audit_rows=10) == 0
+    assert export.run_export(ACCT, audit_rows=10).rows == 0
     with store.open() as con:
         got = dict(con.execute(
             "SELECT shard, content FROM messages WHERE account=?", (ACCT,)).fetchall())
@@ -131,14 +131,14 @@ def test_same_local_id_in_two_shards_is_tracked_separately(tmp_path, monkeypatch
 
 def test_purged_chat_is_not_resurrected_by_the_audit(tmp_path, monkeypatch):
     wx, _ = _base(tmp_path, monkeypatch, _rows(3))
-    assert export.run_export(ACCT) == 3
+    assert export.run_export(ACCT).rows == 3
     purge.execute_chat(purge.plan_chat(
         [{"account": ACCT, "chat_id": FRIEND, "chat_md5": md5(FRIEND)}]))
 
     # 源库改写 + 重扫：墓碑必须挡住，且不投递重嵌
     build_shard(wx, ACCT, SHARD,
                 {FRIEND: [(1, 1, 1, T0 + 1, "复活尝试", 0)] + _rows(3)[1:]}, [FRIEND])
-    assert export.run_export(ACCT) == 0
+    assert export.run_export(ACCT).rows == 0
     with store.open() as con:
         assert con.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
         assert exclusions.count(con) == 3
@@ -150,7 +150,7 @@ def test_purged_chat_is_not_resurrected_by_the_audit(tmp_path, monkeypatch):
 def test_audit_repairs_a_degraded_chat_id(tmp_path, monkeypatch):
     """先按 `md5:<hex>` 落库，等联系人名册补上后，回看把它改成真名。"""
     wx, _ = _base(tmp_path, monkeypatch, [(1, 1, 1, T0 + 1, "正文", 0)], friend_known=False)
-    assert export.run_export(ACCT) == 1
+    assert export.run_export(ACCT).rows == 1
     with store.open() as con:
         assert con.execute("SELECT chat_id FROM messages WHERE msg_key=?",
                            (_key(),)).fetchone()[0] == messages.degraded_chat_id(md5(FRIEND))
@@ -166,7 +166,7 @@ def test_audit_repairs_a_degraded_chat_id(tmp_path, monkeypatch):
     })
     build_shard(wx, ACCT, SHARD, {FRIEND: [(1, 1, 1, T0 + 1, "正文", 0)]}, [FRIEND])
 
-    assert export.run_export(ACCT) == 0
+    assert export.run_export(ACCT).rows == 0
     with store.open() as con:
         assert con.execute("SELECT chat_id FROM messages WHERE msg_key=?",
                            (_key(),)).fetchone()[0] == FRIEND
@@ -236,7 +236,7 @@ def test_missing_shard_is_eviction_not_deletion(tmp_path, monkeypatch):
     wx, _ = _base(tmp_path, monkeypatch, [(1, 1, 1, T0 + 1, "分片零", 0)])
     build_shard(wx, ACCT, "message_1.db",
                 {FRIEND: [(1, 1, 1, T0 - 1, "分片一", 0)]}, [FRIEND])
-    assert export.run_export(ACCT, audit_rows=10) == 2
+    assert export.run_export(ACCT, audit_rows=10).rows == 2
 
     bad = wx / ACCT / "db_storage" / "message" / "message_1.db"
     for suf in ("", "-wal", "-shm"):
@@ -263,7 +263,7 @@ def test_unreadable_shard_is_skipped_and_leaves_its_cursor_alone(tmp_path, monke
     wx, _ = _base(tmp_path, monkeypatch, [(1, 1, 1, T0 + 1, "分片零", 0)])
     build_shard(wx, ACCT, "message_1.db",
                 {FRIEND: [(1, 1, 1, T0 - 1, "分片一", 0)]}, [FRIEND])
-    assert export.run_export(ACCT, audit_rows=10) == 2
+    assert export.run_export(ACCT, audit_rows=10).rows == 2
     with store.open() as con:
         before_cursors = _cursors(con)
 
@@ -274,9 +274,9 @@ def test_unreadable_shard_is_skipped_and_leaves_its_cursor_alone(tmp_path, monke
         pathlib.Path(str(bad) + suf).unlink(missing_ok=True)
     bad.write_bytes(b"not a database")
 
-    seen = []
-    assert export.run_export(ACCT, audit_rows=10, on_reader=seen.append) == 0
-    assert [rel for rel, _ in seen[0].skipped_shards] == ["message/message_1.db"]
+    res = export.run_export(ACCT, audit_rows=10)
+    assert res.rows == 0
+    assert [rel for rel, _ in res.skipped_shards] == ["message/message_1.db"]
     with store.open() as con:
         after = _cursors(con)
         assert {k: v for k, v in after.items() if k[0] == "message_1.db"} == \
@@ -289,7 +289,7 @@ def test_unreadable_shard_is_skipped_and_leaves_its_cursor_alone(tmp_path, monke
 def test_a_locked_index_leaves_cursors_unadvanced(tmp_path, monkeypatch):
     """数据库锁：写不进去时导出失败、游标不动，锁释放后重跑即可恢复。"""
     wx, _ = _base(tmp_path, monkeypatch, _rows(3))
-    assert export.run_export(ACCT, audit_rows=10) == 3
+    assert export.run_export(ACCT, audit_rows=10).rows == 3
     with store.open() as con:
         before = _cursors(con)
 
@@ -308,7 +308,7 @@ def test_a_locked_index_leaves_cursors_unadvanced(tmp_path, monkeypatch):
     with store.open() as con:
         assert _cursors(con) == before
         assert _content(con) == "第1版正文", "写不进去就没有半截数据"
-    assert export.run_export(ACCT, audit_rows=10) == 0
+    assert export.run_export(ACCT, audit_rows=10).rows == 0
     with store.open() as con:
         assert _content(con) == "锁期间改写", "锁释放后重跑就能续上"
 
@@ -320,7 +320,7 @@ def test_cursor_is_not_saved_when_the_write_is_not_committed(tmp_path, monkeypat
     （单行夹具里游标恒为 0，写过没写过都一样——那种断言是空转）。
     """
     wx, _ = _base(tmp_path, monkeypatch, _rows(5))
-    assert export.run_export(ACCT, audit_rows=2) == 5
+    assert export.run_export(ACCT, audit_rows=2).rows == 5
     with store.open() as con:
         assert _cursors(con)[(SHARD, md5(FRIEND))] == 2
     # 改写第 3 条（下一段 3-4 才会看到它）
@@ -341,7 +341,7 @@ def test_cursor_is_not_saved_when_the_write_is_not_committed(tmp_path, monkeypat
         assert _cursors(con)[(SHARD, md5(FRIEND))] == 2, "游标没被这次失败的写入改动"
 
     monkeypatch.setattr(store, "save_audit_cursors", real)
-    assert export.run_export(ACCT, audit_rows=2) == 0      # 重看同一段，幂等
+    assert export.run_export(ACCT, audit_rows=2).rows == 0      # 重看同一段，幂等
     with store.open() as con:
         assert _content(con, 3) == "第三版正文"
         assert _cursors(con)[(SHARD, md5(FRIEND))] == 4
@@ -355,7 +355,7 @@ def test_full_skips_the_audit_and_account_full_clears_cursors(tmp_path, monkeypa
     账号级 full 同时把游标清零（下一轮增量从 0 重新走）；单会话 full 不动游标。
     """
     wx, _ = _base(tmp_path, monkeypatch, _rows(5))
-    assert export.run_export(ACCT, audit_rows=2) == 5
+    assert export.run_export(ACCT, audit_rows=2).rows == 5
     with store.open() as con:
         assert _cursors(con)[(SHARD, md5(FRIEND))] == 2
 
@@ -363,13 +363,13 @@ def test_full_skips_the_audit_and_account_full_clears_cursors(tmp_path, monkeypa
     build_shard(wx, ACCT, SHARD,
                 {FRIEND: [(1, 1, 1, T0 + 1, "full 改后", 0)] + _rows(5)[1:]}, [FRIEND])
     # 第八轮起返回「真正新插入的行数」：全量重扫已在库里的 5 行，一行都不新
-    assert export.run_export(ACCT, full=True, chat_id=FRIEND, audit_rows=2) == 0
+    assert export.run_export(ACCT, full=True, chat_id=FRIEND, audit_rows=2).rows == 0
     with store.open() as con:
         assert _content(con) == "full 改后"
         assert _cursors(con)[(SHARD, md5(FRIEND))] == 2, "单会话 full 不动游标"
 
     # 账号级 full：游标清零（同样一行都不新）
-    assert export.run_export(ACCT, full=True, audit_rows=2) == 0
+    assert export.run_export(ACCT, full=True, audit_rows=2).rows == 0
     with store.open() as con:
         assert _cursors(con) == {}
 

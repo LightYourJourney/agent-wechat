@@ -82,7 +82,7 @@ def test_search_clamps_non_positive_limit(env, monkeypatch):
         pass
     for n in (-1, 0):
         cli.cmd_search(SimpleNamespace(account=None, contact=None, query="会议", n=n))
-        assert seen["limit"] == 1, f"-n {n} 未被夹到 1"
+        assert seen["limit"] == 2, f"-n {n} 未被夹到 1（外加一条探「后面还有没有」）"
 
 
 def test_search_renders_self_as_me(env, capsys):
@@ -98,6 +98,48 @@ def test_search_renders_self_as_me(env, capsys):
                                           query="一起吃饭", n=10)) == 0
     assert capsys.readouterr().out == (
         f"mode=fts total=1\n  [{T0}] {FRIEND} 我: 今晚一起吃饭吗\n")
+
+
+def test_cut_message_text_ends_with_an_ellipsis(monkeypatch, capsys):
+    """正文被截短时要看得出来：不带标记的话，半句话会被当成对方说完了的一整句。"""
+    from agent_wechat import usecases
+
+    def body(n: int) -> str:
+        return "长" * n
+
+    def hit(n: int) -> dict:
+        return {"ts": T0, "chat_id": FRIEND, "is_self": 1, "sender_name": None, "sender_id": None,
+                "sender": "我", "content": body(n), "distance": 0.1}
+
+    monkeypatch.setattr(usecases, "recent_messages", lambda *a, **k: SimpleNamespace(
+        messages=[SimpleNamespace(ts=T0, is_self=1, content=body(n), media_hint=None)
+                  for n in (200, 201)], degraded=()))
+    for name in ("search_history", "semantic_search"):
+        monkeypatch.setattr(usecases, name, lambda *a, **k: {
+            "mode": "x", "total": 2, "hits": [hit(120), hit(121)], "degraded": []})
+    for run, limit in (
+            (lambda: cli.cmd_recent(SimpleNamespace(account=None, contact="张三", n=2)), 200),
+            (lambda: cli.cmd_search(SimpleNamespace(account=None, contact=None, query="长", n=2)), 120),
+            (lambda: cli.cmd_semantic(SimpleNamespace(account=None, contact=None, query="长", n=2,
+                                                      max_distance=None)), 120)):
+        assert run() == 0
+        whole, cut = [ln for ln in capsys.readouterr().out.splitlines() if "长" in ln]
+        assert whole.count("长") == cut.count("长") == limit
+        assert "…" not in whole and body(limit) + "…" in cut
+
+
+def test_contacts_says_when_the_list_is_cut(monkeypatch, capsys):
+    from agent_wechat import usecases
+    people = [{"username": f"user_{i:03d}", "kind": "contact", "display": f"同事{i}"} for i in range(201)]
+    monkeypatch.setattr(usecases, "contacts", lambda limit=200, **k: people[:limit])
+    args = SimpleNamespace(query="同事", account=None)
+    assert cli.cmd_contacts(args) == 0
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 200 and "200" in err and "更具体" in err
+    people.pop()
+    assert cli.cmd_contacts(args) == 0
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 200 and err == "", "刚好 200 个不算截断"
 
 
 # ---------- C1：统一错误契约（core 抛项目异常，CLI 翻转成 stderr + 退出码 1） ----------
@@ -189,6 +231,7 @@ def test_cmd_bootstrap_renders_the_ownership_warning(monkeypatch, capsys):
     """
     from types import SimpleNamespace
 
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (999,))
     monkeypatch.setattr(
         bootstrap.account, "status",
         lambda: SimpleNamespace(logged_in=True, current="wxid_testacct01_ab12", pid=999))
@@ -207,6 +250,7 @@ def test_cmd_bootstrap_renders_the_ownership_warning(monkeypatch, capsys):
 
 def test_cmd_bootstrap_output_is_verbatim(monkeypatch, capsys):
     """跑真实 bootstrap 编排（仅桩掉账号/捕获/校验/落盘），断言 CLI 的完整 stdout。"""
+    monkeypatch.setattr(bootstrap.account, "wechat_pids", lambda: (999,))
     monkeypatch.setattr(
         bootstrap.account, "status",
         lambda: SimpleNamespace(logged_in=True, current="wxid_testacct01_ab12", pid=999))
@@ -418,9 +462,9 @@ def test_render_plan_shows_tree_size_for_directory(tmp_path, monkeypatch, capsys
     """目录行必须显示**整树**体积，不能是 inode 自身大小。
 
     这条此前是反过来的（要求目录行印「—」占位）：当时 `PlanItem.size` 对目录取
-    `lstat().st_size`，与 execute 汇总行的 `_tree_size` 差好几个数量级，渲染器只好回避。
+    `lstat().st_size`，与 execute 汇总行的 `destroy.tree_size` 差好几个数量级，渲染器只好回避。
     回避的代价是**最大的一项看不到体积**——media/ 有 10 GB，在那张用户据以说 --yes 的表上
-    看起来无事发生。修法挪到了源头：`_item` 对目录走 `_tree_size`，两处同源，渲染器不必再藏。
+    看起来无事发生。修法挪到了源头：`_item` 对目录走 `destroy.tree_size`，两处同源，渲染器不必再藏。
     """
     home = _isolate(tmp_path, monkeypatch)
     (home / "tmp").mkdir()
@@ -453,16 +497,16 @@ def test_purge_dry_run_spells_out_the_unrebuildable_exclusion_count(tmp_path, mo
         cli.main(["purge", "--index"])            # 不加 --yes
     assert ei.value.code == 0
     out = capsys.readouterr().out
-    # 判据是「条排除随之失效」这句**失效声明**，不是「不可重建」四个字：01-A 之后 `--index` 的预览
+    # 判据是「个会话的排除随之失效」这句**失效声明**，不是「不可重建」四个字：01-A 之后 `--index` 的预览
     # 会列出 index.db 里不可重建的人工记录，并说明排除清单不可重建但 `--index` 不动它。
-    assert "条排除随之失效" not in out, f"清单活过索引重建，--index 不许说它失效：{out!r}"
+    assert "个会话的排除随之失效" not in out, f"清单活过索引重建，--index 不许说它失效：{out!r}"
     assert "`purge --index` 不动它" in out
 
     with pytest.raises(SystemExit) as ei:
         cli.main(["purge", "--all"])              # 不加 --yes
     assert ei.value.code == 0
     out = capsys.readouterr().out
-    assert "不可重建：3 条排除随之失效，被删内容下次导出会回来" in out, \
+    assert "不可重建：3 条、1 个会话的排除随之失效，被删内容下次导出会回来" in out, \
         f"计划表必须给出条数（它是不可重建的那一项）：{out!r}"
     assert exclusions.path().exists(), "dry-run 一个字节都不该动"
     with exclusions.standalone() as con:
@@ -483,13 +527,13 @@ def test_purge_dry_run_spells_out_the_unrebuildable_exclusion_count(tmp_path, mo
 def test_exclusion_count_keeps_the_missing_file_sentinel(tmp_path, monkeypatch):
     """`_exclusion_count` 的四态各是各的，**不许合并**（那是 M-6 契约的下半截）。
 
-    `(None, None)`（文件不在）与 `(0, None)`（清单在、0 条）在下游**不同义**：`--index`
+    `(None, None)`（文件不在）与 `((0, 0), None)`（清单在、0 条）在下游**不同义**：`--index`
     执行末尾那句「排除清单保留：N 条」判的是 `ex_count is not None`——哨兵丢了，就会对着
     一份**不存在**的清单说「保留 0 条、重建索引后仍生效」。
 
     **这条的判别性**：`_exclusion_count` 现在走 `exclusions.standalone()`，而它对缺失文件
     给的是内存空表（读出来 0 条）。删掉那句存在性检查，第一格就从 `(None, None)` 变成
-    `(0, None)`——本条的第一次断言即红（复审实测：删掉后 test_cli + test_purge +
+    `((0, 0), None)`——本条的第一次断言即红（复审实测：删掉后 test_cli + test_purge +
     test_exclusions 共 190 条全绿，只有本条会红）。
     """
     home = _isolate(tmp_path, monkeypatch)
@@ -499,13 +543,13 @@ def test_exclusion_count_keeps_the_missing_file_sentinel(tmp_path, monkeypatch):
 
     with store.open():                       # 空清单：文件已建出来（schema 在、0 行）
         pass
-    assert cli._exclusion_count() == (0, None), "空清单就是 0 条，与「没清单」是两回事"
+    assert cli._exclusion_count() == ((0, 0), None), "空清单就是 0 条，与「没清单」是两回事"
 
     md5 = messages.chat_md5("victim")
     with store.open() as con:
         exclusions.add(con, [(f"acct|{md5}|message_0.db|{n}", "acct", md5) for n in range(3)])
         con.commit()
-    assert cli._exclusion_count() == (3, None)
+    assert cli._exclusion_count() == ((3, 1), None)
 
     (home / "exclusions.db").write_bytes(b"not a database at all")
     count, err = cli._exclusion_count()
@@ -513,7 +557,7 @@ def test_exclusion_count_keeps_the_missing_file_sentinel(tmp_path, monkeypatch):
 
 
 def test_the_unrebuildable_line_goes_by_the_flag_not_by_the_path(capsys):
-    """「不可重建：N 条排除随之失效」那句的判据是 `Artifact.unrebuildable` 这个**标志**，
+    """「不可重建：N 条、M 个会话的排除随之失效」那句的判据是 `Artifact.unrebuildable` 这个**标志**，
     不是「路径等于排除清单」——所以这条用的是个**假产物**：路径故意不是
     `exclusions.path()`，照样要印。
 
@@ -528,9 +572,9 @@ def test_the_unrebuildable_line_goes_by_the_flag_not_by_the_path(capsys):
     # 这条就退化成「怎么改都绿」的假护栏。
     assert fake.path != exclusions.path()
     plan = purge.PurgePlan(True, (purge.PlanItem(fake, False, 0, False),), ())
-    cli._render_plan(plan, 7, None)
+    cli._render_plan(plan, (7, 2), None)
     out = capsys.readouterr().out
-    assert "不可重建：7 条排除随之失效" in out, f"判据必须是 unrebuildable 标志：{out!r}"
+    assert "不可重建：7 条、2 个会话的排除随之失效" in out, f"判据必须是 unrebuildable 标志：{out!r}"
 
 
 def test_purge_all_dry_run_renders_loose_rows(tmp_path, monkeypatch, capsys):
@@ -634,6 +678,16 @@ def test_purge_all_refuses_on_empty_home_env(tmp_path, monkeypatch, capsys):
     assert ei.value.code == 1
     err = capsys.readouterr().err
     assert "相对路径" in err and "Traceback" not in err
+
+
+def test_bare_purge_lists_each_scope_once(capsys):
+    """范围名从产物表来，一个范围好几样产物：报用法错时每个开关只列一次。"""
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["purge"])
+    assert ei.value.code == 2
+    flags = capsys.readouterr().err.split("必须指定至少一个范围：")[1].split()
+    flags = [f for f in flags if f != "/"]
+    assert len(flags) == len(set(flags)) and {"--keys", "--index", "--media", "--all"} <= set(flags)
 
 
 def test_purge_dry_run_refuses_symlink_loop_without_traceback(tmp_path, monkeypatch, capsys):
@@ -765,7 +819,7 @@ def test_purge_all_scopeless_artifacts_are_full_rows(tmp_path, monkeypatch, caps
              for name in ("models", "tasks.json", "leaked.db")}
     assert "重新下载" in lines["models"], "models 行必须带重建代价——loose 行时代这一列是空的"
     assert "否" in lines["models"], "models 是公开模型资产，敏感度列应为「否」"
-    assert "否" in lines["tasks.json"], "tasks.json 不敏感，敏感度列应为「否」"
+    assert "敏感" in lines["tasks.json"], "任务记录里有导出过的会话 id，不能标成「否」"
     # 反断言：它们不得再作为「不属于任何已知产物」的散落行出现——那读起来是「没人认识的野
     # 文件」，而 models/ 恰恰是向量模型的落点（删了要重新下载）。
     assert "不属于任何已知产物" not in lines["models"]
@@ -1666,18 +1720,17 @@ def test_purge_chat_without_a_value_exits_2(tmp_path, monkeypatch, capsys):
 
 
 def test_chat_table_keys_match_store_chat_row_counts(tmp_path, monkeypatch):
-    """`cli._CHAT_TABLES` 与 `store.chat_row_counts` 的键集是**两处手抄**的。
+    """渲染表与计数共用 `chat_copies.LABELS`：计数的键与顺序必须就是它。
 
-    读回那一侧是静默的 `e.counts.get(key, 0)`：键集一旦漂移（改了一处、漏了另一处），
-    渲染会对着 12,345 行印 **0 条**——一门专门用来回答「删掉了什么」的命令，印出来的
-    是最坏的那种假象。不引入新类型（那是判断题），把两处钉在一起就够。
+    读回那一侧是静默的 `e.counts.get(key, 0)`：键集一旦对不上，渲染会对着 12,345 行印
+    **0 条**——一门专门用来回答「删掉了什么」的命令，印出来的是最坏的那种假象。
     """
     _isolate(tmp_path, monkeypatch)
+    from agent_wechat import chat_copies
     with store.open() as con:
-        counts = store.chat_row_counts(con, "a", "victim")
-    assert {k for k, _, _ in cli._CHAT_TABLES} == set(counts), (
-        f"键集漂移：渲染表 {sorted(k for k, _, _ in cli._CHAT_TABLES)} "
-        f"vs store {sorted(counts)}")
+        for only_excluded in (False, True):
+            counts = store.chat_row_counts(con, "a", "victim", only_excluded=only_excluded)
+            assert list(counts) == list(chat_copies.LABELS)
 
 
 def test_purge_undo_needs_the_chat_flag(tmp_path, monkeypatch, capsys):
@@ -1801,21 +1854,26 @@ def test_purge_chat_plan_lists_each_accounts_export_dir_once_with_its_own_size(
     assert out.count("1.2 MB") == 2 and "2.4 MB" not in out, "每个账号目录各算各的体积"
 
 
-def test_purge_chat_reports_an_undeletable_export_dir_and_exits_1(tmp_path, monkeypatch, capsys):
-    """`ChatReport.export_removed == False` 是「删了但没删掉」的**唯一**信号，
-    必须被用户看见、并因此退 1——Task 6 的安全论证依赖这条通道存在。
-
-    形状取**悬空符号链接**（裁决有意保留的那个不对称）：计划侧走 `exists()` 说「不存在」，
-    而 execute 的 re-check 与 verify 走不跟随链接的判据 → False + 残留。
-    """
+@pytest.fixture
+def undeletable_export(tmp_path, monkeypatch):
+    """`victim` 的导出目录删不掉：目录不可写，里面的文件 unlink 不了。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受 chmod 500 限制")
     home = _isolate(tmp_path, monkeypatch)
     from agent_wechat import messages
-    md5 = messages.md5_of("victim")
-    media = acct_root(home / "media", "a")
-    media.mkdir(parents=True)
-    link = media / md5
-    link.symlink_to(media / "早就没有了")
+    d = acct_root(home / "media", "a") / messages.md5_of("victim")
+    d.mkdir(parents=True)
+    (d / "index.html").write_text("导出物")
     (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
+    d.chmod(0o500)
+    yield d
+    d.chmod(0o700)
+
+
+def test_purge_chat_reports_an_undeletable_export_dir_and_exits_1(undeletable_export, tmp_path,
+                                                                  monkeypatch, capsys):
+    """`ChatReport.export_removed == False` 是「删了但没删掉」的**唯一**信号，
+    必须被用户看见、并因此退 1——Task 6 的安全论证依赖这条通道存在。"""
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1)])
     _contact_tree(tmp_path, monkeypatch, "victim")
@@ -1824,11 +1882,7 @@ def test_purge_chat_reports_an_undeletable_export_dir_and_exits_1(tmp_path, monk
     assert ei.value.code == 1, "导出物没删掉就必须退 1"
     out = capsys.readouterr().out
     assert "导出物" in out and "未能删除" in out, "「删了但没删掉」必须在报告里说出来"
-    assert str(link) in out, "核查那行要点名残留的是哪个目录"
-    # 计划侧那个**有意保留的不对称**（裁决要的）：它走 `exists()`，问的是「有没有内容可删」，
-    # 悬空链接答「没有」——所以计划表说「不存在」，而 execute 报失败、核查列残留。
-    # 谁要是把 plan 侧也改成不跟随链接的判据，这行会红。
-    assert "（不存在）" in out and "—" in out
+    assert f"导出目录仍在：{undeletable_export}" in out, "核查那行要点名残留的是哪个目录"
 
 
 def test_purge_chat_refuses_an_escaping_link_before_deleting_anything(
@@ -1837,7 +1891,7 @@ def test_purge_chat_refuses_an_escaping_link_before_deleting_anything(
 
     不拒的后果是 false-clean：`rmtree` 把链接当普通条目 unlink、**目标明文原封不动**，
     而运行报「导出物已删除」、核查也报干净——用户以为外面那份没了，它还在。
-    判据与具名范围的目录型产物同源（`_tree_entries` + `_escapes_home`）。
+    判据与具名范围的目录型产物同源（`destroy` 的整树扫描与逃逸判据）。
 
     **判别性**：摘掉 `execute_chat` 开头那道闸门，这条当场红——删除会照常跑完
     （messages 归零、墓碑落库、导出目录消失），只剩树外那份文件还在。
@@ -1899,7 +1953,8 @@ def test_purge_chat_puts_the_link_count_before_redaction_can_hide_it(
     assert "3 处" in err, f"被 300 字上限剪掉之前，必须先说清有几处：{err!r}"
 
 
-def test_purge_chat_exits_1_even_when_the_check_says_clean(tmp_path, monkeypatch, capsys):
+def test_purge_chat_exits_1_even_when_the_check_says_clean(undeletable_export, tmp_path,
+                                                           monkeypatch, capsys):
     """报告侧那一句**自己**也是退出码的判据（注入式判据，不是真夹具）。
 
     今天 `export_removed == False` 必然伴随核查侧的残留，所以「只信核查」的写法也能过——
@@ -1907,22 +1962,43 @@ def test_purge_chat_exits_1_even_when_the_check_says_clean(tmp_path, monkeypatch
     本特性反复修过的地方。把核查换成一份干净的桩，报告侧那一句就成了唯一的判据：
     摘掉 `all(r.export_removed ...)`，这条必红。
     """
-    home = _isolate(tmp_path, monkeypatch)
-    from agent_wechat import messages, purge
-    md5 = messages.md5_of("victim")
-    media = acct_root(home / "media", "a")
-    media.mkdir(parents=True)
-    (media / md5).symlink_to(media / "早就没有了")
-    (home / "passphrase.json").write_text("{}")     # 已有数据目录的文件型标记（新闸门）
+    from agent_wechat import purge
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1)])
     _contact_tree(tmp_path, monkeypatch, "victim")
     monkeypatch.setattr(purge, "verify_chat",
-                        lambda plan: purge.ChatResidue((), 1, 1, ()))
+                        lambda plan: purge.ChatResidue((), 1, 1, (), destroyed_at=1))
     with pytest.raises(SystemExit) as ei:
         cli.main(["purge", "--chat", "小李", "--account", ACCT, "--all-accounts", "--yes"])
     assert ei.value.code == 1, "报告说导出物没删掉，就不能退 0"
     assert "未能删除" in capsys.readouterr().out
+
+
+def test_purge_chat_checks_the_result_before_letting_writers_back_in(tmp_path, monkeypatch, capsys):
+    """执行完就放开占位的话，等在外面的同步抢在核查之前跑完，会把这个会话的水位线与回看游标写回来，
+    核查就把它们报成没删掉的残留、退 1。"""
+    _isolate(tmp_path, monkeypatch)
+    from agent_wechat import purge, tasks
+    with store.open() as con:
+        store.upsert_batch(con, [_chat_row(1)])
+    _contact_tree(tmp_path, monkeypatch, "victim")
+    let_in = []
+    real = purge.verify_chat
+
+    def verify(plan):
+        try:
+            with tasks.claim("sync"):
+                let_in.append(True)
+        except errors.AgentWeChatError:
+            let_in.append(False)
+        return real(plan)
+
+    monkeypatch.setattr(purge, "verify_chat", verify)
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["purge", "--chat", "小李", "--account", ACCT, "--all-accounts", "--yes"])
+    assert (ei.value.code, let_in) == (0, [False])
+    with tasks.claim("sync"):                  # 命令结束后照常放行
+        pass
 
 
 def test_purge_excluded_and_undo_do_not_recreate_the_index(tmp_path, monkeypatch, capsys):
@@ -1963,7 +2039,7 @@ def test_purge_chat_without_an_index_does_not_rebuild_it(tmp_path, monkeypatch, 
     from agent_wechat import exclusions, messages
     md5 = messages.md5_of("victim")
     with store.open() as con:
-        exclusions.add(con, [(f"a|{md5}|message_0.db|1", "a", md5)])
+        exclusions.add(con, [(f"{ACCT}|{md5}|message_0.db|1", ACCT, md5)])
     (home / "index.db").unlink()                   # 模拟 purge --index
     _contact_tree(tmp_path, monkeypatch, "victim")
     with pytest.raises(SystemExit) as ei:
@@ -1981,7 +2057,7 @@ def test_purge_chat_without_an_index_names_the_leftover_export(tmp_path, monkeyp
 
     不说这句，用户会把「没有活消息可删」读成「这个会话在本工具里什么都不剩了」——而那份
     解密后的图/视频/语音（外加双击就能打开的 HTML）还摊在盘上，且本命令这一支一个字节
-    都不会动它。判据走 `purge.name_there`（不跟随符号链接）：这里用**悬空符号链接**钉住
+    都不会动它。判据走 `destroy.name_there`（不跟随符号链接）：这里用**悬空符号链接**钉住
     这一点——`exists()` 会说「不在」，而那个名字确实还在。
     """
     home = _isolate(tmp_path, monkeypatch)
@@ -1998,7 +2074,8 @@ def test_purge_chat_without_an_index_names_the_leftover_export(tmp_path, monkeyp
     # `--yes` 而导出物原封不动：退 1（全量审查修正，此前断言的 0 正是那个缺陷）
     assert ei.value.code == 1
     err = capsys.readouterr().err
-    assert "索引库不在" in err and "--undo" in err
+    assert "索引库不在" in err and "没有活消息可删。" in err
+    assert "已记下" not in err, f"什么都没做，不许说已记下：{err!r}"
     assert "导出物仍在盘上" in err, f"盘上那份导出物必须点名：{err!r}"
     assert str(media / md5) in err
     assert not (home / "index.db").exists(), "删除路线不许把刚删掉的索引建回来"
@@ -2071,7 +2148,8 @@ def test_purge_chat_targets_derives_the_md5_of_a_degraded_chat_id(tmp_path, monk
     _contact_tree(tmp_path, monkeypatch, "md5:aaaa")
     targets = usecases.purge_chat_targets("小李", account=ACCT, all_accounts=True)
     assert [(t["account"], t["chat_id"]) for t in targets] == [
-        ("a", "md5:aaaa"), ("b", "md5:aaaa")], "账号 a 只能经墓碑支命中"
+        ("a", "md5:aaaa"), ("b", "md5:aaaa"), (ACCT, "md5:aaaa")], \
+        "账号 a 只能经墓碑支命中；被选账号总在"
     assert "chat_md5" not in targets[0], "EA-092：返回不含 chat_md5（消费者自行派生）"
     assert messages.md5_of("md5:aaaa") != "aaaa", "前提：走 md5_of 会得到另一个值"
 
@@ -2087,13 +2165,14 @@ def test_purge_chat_targets_are_scoped_to_one_account_unless_all_accounts_is_ask
     _isolate(tmp_path, monkeypatch)
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1), _chat_row(1, account="b"),
-                                 _chat_row(1, chat_id="别的会话")])
+                                 _chat_row(1, chat_id="别的会话", account="c")])
     _contact_tree(tmp_path, monkeypatch, "victim")
     one = usecases.purge_chat_targets("小李", account=ACCT)
     assert [t["account"] for t in one] == [ACCT], "缺省只清被选的账号"
     assert one[0]["other_accounts"] == ("a", "b"), "范围之外的账号只提示、不进计划"
     allacc = usecases.purge_chat_targets("小李", account=ACCT, all_accounts=True)
-    assert [t["account"] for t in allacc] == ["a", "b"], "别的会话的账号不该进来"
+    assert [t["account"] for t in allacc] == ["a", "b", ACCT], \
+        "持有该会话的账号，加上被选账号；只持有别的会话的不该进来"
     assert allacc[0]["other_accounts"] == ()
 
 
@@ -2164,7 +2243,7 @@ def test_purge_chat_turns_a_broken_index_into_one_line(tmp_path, monkeypatch, ca
 
 
 def test_export_wires_the_skipped_note_to_stderr(env, capsys):
-    """`on_skipped` 的 CLI 接线，三处之一：被排除清单挡下的行走 stderr。
+    """跳过行数的 CLI 接线，三处之一：被排除清单挡下的行走 stderr。
 
     先真实导出落库，再把其中 5 条的 msg_key 写进排除清单；`--full` 重扫时这 5 行被拦下。"""
     from agent_wechat import exclusions, export
@@ -2349,8 +2428,8 @@ def test_the_plaintext_watcher_does_catch_a_write_then_chmod_regression(tmp_path
 
 
 def test_core_index_hints_name_no_entry_specific_commands():
-    """F4（复审补强）：`usecases` 里的 IndexUnavailable hint 只给**中立动作**，
-    命令名由适配层追加——把任一条改回 `export_full_history`，本用例必红。
+    """F4（复审补强）：读索引失败的 hint 只给**中立动作**，命令名由适配层追加——
+    把任一条改回 `export_full_history`，本用例必红。
 
     （为什么不用端到端：今天没有 CLI 入口会真抛这条——`search`/`chat index` 在缺表时
     走 EA-013/EA-033 的降级返回 0；等 T6 修好 EA-013 后可把这条升级成端到端。）
@@ -2360,20 +2439,20 @@ def test_core_index_hints_name_no_entry_specific_commands():
     from agent_wechat import usecases
 
     # `usecases` 2026-11-21 拆成包：`getsource` 只读得到一个 `__init__.py`，得扫整个目录。
-    src = "\n".join(p.read_text(encoding="utf-8")
-                     for p in sorted(pathlib.Path(usecases.__file__).parent.glob("*.py")))
-    hints = re.findall(r'"索引库可能损坏；[^"]*"', src)
-    # Phase 06 把原先四处手写的构造收进 `_core.index_unavailable`：现在只有这一条字面量
-    assert len(hints) == 1, f"核心 hint 应只剩 `_core.index_unavailable` 一条，实际 {len(hints)}"
+    files = [*sorted(pathlib.Path(usecases.__file__).parent.glob("*.py")),
+             pathlib.Path(store.__file__)]
+    src = "\n".join(p.read_text(encoding="utf-8") for p in files)
+    hints = re.findall(r'"索引库可能损坏[^"]*"', src)
+    # 这句话只在 `store.index_unavailable` 一处拼，用例层不另写一份
+    assert len(hints) == 1, f"核心 hint 应只剩 `store.index_unavailable` 一条，实际 {len(hints)}"
     for h in hints:
         assert "export_full_history" not in h and "agent-wechat" not in h, h
     # 行为同测：锁 / 损坏两条分支的最终 hint 都不带入口专属命令名
     import sqlite3
 
-    from agent_wechat.usecases import _core
     for exc in (sqlite3.OperationalError("database is locked"),
                 sqlite3.DatabaseError("file is not a database")):
-        h = _core.index_unavailable(exc).hint
+        h = store.index_unavailable(exc).hint
         assert "export_full_history" not in h, h
 
 
@@ -2513,8 +2592,8 @@ def test_status_explains_why_no_account_was_found(tmp_path, monkeypatch, capsys)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(private, "HOME_DIR", home)
-    monkeypatch.setattr(account, "wechat_pid", lambda: 999)
-    monkeypatch.setattr(account, "current_account", lambda pid, known=None: None)
+    monkeypatch.setattr(account, "wechat_pids", lambda: (999,))
+    monkeypatch.setattr(account, "current_account", lambda pids, known=None: None)
 
     root = tmp_path / "xwechat_files"
     monkeypatch.setattr(private, "XWECHAT_FILES", root)
@@ -2579,6 +2658,21 @@ def test_status_does_not_create_exclusions_db_either(tmp_path, monkeypatch):
     assert res["index"] == {"messages": 0, "chats": 0, "last_ts": None}, res
     assert not ex_path.exists(), \
         "只读诊断不许补建排除清单（store.open 的第二处建文件副作用）"
+
+
+def test_status_still_counts_when_the_exclusion_list_is_missing(tmp_path, monkeypatch):
+    """排除清单被手工删掉、索引还在：此前 `status` 把有数据的索引报成 0 条。只读连接只开
+    index.db，照样数得出来，也不会把清单补建出来；清单没了这件事另用一条说明讲。"""
+    from agent_wechat import exclusions, usecases
+    with store.open() as con:
+        store.upsert_batch(con, [_chat_row(1), _chat_row(2)])
+    ex_path = exclusions.path_for(store.DB_PATH)
+    ex_path.unlink()
+
+    index, notes = usecases.index_snapshot()
+    assert index["messages"] == 2 and index["chats"] == 1, index
+    assert len(notes) == 1 and "排除清单不在" in notes[0], notes
+    assert not ex_path.exists(), "只读诊断不许补建排除清单"
 
 
 def test_status_says_when_the_index_cannot_be_read(tmp_path, monkeypatch):

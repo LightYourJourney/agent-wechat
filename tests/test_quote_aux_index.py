@@ -17,8 +17,9 @@ import zlib
 
 import pytest
 
-from agent_wechat import (appmsg, cli, exclusions, export, mcp_server, messages, migrations,
-                          purge, retrieval, search, store, usecases, vector)
+from agent_wechat import (appmsg, cli, errors, exclusions, export, mcp_server, messages,
+                          migrations, purge, retrieval, search, store, usecases, vector)
+from agent_wechat.scope import ReadScope
 
 from test_reader_export_pipeline import ACCT, FRIEND, T0, build_shard, md5
 from test_sync_audit import SHARD, _base, _key
@@ -81,7 +82,7 @@ def _trigrams_left(blob: bytes, word: str) -> list[str]:
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     wx, home = _base(tmp_path, monkeypatch, _rows())
-    assert export.run_export(ACCT) == 6
+    assert export.run_export(ACCT).rows == 6
     return wx, home
 
 
@@ -124,7 +125,7 @@ def test_appmsg_arriving_after_the_backfill_gets_its_parts_on_the_next_export(en
     usecases.appmsg_rebuild_parts(account=ACCT)
     late = (7, 49, 1, T0 + 7, quote_xml("后来的", "周五团建去哪"), 0)
     build_shard(wx, ACCT, SHARD, {FRIEND: _rows() + [late]}, [FRIEND])
-    assert export.run_export(ACCT) == 1
+    assert export.run_export(ACCT).rows == 1
     res = usecases.message_parts(FRIEND, keys=[_key(7)], account=ACCT)
     assert [p.msg_key for p in res.parts] == [_key(7)]
     assert res.parts[0].appmsg.quote.content == "周五团建去哪"
@@ -137,11 +138,10 @@ def test_excluded_appmsg_is_not_written_and_counts_as_skipped(tmp_path, monkeypa
         con.execute("INSERT INTO exclusions.excluded(msg_key, account, chat_md5, excluded_at) "
                     "VALUES (?,?,?,0)", (_key(2), ACCT, md5(FRIEND)))
         con.commit()
-    skipped: list[int] = []
-    export.run_export(ACCT, on_skipped=skipped.append)
+    res = export.run_export(ACCT)
     with store.open() as con:
         assert _key(2) not in _parts(con) and _key(2) not in _aux(con)
-    assert skipped == [2], "消息行与它的 msg_parts 各计一行（跨表口径）"
+    assert res.skipped == 2, "消息行与它的 msg_parts 各计一行（跨表口径）"
 
 
 def test_message_parts_flags_history_exported_before_parts_were_written(env):
@@ -211,7 +211,7 @@ def test_short_query_uses_like_on_the_aux_text_too(env):
 
 
 def test_quote_hits_respect_tombstone_deny_window_chat_and_limit(env):
-    assert search.search("三点开会", account=ACCT, exclude_chats=[FRIEND])["hits"] == []
+    assert search.search("三点开会", account=ACCT, scope=ReadScope((FRIEND,)))["hits"] == []
     assert search.search("三点开会", account=ACCT, after_ts=T0 + 100)["hits"] == []
     assert search.search("三点开会", account=ACCT, before_ts=T0 + 2)["hits"] == []
     assert search.search("三点开会", account=ACCT, chat_id="other@chatroom")["hits"] == []
@@ -470,9 +470,9 @@ def test_aux_fts_sqlite_error_other_than_structural_is_translated(env, monkeypat
     class Boom:
         def execute(self, *a, **k):
             raise sqlite3.DatabaseError("database disk image is malformed")
-    with pytest.raises(Exception) as ei:
-        search._aux_rows(Boom(), "下午三点", "1", [], 5, [])
-    assert not isinstance(ei.value, sqlite3.Error)
+    with pytest.raises(errors.IndexUnavailable):
+        with store.reading():          # 检索的两个入口都在这个块里调它，翻译在块的出口
+            search._aux_rows(Boom(), "下午三点", "1", [], 5, [])
     notes: list = []
 
     class Missing:
@@ -489,3 +489,31 @@ def test_tombstone_helper_matches_the_exclusion_module(env):
                     "VALUES (?,?,?,0)", (_key(3), ACCT, md5(FRIEND)))
         con.commit()
         assert exclusions.excluded_keys(con, [_key(3)], batch=10) == {_key(3)}
+
+
+# ================================================================ C. 超出 int64 的载荷数字
+
+def test_a_svrid_beyond_int64_does_not_wedge_the_export(tmp_path, monkeypatch):
+    """绑进 SQLite 时抛裸 OverflowError 的话，这一批永远提交不了、水位线不前进。"""
+    huge = int("9" * 30)
+    _base(tmp_path, monkeypatch, [(1, 49, 1, T0 + 1, quote_xml("好的", "原话", svrid=huge), 0)])
+    assert export.run_export(ACCT).rows == 1
+    with store.open() as con:
+        assert _parts(con)[_key(1)][1] is None
+        assert con.execute("SELECT max_local_id FROM watermark WHERE account = ?",
+                           (ACCT,)).fetchone()[0] == 1
+
+
+def test_mcp_marks_a_withheld_link_url_only_when_it_was_withheld(env):
+    def link_of(key: str) -> dict:
+        (part,) = mcp_server.get_message_parts(contact=FRIEND, keys=key, account=ACCT)["parts"]
+        return part["link"]
+
+    normal = link_of(_key(4))
+    assert normal["url"] == "https://example.invalid/a" and "url_withheld" not in normal
+    _, part = appmsg.to_part(_key(4), LINK.replace("/a</url>", "/a?token=abc</url>"))
+    with store.open() as con:
+        store.upsert_msg_parts(con, [part.row()])
+        con.commit()
+    withheld = link_of(_key(4))
+    assert withheld["url"] is None and withheld["url_withheld"] is True

@@ -337,7 +337,7 @@ def test_hybrid_search_degrades_when_derived_route_is_unavailable(monkeypatch):
     _seed([_row(1, "爬山聚会甲")])
 
     def boom(*a, **kw):
-        raise errors.IndexUnavailable("派生文本检索失败：database is locked")
+        raise errors.IndexUnavailable("本地检索库不可用：database is locked")
 
     monkeypatch.setattr(derived, "search_derived", boom)
     res = retrieval.search_messages("爬山聚会", account=ACCT, mode="hybrid")
@@ -353,3 +353,37 @@ def test_markdown_h1_title_with_newline_stays_on_one_line():
                           truncated=False, unparsed=0, rejected=0, degraded=())
     out = chat_md.render(view)
     assert out.splitlines()[0] == "# 会话：甲 乙", out.splitlines()[:3]
+
+
+# ---------------------------------------------------------------- LIKE 兜底也跑不了时要直说
+
+def _raw_sql(*statements: str) -> None:
+    con = sqlite3.connect(store.DB_PATH)
+    for s in statements:
+        con.execute(s)
+    con.commit()
+    con.close()
+
+
+@pytest.mark.parametrize("query", ["周末爬山", "爬山"], ids=["fts", "short"])
+def test_search_on_a_structure_too_old_to_scan_says_the_body_was_not_searched(query):
+    """v11 的库（`messages` 没有 `source_gone_at`）在只读入口里检索：LIKE 兜底同样撞缺列，
+    返回 0 条时不能说「已退回 LIKE 兜底」——那等于说搜过了、没有。"""
+    _seed([_row(1, "周末爬山吗")])
+    _raw_sql("DROP INDEX idx_msg_src", "ALTER TABLE messages DROP COLUMN source_gone_at")
+    res = search.search(query, account=ACCT)
+    assert res["total"] == 0
+    effects = [n["effect"] for n in res["degraded"]
+               if n["capability"] in ("search_fts", "search_short")]
+    assert len(effects) == 1
+    assert "没有搜消息正文" in effects[0] and "0 命中不代表没有" in effects[0]
+    assert "已退回" not in effects[0]
+    assert "重跑一次导出" in effects[0] and "不要为此 purge --index" in effects[0]
+
+
+def test_search_that_can_still_scan_keeps_saying_it_fell_back():
+    _seed([_row(1, "周末爬山吗")])
+    _raw_sql("DROP TABLE messages_fts")
+    res = search.search("周末爬山", account=ACCT)
+    assert res["total"] == 1 and res["mode"] == "like"
+    assert any("已退回 LIKE 兜底" in n["effect"] for n in res["degraded"])

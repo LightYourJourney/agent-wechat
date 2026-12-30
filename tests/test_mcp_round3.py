@@ -26,13 +26,13 @@ def probes(monkeypatch):
 
     def pgrep():
         clock.pgrep += 1
-        return clock.pid
+        return (clock.pid,)
 
-    def lsof(pid, known=None):
+    def lsof(pids, known=None):
         clock.lsof += 1
         return clock.cur
 
-    monkeypatch.setattr(account, "wechat_pid", pgrep)
+    monkeypatch.setattr(account, "wechat_pids", pgrep)
     monkeypatch.setattr(account, "current_account", lsof)
     monkeypatch.setattr(account.time, "monotonic", lambda: clock.now)
     monkeypatch.setattr(private, "account_dirs", lambda: [ACCT])

@@ -42,7 +42,7 @@ def test_concurrent_export_never_marks_rows_beyond_its_own_snapshot(tmp_path, mo
     当成「源里已没有」——它们根本不在 A 的快照里。改前前向核对的区间开到表尾（`hi=None`），
     回看读到表尾时同样开到表尾，两条路都会标上。"""
     wx_root, _ = _base(tmp_path, monkeypatch, _rows(3))
-    assert export.run_export(ACCT, audit_rows=0) == 3
+    assert export.run_export(ACCT, audit_rows=0).rows == 3
     real = reader.MessageReader._shard_tables
     nested = {"done": False}
 
@@ -51,7 +51,7 @@ def test_concurrent_export_never_marks_rows_beyond_its_own_snapshot(tmp_path, mo
         if not nested["done"]:
             nested["done"] = True
             build_shard(wx_root, ACCT, SHARD, {FRIEND: _rows(5)}, [FRIEND])
-            assert export.run_export(ACCT, audit_rows=0) == 2           # B：写进 4、5
+            assert export.run_export(ACCT, audit_rows=0).rows == 2           # B：写进 4、5
         return tables
 
     monkeypatch.setattr(reader.MessageReader, "_shard_tables", racing)
@@ -78,10 +78,10 @@ def test_a_rebuild_seen_by_a_concurrent_export_is_not_marked_from_the_old_snapsh
         tmp_path, monkeypatch, a_rows, new_gen, audit_rows):
     """A 取快照时表还是旧一代；随后微信删表重建，B 从新快照导出（识别重建、标旧一代、写进新一代）。
     A 接着核对：索引里 B 刚写的新一代行与 A 快照里同号的旧行 create_time 对不上，改前被当成
-    「源里已没有」标上——活着的消息被标成已删除。前向（新一代编号落在 A 的 `(水位线, 快照表尾]`
-    里）与回看（新一代编号落在回看段里）两条路都会中。"""
+    「源里已没有」标上——活着的消息被标成已删除。前向（新一代编号落在 A 的水位线之后）与回看（新一代编号落在回看段里）
+    两条路都会中。"""
     wx_root, _ = _base(tmp_path, monkeypatch, _rows(3))
-    assert export.run_export(ACCT, audit_rows=0) == 3
+    assert export.run_export(ACCT, audit_rows=0).rows == 3
     build_shard(wx_root, ACCT, SHARD, {FRIEND: _rows(a_rows)}, [FRIEND])   # A 将看到的旧一代
     real = reader.MessageReader._shard_tables
     nested = {"done": False}
@@ -91,7 +91,7 @@ def test_a_rebuild_seen_by_a_concurrent_export_is_not_marked_from_the_old_snapsh
         if not nested["done"]:
             nested["done"] = True
             build_shard(wx_root, ACCT, SHARD, {FRIEND: _second_generation(new_gen)}, [FRIEND])
-            assert export.run_export(ACCT, audit_rows=0) == new_gen      # B：重建 → 写新一代
+            assert export.run_export(ACCT, audit_rows=0).rows == new_gen      # B：重建 → 写新一代
         return tables
 
     monkeypatch.setattr(reader.MessageReader, "_shard_tables", racing)
@@ -105,17 +105,17 @@ def test_a_rebuild_seen_by_a_concurrent_export_is_not_marked_from_the_old_snapsh
 def test_a_rebuild_inside_one_snapshot_still_marks_the_old_generation(tmp_path, monkeypatch):
     """收紧候选之后，一致快照里的重建照标：上一轮写下的旧一代在新快照里没有了。"""
     wx_root, _ = _base(tmp_path, monkeypatch, _rows(3))
-    assert export.run_export(ACCT, audit_rows=10) == 3
+    assert export.run_export(ACCT, audit_rows=10).rows == 3
     build_shard(wx_root, ACCT, SHARD, {FRIEND: _second_generation(2)}, [FRIEND])
-    assert export.run_export(ACCT, audit_rows=10) == 2
+    assert export.run_export(ACCT, audit_rows=10).rows == 2
     with store.open() as con_:
         assert _marked_ts(con_) == {T0 + 1, T0 + 2, T0 + 3}
 
 
 def test_snapshot_bound_still_marks_a_deleted_row_inside_it(tmp_path, monkeypatch):
-    """上界收紧到快照里的最大 local_id 之后，快照之内的删除照标（不是一刀切不标了）。"""
+    """并发保护只收紧候选行（按提交先后），不是一刀切不标了：本轮之前写下的行照标。"""
     wx_root, _ = _base(tmp_path, monkeypatch, _rows(4))
-    assert export.run_export(ACCT, audit_rows=10) == 4
+    assert export.run_export(ACCT, audit_rows=10).rows == 4
     build_shard(wx_root, ACCT, SHARD, {FRIEND: [r for r in _rows(4) if r[0] != 2]}, [FRIEND])
     export.run_export(ACCT, audit_rows=10)
     with store.open() as con_:
@@ -173,6 +173,51 @@ def test_a_clean_sync_after_a_partial_one_clears_the_problem(tmp_path, monkeypat
     monkeypatch.setattr(decrypt, "open_db", real)
     assert sync.run_sync(ACCT, skip_vector=True).status == "ok"
     assert not any("跳过" in p for p in sync.diagnose(ACCT)["problems"])
+
+
+def test_the_health_snapshot_describes_this_round_not_the_previous_one(tmp_path, monkeypatch):
+    """终态里的健康快照与随后跑一次 doctor 看到的是同一个数。改前快照在本轮终态落库之前取，
+    「上次同步不完整」判的是上一轮：失败之后成功的那一轮多报一个，跳过了库的那一轮反而少报一个。"""
+    p1b._two_shard_sync_env(tmp_path, monkeypatch)
+    real_run, real_open = sync.export.run_export, decrypt.open_db
+
+    def problems():
+        res = sync.run_sync(ACCT, skip_vector=True)
+        return res.status, res.health["problems"], len(sync.diagnose(ACCT)["problems"])
+
+    status, clean, doctor = problems()
+    assert (status, doctor) == ("ok", clean)
+
+    def gone(*a, **k):
+        raise errors.DataNotFound("找不到微信数据目录（测试）")
+    monkeypatch.setattr(sync.export, "run_export", gone)
+    assert sync.run_sync(ACCT, skip_vector=True).status == sync.SOURCE_UNAVAILABLE
+    monkeypatch.setattr(sync.export, "run_export", real_run)
+    assert problems() == ("no_new", clean, clean)
+
+    p1b._fail_open(monkeypatch, "message_1.db", lambda: errors.SourceUnreadable(TORN))
+    assert problems() == ("partial", clean + 1, clean + 1)
+    monkeypatch.setattr(decrypt, "open_db", real_open)
+    assert problems() == ("no_new", clean, clean)
+
+
+@pytest.mark.parametrize("status", [sync.KEY_MISSING, sync.KEY_INVALID])
+def test_a_key_failure_does_not_hide_the_shard_skipped_one_round_earlier(tmp_path, monkeypatch,
+                                                                         status):
+    """每个账号只留最近一次的终态：上一轮跳过的库还没补上，这一轮又卡在密钥上，记录被它盖掉。
+    改前密钥两态不算「没做完」，查那个库里的消息得 0 条、一句提示也没有。"""
+    p1b._two_shard_sync_env(tmp_path, monkeypatch)
+    p1b._fail_open(monkeypatch, "message_1.db", lambda: errors.SourceUnreadable(TORN))
+    assert sync.run_sync(ACCT, skip_vector=True).status == "partial"
+
+    def fail(*a, **k):
+        raise (errors.KeyNotFound("没有密钥缓存（测试）") if status == sync.KEY_MISSING
+               else errors.DecryptError("sqlcipher 解密失败: bad key"))
+    monkeypatch.setattr(*((sync.keys, "get_passphrase") if status == sync.KEY_MISSING
+                          else (sync.export, "run_export")), fail)
+    assert sync.run_sync(ACCT, skip_vector=True).status == status
+    assert usecases.index_state(ACCT).state == "incomplete"
+    assert any(p.startswith("上次同步不完整") for p in sync.diagnose(ACCT)["problems"])
 
 
 # ---------------------------------------------------------------- 3. 在途构建的引用改写也投递重嵌

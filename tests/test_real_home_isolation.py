@@ -23,7 +23,7 @@ import sys
 import pytest
 
 import conftest
-from agent_wechat import keys, private, store, tasks, vector
+from agent_wechat import keys, media, private, store, tasks, vector
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REAL_DEFAULT = pathlib.Path.home() / ".agent-wechat"
@@ -55,6 +55,16 @@ def test_live_constants_in_test_process_are_not_the_real_default_dir():
                         "tasks.TASKS_FILE": tasks.TASKS_FILE, "keys.CACHE_FILE": keys.CACHE_FILE,
                         "vector.MODEL_CACHE_DIR": vector.MODEL_CACHE_DIR}.items():
         assert not _under(value, REAL_DEFAULT), f"{name} 指向真实默认目录：{value}"
+
+
+def test_image_key_codes_never_list_the_real_container(monkeypatch, tmp_path):
+    """没搭容器目录的用例导出图片时，不许去列用户真实微信容器里的 `kvcomm`（conftest 第八个闸）。"""
+    looked: list = []
+    monkeypatch.setattr(media.os.path, "isdir", lambda p: bool(looked.append(p)))
+    assert media._kvcomm_codes() == [] and looked == []
+    # 正对照：自己把容器指到临时目录的用例照常去找
+    monkeypatch.setattr(private, "CONTAINER", tmp_path / "Documents")
+    assert media._kvcomm_codes() == [] and looked
 
 
 def test_child_process_defaults_are_not_the_real_default_dir():
@@ -113,11 +123,18 @@ json.dump(seen, open(out, "w"))
 
 @pytest.mark.parametrize("script,args", _SCRIPTS, ids=[s for s, _ in _SCRIPTS])
 def test_bench_script_does_not_touch_real_default_dir(script, args, tmp_path):
+    if script == "ann_bench.py":
+        pytest.importorskip("numpy", reason="要 [semantic] 的依赖；基础安装里没有")
     fake_home = tmp_path / "fakehome"
     fake_home.mkdir()
     out = tmp_path / "probe.json"
     env = {k: v for k, v in os.environ.items() if k != "AGENT_WECHAT_HOME"}
     env["HOME"] = str(fake_home)
+    stub = tmp_path / "bin" / "tmutil"       # conftest 的闸管不到子进程：别让脚本真去改备份排除
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\nexit 1\n")
+    stub.chmod(0o755)
+    env["PATH"] = f"{stub.parent}:{env['PATH']}"
     env["PYTHONPATH"] = str(ROOT / "src")
     r = subprocess.run([sys.executable, "-c", _PROBE, str(ROOT / "scripts" / script), str(out), *args],
                        capture_output=True, text=True, cwd=str(ROOT), env=env, timeout=300)

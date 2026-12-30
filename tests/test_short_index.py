@@ -18,6 +18,7 @@ import pytest
 
 from agent_wechat import (export, messages, migrations, purge, retrieval, search,
                           store, sync)
+from agent_wechat.scope import ReadScope
 
 from test_reader_export_pipeline import ACCT, FRIEND, T0, md5
 from test_sync_audit import _base, _key
@@ -191,7 +192,7 @@ def test_limit_window_chat_deny_tombstone_and_source_deleted_match_the_like_path
     assert _hits("猫", limit=3)[1] == newest_first[:3]
     assert _hits("猫", after_ts=T0 + 4, before_ts=T0 + 8)[1] == [k[7], k[6], k[5], k[4]]
     assert _hits("猫", chat_id=CHAT)[1] == [k[i] for i in (9, 7, 5, 3, 1)]
-    assert _hits("猫", exclude_chats=[OTHER])[1] == [k[i] for i in (9, 7, 5, 3, 1)]
+    assert _hits("猫", scope=ReadScope((OTHER,)))[1] == [k[i] for i in (9, 7, 5, 3, 1)]
     with store.open() as con:
         con.execute("INSERT INTO exclusions.excluded(msg_key, account, chat_md5, excluded_at) "
                     "VALUES (?,?,?,0)", (k[9], ACC, messages.md5_of(CHAT)))
@@ -315,7 +316,7 @@ def test_export_runs_the_short_backfill(tmp_path, monkeypatch):
 
 def test_first_export_ends_with_a_ready_short_index(tmp_path, monkeypatch):
     _base(tmp_path, monkeypatch, [(i, 1, 1, T0 + i, f"第{i}条首导", 0) for i in range(1, 6)])
-    assert export.run_export(ACCT) == 5
+    assert export.run_export(ACCT).rows == 5
     with store.open() as con:
         assert store.short_index_progress(con) == {"ready": True, "indexed": 5, "total": 5}
         _assert_consistent(con)
@@ -328,7 +329,9 @@ def test_a_short_index_emptied_behind_our_back_falls_back_and_heals():
     with store.open() as con:
         con.execute(f"DROP TABLE {store.SHORT_FTS}")
         con.commit()
-    mode, hits, notes = _hits("乙")                     # 重连时 ensure 把表建回来（空的）
+    with store.open():                                  # 可写打开时 ensure 把表建回来（空的）
+        pass
+    mode, hits, notes = _hits("乙")
     assert mode == "like" and set(hits) == set(keys)
     assert notes and notes[0]["capability"] == "search_short" and "失同步" in notes[0]["effect"]
     with store.open() as con:

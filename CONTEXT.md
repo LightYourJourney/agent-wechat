@@ -11,13 +11,34 @@
 ## 账号目录（artifact namespace）
 导出产物里的账号级目录名 `acct-<16 位 hex>`（账号名的哈希，稳定、不含 wxid 明文）：`media/<账号目录>/<会话md5>/…`、
 `moments/<账号目录>/…`。**与上面的「账号」（微信自己的数据目录名）不是一个东西。** 路径规则唯一来源 `artifacts.py`；
-ADR-0004 之前的 `media/<会话md5>/` 等布局叫**旧布局产物**——归属不明，只识别与提示，不读不改不删。
+ADR-0004 之前的 `media/<会话md5>/` 等布局叫**旧布局产物**——归属不明，导出与定位只识别与提示、不读不改；只有 `purge --media` / `--moments` / `--all` 与 `purge --chat … --all-accounts` 会删。
 出处：`artifacts.py`、[ADR-0004](docs/adr/0004-account-scoped-artifacts.md)。
 
 ## 索引状态（index_state）
 检索类工具 / CLI 在 0 命中时按**账号**说明「为什么是 0」：`no_index`（索引还没建）、`account_not_imported`（该账号没导入，别的账号可能有）、
 `building`（导出 / 同步在跑）、`incomplete`（上次同步没完整完成）、`unavailable`（索引读不出来）；`imported` 表示真没有匹配，不附说明。
 MCP 与 CLI 同源（`usecases.index_state(account).note(…)`，只把命令名换成各自入口的）。出处：`usecases/retrieve.py`。
+
+## 读取范围（read scope）
+一次读取**不许看哪些会话**，来自环境变量 `AGENT_WECHAT_DENY`。按 `chat_md5` 判，所以同一会话的真名与退化 id 一起算。
+调用方没说就按环境变量限制；命令行里不受限制的命令显式声明不限。**点名**读取被禁的会话会被拒，**由名字解析到**的按
+「找不到联系人」答，不确认它存在。它是本地配置，不是安全边界。
+_不要与排除清单混用_：读取范围只管返回什么，数据还在；排除清单记的是已经销毁、不许再进索引的消息。
+（schema 迁移里的 `scope` 是另一回事：那是 `main` / `vector` / `exclusions` 三组各自编号的迁移。）
+出处：`scope.py`、[ADR-0007](docs/adr/0007-read-scope-defaults-to-restricted.md)。
+
+## 墓碑（tombstone）
+本仓库有三种，互不相干：
+- **消息墓碑**：`exclusions.excluded` 的一行，记着「这条消息被 `purge --chat` 销毁过，不许再进索引」。整份叫**排除清单**
+  （`exclusions.db`）。读消息的查询一律不返回立了墓碑的行，即使它还没来得及从 `messages` 里删掉。出处：`exclusions.py`、`readable.py`。
+  清单里每个销毁过的会话另有一行记着**销毁时刻**（见下），它不指任何一条消息，数「条」时不算。
+- **派生墓碑**：`derived_tombstone` 的一行，记着「这条 OCR/ASR 被人删过，重扫不要写回来」。出处：`derived.py`。
+- **近似索引里的墓碑**：主文件里作废的向量，见「近似索引」。
+
+## 销毁时刻（destruction time）
+一个（账号，会话）最近一次被 `purge --chat` 的时刻，本机时钟。这个会话里不晚于它的消息一律不再写进索引，认不认得出编号都一样；
+之后的新消息照常进。`--undo` 把它与墓碑一起撤掉。`manual import` 用同一个时刻判一条人工数据是不是销毁之前的。
+出处：`exclusions.destroyed_at`、[ADR-0008](docs/adr/0008-purge-blocks-by-time.md)。
 
 ## 私有产物（private artifact）
 本工具在数据目录 / 导出目标里创建或持有的本地文件与目录：`index.db`、`exclusions.db`、
@@ -42,10 +63,23 @@ MCP 与 CLI 同源（`usecases.index_state(account).note(…)`，只把命令名
 会话名无法从 md5 反查时的占位 chat_id；其 hex 部分**就是** `Msg_<md5>` 的 md5，
 故解析时不得再 md5 一次。出处：`messages.degraded_chat_id` / `messages.chat_md5`。
 
+## 会话副本（chat copy）
+一个会话留在 `index.db` 里的全部行：消息、向量、部件、派生文本、事实主张、水位线……每种副本在登记表里占一行，写明在哪张表、按哪一列认它、
+计划里叫什么、删完之后会不会被合法重建。`purge --chat` 的计划、删除、核查与立碑都照它走；加了一张带会话标识的表却没登记，
+`tests/test_chat_copies.py` 会红。导出目录、任务记录、翻页提示也指名会话，但不在 `index.db` 里，不算在内。
+_不要与数据分类混用_：`retention.CATALOG` 回答「丢了能不能重建」，这里回答「这个会话在哪些表里」。
+出处：`chat_copies.py`。
+
 ## 分片（shard）
 微信侧的 `message/message_N.db`——同一会话的消息按时间分区散落在多个分片里，
 每个分片的 `local_id` 独立从 1 计数。出处：`private.message_shards`、
 [docs/schema-4.1.13.md](docs/schema-4.1.13.md)。
+
+## 翻页提示（shard hint）
+「这个分片里，这个会话没有早于 X 的消息」：往前翻页时据此跳过不必解密的分片。记在分片的签名上，微信一写那个分片就作废；
+存在 `shard_hints.json`，只是缓存，丢了只会慢。它含会话 md5，所以 `purge --chat` 会剔掉该会话的条目。
+_不要与水位线混用_：水位线说「处理到哪里」，丢了要重扫；翻页提示说「那里没有」，丢了结果不变。
+出处：`shard_hints.py`（`ShardHints`，一个实例 = 一个进程的记忆）。
 
 ## msg_key
 一行 messages 的去重主键（schema v10 起为五段）：`"<account>|<chat_md5>|<shard>|<local_id>|<create_time>"`
@@ -95,8 +129,9 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 
 ## 复合游标（composite cursor）
 `search_history` / `get_message_context` / `get_recent_messages` 在同一秒、一整分钟的目标或单条消息正文超出篇幅预算时给的 `next_cursor`
-（`h1.` 前缀）：编码时间线全序键 `(ts, local_id, msg_key)` 与这条消息正文已给出的字符数，语义是「下一个要给的位置
-（含）」。页尾在秒边界时仍用 `next_before_ts`；游标只在页首整秒自己放不下时出现，页带 `over_budget: true`。
+（`h2.` 前缀，末尾带校验和）：编码时间线全序键 `(ts, local_id, msg_key)` 与这条消息正文已给出的字符数，语义是「下一个要给的位置
+（含）」。页尾在秒边界时仍用 `next_before_ts`；游标只在页首整秒自己放不下（页带 `over_budget: true`）、
+或 `get_message_context` 的 `at` 那一分钟多于 50 条时出现。
 出处：`usecases/retrieve.py`（`Position` / `encode_cursor` / `decode_cursor`）、
 [ADR-0005](docs/adr/0005-same-second-pagination.md)。
 
@@ -133,7 +168,7 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 ## 任务注册表（tasks）
 长任务与互斥任务的内存记录 + `~/.agent-wechat/tasks.json` 持久化（通过独立锁文件 `tasks.json.lock`
 每次操作跨进程重读合并写回，重启后 `get_task_status` 仍答得上来）。`rows` 有**两个写入方**：运行中
-`tasks.update(rows=)` 写进度（本轮已处理行数，单调递增；**尽力而为**——注册表写不进去只丢这一次上报，不中止 runner、不把已提交的任务记成失败），跑完由 runner 返回值覆盖为终值。`_harvest()`
+`tasks.update(rows=)` 写进度（导出是本轮新插入的行数，向量是已嵌入的行数；单调递增；**尽力而为**——注册表写不进去只丢这一次上报，不中止 runner、不把已提交的任务记成失败），跑完由 runner 返回值覆盖为终值。`_harvest()`
 按 PID 存活（`pid_alive`）、进程启动时刻（防 PID 复用）与 24 小时心跳过期把死掉的 `running` 收割为
 `failed`（无 `interrupted` 枚举值），不会误杀另一进程正在跑的任务。注册表文件读不出来（损坏 / 权限）时 `status()` 抛 `HomeUnavailable`，不答「空 / 未知任务」（文件缺失才是空表）。收尾写盘失败时终态（runner 成功就是 `done` 并保留 `rows`）先记在本进程内存里，
 本进程下一次 `status()` / `running()`（`get_task_status` 走这里）、任何注册表写入或（常驻 MCP 进程）任何一次工具调用时补写落盘。**登记分两处**：读取 / 导出类用例（`export` / `vector` / `media_export` / `chat_export` /
@@ -143,7 +178,7 @@ MCP 工具结果发给 Agent 前的体积上限：约 18k token（按字符类�
 `tasks.json` 的锁）同锁，并先于数据目录与索引库的首次触碰（「先登记、再碰」），放到入口层会在两者之间留出窗口，且 CLI / MCP / WebUI 各入口
 都要各登记一遍。同步执行的写盘工作（`media_export` / `chat_export` / `moments_export` / `chat_index` /
 `cli_export` / `cli_vector` / `rebuild` / `sync` / `derived_ingest` / `derived_edit` / `derived_delete` /
-`memory_add` / `memory_status` / `memory_delete`）经 `tasks.claim` 登记在飞记录，每 10 分钟自刷心跳（退出时删记录失败，就把 `done` / `failed` 终态记进上面那份内存待补写，不让常驻进程名下的 `running` 残留挡住销毁类 24 小时）；销毁类（`purge` /
+`memory_add` / `memory_status` / `memory_delete` / `manual_import`）经 `tasks.claim` 登记在飞记录，每 10 分钟自刷心跳（退出时删记录失败，就把 `done` / `failed` 终态记进上面那份内存待补写，不让常驻进程名下的 `running` 残留挡住销毁类 24 小时）；销毁类（`purge` /
 `purge_chat`）与它们**双向互斥**——一方在跑时另一方拒绝开始。出处：`tasks.py`、`usecases/chat.py`、`usecases/retrieve.py`、`usecases/foreground.py`（`cli_export` / `cli_vector`）、`usecases/memory.py`（`rebuild`）、`usecases/moments.py`（`moments_export`）。
 
 ## 源库删除标记（source_gone）

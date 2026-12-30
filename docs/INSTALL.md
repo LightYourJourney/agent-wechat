@@ -14,7 +14,7 @@
 |---|---|---|
 | 操作系统 | macOS（Apple Silicon 实测） | **最低支持版本与 Intel 未验证**：此前文档写的「macOS 11+」没有测试依据；实际验证过什么见 §4.1 兼容性矩阵 |
 | 微信 | **macOS 4.1.x**（实测版本 4.1.13.63） | 4.1+ 是硬性要求：该版本起密钥只以 passphrase 形式存在内存中，本项目按此路线实现。**其他 4.x 小版本路径/结构可能不同，需自行验证**（见 §4） |
-| Python | ≥ 3.12（经 `uv` 自动管理）；**只有 3.12 经过 CI 测试** | 无需手动装 Python。解释器必须支持 SQLite 扩展加载（`sqlite-vec` 要用）：uv 管理的 CPython 满足，macOS 自带的 Python 不满足（CI 为此钉 `UV_PYTHON_PREFERENCE=only-managed`）。3.13 / 3.14 / 3.15+ 见 §4.1 |
+| Python | ≥ 3.12（经 `uv` 自动管理）；CI 测 3.12 与 3.14 | 无需手动装 Python。解释器必须支持 SQLite 扩展加载（`sqlite-vec` 要用）：uv 管理的 CPython 满足，macOS 自带的 Python 不满足（CI 为此钉 `UV_PYTHON_PREFERENCE=only-managed`）。各版的验证情况见 §4.1 |
 | uv | 较新版本（本轮文档核对用 0.13.12） | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
 | sqlcipher CLI | 4.x（`brew install sqlcipher`）——**可选** | 日常读取走进程内 SQLCipher（`sqlcipher3-wheels`，随 `uv sync` 安装，无需 brew）。只有 `decrypt --out`（导出整库明文）、`AGENT_WECHAT_DECRYPT=cli` 回退，以及 Python ≥ 3.15（该依赖尚无 wheel，自动回退）时才需要它；开发者跑测试也需要 |
 | Xcode Command Line Tools | 提供 lldb | `xcode-select --install` |
@@ -24,6 +24,8 @@
 > `fdesetup status`（FileVault）；`agent-wechat doctor`（含当前解密后端）。
 
 ## 2. 安装步骤
+
+> zsh 默认把命令后面的 `# 说明` 也当参数：整段粘贴前先跑一次 `setopt interactivecomments`，或只抄 `#` 之前的部分（下文的命令块都这样）。
 
 ```bash
 # 1) 获取代码（认准官方仓库，勿用来路不明的副本）
@@ -163,7 +165,8 @@ open /Applications/WeChat.app   # 重启微信并登录
 | macOS | CI：`macos-15`（合成数据测试，**不含**真实微信、lldb attach、bootstrap） | ✅ 自动化测试通过 | `.github/workflows/ci.yml` |
 | macOS | 11 – 14 及其他版本 | **未验证**（此前文档写的「macOS 11+」没有测试依据） | — |
 | Python | 3.12 | ✅ CI（`.python-version`、`uv.lock`）与 `scripts/check_package.py` 的隔离安装冒烟 | `.github/workflows/ci.yml` |
-| Python | 3.13 / 3.14 | **未验证**（`pyproject` 允许 `>=3.12`，但分类器只列 3.12，CI 不跑；`sqlcipher3-wheels` 有 cp314 wheel） | `pyproject.toml` |
+| Python | 3.14 | ✅ CI 用同一份 `uv.lock` 跑全部用例（0.8.0 起） | `.github/workflows/ci.yml` |
+| Python | 3.13 | ⚠️ 不在 CI 里；0.8.0 发布前在作者本机跑过一遍全部用例 | — |
 | Python | 3.15+ | **未验证**；`sqlcipher3-wheels` 不再安装，解密自动回退 `sqlcipher` CLI（需 `brew install sqlcipher`） | `pyproject.toml` 依赖注释 |
 | 解密后端 | 进程内 `sqlcipher3-wheels`（默认） / `sqlcipher` CLI（回退，`AGENT_WECHAT_DECRYPT=cli`） | ✅ CI 两条路径都跑全部用例 | `.github/workflows/ci.yml` |
 | 语义检索 | `[semantic]`（fastembed + usearch） | ✅ CI `gate` 装了；基础安装（不带它）由 `base-install` 任务单独验证 | `.github/workflows/ci.yml` |
@@ -178,9 +181,11 @@ killall WeChat
 sudo codesign --force --deep --sign - /Applications/WeChat.app
 open /Applications/WeChat.app        # 然后在微信中登录
 sudo PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/agent-wechat bootstrap   # 需先完成 §2.1 的全局安装
-# 命令启动后有 5 分钟窗口：在微信内 退出登录 → 重新登录
+# 命令启动后有 5 分钟窗口：在微信内 退出登录 → 重新登录（不要退出整个 App）
 # 成功标志：✅ HMAC 校验通过 N/N 个库
 ```
+
+开着不止一个微信（多开 / 副本）时先只留要引导的那个，否则命令会拒绝：不知道该接哪一个。
 
 原理与风险说明见 [SECURITY.md](SECURITY.md)（§2 密钥如何获取）；多账号见
 [FAQ.md](FAQ.md)（Q4）。
@@ -252,7 +257,7 @@ AGENT_WECHAT_HOME = "/Users/you/.agent-wechat"
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `AGENT_WECHAT_HOME` | `~/.agent-wechat` | 密钥缓存、索引库、临时文件的根目录（自动 0700）。必须是绝对路径，拒绝用户主目录及其祖先、系统 / 共享目录与微信容器；已有非空目录必须含本工具的真实普通文件型产物（如 `index.db` / `passphrase.json`；同名目录或符号链接不算），且须归当前用户（以 sudo 运行时为 sudo 发起者）所有、权限能收紧到 0700。sudo 默认不保留环境变量：自定义了它就要写成 `sudo AGENT_WECHAT_HOME=… PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/agent-wechat bootstrap`，否则密钥写进默认目录、之后的命令找不到 |
-| `AGENT_WECHAT_DENY` | 空 | 逗号分隔的 chat_id（按会话 md5 判）。MCP 侧约束**所有读会话内容的工具**（点名读取报错、检索里排除；`export_full_history` 不受约束，见 TOOLS.md「通用约定」）；CLI 只约束 `retrieve` / `context`，本地工作台（`ui`）也按它过滤 |
+| `AGENT_WECHAT_DENY` | 空 | 逗号分隔的 chat_id（按会话 md5 判）。MCP 侧约束**所有读会话内容的工具**（点名读取报错、检索里排除；`export_full_history` 只写本地索引，除了用展示名点名被拒会话按找不到处理之外不受约束，见 TOOLS.md「通用约定」）；CLI 只约束 `retrieve` / `context`，本地工作台（`ui`）也按它过滤 |
 | `AGENT_WECHAT_MCP_OUT_ROOTS` | 空 | `:` 分隔的**绝对**路径；MCP 导出类工具的 `out_dir` 除数据目录外还允许落在这些目录之下（CLI 的 `--out` 不受它约束） |
 | `AGENT_WECHAT_WHISPER_MODEL` | 自动探测本地模型 | Phase 06 的 ASR 模型路径；**只读本地文件，绝不下载** |
 | `AGENT_WECHAT_AUDIT_ROWS` | `100` | 增量导出每轮在每个 `(分片, 会话)` 上**历史回看**的行数（1–10000 的整数）。调大则整段历史更快被覆盖一遍、每轮更慢；非法值（非整数、≤0、超上限）让增量导出直接报错，不静默回落默认（见 USAGE.md §3） |
@@ -370,6 +375,42 @@ agent-wechat doctor                             # 看 schema / 问题清单
 | 导出类返回的 `out_dir` 是账号目录；`get_account_status` 有旧布局产物时多出 `artifact_notes` | 见上 ② |
 | CLI `search` / `semantic` / `retrieve` 在 0 命中时按账号往 stderr 打印索引状态说明（stdout 不变） | 解析 stdout 的脚本不受影响 |
 
+### 8.3 0.7.x → 0.8.0
+
+按 §8.1 升级即可：依赖没有变化，`--editable` 安装在 `git pull` 之后重连 MCP 就是新代码。
+
+**① 不需要重建索引，也不需要重新引导。** 三个 schema 版本都没动（`main` v14、`vector` v4、`exclusions` v1），密钥缓存与导出产物的位置照旧。
+
+**② 查一次索引。** 0.3.0 到 0.7.0 里，两个进程同时用索引（一边导出或同步、一边用 MCP 检索）时可能丢掉已提交的行、
+甚至写坏库文件，写的那一方照样报成功。先查库文件：
+
+```bash
+sqlite3 ~/.agent-wechat/index.db 'PRAGMA integrity_check;'
+```
+
+结果是 `ok` 就往下走；不是的，先按 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §3.4 重建。
+
+**③ 用过 `purge --chat` 的，在全量重扫之前看看排除记录还在不在。** 排除清单 `exclusions.db` 受同一个缺陷影响，也照 ② 查一次；再对每个销毁过的会话
+预览一次 `agent-wechat purge --chat <会话>`：印着「上次销毁于 …」、没说索引里有更早的消息就没事，否则加 `--yes` 再销毁一次（之后的新消息会一起清掉）。
+用 `purge --chat md5:<hex>` 销毁过会话的也重跑一次同样的命令：此前按真名存的群成员显示名与事实主张会留下，核查却报干净。
+
+**④ 全量重扫一遍**（幂等：少的补齐，已有的不重复写）：
+
+```bash
+agent-wechat export --full
+```
+
+这一遍还会顺带清掉升级前就撤回的消息原来的内容，并把微信里已删掉的最新几条标上「微信里已删除」。
+
+**⑤ `purge --chat` 换了挡法**：从 0.8.0 起挡的是销毁那一刻之前的全部消息，不再只认消息编号。以前销毁过的会话同样适用：销毁之前的旧消息，
+哪怕当时没导出过，以后也不会再进来（[ADR-0008](adr/0008-purge-blocks-by-time.md)）。
+
+**⑥ 脚本与 Agent 要留意的变化**（全表见 [RELEASE_NOTES_0.8.0.md](RELEASE_NOTES_0.8.0.md)）：读取与检索时索引读不了，一律说「本地检索库不可用：…」；
+`purge` 的计划表多两行、先后有调整；`derived list` / `memory list` 的 `total` 是符合条件的总数；MCP 工具收到不认识的参数名会报错；
+翻页游标换了格式，升级前拿到的要从第一页重新翻；`decrypt <库>` 完整性检查没过时退 1，输出接到 `head` 上是 141，Ctrl-C 是 130。
+
+**回退**：`git checkout 3ddd6a1` 后重连 MCP 即可。索引格式没有变，0.7.0 能直接读，不用走 §8.1 的「降级 / 回滚」。
+
 ## 9. 卸载
 
 按这个顺序，数据最后删：
@@ -399,7 +440,7 @@ agent-wechat doctor                             # 看 schema / 问题清单
 
 | 你想做的 | 命令（都默认只预览，加 `--yes` 才删） | 删掉什么 | 能找回吗 |
 |---|---|---|---|
-| 清掉某个会话在本工具里的副本 | `purge --chat <会话> [--account A \| --all-accounts]` | 该会话的索引行 / 向量 / 载荷 / 派生文本与事实主张（无证据的转 `retracted`）/ 水位线 / `media/<账号目录>/<会话md5>/` 等；`msg_key` 入排除清单 | 被排除的内容不会随重导回来；`--undo` 只解除排除、不直接恢复数据。**缺省只清一个账号** |
+| 清掉某个会话在本工具里的副本 | `purge --chat <会话> [--account A \| --all-accounts]` | 该会话的索引行 / 向量 / 载荷 / 派生文本与事实主张（无证据的转 `retracted`）/ 水位线 / `media/<账号目录>/<会话md5>/` 等；`msg_key` 与销毁时刻入排除清单 | 那一刻之前的消息不会随重导回来；`--undo` 只解除排除、不直接恢复数据。**缺省只清一个账号** |
 | 清掉导出的媒体 / 朋友圈 | `purge --media` / `purge --moments` | 整棵 `media/` / `moments/`（含全部账号与旧布局） | 能从本机微信重新导出（历史媒体可能已被微信清理） |
 | 清掉可重建的派生表 | `purge --parts` / `--extras` | `msg_parts` / `msg_extras` 的行 | `appmsg rebuild` / `extras rebuild`；**微信里已删的消息读不回来**（预览会提示条数） |
 | 清掉密钥缓存 | `purge --keys` | `passphrase.json` 及其副本 | 重新 bootstrap（要 sudo + 在微信里重新登录） |
@@ -430,12 +471,12 @@ agent-wechat doctor                             # 看 schema / 问题清单
 
 ### 10.3 恢复
 
-- **索引坏了 / 误删**：先看 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §2（读取 / 导出）与 §7（schema 迁移）。重建路径：`agent-wechat manual export` 能导出就先导出 →
+- **索引坏了 / 误删**：先看 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §3.4（索引读不了，怎么查、怎么救）与 §7（schema 迁移）。重建路径：`agent-wechat manual export` 能导出就先导出 →
   `purge --index`（销毁；预览核对数量）→ `agent-wechat export`（重建消息与全文索引）→ `agent-wechat manual import <文件>`（恢复人工记录）→
   要语义检索再 `vector-build`。
 - **`manual import`**：先完整校验（格式 / 版本 / 表与列 / 值类型 / 计数 / sha256），不符**一行不写**；一个事务，失败整体回滚；幂等（重复导入只是 `identical`）；
   不覆盖现有人工记录（只把机器识别的 `auto` 升级成人工版本）；**尊重排除清单**——被 `purge --chat` 销毁的会话不会被备份带回。
-  与 `purge` / 在跑的任务互斥。
+  与 `purge` 互斥。
 - **换电脑 / 重装系统**：不需要搬 `passphrase.json`——新机器上重新 bootstrap（密钥由当前账号的微信数据库派生）、重新 `export`；
   再 `manual import` 人工记录（和 `exclusions.db`，如果你备份了且需要）。
 - **密钥缓存丢了 / 修改过微信密码**：重新 bootstrap（[TROUBLESHOOTING.md](TROUBLESHOOTING.md) §2.1 / FAQ Q10）。

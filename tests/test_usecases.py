@@ -159,6 +159,8 @@ def test_semantic_search_survives_without_a_passphrase_cache(env, monkeypatch):
     try/except 删掉，第一条断言必红（`KeyNotFound` 穿出，而 `build_vector_index` 同样
     不需要密钥——「先 build 再 semantic」这条常规路径会在第二步炸）。
     """
+    with store.open():
+        pass
     monkeypatch.setattr(keys, "CACHE_FILE", env.home / "被-purge--keys-删掉的那份.json")
     monkeypatch.setattr(vector, "semantic_search", lambda *a, **k: {
         "mode": "semantic", "total": 1,
@@ -367,12 +369,12 @@ def _wait_done(tid, timeout=5.0):
 
 def test_export_task_carries_skipped_rows_beside_rows(tmp_path, monkeypatch):
     """计数契约的**另一半**（spec §5.4）：`rows` 只数实际入库的行，被排除挡下的那些另计、
-    并以一条降级报出。CLI 侧接了 `on_skipped`，MCP 侧此前没接——任务记录里只有变小了的
+    并以一条降级报出。MCP 侧此前没带这个数——任务记录里只有变小了的
     `rows`，agent 见数少了却不知道少在哪，正是「报告与事实不一致」。
 
     判据落在**任务记录**上：种一个被排除的会话 + 一个正常的，跑 MCP 那条路
     （`usecases.export_history` + 轮询到 done），断言 `skipped` = 被挡下的行数、`rows`
-    只数正常那个。去掉 runner 里的 `on_skipped`，`skipped` 键整个不存在，本测试即红。
+    只数正常那个。去掉 runner 里写 `skipped` 的那一句，`skipped` 键整个不存在，本测试即红。
     """
     from agent_wechat import exclusions
     monkeypatch.setattr(tasks, "TASKS_FILE", tmp_path / "tasks.json")
@@ -404,7 +406,7 @@ def test_export_task_carries_skipped_rows_beside_rows(tmp_path, monkeypatch):
             yield victim_rows + keep_rows, [], []  # 微信库里那两条「还在」
 
         audit_marks: dict = {}
-        _drift: list = []        # 真实 reader 的漂移账本：runner 跑完会经 on_reader 收它
+        _drift: list = []        # 真实 reader 的漂移账本：导出跑完会抄进结果
 
     monkeypatch.setattr(reader, "MessageReader", _R)
 
@@ -511,7 +513,7 @@ def test_account_status_rejects_an_unknown_explicit_account(monkeypatch):
 def test_account_status_reports_the_data_dir_diagnosis(tmp_path, monkeypatch):
     """issue #1：MCP 也要拿得到「数据目录在不在、哪些子目录没认成账号」（只给形状）。"""
     monkeypatch.setattr(private, "XWECHAT_FILES", tmp_path)
-    monkeypatch.setattr(account, "wechat_pid", lambda: None)
+    monkeypatch.setattr(account, "wechat_pids", lambda: ())
     (tmp_path / "Zhang3_ab12").mkdir()
     (tmp_path / "WMPF").mkdir()
     res = usecases.account_status()
@@ -926,9 +928,9 @@ def test_message_context_usecase_checks_chat_ownership(stub, monkeypatch):
 def test_out_symlink_loop_is_a_project_error_not_a_traceback(tmp_path):
     """`--out` 指向符号链接环时必须是项目异常，不是裸 `RuntimeError`。
 
-    `Path.resolve()` 在 3.12 对 ELOOP 抛的是 `RuntimeError`（**不是** `OSError`），所以
-    `except OSError` 接不住。此前三条 `--out` 入口（`chat_export` / `moments_export` /
-    `message_media`）都会让整屏 traceback 穿到 CLI，MCP 侧则落到 `generic_payload`。
+    成环时抛的是 `RuntimeError`（**不是** `OSError`，见 `strictfs`），所以 `except OSError`
+    接不住。此前三条 `--out` 入口（`chat_export` / `moments_export` / `message_media`）都会让
+    整屏 traceback 穿到 CLI，MCP 侧则落到 `generic_payload`。
     `errors.py` 把「导出目标」归 `MediaOutputError`（不是 `HomeUnavailable`——后者是数据目录）。
     """
     a, b = tmp_path / "a", tmp_path / "b"
@@ -976,9 +978,7 @@ def test_usecase_index_unavailable_says_locked_not_corrupt_when_locked():
     """用例层翻译读索引故障：库只是被别的写者锁住时，提示不能说「可能损坏」并把人引向销毁类修复。"""
     import sqlite3
 
-    from agent_wechat.usecases import _core
-
-    locked = _core.index_unavailable(sqlite3.OperationalError("database is locked"))
+    locked = store.index_unavailable(sqlite3.OperationalError("database is locked"))
     assert "锁" in locked.hint and "损坏" not in locked.hint
-    broken = _core.index_unavailable(sqlite3.DatabaseError("file is not a database"))
+    broken = store.index_unavailable(sqlite3.DatabaseError("file is not a database"))
     assert "损坏" in broken.hint

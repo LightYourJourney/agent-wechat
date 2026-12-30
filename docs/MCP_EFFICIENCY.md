@@ -379,9 +379,9 @@ Agent 端到端：见 §7.2。
 
 ### 9.7 遗留问题的收尾
 
-**往前翻页时跳过已知为空的分片**（`reader.MessageReader.recent`、`reader._empty_before`）。常驻进程记下「这个分片里，这个
+**往前翻页时跳过已知为空的分片**（`reader.MessageReader.recent`；0.8.0 起记录归 `shard_hints.ShardHints`）。常驻进程记下「这个分片里，这个
 会话没有早于 X 的消息」（没有这张表记作无穷大），键是分片库与 -wal 的 (inode, 大小, mtime)（与联系人缓存同一个
-`_file_sig`）加会话 md5。往前翻页时 `before_ts` 只会越来越小，第二页起比它新的分片就不再打开。库一变签名就变，
+`private.file_sig`）加会话 md5。往前翻页时 `before_ts` 只会越来越小，第二页起比它新的分片就不再打开。库一变签名就变，
 旧记录不再命中（有测试：较新的分片里补进一条更早的消息，下一次照样读到）。
 
 | 真机，同一个会话（交错 2 次） | 跳到一年前 | 再往前三页 |
@@ -420,7 +420,7 @@ Agent 端到端：见 §7.2。
   现在每页 ≤ 1.7 万字符 / 约 1.7–1.8 万估 token（前者 12 条一页、共 6 页，后者含 2 条前文邻居共 4 页），
   `over_budget` + `next_cursor` 续取，翻完与基准逐条一致。
 - 常规（页尾在秒边界、整秒放得下）逐字节不变，仍只给 `next_before_ts`；只有页首整秒自己放不下才在秒中间切页，
-  单条超长消息按码点分段（`content_range`）。`get_recent_messages` 同样的同秒超预算尚未接入游标，见审计报告。
+  单条超长消息按码点分段（`content_range`）。`get_recent_messages` 同样的同秒超预算当时尚未接入游标（后来接入了，见 §17.5）。
 
 ## 10. 剩余问题
 
@@ -557,7 +557,7 @@ progress 通知、批量取上下文（并行的只读调用本来就能同回�
 |---|---|---|
 | `get_message_context` 新增 `at` | `retrieval.get_context_at` / `usecases.message_context` / `mcp_server.get_message_context` | 填消息 `when` 的原文（`YYYY-MM-DD HH:MM`），那一分钟该会话的每一条都是目标（带 `target: true`，最多 50 条，超出标 `truncated` + `hint`），before/after 从首尾目标往外数。`msg_key` 与 `at` 恰好给一个。账号隔离、`AGENT_WECHAT_DENY`（查询前就拒）、墓碑过滤与 `msg_key` 路径同一套。 |
 | 文字消息不带 `msg_key` | `mcp_budget.slim_message(drop_text_key=)` | `get_recent_messages` 与 `get_message_context` 邻居里的纯文字消息省 `msg_key`；非文字消息照旧带（取媒体 / 解析要用），上下文的目标消息始终带。instructions 那一行改成「文字消息没有键，用 at」。 |
-| 命中会话统计 | `search.chat_hit_counts` / `usecases._add_chat_hits` | 不限会话时，`search_history`（第一页）与 `search_messages`（keyword / hybrid，按时间窗）顶层给 `chat_hits`（各会话**全部**关键词命中数，不止本页）与 `chats_complete`；`chats` 覆盖 `chat_hits` 里的每个会话。正文与引用 / 合并转发两路按消息去重，过滤口径与 `search` 共用 `_check_and_where`。上限：每路扫 5000 条、列 50 个会话，触顶时 `chats_complete: false` 并在 `hint` 里说怎么缩小范围，会话超过 50 个时给 `chat_hits_omitted`。hybrid 只统计关键词那一路。 |
+| 命中会话统计 | `search.chat_hit_counts` / `usecases._add_chat_hits` | 不限会话时，`search_history`（第一页）与 `search_messages`（keyword / hybrid，按时间窗）顶层给 `chat_hits`（各会话**全部**关键词命中数，不止本页）与 `chats_complete`；`chats` 覆盖 `chat_hits` 里的每个会话。正文与引用 / 合并转发两路按消息去重，过滤口径与 `search` 共用一份（`readable.where`；当时叫 `_check_and_where`）。上限：每路扫 5000 条、列 50 个会话，触顶时 `chats_complete: false` 并在 `hint` 里说怎么缩小范围，会话超过 50 个时给 `chat_hits_omitted`。hybrid 只统计关键词那一路。 |
 | 联系人缓存改 LRU | `reader._cache_get` / `_cache_put` | 命中移到最近端、超限只删最久没用的那条；容量 64 → 256。此前满了整份清空，批量取名之后连名册一起重读。 |
 
 ### 12.2 对比（合成库 20 × 1,500；与上一提交 6c11666 交替各跑 5 轮，load 11–43）

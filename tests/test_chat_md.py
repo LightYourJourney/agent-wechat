@@ -1,4 +1,6 @@
 # tests/test_chat_md.py
+import time
+
 import pytest
 
 from agent_wechat import appmsg, chat_md, chatview
@@ -159,6 +161,12 @@ def test_exportable_and_gone_placeholders_differ():
         msg_key="k1", ts=1, kind="image", status="gone", path=None)}, **common))
     assert "尚未导出" in ab and "尚未导出" not in go
     assert "本机找不到" in go and "本机找不到" not in ab
+    assert "![" not in ab
+    # 已导出过低清那份、本机又有了更清晰的：图照常嵌入，另说明还能导出更清晰的（同 HTML 侧）
+    low = chat_md.render(chatview.build(media={"k1": MediaRefState(
+        msg_key="k1", ts=1, kind="image", status="exportable",
+        path="/tmp/image/2026-09/x_t.jpg")}, **common))
+    assert "![图片](../image/2026-09/x_t.jpg)" in low and "更清晰" in low
 
 
 def test_quote_without_a_displayname_prints_an_explicit_placeholder():
@@ -270,7 +278,7 @@ def test_user_content_is_hard_escaped_against_markdown_injection():
     assert r"张\*三" in out, "昵称里的 Markdown 元字符没被转义"
     assert "![](" not in out and "](javascript" not in out
     # 反向守卫：**我们的**措辞不转义（时间与标签由程序生成，转义只会让产物难读）
-    assert "1970-01-01" in out
+    assert time.strftime("%Y-%m-%d", time.localtime(1)) in out      # 本地日期，随本机时区
 
 
 # ---------- 修轮 2：目的地、块级结构与「每个用户内容点各有一条能红的用例」 ----------
@@ -563,3 +571,16 @@ def test_obsidian_comment_and_math_markers_are_escaped():
 
     assert chat_md._esc_md("%%藏起来%%") == "\\%\\%藏起来\\%\\%"
     assert chat_md._esc_md("花了 $5 和 $6") == "花了 \\$5 和 \\$6"
+
+
+@pytest.mark.parametrize("nick", ["我（自己）", "**我**（自己）", "__我__（自己）"])
+def test_a_nickname_cannot_pose_as_the_self_heading(nick):
+    out = chat_md.render(_view(rows=[
+        {"msg_key": "k1", "ts": 1, "msg_type": 1, "content": "甲", "sender_name": "x",
+         "is_self": True},
+        {"msg_key": "k2", "ts": 1, "msg_type": 1, "content": "乙", "sender_name": nick,
+         "is_self": False}]))
+    mine, theirs = [ln for ln in out.splitlines() if ln.startswith("## ")]
+    assert mine.startswith("## **我**（自己） · ")
+    assert not theirs.startswith("## **我**") and not theirs.startswith("## __我__")
+    assert mine != theirs
