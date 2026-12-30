@@ -394,7 +394,7 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
 - **写入侧的判据**（`exclusions.blocked_keys`，五条复活路径都经过它）：键立过碑，或者所在会话销毁过、`create_time` 不晚于销毁时刻、
   `messages` 里又没有这个键，就不写。按时间挡的那一半管两种：重装微信、换电脑、迁移聊天记录之后换了编号的旧消息；销毁时还没导出过的旧消息。
   索引里已有的照常更新：0.8.0 之前销毁的会话，销毁之后补同步到的旧消息可能已经导进来了。0.8.0 之前写下的清单没有会话级那一行，
-  销毁时刻取该会话最晚的 `excluded_at`。理由与代价见 [ADR-0008](adr/0008-purge-blocks-by-time.md)。
+  换回旧版本再销毁也不会刷新它，所以销毁时刻一律取该会话最晚的 `excluded_at`（`exclusions.destroyed_at`）。理由与代价见 [ADR-0008](adr/0008-purge-blocks-by-time.md)。
 - **读取侧只按键判**：所有返回消息内容的查询（检索、时间线、上下文、语义、派生文本、事实记忆）都不返回立了碑的行，删除没做完时行还在也一样。
   另外读这份清单的有 `manual import`（§15）与 `purge --excluded`。
 

@@ -2064,7 +2064,7 @@ def test_purge_chat_without_an_index_names_the_leftover_export(tmp_path, monkeyp
     # `--yes` 而导出物原封不动：退 1（全量审查修正，此前断言的 0 正是那个缺陷）
     assert ei.value.code == 1
     err = capsys.readouterr().err
-    assert "索引库不在" in err and "--undo" in err
+    assert "索引库不在" in err and "没有活消息可删。" in err
     assert "已记下" not in err, f"什么都没做，不许说已记下：{err!r}"
     assert "导出物仍在盘上" in err, f"盘上那份导出物必须点名：{err!r}"
     assert str(media / md5) in err
@@ -2138,7 +2138,8 @@ def test_purge_chat_targets_derives_the_md5_of_a_degraded_chat_id(tmp_path, monk
     _contact_tree(tmp_path, monkeypatch, "md5:aaaa")
     targets = usecases.purge_chat_targets("小李", account=ACCT, all_accounts=True)
     assert [(t["account"], t["chat_id"]) for t in targets] == [
-        ("a", "md5:aaaa"), ("b", "md5:aaaa")], "账号 a 只能经墓碑支命中"
+        ("a", "md5:aaaa"), ("b", "md5:aaaa"), (ACCT, "md5:aaaa")], \
+        "账号 a 只能经墓碑支命中；被选账号总在"
     assert "chat_md5" not in targets[0], "EA-092：返回不含 chat_md5（消费者自行派生）"
     assert messages.md5_of("md5:aaaa") != "aaaa", "前提：走 md5_of 会得到另一个值"
 
@@ -2154,13 +2155,14 @@ def test_purge_chat_targets_are_scoped_to_one_account_unless_all_accounts_is_ask
     _isolate(tmp_path, monkeypatch)
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1), _chat_row(1, account="b"),
-                                 _chat_row(1, chat_id="别的会话")])
+                                 _chat_row(1, chat_id="别的会话", account="c")])
     _contact_tree(tmp_path, monkeypatch, "victim")
     one = usecases.purge_chat_targets("小李", account=ACCT)
     assert [t["account"] for t in one] == [ACCT], "缺省只清被选的账号"
     assert one[0]["other_accounts"] == ("a", "b"), "范围之外的账号只提示、不进计划"
     allacc = usecases.purge_chat_targets("小李", account=ACCT, all_accounts=True)
-    assert [t["account"] for t in allacc] == ["a", "b"], "别的会话的账号不该进来"
+    assert [t["account"] for t in allacc] == ["a", "b", ACCT], \
+        "持有该会话的账号，加上被选账号；只持有别的会话的不该进来"
     assert allacc[0]["other_accounts"] == ()
 
 

@@ -831,7 +831,7 @@ agent-wechat purge --all --yes        # 整个 ~/.agent-wechat（含 models/、t
 ```bash
 agent-wechat purge --chat 小李             # 预览：将删哪些行、哪份导出物（**只**清当前登录账号）
 agent-wechat purge --chat 小李 --account <账号目录名> --yes   # 只清指定账号
-agent-wechat purge --chat 小李 --all-accounts --yes          # 跨账号：持有该会话的全部账号 + 旧布局目录
+agent-wechat purge --chat 小李 --all-accounts --yes          # 跨账号：当前账号与持有该会话的全部账号 + 旧布局目录
 agent-wechat purge --chat 小李 --yes       # 执行：删 + 永久排除（这一刻之前的消息不再导入）
 agent-wechat purge --chat 小李 --undo      # 预览：从排除清单里移出（**不立刻恢复数据**）
 agent-wechat purge --chat 小李 --undo --yes
@@ -840,7 +840,8 @@ agent-wechat purge --excluded              # 列出排除清单（按账号与�
 
 - **账号范围（0.7.0 起）**：`--account A` 既决定用哪个账号的通讯录解析会话名，**也限定清理范围**——只清账号 A
   （省略 = 当前登录账号）。该会话在别的账号里也有数据时，计划表会点名「另外 N 个账号也有数据，不在本次范围内、
-  一个字节不动」；要一并销毁必须显式加 `--all-accounts`（可与 `--account` 同用，那时 `--account` 只管解析会话名）。
+  一个字节不动」；要一并销毁必须显式加 `--all-accounts`（可与 `--account` 同用，那时 `--account` 只管解析会话名，那个账号也总在范围内）。
+  别的账号从没导出过这个会话的不在范围内；要预先挡住，对它单独 `--account B` 销毁一次。
   dry-run 与 `--yes` 走同一条目标解析与计划，范围由构造一致；`--undo` 同一口径，只解除被选账号的墓碑。
   此前（≤0.6.1）`--account` 只管解析、清理范围却是索引里所有账号。
 - **旧布局目录**（`media/<会话md5>/`、`media/index.html`，ADR-0004 之前的产物，归属不明）：单账号清理**不删**，

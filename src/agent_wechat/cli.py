@@ -1755,7 +1755,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--account", help="与 --chat 同用：解析会话名的账号，**也是清理范围**——只清这个账号"
                                       "（省略＝当前登录的那个）")
     sp.add_argument("--all-accounts", action="store_true",
-                    help="与 --chat 同用：跨账号清理——索引 / 排除清单里持有该会话的全部账号，"
+                    help="与 --chat 同用：跨账号清理——当前账号，加上索引 / 排除清单里持有该会话的全部账号，"
                          "连同旧布局（归属不明）的导出目录；缺省只清一个账号")
     sp.add_argument("--yes", action="store_true", help="真正执行删除")
     sp.set_defaults(fn=cmd_purge)

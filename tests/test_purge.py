@@ -1565,8 +1565,8 @@ def test_targets_find_an_account_whose_rows_are_all_degraded(tmp_path, monkeypat
                            + [_row(VICTIM, VICTIM_MD5, 9, account="b")])
 
     targets = usecases.purge_chat_targets("victim", account=acct, all_accounts=True)
-    assert sorted(t["account"] for t in targets) == ["a", "b"], \
-        "只有退化行的账号 a 被漏掉了"
+    assert sorted(t["account"] for t in targets) == ["a", "b", acct], \
+        "只有退化行的账号 a 被漏掉了（被选账号总在）"
     plan = purge.plan_chat(targets)
     purge.execute_chat(plan)
     with store.open() as con:

@@ -50,7 +50,8 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
     **账号范围（01-C）**——`account` 与清理范围、联系人解析的关系：
     - 缺省 / `account=A`：联系人用当前账号 / A 的通讯录解析，清理范围**只有这一个账号**；
     - `all_accounts=True`：跨账号清理，范围是索引 / 排除清单里持有该会话的**全部**账号，加上磁盘上
-      有该会话账号目录的账号；`account` 此时只决定用哪个账号的通讯录解析联系人名。
+      有该会话账号目录的账号，再加解析联系人名用的那个账号（当前账号 / A）：它还没导出过这个会话也要记下
+      销毁时刻，不然加了这个开关反而挡得比不加少。
     范围之外也有该会话数据的账号，附在每条目标的 `other_accounts` 里（入口据此提示，不动它们）。
     此前 `--account` 只管联系人解析、清理却一律展开成「所有账号」，用户以为只动了一个账号。
 
@@ -143,7 +144,7 @@ def purge_chat_targets(contact: str, account: str | None = None, *,
         raise errors.PurgeRefused(
             f"读不出会话「{contact}」的导出目录状态：{errors.redact(str(exc))}",
             hint="检查数据目录下 media/ 的权限后重试") from exc
-    selected = (sorted(held) or [ctx.account]) if all_accounts else [ctx.account]
+    selected = sorted(held | {ctx.account}) if all_accounts else [ctx.account]
     others = tuple(a for a in sorted(held) if a not in selected)
     return [{"account": a, "chat_id": chat_id, "other_accounts": others} for a in selected]
 

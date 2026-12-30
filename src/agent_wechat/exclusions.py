@@ -275,7 +275,7 @@ def blocked_keys(con: sqlite3.Connection, keys: Sequence[str], *,
     索引里已有的不挡：0.8.0 之前销毁的会话，销毁之后补同步到的旧消息可能已经导进来了，撤回与
     改写要照常更新它们。
 
-    全量导出一次约 80 万键：每个会话只问一次销毁时刻，只对销毁过的会话逐键拆。
+    全量导出一次约 80 万键：每个会话只问一次销毁时刻，键全都立过碑的会话不问；只对销毁过的会话逐键拆。
     """
     if con.execute("SELECT 1 FROM exclusions.excluded LIMIT 1").fetchone() is None:
         return set()
@@ -333,14 +333,11 @@ def count_chat(con: sqlite3.Connection, account: str, chat_md5: str) -> int:
 def destroyed_at(con: sqlite3.Connection, account: str, chat_md5: str) -> int | None:
     """该会话**最近一次**被销毁的时刻；没销毁过（或已撤销）为 `None`。
 
-    读会话级那一行；没有的是 0.8.0 之前销毁的，取该会话全部行里最晚的 `excluded_at`。两条查询都走
-    主键（写入路径上每批都可能调，不能全表扫）：`}` 紧跟在 `|` 之后，区间恰好是这个前缀。
+    取该会话全部行里最晚的 `excluded_at`，不只看会话级那一行：0.7.0 及以前（含换回旧版本时）销毁只插新行、
+    不刷新旧行。走主键区间（`}` 紧跟在 `|` 之后，恰好是这个前缀），20 万条的会话一次约 0.1 秒——写入路径上
+    只有带着没立过碑的键的会话才问到这里（`blocked_keys`）。
     """
     p = messages.msg_key_prefix(account, chat_md5)
-    row = con.execute("SELECT excluded_at FROM exclusions.excluded WHERE msg_key = ?",
-                      (p,)).fetchone()
-    if row is not None:
-        return row[0]
     return con.execute("SELECT max(excluded_at) FROM exclusions.excluded "
                        "WHERE msg_key >= ? AND msg_key < ?", (p, p[:-1] + "}")).fetchone()[0]
 
@@ -377,8 +374,7 @@ def count_chats(con: sqlite3.Connection) -> int:
 
 def by_chat(con: sqlite3.Connection) -> list[tuple[str, str, int, int]]:
     """`(账号, chat_md5, 消息条数, 销毁时刻)`，按条数降序；行数就是 `count_chats`。`--excluded` 的输出用它。
-    只有会话级那一行的会话条数为 0、照样列出。销毁时刻与 `destroyed_at` 同一口径（会话级那一行优先）。"""
+    只有会话级那一行的会话条数为 0、照样列出。"""
     return [(r[0], r[1], r[2], r[3]) for r in con.execute(
-        f"SELECT account, chat_md5, sum({_IS_MESSAGE}) AS n, "
-        f"coalesce(max(CASE WHEN {_IS_MESSAGE} THEN NULL ELSE excluded_at END), max(excluded_at)) "
-        "FROM exclusions.excluded GROUP BY account, chat_md5 ORDER BY n DESC, account, chat_md5")]
+        f"SELECT account, chat_md5, sum({_IS_MESSAGE}) AS n, max(excluded_at) FROM exclusions.excluded "
+        "GROUP BY account, chat_md5 ORDER BY n DESC, account, chat_md5")]

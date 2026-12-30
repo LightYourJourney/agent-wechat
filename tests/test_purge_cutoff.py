@@ -175,6 +175,24 @@ def test_pre_080_list_cuts_at_the_latest_time_and_keeps_updating_indexed_rows():
     assert got == {5: "新消息", 9: "改过的正文", 10: "撤回了一条消息"}
 
 
+def test_a_later_purge_by_070_moves_the_destroy_time(clock):
+    """换回 0.7.0 又销毁了一次：它只立新碑，不动旧行，也不知道会话级那一行。取最近那一次——
+    停在第一次的话，两次之间的消息换了编号就会导回来。"""
+    between = CUT + 10
+    with store.open() as con:
+        exclusions.mark_chat(con, "a", _D_MD5)                        # 0.8.0，在 CUT
+        con.execute("INSERT OR IGNORE INTO exclusions.excluded "      # 0.7.0，在 CUT + 100
+                    "(msg_key, account, chat_md5, excluded_at) VALUES (?,?,?,?)",
+                    (_row(1, between, "")["msg_key"], "a", _D_MD5, CUT + 100))
+        con.commit()
+        assert exclusions.destroyed_at(con, "a", _D_MD5) == CUT + 100
+        assert exclusions.by_chat(con) == [("a", _D_MD5, 1, CUT + 100)]
+    with store.open() as con:
+        assert store.upsert_batch(con, [_row(101, between, "换了编号的旧消息"),
+                                        _row(5, CUT + 101, "新消息")]) == 1
+        assert [r[0] for r in con.execute("SELECT local_id FROM messages")] == [5]
+
+
 # ---------- E：没有消息的会话 ----------
 
 def test_chat_without_messages_gets_a_destroy_time(world, clock, capsys):
@@ -234,7 +252,8 @@ def test_without_the_index_the_destroy_time_is_recorded(world, clock, capsys, li
 def test_without_the_index_nothing_is_recorded_when_exports_block(world, clock, capsys):
     export.run_export(A)
     _drop_index()
-    artifacts.chat_dir(media.export_root(), A, CM).mkdir(parents=True)
+    leftover = artifacts.chat_dir(media.export_root(), A, CM)
+    leftover.mkdir(parents=True)
     capsys.readouterr()
     for extra, code in (((), 0), (("--yes",), 1)):
         assert _purge(*extra) == code
@@ -242,6 +261,17 @@ def test_without_the_index_nothing_is_recorded_when_exports_block(world, clock, 
         assert "没有活消息可删。" in err and "导出物仍在盘上" in err
         assert "记下" not in err, f"--yes 会被挡住，预览也不许说它会记下什么：{err!r}"
     assert _destroyed_at() is None
+
+    leftover.rmdir()                               # 以前销毁过的：被挡住时说的是上一次
+    assert _purge("--yes") == 0
+    leftover.mkdir()
+    clock.now = CUT + 500
+    capsys.readouterr()
+    for extra, code in (((), 0), (("--yes",), 1)):
+        assert _purge(*extra) == code
+        err = capsys.readouterr().err
+        assert f"没有活消息可删；上次销毁于 {_when(CUT)}，" in err and "--undo" in err
+    assert _destroyed_at() == CUT, "被挡住就不刷新"
 
 
 def test_without_a_data_dir_nothing_is_created(tmp_path, monkeypatch, clock, capsys):
@@ -355,13 +385,13 @@ def test_listing_has_one_line_per_account_and_chat(world, clock, capsys):
 
 
 def test_listing_shows_the_destroy_time_that_actually_blocks(clock):
-    """旁表里的孤儿行后补墓碑，可能晚一秒：清单印的仍是起作用的那个时刻。"""
+    """旁表里的孤儿行后补墓碑，可能晚一秒：清单印的与起作用的仍是同一个时刻。"""
     with store.open() as con:
         exclusions.mark_chat(con, "a", _D_MD5)
         clock.now = CUT + 1
         exclusions.add(con, [(_row(1, 100, "")["msg_key"], "a", _D_MD5)])
-        assert exclusions.by_chat(con) == [("a", _D_MD5, 1, CUT)]
-        assert exclusions.destroyed_at(con, "a", _D_MD5) == CUT
+        assert exclusions.by_chat(con) == [("a", _D_MD5, 1, CUT + 1)]
+        assert exclusions.destroyed_at(con, "a", _D_MD5) == CUT + 1
 
 
 def test_a_chat_row_alone_is_still_announced(tmp_path, clock, capsys):
@@ -413,6 +443,16 @@ def test_other_chats_and_accounts_are_untouched(world, clock, capsys):
     assert _lids(B) == [1, 2, 3, 62]
 
 
+def test_all_accounts_includes_the_current_one(world, clock, capsys):
+    """当前账号还没导出过这个会话、别的账号有：不加 `--all-accounts` 记得下，加了反而漏掉它就错了。"""
+    export.run_export(B)
+    assert _purge("--all-accounts", "--yes") == 0
+    assert _destroyed_at(A) == _destroyed_at(B) == CUT
+    export.run_export(A)
+    assert _lids(A) == [], "打了勾就要挡得住"
+    assert _lids(A, WANG1) == [1], "正对照：别的会话照常"
+
+
 # ---------- J：核查 ----------
 
 def test_verification_fails_without_a_destroy_time(world, clock, monkeypatch, capsys):
@@ -438,6 +478,20 @@ def test_empty_list_costs_one_statement(monkeypatch):
         assert exclusions.blocked_keys(con, keys) == set()
         con.set_trace_callback(None)
     assert len(sql) == 1, sql[:5]
+
+
+def test_fully_tombstoned_chat_is_not_asked_for_its_destroy_time(clock, monkeypatch):
+    """问一次要扫该会话的全部墓碑（几十万条的会话约 0.1 秒）。平常重扫销毁过的会话，键都立过碑，不该再问。"""
+    keys = [f"a|{CM}|message_0.db|{i}|100" for i in range(3000)]
+    asked, real = [], exclusions.destroyed_at
+    monkeypatch.setattr(exclusions, "destroyed_at",
+                        lambda con, a, m: (asked.append((a, m)), real(con, a, m))[1])
+    with store.open() as con:
+        exclusions.add(con, [(k, "a", CM) for k in keys])
+        assert exclusions.blocked_keys(con, keys) == set(keys) and asked == []
+        renumbered = f"a|{CM}|message_1.db|1|100"
+        assert renumbered in exclusions.blocked_keys(con, [*keys, renumbered])
+    assert asked == [("a", CM)], "正对照：有没立过碑的键才问，而且只问一次"
 
 
 def test_one_destroyed_chat_among_many_keys(clock, monkeypatch):
