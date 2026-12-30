@@ -8,6 +8,7 @@ import os
 import pathlib
 import sqlite3
 import uuid
+from types import SimpleNamespace
 
 import pytest
 import sqlite_vec
@@ -1016,6 +1017,9 @@ def test_execute_chat_blocks_a_row_that_lands_between_the_two_phases(tmp_path, m
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1), _victim_row(2)])
+    # 销毁时刻定在前两条之后；窗口里落进来的那条是这一刻之后的新消息（更早的根本写不进来）
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 102))
+    late = {**_victim_row(3), "msg_key": f"a|{VICTIM_MD5}|message_0.db|3|103"}
     real = purge._write_tombstone
     calls = []
 
@@ -1023,7 +1027,7 @@ def test_execute_chat_blocks_a_row_that_lands_between_the_two_phases(tmp_path, m
         n = real(con, account, chat_id)
         calls.append(n)
         if len(calls) == 1:            # phase ① 之后落进来的一行：phase ① 的墓碑覆盖不到它
-            store.upsert_batch(con, [_victim_row(3)])
+            store.upsert_batch(con, [late])
         return n
 
     monkeypatch.setattr(purge, "_write_tombstone", spy)
@@ -1031,8 +1035,8 @@ def test_execute_chat_blocks_a_row_that_lands_between_the_two_phases(tmp_path, m
     report = purge.execute_chat(plan)
     with store.open() as con:
         assert store.chat_row_counts(con, "a", VICTIM)["messages"] == 0, "窗口行也要被删掉"
-        blocked = {r[0].rsplit("|", 1)[1]
-                   for r in con.execute("SELECT msg_key FROM exclusions.excluded")}
+        blocked = {r[0].split("|")[3] for r in con.execute(      # 不含会话级那一行
+            "SELECT msg_key FROM exclusions.excluded WHERE substr(msg_key, -1) <> '|'")}
     assert blocked == {"1", "2", "3"}, f"被删的都必须被挡住，实际挡住 {blocked}"
     assert report[0].tombstone == 3, "报告要含 phase ② 补写的那条（两阶段之和）"
 
@@ -1070,10 +1074,12 @@ def test_execute_chat_refuses_when_history_tombstones_mask_new_unblocked_rows(tm
     plan_of = lambda: purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1), _victim_row(2)])
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 102))   # 销毁时刻
     purge.execute_chat(plan_of())
     with store.open() as con:
         assert exclusions.count_chat(con, "a", VICTIM_MD5) == 2, "前提：历史墓碑 2 条在"
-        store.upsert_batch(con, [_victim_row(3)])   # 新消息：msg_key 不在清单里，照常入库
+        store.upsert_batch(con, [{**_victim_row(3),        # 销毁时刻之后的新消息，照常入库
+                                  "msg_key": f"a|{VICTIM_MD5}|message_0.db|3|103"}])
     monkeypatch.setattr(purge, "_write_tombstone", lambda *a, **k: 0)
     with pytest.raises(errors.PurgeRefused, match="1 条消息没能写进"):
         purge.execute_chat(plan_of())
@@ -1123,10 +1129,10 @@ def test_execute_chat_refuses_when_the_exclusion_list_is_unreadable(tmp_path, mo
     home = tmp_path / "home"; home.mkdir(parents=True)
     with store.open() as con:
         store.upsert_batch(con, [_victim_row(1)])
+    plan = purge.plan_chat([{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}])
     monkeypatch.setattr(purge, "exclusions", _BrokenExclusions())
     with pytest.raises(errors.PurgeRefused):
-        purge.execute_chat(purge.plan_chat(
-            [{"account": "a", "chat_id": VICTIM, "chat_md5": VICTIM_MD5}]))
+        purge.execute_chat(plan)
     with store.open() as con:
         assert store.chat_row_counts(con, "a", VICTIM)["messages"] == 1, "一行都不许删"
 
@@ -2155,13 +2161,13 @@ def test_tmutil_says_cannot_tell_instead_of_empty(monkeypatch):
 def test_residue_render_shows_leftovers_and_the_tombstone_verdict(tmp_path):
     left = purge.ChatResidue(
         leftover=(str(tmp_path / "left"),), tombstone_written=0, tombstone_expected=2,
-        export_dirs=(tmp_path / "exp",))
+        export_dirs=(tmp_path / "exp",), destroyed_at=1_700_000_000)
     text = cli._render_chat_residue(left)
     assert "计划内仍未删除" in text and str(tmp_path / "left") in text
     assert "导出目录仍在" in text and str(tmp_path / "exp") in text
     assert "不可逆性未建立" in text
     ok = purge.ChatResidue(leftover=(), tombstone_written=2, tombstone_expected=2,
-                           export_dirs=())
+                           export_dirs=(), destroyed_at=1_700_000_000)
     assert "不可逆性已建立" in cli._render_chat_residue(ok)
 
 

@@ -940,13 +940,13 @@ def _human_size(n: int) -> str:
     return f"{n / 1000**4:.2f} TB"      # ≥999.995 TB：再往上的单位没有实际用途
 
 
-def _exclusion_count() -> tuple[int | None, str | None]:
-    """排除清单（`exclusions.db`）的墓碑数，以及**它到底读没读成**。**绝不抛**。
+def _exclusion_count() -> tuple[tuple[int, int] | None, str | None]:
+    """排除清单（`exclusions.db`）的（消息条数，会话个数），以及**它到底读没读成**。**绝不抛**。
 
     返回 `(计数, 读不出来的原因)`，三种组合各有各的含义、**不许合并**（M-6）：
     · `(None, None)` —— 清单文件不在。这是**常态**：`store.connect()` 每次都会把它建出来，
       所以「空清单」与「没清单」对用户是同一件事——没有任何东西失效，不必出声；
-    · `(n, None)`    —— 读到 n 条；
+    · `((n, m), None)` —— 读到 n 条消息、m 个会话（只记了销毁时刻的会话 n 里没有、m 里有）；
     · `(None, 原因)` —— **判不出来**（损坏 / 权限 / 被占）。它与上面那条正相反：用户此刻
       最需要知道的是「**无法确认排除还在不在生效**」——不说，`--index`/`--all` 两条路都会
       静默给出一个「看起来没问题」的输出。
@@ -964,7 +964,7 @@ def _exclusion_count() -> tuple[int | None, str | None]:
     （`purge.plan_chat` **不**在其中：它走 `purge._open_index()`，即 `store.open()`。）
 
     **「文件不在」仍先判一次**：`standalone()` 对缺失文件给的是空表，读出来是 0 条，于是
-    `(None, None)` 会塌进 `(0, None)`。两者在 `--index` 那条路上**不同义**——执行末尾
+    `(None, None)` 会塌进 `((0, 0), None)`。两者在 `--index` 那条路上**不同义**——执行末尾
     「排除清单保留：N 条」判的是 `ex_count is not None`，把哨兵丢了就会对着一份不存在的
     清单说「保留 0 条、重建索引后仍生效」。
     """
@@ -973,7 +973,7 @@ def _exclusion_count() -> tuple[int | None, str | None]:
         if not exclusions.path_for(store.DB_PATH).exists():   # 哨兵：缺失不是 0 条（见 docstring 末段）
             return None, None
         with exclusions.standalone(store.DB_PATH, readonly=True) as con:
-            return exclusions.count(con), None
+            return (exclusions.count(con), exclusions.count_chats(con)), None
     except Exception as exc:
         return None, str(exc)   # 读不出来要报出来，但这句提示不该把销毁本身弄成失败
 
@@ -1080,15 +1080,17 @@ def cmd_purge(args: argparse.Namespace) -> int:
                 gone = not _ex.path().exists()
             except OSError:
                 gone = False
-            if ex_count and gone:
-                print(f"排除清单已随之删除：{ex_count} 条排除失效，被删内容下次导出会回来。")
+            if ex_count and ex_count[1] and gone:
+                print(f"排除清单已随之删除：{ex_count[0]} 条、{ex_count[1]} 个会话的排除失效，"
+                      "被删内容下次导出会回来。")
             elif gone and ex_error is not None:
                 # 清单真没了，而条数读不出来（上面那句 ⚠️ 已说过原因）。这一句说**结果**：
                 # 条数缺了，但「它没了 ⇒ 被删内容会回来」这条后果照样成立，不能因为数不出
                 # 条数就不说（M-6）。
                 print("排除清单已随之删除（条数读不出来）——被删内容下次导出会回来。")
         elif ex_count is not None:
-            print(f"排除清单保留：{ex_count} 条（exclusions.db），重建索引后仍生效。")
+            print(f"排除清单保留：{ex_count[0]} 条、{ex_count[1]} 个会话（exclusions.db），"
+                  "重建索引后仍生效。")
     # EA-029：退出码**读核查**，与会话轴（`_cmd_purge_chat` 的
     # `1 if report.failed or res.not_removed else 0`）同一条规则。此前只读 `report.failed`，
     # 于是「报告说删了 0 项、核查印 ❌、退出码 0」可以在同一份输出里并存——脚本只看退出码
@@ -1102,10 +1104,10 @@ def cmd_purge(args: argparse.Namespace) -> int:
     return 1 if (report.failed or res.not_removed or res.rows_left) else 0
 
 
-def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
+def _render_plan(plan: purge.PurgePlan, ex_count: tuple[int, int] | None,
                  ex_error: str | None) -> None:
     # ex_count / ex_error **必须由调用方给**（不给默认值）：它们为空时下面①那句会静默不印
-    # ——spec §4.1③ 要求计划表把「不可重建：N 条排除随之失效」印出来，而这条表是用户
+    # ——spec §4.1③ 要求计划表把「不可重建：N 条、M 个会话的排除随之失效」印出来，而这条表是用户
     # 据以说 --yes 的唯一依据。一个能省掉参数的默认值，就是让那句在该印的时候消失的入口。
     print("将删除：")
     # 绝对目标必须先印：下面每行的路径都可能与用户以为的那个目录无关（AGENT_WECHAT_HOME
@@ -1148,9 +1150,10 @@ def _render_plan(plan: purge.PurgePlan, ex_count: int | None,
             # 读不出来**不能**说成「0 条」——那是「一条都没被挡」的意思，与事实相反，而
             # 用户正是据这句话判断重导会不会把已删内容带回来（M-6）。
             _note_exclusion_unreadable(ex_error)
-        elif ex_count:
-            print(f"  不可重建：{ex_count:,} 条排除随之失效，被删内容下次导出会回来")
-        # 条数为 0 或清单不在：不印。`store.connect()` 每次都会把清单文件建出来，空清单是
+        elif ex_count and ex_count[1]:
+            print(f"  不可重建：{ex_count[0]:,} 条、{ex_count[1]:,} 个会话的排除随之失效，"
+                  "被删内容下次导出会回来")
+        # 一个会话都没有或清单不在：不印。`store.connect()` 每次都会把清单文件建出来，空清单是
         # 常态（`cmd_purge` 的 --all 分支在删除后记着同一笔账）——「0 条失效」是噪音。
     if plan.manual is not None:
         # `--index` / `--all` 会删 index.db：这不是「重建索引」，而是销毁其中不可重建的人工记录。
@@ -1269,7 +1272,7 @@ def _render_account_scope(accounts: list[str], other: tuple[str, ...], all_accou
 
 
 def _render_chat_plan(plan: purge.ChatPlan, query: str, *, all_accounts: bool = False) -> None:
-    from . import chat_copies
+    from . import chat_copies, exclusions
     # 第一行印**解析真身**：这个项目栽过一次（61% 的会话按真名解析会静默落到裸 id），而销毁
     # 不可逆——用户必须当场看见删的是谁，且一个会话名可能对应多个账号的同一份副本。
     print(f"将删除（会话：{query} → {plan.entries[0].chat_id}）：")
@@ -1284,6 +1287,11 @@ def _render_chat_plan(plan: purge.ChatPlan, query: str, *, all_accounts: bool = 
                 n = e.counts.get(key, 0)
                 print(f"    {label:<12} {n:>7,} 条"
                       f"{'    ' + note if note and n else ''}")
+            if e.destroyed_at is not None:
+                print(f"    上次销毁于 {exclusions.when_text(e.destroyed_at)}")
+                if e.older > 0:
+                    print(f"    ⚠️ 索引里有 {e.older:,} 条消息早于那一刻：没删干净、又导回来了，"
+                          "或是升级到 0.8.0 之前补同步进来的")
     for d, (size, exists) in _chat_export_dirs(plan).items():
         # 体积为 0 或「不存在」时印 —（与 _render_plan 同款）：0 B 会被读成「空目录」，
         # 而这里的事实是「这个目录根本不在」。
@@ -1307,9 +1315,8 @@ def _render_chat_plan(plan: purge.ChatPlan, query: str, *, all_accounts: bool = 
                  else "**不在本次范围内，不会删除**；确认只属于本次账号后可手工处理，"
                       "或加 --all-accounts 一并销毁"))
     planned = sum(e.tombstone for e in plan.entries)
-    print(f"  随后列入永久排除：{planned:,} 条（**新消息不受影响**，照常进索引）")
-    if not planned and not _any_excluded((e.account, e.chat_md5) for e in plan.entries):
-        print(f"  ⚠️ 不会建立排除：{_NOTHING_TO_EXCLUDE}")
+    print(f"  随后永久排除：登记 {planned:,} 条消息，并记下销毁时刻。这个会话在那之前的消息都不再导入"
+          "（包括还没导出过、还没同步到本机的），之后的新消息照常进索引")
     # 这段警告不是客套：`moments/` 是一份 HTML 装所有人，没有按会话切分的目录结构，删掉
     # 会话后那个人的动态与互动仍可能躺在里面——不说清楚，用户会以为清干净了（spec §3.1）。
     print("\n⚠️ 不在本范围内：朋友圈导出（moments/<账号目录>/ 是一份 HTML 装该账号所有人，不按会话分目录）"
@@ -1345,38 +1352,27 @@ def _render_chat_reports(reports: tuple[purge.ChatReport, ...]) -> None:
               else "    ❌ 导出物未能删除（那个名字还在磁盘上）")
 
 
-# `purge --chat` 一条墓碑都没有时的说明（预览、核查、索引库不在三处共用）
-_NOTHING_TO_EXCLUDE = ("索引里没有这个会话的消息可登记，下次导出会照常导进来；"
-                       "要永久排除，先导出这个会话再 purge")
-
-
-def _any_excluded(chats: Iterable[tuple[str, str]]) -> bool:
-    """这些（账号，会话 md5）里有没有哪个已经登记过永久排除。只读，索引库不在也能查。"""
-    from . import exclusions, store
-    with exclusions.standalone(store.DB_PATH, readonly=True) as con:
-        return any(exclusions.count_chat(con, acct, md5) for acct, md5 in chats)
-
-
 def _render_chat_residue(res: purge.ChatResidue) -> str:
     """核查结果的文案（展示归入口层：此前是 `ChatResidue.render()`，住在 core 里）。"""
+    from . import exclusions
     lines = [f"  ❌ 计划内仍未删除：{x}" for x in res.leftover]
     lines += [f"  ❌ 导出目录仍在：{d}" for d in res.export_dirs]
     lines += [f"  ℹ️ 旧布局目录未动（归属不明，不在本次范围内）：{d}" for d in res.legacy_untouched]
-    if res.tombstone_ok and res.tombstone_written:
-        lines.append(f"  ✅ 排除清单：{res.tombstone_written} 条（不可逆性已建立）：登记过的这些"
-                     "消息不会再被导入，之后导出到的其它消息照常进来")
-    elif res.tombstone_ok:
-        # 0 条「应写」、0 条「已写」也算对得上账，但什么都没挡住：不许打勾
-        lines.append(f"  ⚠️ 没有建立排除：{_NOTHING_TO_EXCLUDE}")
-    else:
+    if res.tombstone_written < res.tombstone_expected:
         lines.append(
             f"  ❌ 不可逆性未建立：排除清单只有 {res.tombstone_written} 条，"
             f"本次应写 {res.tombstone_expected} 条——**被删内容下次导出会回来**")
+    elif res.destroyed_at is None:
+        lines.append("  ❌ 不可逆性未建立：没有记下销毁时刻——**被删内容下次导出会回来**")
+    else:
+        lines.append(f"  ✅ 排除清单：{res.tombstone_written} 条，销毁时刻 "
+                     f"{exclusions.when_text(res.destroyed_at)}（不可逆性已建立）："
+                     "那之前的消息不会再被导入，之后的新消息照常进来")
     return "\n".join(lines)
 
 
 def _cmd_purge_excluded() -> int:
-    """列出排除清单的规模（按会话分组）。**不打印会话名**——那要查索引，而这条命令可能在
+    """列出排除清单（按账号与会话分组：条数与销毁时刻）。**不打印会话名**——那要查索引，而这条命令可能在
     `purge --index` 之后跑、索引已经不在了（spec §3）。"""
     from . import exclusions, purge, store
     purge._check_home_is_sane(private.HOME_DIR)
@@ -1393,6 +1389,7 @@ def _cmd_purge_excluded() -> int:
     try:
         with exclusions.standalone(store.DB_PATH, readonly=True) as con:
             rows = exclusions.by_chat(con)
+            total, chats = exclusions.count(con), exclusions.count_chats(con)
     except (sqlite3.Error, OSError, errors.AgentWeChatError) as exc:
         # 读不出来**不能**报「0 条」：那是「一条都没被挡」的意思，与事实相反，而用户正是
         # 据这句话判断重导会不会把已删内容带回来。
@@ -1402,22 +1399,21 @@ def _cmd_purge_excluded() -> int:
             f"排除清单读不出来：{exc}",
             hint=f"检查 {exclusions.path()} 是否可读、是否损坏"
         ) from exc
-    total = sum(n for _, n in rows)
-    print(f"排除清单（{exclusions.path().resolve()}）：{total:,} 条")
-    for md5, n in rows:
-        print(f"  {md5}   {n:,} 条")
+    print(f"排除清单（{exclusions.path().resolve()}）：{total:,} 条，{chats:,} 个会话")
+    for acct, md5, n, when in rows:
+        print(f"  {acct}  {md5}  {n:,} 条  销毁于 {exclusions.when_text(when)}")
     return 0
 
 
 def _cmd_purge_chat(args: argparse.Namespace) -> int:
-    from . import messages, purge, store, usecases
+    from . import exclusions, purge, store, usecases
     targets = usecases.purge_chat_targets(args.chat, account=args.account,
                                           all_accounts=args.all_accounts)
     if isinstance(targets, usecases.NeedConfirm):
         return _need_confirm(args.chat, targets)
     if not targets:
         # 契约：`purge_chat_targets` 对「索引里一条消息都没有」的会话也会回**一条**目标
-        # （账号为空串；导出物只取决于 chat_md5，与账号无关）。走到这里说明那条契约破了。
+        # （被选账号总在）。走到这里说明那条契约破了。
         # **不许退回「stderr 一句 + 退 0」**——那正是本轮修掉的缺陷形态：索引已重建、
         # `media/<md5>/` 还在盘上时，命令报「没有可删的东西」，而解密出的图/语音/HTML
         # 原封不动，还没有一个字说破。
@@ -1431,12 +1427,19 @@ def _cmd_purge_chat(args: argparse.Namespace) -> int:
         # 删除这条路会让 `execute_chat` 的 `store.open()` 把刚删掉的索引连 schema 建回来；
         # 而活消息一条都没有，本来就没有东西可删——说清楚，别默默重建。判定、清痕迹与核查
         # 在用例（`purge_chat_without_index`），这里只渲染与给退出码。
-        excluded = _any_excluded((t["account"], messages.chat_md5(t["chat_id"])) for t in targets)
-        print(f"索引库不在（{store.DB_PATH}）——没有活消息可删"
-              + ("；要解除排除请加 --undo。" if excluded
-                 else f"。没有建立排除：{_NOTHING_TO_EXCLUDE}。"), file=sys.stderr)
         res = usecases.purge_chat_without_index(targets, apply=args.yes,
                                                 cross_account=args.all_accounts)
+        done = args.yes and not res.blocked
+        if res.destroyed_at is not None:
+            tail = (f"；{'已记下销毁时刻' if done else '上次销毁于'} {exclusions.when_text(res.destroyed_at)}，"
+                    "那之前的消息不会再被导入（要解除请加 --undo）。")
+        elif done:
+            tail = "。没有建立排除：数据目录还不存在。"
+        elif res.left or res.unknown:
+            tail = "。"                       # 导出物还在，`--yes` 会被挡住：不说它会记下什么
+        else:
+            tail = "；加 --yes 会记下销毁时刻，这个会话在那之前的消息不再导入。"
+        print(f"索引库不在（{store.DB_PATH}）——没有活消息可删{tail}", file=sys.stderr)
         # **导出物与索引库无关**：它落在 `media/<会话md5>/` 下，索引库不在并不会让它消失。
         # 不说这句，用户会把「没有活消息可删」读成「这个会话在本工具里什么都不剩了」（M-3）。
         if res.legacy:
@@ -1501,17 +1504,22 @@ def _cmd_purge_chat_undo(targets: list[dict], *, yes: bool, all_accounts: bool =
     不到，且撤销是**唯一会写排除清单**的动作，更该与清单的读写端（`exclusions`）挨着。
     本函数只剩渲染与退出码。
     """
-    from . import purge
+    from . import exclusions, purge
     per = purge.undo_chat(targets, apply=yes)
     n = sum(e.count for e in per)
     # 撤销的账号范围与销毁同一口径（同一个 `purge_chat_targets`）：只解除被选账号的墓碑
     _render_account_scope([e.account for e in per if e.account],
                           tuple(targets[0].get("other_accounts", ())) if targets else (),
                           all_accounts)
-    print(f"将解除排除：{n} 条")
+    if all(e.destroyed_at is None for e in per):
+        print("没有可解除的排除：这个会话没有被销毁过（或已经解除）。")
+        return 0
+    print(f"将解除排除：{n} 条消息")
     for e in per:
         if e.account:      # 空串 = 索引里没有它、清单里也没有（同 _render_chat_plan）
-            print(f"  {e.account}  {e.chat_md5}  {e.count} 条")
+            print(f"  {e.account}  {e.chat_md5}  {e.count} 条"
+                  + ("" if e.destroyed_at is None
+                     else f"  销毁于 {exclusions.when_text(e.destroyed_at)}"))
     print("⚠️ 这**不会**立刻把数据找回来——它只解除拦截。purge 删掉了该会话的水位线："
           "若之后没再同步过，下一次普通 `export` 会从 0 重扫该会话并带回旧消息；"
           "若 purge 后已同步新消息重建了水位线，旧消息要靠历史回看逐步回来，"
@@ -1519,7 +1527,7 @@ def _cmd_purge_chat_undo(targets: list[dict], *, yes: bool, all_accounts: bool =
     if not yes:
         print("\n未做任何改动。加 --yes 执行。")
         return 0
-    print(f"已解除 {n} 条排除。")
+    print(f"已解除 {n} 条排除，销毁时刻也已撤掉。")
     return 0
 
 
@@ -1740,10 +1748,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--all", action="store_true",
                     help="整个 ~/.agent-wechat（含 models/ 与散落文件；全部账号，含旧布局），与具名范围互斥")
     sp.add_argument("--chat", metavar="会话",
-                    help="按会话销毁（username 或展示名），与具名范围互斥")
+                    help="按会话销毁（username 或展示名），这一刻之前的消息也不再导入；与具名范围互斥")
     sp.add_argument("--undo", action="store_true",
                     help="从排除清单里移出该会话（**不立刻恢复数据**；之后普通 export 通常可重扫回来，视水位线而定）")
-    sp.add_argument("--excluded", action="store_true", help="列出排除清单的规模")
+    sp.add_argument("--excluded", action="store_true", help="列出排除清单：每个销毁过的会话有多少条、何时销毁")
     sp.add_argument("--account", help="与 --chat 同用：解析会话名的账号，**也是清理范围**——只清这个账号"
                                       "（省略＝当前登录的那个）")
     sp.add_argument("--all-accounts", action="store_true",

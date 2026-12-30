@@ -64,8 +64,8 @@ src/agent_wechat/
 ├── retention.py    `index.db` 数据分类与重建能力（单一来源）、销毁前的人工记录盘点、
 │                   人工数据的导出 / 校验 / 恢复（`manual`，CLI）
 ├── chat_copies.py  会话副本登记表：一个会话在 `index.db` 的哪些表里有行、按哪一列认它（计数、删除、核查、立碑、名字修补共用）
-├── exclusions.py   被销毁会话的排除清单（`exclusions.db` 的墓碑；**不可重建的独立文件**，
-│                   由 `store.connect()` ATTACH 进来，写入端的拦截判据与写入同事务）
+├── exclusions.py   被销毁会话的排除清单（`exclusions.db`：消息墓碑与每个会话的销毁时刻；**不可重建的独立文件**，
+│                   由 `store.connect()` ATTACH 进来，写入端的拦截判据与写入同事务，ADR-0008）
 ├── webui.py       本地只读工作台（Phase 07）：stdlib HTTP + loopback/Host/访问令牌头/CSP；
 │                   无文件服务、无访问日志、无遥测；只调用 core/usecases
 ├── derived.py     本地 OCR/ASR 派生文本与事实记忆（Phase 06）：只调用本机引擎、

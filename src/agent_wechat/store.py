@@ -1526,8 +1526,8 @@ def require_fts_secure_delete(con: sqlite3.Connection) -> None:
 def _filter_excluded(con: sqlite3.Connection, keys: Sequence[str]) -> set[str]:
     """本批里被排除的 msg_key。**必须在调用方的事务内查**，与随后的写同事务：
     读在提交前、写在提交后的话，那份陈旧结果会把被删的行原样写回去（spec §5.4）。
-    判据本体在 `exclusions.excluded_keys`（含 v10 前的 4 段墓碑），这里只钉批大小。"""
-    return exclusions.excluded_keys(con, keys, batch=KEYS_BATCH)
+    判据本体在 `exclusions.blocked_keys`（逐条墓碑与会话的销毁时刻），这里只钉批大小。"""
+    return exclusions.blocked_keys(con, keys, batch=KEYS_BATCH)
 
 
 def _heal_degraded_chat_ids(con: sqlite3.Connection, rows: list[messages.MessageRow]) -> None:
@@ -3006,7 +3006,7 @@ def roster_skip_chat_md5(con: sqlite3.Connection, account: str) -> set[str]:
     第二个条件是必须的——`SENDER_EXPR` 是 COALESCE(dn.display_name, m.sender_name,
     m.sender_id)，而 `sender_name` 只在群聊有值（DDL 注释：「群聊时从 content 前缀解析」），
     **私聊的 `sender_name` 是 NULL**。只按第一个条件拦，被删的私聊将来收到的新消息会显示成
-    裸 wxid，直到 --undo——那等于把「只清当时已有的」偷偷扩成「把这个会话弄瘸」。
+    裸 wxid，直到 --undo——销毁时刻之后的新消息本该照常进索引，这样等于把这个会话弄瘸。
     加上第二个条件之后它自愈：一旦有新消息入库，名册就照常重建这个名字。
 
     **调用点必须在 `replace_roster` 的 DELETE 之后**（那里才拿得到写锁），理由见那里的注释。

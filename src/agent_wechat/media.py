@@ -961,7 +961,7 @@ def _refs_absence_note(kind: str, con: sqlite3.Connection, account: str,
 
 
 def _refuse_purged(account: str, chat_ids: list[str]) -> None:
-    """被 `purge --chat` 立过碑的会话拒绝重导媒体（SECURITY「不会因重导复活」）。
+    """被 `purge --chat` 销毁过的会话拒绝重导媒体（SECURITY「不会因重导复活」）。
 
     媒体按磁盘目录与 `media_*.db` 取件、不经排除清单，放行就会把刚删掉的图片/语音明文从
     微信本机副本原样写回来。逐条过滤做不到（图片按目录枚举，没有 msg_key），所以按会话
@@ -975,11 +975,11 @@ def _refuse_purged(account: str, chat_ids: list[str]) -> None:
         with exclusions.standalone(store.DB_PATH, readonly=True) as xcon:
             for chat_id in chat_ids:
                 # `ScopeDenied` 不是 sqlite 错误，下面的 except 不收它——留在 try 里不必
-                # 先把所有会话的条数查完再判。
-                tombs = exclusions.count_chat(xcon, account, messages.chat_md5(chat_id))
-                if tombs:
+                # 先把所有会话查完再判。
+                when = exclusions.destroyed_at(xcon, account, messages.chat_md5(chat_id))
+                if when is not None:
                     raise errors.ScopeDenied(
-                        f"会话 {chat_id} 已被 purge --chat 销毁（排除清单 {tombs} 条），"
+                        f"会话 {chat_id} 已被 purge --chat 销毁（{exclusions.when_text(when)}），"
                         "拒绝重新导出它的媒体",
                         hint="确需导出：先 `agent-wechat purge --chat <会话> --undo --yes`"
                              " 解除墓碑")
@@ -990,9 +990,7 @@ def _refuse_purged(account: str, chat_ids: list[str]) -> None:
         # 连接/ATTACH，查询失败它兜不住）。
         raise errors.IndexUnavailable(
             f"排除清单读不出来，拒绝导出媒体：{errors.redact(str(exc))}",
-            hint="检查数据目录下的 exclusions.db 是否可读；它损坏时可先 `purge --excluded` "
-                 "看一眼，必要时删掉它并重跑一次导出重建（会丢失已销毁会话的墓碑）"
-        ) from exc
+            hint=exclusions.unavailable(exc).hint) from exc
 
 
 def export_media(account: str, chat_ids: list[str], *, kinds: list[str],

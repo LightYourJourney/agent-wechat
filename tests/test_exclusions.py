@@ -1,4 +1,6 @@
 """exclusions 模块的单元测试。**不得指向真实 ~/.agent-wechat**（红线同 test_purge.py）。"""
+from types import SimpleNamespace
+
 import pytest
 
 from agent_wechat import exclusions, keys, messages, private, usecases
@@ -6,6 +8,12 @@ from test_reader_export_pipeline import PW, build_shard
 
 ACCT = "acct_ab12"
 CHAT = "c"
+
+
+def _destroy_clock(monkeypatch, at: int) -> None:
+    """把 `exclusions` 看到的时钟拨到夹具的时间轴上：`add` 立的碑就在 `at` 时刻销毁，
+    `create_time` 晚于它的键是销毁之后的新消息。"""
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: at))
 
 
 def _wx_appmsg(tmp_path, monkeypatch, rows):
@@ -56,7 +64,7 @@ def test_add_is_idempotent_and_count_matches(tmp_path):
     # 后者恒等于 len(rows)，去掉 `OR IGNORE` 也照样绿——那种断言钉不住它自称钉的幂等。
     assert exclusions.add(con, rows) == 0, "重复写入必须真正幂等（INSERT OR IGNORE）"
     assert exclusions.count(con) == 2
-    assert exclusions.by_chat(con) == [("m1", 2)]
+    assert [r[:3] for r in exclusions.by_chat(con)] == [("a", "m1", 2)]
 
 
 def test_derived_columns_match_msg_key(tmp_path):
@@ -121,18 +129,19 @@ def test_connect_attaches_and_creates_the_table(tmp_path):
         con.close()
 
 
-def test_excluded_rows_are_never_written_but_watermark_still_advances(tmp_path):
+def test_excluded_rows_are_never_written_but_watermark_still_advances(tmp_path, monkeypatch):
     """两条一起钉：① 被排除的行不写库；② **水位线照常推进**——跳过写、不跳过水位线，
     否则该会话的增量导出会卡在被排除的那一段反复重扫（spec §5.4 第 1 条）。"""
     from agent_wechat import store
+    _destroy_clock(monkeypatch, 50)
     con = store.connect()                      # 走 patch 过的 DB_PATH，不另开路径
-    exclusions.add(con, [("a|aaaa|message_0.db|1", "a", "aaaa")])
+    exclusions.add(con, [("a|aaaa|message_0.db|1|100", "a", "aaaa")])
     con.commit()
-    rows = [{"msg_key": "a|aaaa|message_0.db|1", "account": "a", "chat_md5": "aaaa",
+    rows = [{"msg_key": "a|aaaa|message_0.db|1|100", "account": "a", "chat_md5": "aaaa",
              "chat_id": "victim", "shard": "message_0.db", "local_id": 1, "server_id": 1,
              "ts": 100, "msg_type": 1, "sender_id": None, "sender_name": None,
              "is_self": 0, "content": "被排除的", "media_hint": None},
-            {"msg_key": "a|aaaa|message_0.db|2", "account": "a", "chat_md5": "aaaa",
+            {"msg_key": "a|aaaa|message_0.db|2|200", "account": "a", "chat_md5": "aaaa",
              "chat_id": "victim", "shard": "message_0.db", "local_id": 2, "server_id": 2,
              "ts": 200, "msg_type": 1, "sender_id": None, "sender_name": None,
              "is_self": 0, "content": "正常的", "media_hint": None}]
@@ -172,7 +181,7 @@ def test_full_reimport_does_not_resurrect(tmp_path):
     con.close()
 
 
-def test_watermark_advances_when_the_excluded_row_is_the_batch_max(tmp_path):
+def test_watermark_advances_when_the_excluded_row_is_the_batch_max(tmp_path, monkeypatch):
     """**水位线走全量 rows 的判别性形状**：被排除的那条恰好是批内 max 时必须照样推进。
 
     为什么不能只靠上面那条（被排除的行 `local_id=1`、正常的是 `2`）：两种实现——水位线走
@@ -181,14 +190,15 @@ def test_watermark_advances_when_the_excluded_row_is_the_batch_max(tmp_path):
     （spec §5.4 第 1 条）。
     """
     from agent_wechat import store
+    _destroy_clock(monkeypatch, 50)
     con = store.connect()
-    exclusions.add(con, [("a|aaaa|message_0.db|2", "a", "aaaa")])
+    exclusions.add(con, [("a|aaaa|message_0.db|2|200", "a", "aaaa")])
     con.commit()
-    rows = [{"msg_key": "a|aaaa|message_0.db|1", "account": "a", "chat_md5": "aaaa",
+    rows = [{"msg_key": "a|aaaa|message_0.db|1|100", "account": "a", "chat_md5": "aaaa",
              "chat_id": "victim", "shard": "message_0.db", "local_id": 1, "server_id": 1,
              "ts": 100, "msg_type": 1, "sender_id": None, "sender_name": None,
              "is_self": 0, "content": "正常的", "media_hint": None},
-            {"msg_key": "a|aaaa|message_0.db|2", "account": "a", "chat_md5": "aaaa",
+            {"msg_key": "a|aaaa|message_0.db|2|200", "account": "a", "chat_md5": "aaaa",
              "chat_id": "victim", "shard": "message_0.db", "local_id": 2, "server_id": 2,
              "ts": 200, "msg_type": 1, "sender_id": None, "sender_name": None,
              "is_self": 0, "content": "被排除的", "media_hint": None}]
@@ -234,20 +244,21 @@ def test_tombstone_committed_mid_export_still_blocks_later_batches(tmp_path):
     con.close()
 
 
-def test_msg_parts_and_media_refs_intercepts(tmp_path):
+def test_msg_parts_and_media_refs_intercepts(tmp_path, monkeypatch):
     """另外两处出口（spec §5.4 第 2、3 条）：`appmsg rebuild` 与 `media rebuild-refs`
     都是**全量重扫微信库**，被排除的 `msg_key` 一条都不许落回这两张表。
 
     与 `upsert_batch` 分开钉：三处各写各的 `keep`，改坏一处不会连带另两处变红。
     """
     from agent_wechat import store
+    _destroy_clock(monkeypatch, 101)
     con = store.connect()
-    exclusions.add(con, [("a|aaaa|message_0.db|1", "a", "aaaa")])
+    exclusions.add(con, [("a|aaaa|message_0.db|1|101", "a", "aaaa")])
     con.commit()
-    parts = [("a|aaaa|message_0.db|1", 57, None, None, b"<excluded/>"),
-             ("a|aaaa|message_0.db|2", 57, None, None, b"<kept/>")]
-    refs = [("a|aaaa|message_0.db|1", "image", "f" * 32, None),
-            ("a|aaaa|message_0.db|2", "video", "d" * 32, None)]
+    parts = [("a|aaaa|message_0.db|1|101", 57, None, None, b"<excluded/>"),
+             ("a|aaaa|message_0.db|2|102", 57, None, None, b"<kept/>")]
+    refs = [("a|aaaa|message_0.db|1|101", "image", "f" * 32, None),
+            ("a|aaaa|message_0.db|2|102", "video", "d" * 32, None)]
     assert store.upsert_msg_parts(con, parts) == 1
     assert store.upsert_media_refs(con, refs) == 1
     # 数用**不 join messages 的那两个入口**（`count_msg_parts` / `count_media_refs`）：
@@ -374,6 +385,7 @@ def test_appmsg_rebuild_progress_reports_written_rows(tmp_path, monkeypatch):
     **判别性**：`progress(parts)` → `[2, 4]`；改成增量 → `[1, 2]`。两者都红。
     """
     from agent_wechat import store
+    _destroy_clock(monkeypatch, 101)    # 第一条的 create_time
     monkeypatch.setattr(store, "BATCH", 2)          # 攒满 2 条即 flush，好让回调跑起来
     rows = [(i, 100 + i, f"<msg><appmsg><title>t{i}</title><type>5</type></appmsg></msg>")
             for i in (1, 2, 3, 4, 5)]

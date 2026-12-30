@@ -1,5 +1,6 @@
 """delete_chat 的单元测试。红线：本文件每个测试都不得指向真实 ~/.agent-wechat。"""
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 import sqlite_vec
@@ -363,13 +364,14 @@ def test_roster_skips_deleted_chat_but_not_others(_temp_index):
     assert got == {KEEPER}, f"名册应当只剩 keeper，实际 {got}"
 
 
-def test_roster_self_heals_once_new_messages_arrive(_temp_index):
+def test_roster_self_heals_once_new_messages_arrive(_temp_index, monkeypatch):
     """**自愈**：那个会话一旦有新消息入库，名册就照常给出它的名字。
 
     没有这一条，「只清当时已有的」会偷偷变成「把这个会话弄瘸」——私聊的 sender_name 是 NULL，
     新消息会显示成裸 wxid（spec §5.4 第 4 条）。
     """
     con = _temp_index
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 500))   # 销毁时刻
     exclusions.add(con, [(f"a|{VICTIM_MD5}|message_0.db|1", "a", VICTIM_MD5)])
     con.commit()
     store.delete_chat(con, account="a", chat_id=VICTIM)
@@ -377,7 +379,7 @@ def test_roster_self_heals_once_new_messages_arrive(_temp_index):
     store.replace_roster(con, "a", [(VICTIM, "u1", "受害人"), (KEEPER, "u2", "留下的人")])
     assert VICTIM not in {r[0] for r in con.execute("SELECT chat_id FROM display_names")}
     # 新消息进来（未被排除，照常入库）
-    store.upsert_batch(con, [{"msg_key": f"a|{VICTIM_MD5}|message_0.db|9", "account": "a",
+    store.upsert_batch(con, [{"msg_key": f"a|{VICTIM_MD5}|message_0.db|9|900", "account": "a",
         "chat_md5": VICTIM_MD5, "chat_id": VICTIM, "shard": "message_0.db", "local_id": 9,
         "server_id": 9, "ts": 900, "msg_type": 1, "sender_id": None, "sender_name": None,
         "is_self": 0, "content": "新来的", "media_hint": None}])

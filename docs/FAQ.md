@@ -104,10 +104,10 @@ lldb attach 需要 `task_for_pid` 权限；Hardened Runtime 会阻止它，所�
 同会话事实主张与证据、该会话的导出水位线与回看游标（`watermark` / `audit_cursor` 中该会话的行）、重嵌队列与失败记录里该会话的消息键、
 `media/<账号目录>/<会话md5>/`、`tasks.json` 里指名该会话的已结束任务记录、翻页提示缓存 `shard_hints.json` 里该会话的条目），**不是微信里
 的记录**（微信目录只读）；**朋友圈导出不在范围内**（`moments/` 是一份 HTML 装所有人，那个人的
-动态与互动仍可能留在其中）。**缺省只清一个账号**（`--account` 或当前登录账号），别的账号里的同一会话不动，要跨账号加 `--all-accounts`。那批内容的 `msg_key` 会写进 `~/.agent-wechat/exclusions.db`，
-所以重跑 `export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建都不会把它们带回来，而删除
-之后新来的消息照常进索引。**删除是永久的，但保证的是「索引里没有存活行 + `msg_key` 已入排除
-清单」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`（它是数据销毁，会同时删掉
+动态与互动仍可能留在其中）。**缺省只清一个账号**（`--account` 或当前登录账号），别的账号里的同一会话不动，要跨账号加 `--all-accounts`。那批内容的 `msg_key` 与销毁时刻会写进 `~/.agent-wechat/exclusions.db`：
+这个会话里不晚于那一刻的消息，重跑 `export --full` / `appmsg rebuild` / `extras rebuild` / `media rebuild-refs` / 名册重建都不会带回来，
+重装微信、换电脑之后换了编号的也一样；之后的新消息照常进索引（电脑离线时别人发来、销毁之后才同步到的，时间早于那一刻，也进不来）。
+**删除是永久的，但保证的是「索引里没有存活行 + 销毁时刻之前的消息不再导入」，不是「字节层面不存在」**——要字节级清除得 `purge --index` 后重跑 `export`（它是数据销毁，会同时删掉
 人工编辑的 OCR/ASR 文本、事实记忆等不可重建的记录：先 `agent-wechat manual export <文件>`，预览会列出数量）。
 `--undo` 只解除排除、**不直接恢复数据**：`purge --chat` 同时删掉了该会话的水位线，若之后未再同步，
 下一次普通 `export` 会从 0 重扫该会话并带回旧消息；若水位线已被新同步重建，旧消息要靠历史回看或

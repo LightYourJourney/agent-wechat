@@ -1,4 +1,4 @@
-"""排除清单：被用户删掉的会话里那批消息的墓碑。**不可重建的独立文件**（`index.db` 里另有人工记录，见 retention.py）。
+"""排除清单：被用户删掉的会话里那批消息的墓碑，以及每个会话的销毁时刻。**不可重建的独立文件**（`index.db` 里另有人工记录，见 retention.py）。
 
 会把已销毁内容写回来的路径有五条（导出、`media rebuild-refs`、`appmsg rebuild`、`extras rebuild`、名册重建），
 每一条都在写入的同一事务里查它。
@@ -36,6 +36,16 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
 """
 
 
+# 表里两种行：`msg_key` 是完整键的逐条墓碑；`msg_key` 只有前缀 `账号|md5|` 的会话级行，
+# `excluded_at` = 销毁时刻。真键最后一段是数字，不会以 `|` 结尾——数「条」时据此把会话级行排开。
+_IS_MESSAGE = "substr(msg_key, -1) <> '|'"
+
+
+def when_text(ts: int) -> str:
+    """销毁时刻给人看的形态（本机时间）。"""
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
 def path() -> pathlib.Path:
     """排除清单文件。**调用时求值**，理由见模块 docstring。"""
     return private.home_path("exclusions.db")
@@ -64,7 +74,7 @@ def unavailable(exc: BaseException) -> errors.IndexUnavailable:
 
 @contextlib.contextmanager
 def standalone(db_path: pathlib.Path | None = None, *,
-               readonly: bool = False) -> Iterator[sqlite3.Connection]:
+               readonly: bool = False, create: bool = False) -> Iterator[sqlite3.Connection]:
     """只连排除清单本身的连接：`:memory:` + `ATTACH DATABASE ? AS exclusions`。
 
     给**不能走 `store.open()`** 的场合用——`store.connect()` 会 `ensure_home_dirs()` 并把整个
@@ -73,7 +83,8 @@ def standalone(db_path: pathlib.Path | None = None, *,
     docstring），所以本模块与 `purge.py` 里那些带库名前缀的 SQL 原样可用。
 
     清单文件不存在时给一张**空表**（在内存里建同一份 schema），而不是让 ATTACH 顺手把它
-    建出来——一条只读的查询不该在用户磁盘上落新文件。
+    建出来——一条只读的查询不该在用户磁盘上落新文件。只有 `create=True`（索引库不在时记销毁时刻）
+    才把文件与表建出来；上级目录不在时照样不建。
 
     `db_path`：**必须与 `store.connect()` 同一个推导时传进来**（`exclusions.path_for(DB_PATH)`）。
     默认的 `path()`（`HOME_DIR/exclusions.db`）在生产上恰好相等，但 `store.DB_PATH` 可被
@@ -104,9 +115,11 @@ def standalone(db_path: pathlib.Path | None = None, *,
                 private.refuse_container_write(f, what="排除清单")
         # uri=True：Python 3.12 下 ATTACH 的 `file:…?mode=ro` 只有在连接启用 URI 解析时生效。
         con = sqlite3.connect(":memory:", uri=True)
-        if p.exists():
+        if p.exists() or create:
             target = (private.sqlite_ro_uri(p) if readonly else str(p))
             con.execute("ATTACH DATABASE ? AS exclusions", (target,))
+            if create:
+                con.executescript(SCHEMA)
         else:
             con.execute("ATTACH DATABASE ':memory:' AS exclusions")
             con.executescript(SCHEMA)
@@ -130,7 +143,7 @@ def standalone(db_path: pathlib.Path | None = None, *,
 
 
 def add_from_messages(con: sqlite3.Connection, account: str, chat_id: str) -> int:
-    """把该会话当前**全部**消息写进排除清单（`INSERT … SELECT`，返回新写入条数）。
+    """把该会话当前**全部**消息写进排除清单（`INSERT … SELECT`，返回新写入条数），并记下销毁时刻。
 
     **这是生产写路径**（EA-075：从 `purge._write_tombstone` 原样搬来，SQL 一字不改）——
     墓碑的生产写入端属于拥有排除清单的模块。**必须从同一个谓词派生**，不许「先读一个
@@ -138,9 +151,7 @@ def add_from_messages(con: sqlite3.Connection, account: str, chat_id: str) -> in
     新消息不在墓碑里、却会被随后的谓词 DELETE 一并删掉——**删了但没挡**，下次 `--full`
     复活（spec §5.1）。`INSERT OR IGNORE` 让重复调用幂等。
 
-    写完之后把该会话**全部**墓碑的 `excluded_at` 刷成这一次的时间：人工数据恢复按它判一条记录是
-    销毁之前还是之后的（`last_excluded_at`）。再次销毁时若没有新消息可立碑，时间停在上一次，
-    两次之间记下的主张就会从备份里复活。
+    写完之后记销毁时刻（`mark_chat`）：一条消息都没有也记。
     """
     ident = messages.ChatIdentity.of(account, chat_id)
     now = int(time.time())
@@ -150,10 +161,24 @@ def add_from_messages(con: sqlite3.Connection, account: str, chat_id: str) -> in
         "SELECT msg_key, account, chat_md5, ? FROM messages "
         f"WHERE account=? AND {ident.messages_where}",
         (now, *ident.messages_args))
-    prefix = messages.msg_key_prefix(account, ident.md5)        # 谓词同 `count_chat` / `remove_chat`
+    mark_chat(con, account, ident.md5)
+    return cur.rowcount
+
+
+def mark_chat(con: sqlite3.Connection, account: str, chat_md5: str) -> None:
+    """记下这个会话此刻被销毁：写会话级那一行，并把该会话**全部**行的 `excluded_at` 刷成现在。不 commit。
+
+    全部刷新：写入侧按销毁时刻挡、人工数据恢复按它判一条记录是销毁之前还是之后的
+    （`destroyed_at`）。再次销毁时时间停在上一次的话，两次之间的消息会导回来、记下的主张会从
+    备份里复活。
+    """
+    now = int(time.time())
+    prefix = messages.msg_key_prefix(account, chat_md5)         # 谓词同 `count_chat` / `remove_chat`
+    con.execute("INSERT OR IGNORE INTO exclusions.excluded "
+                "(msg_key, account, chat_md5, excluded_at) VALUES (?,?,?,?)",
+                (prefix, account, chat_md5, now))
     con.execute("UPDATE exclusions.excluded SET excluded_at = ? WHERE substr(msg_key, 1, ?) = ?",
                 (now, len(prefix), prefix))
-    return cur.rowcount
 
 
 def add_from_side_tables(con: sqlite3.Connection, account: str, chat_id: str) -> int:
@@ -240,6 +265,44 @@ def excluded_keys(con: sqlite3.Connection, keys: Sequence[str], *, batch: int = 
     return out
 
 
+def blocked_keys(con: sqlite3.Connection, keys: Sequence[str], *,
+                 batch: int = 500) -> set[str]:
+    """`keys` 里不许写进索引的那些。**写入侧判据**（唯一调用点是 `store._filter_excluded`）：
+    立过碑的（`excluded_keys`），加上所在会话销毁过、`create_time` 为空或不晚于销毁时刻、
+    且 `messages` 里没有这个键的。
+
+    按时刻挡：重装微信、换电脑、迁移聊天记录之后旧消息换了编号，只按键认不出来。
+    索引里已有的不挡：0.8.0 之前销毁的会话，销毁之后补同步到的旧消息可能已经导进来了，撤回与
+    改写要照常更新它们。
+
+    全量导出一次约 80 万键：每个会话只问一次销毁时刻，只对销毁过的会话逐键拆。
+    """
+    if con.execute("SELECT 1 FROM exclusions.excluded LIMIT 1").fetchone() is None:
+        return set()
+    out = excluded_keys(con, keys, batch=batch)
+    by_chat_keys: dict[tuple[str, str], list[str]] = {}
+    for k in keys:
+        parts = k.split("|", 2)
+        if len(parts) == 3 and k not in out:
+            by_chat_keys.setdefault((parts[0], parts[1]), []).append(k)
+    late: list[str] = []
+    for (account, chat_md5), chat_keys in by_chat_keys.items():
+        cutoff = destroyed_at(con, account, chat_md5)
+        if cutoff is None:
+            continue
+        for k in chat_keys:
+            kp = messages.split_key(k)
+            if kp is not None and (kp.create_time is None or kp.create_time <= cutoff):
+                late.append(k)
+    indexed: set[str] = set()
+    for i in range(0, len(late), batch):
+        chunk = late[i:i + batch]
+        indexed.update(r[0] for r in con.execute(
+            f"SELECT msg_key FROM messages WHERE msg_key IN ({','.join('?' * len(chunk))})", chunk))
+    out.update(k for k in late if k not in indexed)
+    return out
+
+
 def is_excluded(con: sqlite3.Connection, msg_key: str) -> bool:
     """该消息是否已被 `purge --chat` 立碑（单键版 `excluded_keys`）。
 
@@ -255,23 +318,31 @@ def is_excluded(con: sqlite3.Connection, msg_key: str) -> bool:
 
 
 def count_chat(con: sqlite3.Connection, account: str, chat_md5: str) -> int:
-    """该会话在清单里有多少条——**与 `remove_chat` 同一个谓词**（见 `messages.msg_key_prefix`）。
+    """该会话在清单里有多少条消息（不数会话级那一行）——会话范围**与 `remove_chat` 同一个谓词**
+    （见 `messages.msg_key_prefix`）。
 
     此前这条计数写在入口层（`cli._cmd_purge_chat_undo` 的行内 SQL），与删除分处两个文件：
     预览说 N 条、实际删掉 M 条这种各说各话，正是「两处各写一遍同一个判据」的产物。
     """
     p = messages.msg_key_prefix(account, chat_md5)
     return con.execute("SELECT count(*) FROM exclusions.excluded "
-                       "WHERE substr(msg_key, 1, ?) = ?", (len(p), p)).fetchone()[0]
+                       f"WHERE substr(msg_key, 1, ?) = ? AND {_IS_MESSAGE}",
+                       (len(p), p)).fetchone()[0]
 
 
-def last_excluded_at(con: sqlite3.Connection, account: str, chat_md5: str) -> int | None:
-    """该会话**最晚一次**被销毁的时刻（墓碑的 `excluded_at` 最大值）；没有墓碑为 `None`。
-    谓词与 `count_chat` / `remove_chat` 同源（`msg_key` 前缀）。人工数据恢复用它判「这条记录
-    是销毁之前的、还是之后新建的」（`retention.import_manual`）。"""
+def destroyed_at(con: sqlite3.Connection, account: str, chat_md5: str) -> int | None:
+    """该会话**最近一次**被销毁的时刻；没销毁过（或已撤销）为 `None`。
+
+    读会话级那一行；没有的是 0.8.0 之前销毁的，取该会话全部行里最晚的 `excluded_at`。两条查询都走
+    主键（写入路径上每批都可能调，不能全表扫）：`}` 紧跟在 `|` 之后，区间恰好是这个前缀。
+    """
     p = messages.msg_key_prefix(account, chat_md5)
+    row = con.execute("SELECT excluded_at FROM exclusions.excluded WHERE msg_key = ?",
+                      (p,)).fetchone()
+    if row is not None:
+        return row[0]
     return con.execute("SELECT max(excluded_at) FROM exclusions.excluded "
-                       "WHERE substr(msg_key, 1, ?) = ?", (len(p), p)).fetchone()[0]
+                       "WHERE msg_key >= ? AND msg_key < ?", (p, p[:-1] + "}")).fetchone()[0]
 
 
 def remove_chat(con: sqlite3.Connection, account: str, chat_md5: str) -> int:
@@ -294,11 +365,20 @@ def remove_chat(con: sqlite3.Connection, account: str, chat_md5: str) -> int:
 
 
 def count(con: sqlite3.Connection) -> int:
-    return con.execute("SELECT count(*) FROM exclusions.excluded").fetchone()[0]
+    """清单里的消息条数（不数会话级那一行）。"""
+    return con.execute(f"SELECT count(*) FROM exclusions.excluded WHERE {_IS_MESSAGE}").fetchone()[0]
 
 
-def by_chat(con: sqlite3.Connection) -> list[tuple[str, int]]:
-    """`(chat_md5, 条数)`，按条数降序。`--excluded` 的输出用它。"""
-    return [(r[0], r[1]) for r in con.execute(
-        "SELECT chat_md5, count(*) AS n FROM exclusions.excluded "
-        "GROUP BY chat_md5 ORDER BY n DESC, chat_md5")]
+def count_chats(con: sqlite3.Connection) -> int:
+    """清单里不同（账号，会话）的个数。"""
+    return con.execute("SELECT count(*) FROM "
+                       "(SELECT DISTINCT account, chat_md5 FROM exclusions.excluded)").fetchone()[0]
+
+
+def by_chat(con: sqlite3.Connection) -> list[tuple[str, str, int, int]]:
+    """`(账号, chat_md5, 消息条数, 销毁时刻)`，按条数降序；行数就是 `count_chats`。`--excluded` 的输出用它。
+    只有会话级那一行的会话条数为 0、照样列出。销毁时刻与 `destroyed_at` 同一口径（会话级那一行优先）。"""
+    return [(r[0], r[1], r[2], r[3]) for r in con.execute(
+        f"SELECT account, chat_md5, sum({_IS_MESSAGE}) AS n, "
+        f"coalesce(max(CASE WHEN {_IS_MESSAGE} THEN NULL ELSE excluded_at END), max(excluded_at)) "
+        "FROM exclusions.excluded GROUP BY account, chat_md5 ORDER BY n DESC, account, chat_md5")]

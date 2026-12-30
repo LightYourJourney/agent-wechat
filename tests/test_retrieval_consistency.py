@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import random
+from types import SimpleNamespace
 
 import pytest
 
@@ -383,6 +384,8 @@ def test_purged_messages_stay_gone_on_every_route_through_rebuilds(monkeypatch):
                 retrieval.search_messages(q, account=ACCT, mode=mode, limit=100)["hits"]}
 
     assert gone_keys <= searched("hybrid")
+    # 销毁时刻落在既有消息与 `fresh` 之间
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: T0 + 500))
     # 阶段一：墓碑已提交、删行事务还没提交——三路检索都要自己认墓碑
     with store.open() as con:
         exclusions.add_from_messages(con, ACCT, "wxid_friend02")

@@ -14,6 +14,7 @@ import os
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -218,7 +219,9 @@ def _tear_after_first_batch(monkeypatch):
     return calls
 
 
-def _exclude_first_message() -> None:
+def _exclude_first_message(monkeypatch) -> None:
+    # 销毁时刻定在第一条上：其余几条是销毁之后的新消息
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: T0 + 1))
     md5 = messages.chat_md5(FRIEND)
     with store.open() as con:
         exclusions.add(con, [(messages.row_key(ACCT, md5, "message_0.db", 1, T0 + 1), ACCT, md5)])
@@ -233,7 +236,7 @@ def test_sync_retry_counts_rows_committed_and_skipped_by_the_failed_attempt(
     不会再数，所以失败那次的行数两种模式都累加。"""
     _env(tmp_path, monkeypatch)
     monkeypatch.setattr(sync, "SOURCE_RETRY_DELAY", 0)
-    _exclude_first_message()
+    _exclude_first_message(monkeypatch)
     calls = _tear_after_first_batch(monkeypatch)
     res = sync.run_sync(ACCT, full=full, skip_vector=True)
     with store.open() as con:
@@ -244,7 +247,7 @@ def test_sync_retry_counts_rows_committed_and_skipped_by_the_failed_attempt(
 
 def test_run_export_reports_partial_counts_on_failure(tmp_path, monkeypatch):
     _env(tmp_path, monkeypatch)
-    _exclude_first_message()
+    _exclude_first_message(monkeypatch)
     _tear_after_first_batch(monkeypatch)
     out = export.ExportResult()
     with pytest.raises(errors.SourceUnreadable):
@@ -270,7 +273,7 @@ def _second_batch_fails(monkeypatch):
 @pytest.mark.parametrize("full", [False, True])
 def test_a_failed_export_still_reports_committed_rows(tmp_path, monkeypatch, full):
     _env(tmp_path, monkeypatch, texts=("甲一", "乙二", "丙三"))
-    _exclude_first_message()
+    _exclude_first_message(monkeypatch)
     batches = _second_batch_fails(monkeypatch)
     out = export.ExportResult()
     with pytest.raises(errors.IndexUnavailable):
@@ -293,7 +296,7 @@ def _sync_counts():
 def test_sync_reports_committed_counts_when_the_export_fails(tmp_path, monkeypatch, full):
     """不重试的失败：`full` 下这一次的跳过数也算数（没有下一次重扫来重报）。"""
     _env(tmp_path, monkeypatch, texts=("甲一", "乙二", "丙三"))
-    _exclude_first_message()
+    _exclude_first_message(monkeypatch)
     batches = _second_batch_fails(monkeypatch)
     res = sync.run_sync(ACCT, full=full, skip_vector=True)
     assert batches == [2, 1]
@@ -307,7 +310,7 @@ def test_sync_counts_when_every_attempt_fails_at_the_source(tmp_path, monkeypatc
     `full` 的两次扫的是同一批被排除的行，只能算一遍。"""
     _env(tmp_path, monkeypatch)
     monkeypatch.setattr(sync, "SOURCE_RETRY_DELAY", 0)
-    _exclude_first_message()
+    _exclude_first_message(monkeypatch)
     orig = reader.MessageReader.iter_all
     calls = []
 

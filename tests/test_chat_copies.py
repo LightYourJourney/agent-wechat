@@ -2,6 +2,8 @@
 
 红线：本文件每个测试都不得指向真实 ~/.agent-wechat。
 """
+from types import SimpleNamespace
+
 import pytest
 import sqlite_vec
 
@@ -293,7 +295,7 @@ def test_deleting_a_chat_empties_every_registered_table(con, target):
 # ---------- 核查口径（only_excluded） ----------
 
 @pytest.mark.parametrize("fresh", [False, True], ids=["no_new_message", "new_message_arrived"])
-def test_only_excluded_counts(con, fresh):
+def test_only_excluded_counts(con, fresh, monkeypatch):
     store.upsert_batch(con, [_msg(ACCT, CHAT, 1)])
     mine, unblocked = _key(ACCT, CHAT, 1), _key(ACCT, CHAT, 90)
     rowid = con.execute("SELECT id FROM messages WHERE msg_key=?", (mine,)).fetchone()[0]
@@ -305,6 +307,8 @@ def test_only_excluded_counts(con, fresh):
     _claim(con, "c1", ACCT, CHAT)
     con.execute("INSERT INTO audit_cursor(account, shard, chat_md5, audited_local_id, updated_at)"
                 " VALUES (?,?,?,1,1)", (ACCT, SHARD, messages.md5_of(CHAT)))
+    # 销毁时刻定在第一条上：第二条是销毁之后的新消息
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 1001))
     exclusions.add(con, [(mine, ACCT, messages.md5_of(CHAT))])
     if fresh:
         store.upsert_batch(con, [_msg(ACCT, CHAT, 2)])

@@ -22,6 +22,7 @@ from agent_wechat import (
     derived,
     destroy,
     errors,
+    exclusions,
     mcp_server,
     messages,
     private,
@@ -140,6 +141,8 @@ def test_purge_verify_chat_ignores_fresh_message_arrived_after_tombstone(tmp_pat
 
     with store.open() as con:
         store.upsert_batch(con, [_row("acct", "bob", 1, "旧消息", ts=1_700_000_001)])
+    # 销毁时刻落在两条消息之间
+    monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: 1_700_000_005))
     p = purge.plan_chat([{"account": "acct", "chat_id": "bob"}])
     purge.execute_chat(p)
 

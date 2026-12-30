@@ -1004,6 +1004,8 @@ class ChatEntry:
     export_dir: pathlib.Path
     export_exists: bool
     export_size: int
+    destroyed_at: int | None = None     # 计划时读到的上次销毁时刻
+    older: int = 0                      # 索引里现有、`ts` 不晚于那一刻的消息条数
 
 
 @dataclass(frozen=True)
@@ -1040,6 +1042,8 @@ class ChatResidue:
     export_dirs: tuple[pathlib.Path, ...]   # 核查时**仍在**的导出目录（去重）；核查文案（`cli._render_chat_residue`）要印它们
     # 不在本次范围内、核查时仍在的旧布局目录（归属不明，故意没删）：只提示，不算残留
     legacy_untouched: tuple[pathlib.Path, ...] = ()
+    # 各条目销毁时刻里最早的那个；任何一条没有记下就是 None
+    destroyed_at: int | None = None
 
     @property
     def export_still_there(self) -> bool:
@@ -1049,7 +1053,7 @@ class ChatResidue:
 
     @property
     def tombstone_ok(self) -> bool:
-        return self.tombstone_written >= self.tombstone_expected
+        return self.tombstone_written >= self.tombstone_expected and self.destroyed_at is not None
 
 
 def chat_export_dir(account: str, chat_id: str) -> pathlib.Path:
@@ -1245,16 +1249,25 @@ def plan_chat(resolved: list[dict], *, cross_account: bool = False) -> ChatPlan:
     try:
         entries = []
         for item in resolved:
+            md5 = messages.chat_md5(item["chat_id"])
             with store.readonly_scope(), _open_index() as con:
                 _require_current_schema(con)
                 counts = store.chat_row_counts(con, item["account"], item["chat_id"])
-            md5 = messages.chat_md5(item["chat_id"])
+                last = exclusions.destroyed_at(con, item["account"], md5)
+                older = 0
+                if last is not None:
+                    ident = messages.ChatIdentity.of(item["account"], item["chat_id"])
+                    older = con.execute(
+                        "SELECT count(*) FROM messages WHERE account=? "
+                        f"AND {ident.messages_where} AND ts <= ?",
+                        (*ident.messages_args, last)).fetchone()[0]
             d = chat_export_dir(item["account"], item["chat_id"])   # 与 CLI 那条路同一个出处（见本函数）
             _check_export_dir_is_sane(d)
             exists = d.exists()
             entries.append(ChatEntry(
                 item["account"], item["chat_id"], md5, counts, counts["messages"],
-                d, exists, destroy.tree_size(d) if exists and not d.is_symlink() else 0))
+                d, exists, destroy.tree_size(d) if exists and not d.is_symlink() else 0,
+                last, older))
         chat_ids = [e.chat_id for e in entries]
         other_ns = (unlisted_namespace_dirs(chat_ids, (e.export_dir for e in entries))
                     if cross_account else ())
@@ -1366,16 +1379,54 @@ def _refuse_if_running(own_task: str) -> None:
 
 
 def forget_chat_traces_gated(chat_ids: Iterable[str],
-                             accounts: Iterable[str] | None = None) -> None:
+                             accounts: Iterable[str] | None = None, *,
+                             targets: Iterable[dict] = ()) -> None:
     """索引库不在时的 `purge --chat --yes`：与 `execute_chat` 同一道 claim + 在飞任务闸门，
-    再清 `forget_chat_traces` 那两处痕迹。数据目录不在就没有痕迹可清，也不建它。"""
+    记下 `targets`（`{account, chat_id}`）的销毁时刻，再清 `forget_chat_traces` 那两处痕迹。
+    数据目录不在就没有痕迹可清，也不建它、不记销毁时刻。"""
     ids = list(chat_ids)
     if not private.HOME_DIR.is_dir():
         return
     _check_home_is_sane(private.HOME_DIR)
     with tasks.claim("purge_chat") as own:
         _refuse_if_running(own)
+        _mark_destroyed(targets)
         forget_chat_traces(ids, accounts)
+
+
+def _mark_destroyed(targets: Iterable[dict]) -> None:
+    """只写排除清单（清单文件不在时建出来），不开索引。"""
+    marks = [(t["account"], messages.chat_md5(t["chat_id"])) for t in targets]
+    if not marks:
+        return
+    try:
+        with exclusions.standalone(store.DB_PATH, create=True) as con:
+            for account, md5 in marks:
+                exclusions.mark_chat(con, account, md5)
+            con.commit()
+    except (sqlite3.Error, OSError) as exc:
+        raise errors.PurgeRefused(
+            f"销毁时刻没有记下：{exc}",
+            hint=f"检查 {exclusions.path()} 是否可写、是否损坏") from _root_cause(exc)
+
+
+def chat_destroyed_at(targets: Iterable[dict]) -> int | None:
+    """这些目标（`{account, chat_id}`）销毁时刻里最早的那个；任何一个没有就是 None。只读、不开索引。"""
+    try:
+        with exclusions.standalone(store.DB_PATH, readonly=True) as con:
+            times = [exclusions.destroyed_at(con, t["account"], messages.chat_md5(t["chat_id"]))
+                     for t in targets]
+    except (sqlite3.Error, OSError) as exc:
+        raise errors.PurgeRefused(
+            f"排除清单读不出来：{exc}",
+            hint=f"检查 {exclusions.path()} 是否可读、是否损坏") from _root_cause(exc)
+    return _earliest(times)
+
+
+def _earliest(times: Sequence[int | None]) -> int | None:
+    """最早的那个时刻；任何一个是 None（或一个都没有）就是 None。"""
+    known = [t for t in times if t is not None]
+    return min(known) if known and len(known) == len(times) else None
 
 
 def _ann_residue_left(account: str) -> bool:
@@ -1395,7 +1446,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
     先挡后删最坏只是「挡住了但没删掉」，核查看得见、重跑能收口（spec §5.1）。
 
     **保证的边界（诚实口径）**：本命令保证的是「索引里没有存活行 + 它们的 msg_key 进了排除
-    清单」。**不是**「字节层面不存在」：`secure_delete` 只清 SQLite 自己释放的页，而 vec0 的
+    清单 + 记下销毁时刻（那之前的消息换了编号也不再导入）」。**不是**「字节层面不存在」：`secure_delete` 只清 SQLite 自己释放的页，而 vec0 的
     `preview` 列装的是**被删行前一条消息的显示正文**（`vector._INSERT_VEC` 写入的 `preview` 列，真内容）——chunk 没整块
     清空时它仍留在**活跃页**里（评审实测 1200 行形态下，开了本 pragma 也还能在 `messages` 与
     `vec_messages_auxiliary` 的活跃页里搜到 1–3 次，dbstat 显示它们不在 freelist）。各张 FTS5 表
@@ -1626,11 +1677,12 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
         for e in plan.entries:
             with store.readonly_scope(), _open_index() as con:
                 _require_current_schema(con)
-                # 若本会话已立碑，只数「墓碑里有、库里还在」的残留（删除之后并发新到的消息不算残留）；
-                # 若根本没写进任何墓碑（例如删除前即被拒绝），则全量统计，让核查如实报出未删行。
-                has_tombstone = exclusions.count_chat(con, e.account, messages.chat_md5(e.chat_id)) > 0
+                # 若本会话记下了销毁，只数「墓碑里有、库里还在」的残留（删除之后并发新到的消息不算残留）；
+                # 若根本没记下（例如删除前即被拒绝），则全量统计，让核查如实报出未删行。
+                destroyed = exclusions.destroyed_at(
+                    con, e.account, messages.chat_md5(e.chat_id)) is not None
                 counts = store.chat_row_counts(con, e.account, e.chat_id,
-                                               only_excluded=has_tombstone)
+                                               only_excluded=destroyed)
                 # 与当前向量状态对不上的 ANN 文件（含临时残片）可能还装着被删会话的向量
                 stale_ann = vector.ann_residue(con, e.account)
             leftover += [f"{e.account}/{e.chat_id}:{k}={v}" for k, v in counts.items() if v]
@@ -1644,6 +1696,8 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
             # 要求它们忠实）。判据同源，两处就不可能对同一个会话给出不同的答案。
             written = sum(exclusions.count_chat(con, e.account, messages.chat_md5(e.chat_id))
                           for e in plan.entries)
+            times = [exclusions.destroyed_at(con, e.account, messages.chat_md5(e.chat_id))
+                     for e in plan.entries]
         # 导出物**逐条**查，并去重（含 `cross_account` 时的旧布局目录）：
         # 只查第一条会在多会话时漏报；只回一个 bool 则说不出「哪个还在」。
         # 存活判据是 `name_there`（**不跟随符号链接**）：悬空链接在这个字段里也算残留——
@@ -1674,15 +1728,16 @@ def verify_chat(plan: ChatPlan) -> ChatResidue:
                  "（导出任务 / MCP server）；库损坏时：" + errors.INDEX_REPAIR_HINT
         ) from _root_cause(exc)
     return ChatResidue(tuple(leftover), written, sum(e.tombstone for e in plan.entries),
-                       surviving, untouched)
+                       surviving, untouched, _earliest(times))
 
 
 @dataclass(frozen=True)
 class UndoEntry:
-    """撤销的一条目标：哪个账号、哪个会话、清单里有多少条待解除。"""
+    """撤销的一条目标：哪个账号、哪个会话、清单里有多少条待解除、什么时候销毁的。"""
     account: str
     chat_md5: str
     count: int
+    destroyed_at: int | None = None
 
 
 def undo_chat(targets: list[dict], *, apply: bool = False) -> tuple[UndoEntry, ...]:
@@ -1726,7 +1781,8 @@ def undo_chat(targets: list[dict], *, apply: bool = False) -> tuple[UndoEntry, .
                 for t in targets:
                     md5 = messages.chat_md5(t["chat_id"])      # 就地派生，理由见 docstring
                     per.append(UndoEntry(t["account"], md5,
-                                         exclusions.count_chat(con, t["account"], md5)))
+                                         exclusions.count_chat(con, t["account"], md5),
+                                         exclusions.destroyed_at(con, t["account"], md5)))
                 if apply:
                     for e in per:
                         exclusions.remove_chat(con, e.account, e.chat_md5)

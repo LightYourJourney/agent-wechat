@@ -15,8 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_wechat import (artifacts, derived, destroy, errors, exclusions, private, purge, retention,
-                          store, usecases, vector)
+from agent_wechat import (artifacts, derived, destroy, errors, exclusions, messages, private, purge,
+                          retention, store, usecases, vector)
 
 from test_account_scoped_artifacts import A, B, FRIEND, FRIEND_MD5, _purge_seed, _seed, two  # noqa: F401
 from test_retention import (ACCT, CHAT, CHAT2, T0, _export, _fresh_home, _md5, _row,  # noqa: F401
@@ -452,9 +452,16 @@ def test_refreshing_tombstones_creates_none(home, monkeypatch):
     monkeypatch.setattr(exclusions, "time", SimpleNamespace(time=lambda: T0 + 300))
     with store.open() as con:
         assert exclusions.add_from_messages(con, ACCT, CHAT) == 0      # 这个会话没有墓碑
-        assert exclusions.count(con) == 1
-        assert [r[0] for r in con.execute("SELECT excluded_at FROM exclusions.excluded")] \
-            == [T0 + 100], "别的会话的时刻不动"
+        assert exclusions.count(con) == 1, "不新增消息墓碑，只记下 CHAT 的销毁时刻"
+
+        def times(chat: str) -> list[tuple[str, int]]:
+            return [(r[0], r[1]) for r in con.execute(
+                "SELECT msg_key, excluded_at FROM exclusions.excluded WHERE chat_md5=? "
+                "ORDER BY msg_key", (messages.chat_md5(chat),))]
+
+        chat_row = messages.msg_key_prefix(ACCT, messages.chat_md5(CHAT))
+        assert times(CHAT) == [(chat_row, T0 + 300)]
+        before = times(CHAT2)
+        assert [t for _, t in before] == [T0 + 100, T0 + 100], "别的会话的时刻不动"
         assert exclusions.add_from_messages(con, ACCT, CHAT2) == 0     # 重复销毁：不新增
-        assert [r[0] for r in con.execute("SELECT excluded_at FROM exclusions.excluded")] \
-            == [T0 + 300]
+        assert times(CHAT2) == [(k, T0 + 300) for k, _ in before]

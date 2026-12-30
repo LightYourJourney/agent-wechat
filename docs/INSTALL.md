@@ -403,7 +403,7 @@ agent-wechat doctor                             # 看 schema / 问题清单
 
 | 你想做的 | 命令（都默认只预览，加 `--yes` 才删） | 删掉什么 | 能找回吗 |
 |---|---|---|---|
-| 清掉某个会话在本工具里的副本 | `purge --chat <会话> [--account A \| --all-accounts]` | 该会话的索引行 / 向量 / 载荷 / 派生文本与事实主张（无证据的转 `retracted`）/ 水位线 / `media/<账号目录>/<会话md5>/` 等；`msg_key` 入排除清单 | 被排除的内容不会随重导回来；`--undo` 只解除排除、不直接恢复数据。**缺省只清一个账号** |
+| 清掉某个会话在本工具里的副本 | `purge --chat <会话> [--account A \| --all-accounts]` | 该会话的索引行 / 向量 / 载荷 / 派生文本与事实主张（无证据的转 `retracted`）/ 水位线 / `media/<账号目录>/<会话md5>/` 等；`msg_key` 与销毁时刻入排除清单 | 那一刻之前的消息不会随重导回来；`--undo` 只解除排除、不直接恢复数据。**缺省只清一个账号** |
 | 清掉导出的媒体 / 朋友圈 | `purge --media` / `purge --moments` | 整棵 `media/` / `moments/`（含全部账号与旧布局） | 能从本机微信重新导出（历史媒体可能已被微信清理） |
 | 清掉可重建的派生表 | `purge --parts` / `--extras` | `msg_parts` / `msg_extras` 的行 | `appmsg rebuild` / `extras rebuild`；**微信里已删的消息读不回来**（预览会提示条数） |
 | 清掉密钥缓存 | `purge --keys` | `passphrase.json` 及其副本 | 重新 bootstrap（要 sudo + 在微信里重新登录） |

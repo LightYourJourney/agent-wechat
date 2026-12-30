@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pathlib
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .. import destroy, errors, store, tasks, vector
 from . import _core
@@ -62,6 +62,8 @@ class IndexlessChatPurge:
     residue: tuple[str, ...] = ()      # 清痕迹后核查仍在的（只在真的清过时有）
     # 旧布局（`media/<md5>/`，归属不明）里本会话的目录——**不在本次授权范围内**，只提示、不算阻塞
     legacy: tuple[pathlib.Path, ...] = ()
+    # 真的清过时是这一次记下的销毁时刻（写完重读），否则（预览、被导出物挡住）是上一次的；None = 没有
+    destroyed_at: int | None = None
 
     @property
     def blocked(self) -> bool:
@@ -81,9 +83,10 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
     只看**被选账号**（`targets` 的账号）的导出物；旧布局目录（归属不明）仅 `cross_account`
     （= `--all-accounts`）才算在内，否则放进 `legacy` 提示。
 
-    `apply` 且导出物都不在时，清掉任务注册表与翻页提示缓存里指名该会话的条目（USAGE「按会话
-    销毁」承诺的两处痕迹；都不开索引，过与有索引时同一道在飞任务闸门），再按 `verify_chat`
-    的口径重读一遍：`forget_chat_traces` 失败不抛，不核查就等于对着残留报成功。"""
+    `apply` 且导出物都不在时，记下销毁时刻（此后那之前的消息不再导入），清掉任务注册表与翻页
+    提示缓存里指名该会话的条目（USAGE「按会话销毁」承诺的两处痕迹；都不开索引，过与有索引时
+    同一道在飞任务闸门），再按 `verify_chat` 的口径重读一遍：`forget_chat_traces` 失败不抛，
+    不核查就等于对着残留报成功。"""
     from .. import purge      # 惰性：只有这一支要它，别让每个 usecases 使用者都载入销毁模块
     targets = list(targets)
     chat_ids = [t["chat_id"] for t in targets]
@@ -127,9 +130,7 @@ def purge_chat_without_index(targets: Iterable[dict], *, apply: bool,
     res = IndexlessChatPurge(left=tuple(dict.fromkeys(left)),
                              unknown=tuple(dict.fromkeys(unknown)), applied=apply,
                              legacy=tuple(legacy))
-    if not apply or res.blocked:
-        return res
-    purge.forget_chat_traces_gated(chat_ids, accounts)
-    return IndexlessChatPurge(left=res.left, unknown=res.unknown, applied=True,
-                              residue=tuple(purge.chat_trace_residue(chat_ids, accounts)),
-                              legacy=res.legacy)
+    if apply and not res.blocked:
+        purge.forget_chat_traces_gated(chat_ids, accounts, targets=targets)
+        res = replace(res, residue=tuple(purge.chat_trace_residue(chat_ids, accounts)))
+    return replace(res, destroyed_at=purge.chat_destroyed_at(targets))

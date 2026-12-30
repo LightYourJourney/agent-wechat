@@ -497,16 +497,16 @@ def test_purge_dry_run_spells_out_the_unrebuildable_exclusion_count(tmp_path, mo
         cli.main(["purge", "--index"])            # 不加 --yes
     assert ei.value.code == 0
     out = capsys.readouterr().out
-    # 判据是「条排除随之失效」这句**失效声明**，不是「不可重建」四个字：01-A 之后 `--index` 的预览
+    # 判据是「个会话的排除随之失效」这句**失效声明**，不是「不可重建」四个字：01-A 之后 `--index` 的预览
     # 会列出 index.db 里不可重建的人工记录，并说明排除清单不可重建但 `--index` 不动它。
-    assert "条排除随之失效" not in out, f"清单活过索引重建，--index 不许说它失效：{out!r}"
+    assert "个会话的排除随之失效" not in out, f"清单活过索引重建，--index 不许说它失效：{out!r}"
     assert "`purge --index` 不动它" in out
 
     with pytest.raises(SystemExit) as ei:
         cli.main(["purge", "--all"])              # 不加 --yes
     assert ei.value.code == 0
     out = capsys.readouterr().out
-    assert "不可重建：3 条排除随之失效，被删内容下次导出会回来" in out, \
+    assert "不可重建：3 条、1 个会话的排除随之失效，被删内容下次导出会回来" in out, \
         f"计划表必须给出条数（它是不可重建的那一项）：{out!r}"
     assert exclusions.path().exists(), "dry-run 一个字节都不该动"
     with exclusions.standalone() as con:
@@ -527,13 +527,13 @@ def test_purge_dry_run_spells_out_the_unrebuildable_exclusion_count(tmp_path, mo
 def test_exclusion_count_keeps_the_missing_file_sentinel(tmp_path, monkeypatch):
     """`_exclusion_count` 的四态各是各的，**不许合并**（那是 M-6 契约的下半截）。
 
-    `(None, None)`（文件不在）与 `(0, None)`（清单在、0 条）在下游**不同义**：`--index`
+    `(None, None)`（文件不在）与 `((0, 0), None)`（清单在、0 条）在下游**不同义**：`--index`
     执行末尾那句「排除清单保留：N 条」判的是 `ex_count is not None`——哨兵丢了，就会对着
     一份**不存在**的清单说「保留 0 条、重建索引后仍生效」。
 
     **这条的判别性**：`_exclusion_count` 现在走 `exclusions.standalone()`，而它对缺失文件
     给的是内存空表（读出来 0 条）。删掉那句存在性检查，第一格就从 `(None, None)` 变成
-    `(0, None)`——本条的第一次断言即红（复审实测：删掉后 test_cli + test_purge +
+    `((0, 0), None)`——本条的第一次断言即红（复审实测：删掉后 test_cli + test_purge +
     test_exclusions 共 190 条全绿，只有本条会红）。
     """
     home = _isolate(tmp_path, monkeypatch)
@@ -543,13 +543,13 @@ def test_exclusion_count_keeps_the_missing_file_sentinel(tmp_path, monkeypatch):
 
     with store.open():                       # 空清单：文件已建出来（schema 在、0 行）
         pass
-    assert cli._exclusion_count() == (0, None), "空清单就是 0 条，与「没清单」是两回事"
+    assert cli._exclusion_count() == ((0, 0), None), "空清单就是 0 条，与「没清单」是两回事"
 
     md5 = messages.chat_md5("victim")
     with store.open() as con:
         exclusions.add(con, [(f"acct|{md5}|message_0.db|{n}", "acct", md5) for n in range(3)])
         con.commit()
-    assert cli._exclusion_count() == (3, None)
+    assert cli._exclusion_count() == ((3, 1), None)
 
     (home / "exclusions.db").write_bytes(b"not a database at all")
     count, err = cli._exclusion_count()
@@ -557,7 +557,7 @@ def test_exclusion_count_keeps_the_missing_file_sentinel(tmp_path, monkeypatch):
 
 
 def test_the_unrebuildable_line_goes_by_the_flag_not_by_the_path(capsys):
-    """「不可重建：N 条排除随之失效」那句的判据是 `Artifact.unrebuildable` 这个**标志**，
+    """「不可重建：N 条、M 个会话的排除随之失效」那句的判据是 `Artifact.unrebuildable` 这个**标志**，
     不是「路径等于排除清单」——所以这条用的是个**假产物**：路径故意不是
     `exclusions.path()`，照样要印。
 
@@ -572,9 +572,9 @@ def test_the_unrebuildable_line_goes_by_the_flag_not_by_the_path(capsys):
     # 这条就退化成「怎么改都绿」的假护栏。
     assert fake.path != exclusions.path()
     plan = purge.PurgePlan(True, (purge.PlanItem(fake, False, 0, False),), ())
-    cli._render_plan(plan, 7, None)
+    cli._render_plan(plan, (7, 2), None)
     out = capsys.readouterr().out
-    assert "不可重建：7 条排除随之失效" in out, f"判据必须是 unrebuildable 标志：{out!r}"
+    assert "不可重建：7 条、2 个会话的排除随之失效" in out, f"判据必须是 unrebuildable 标志：{out!r}"
 
 
 def test_purge_all_dry_run_renders_loose_rows(tmp_path, monkeypatch, capsys):
@@ -1957,7 +1957,7 @@ def test_purge_chat_exits_1_even_when_the_check_says_clean(undeletable_export, t
         store.upsert_batch(con, [_chat_row(1)])
     _contact_tree(tmp_path, monkeypatch, "victim")
     monkeypatch.setattr(purge, "verify_chat",
-                        lambda plan: purge.ChatResidue((), 1, 1, ()))
+                        lambda plan: purge.ChatResidue((), 1, 1, (), destroyed_at=1))
     with pytest.raises(SystemExit) as ei:
         cli.main(["purge", "--chat", "小李", "--account", ACCT, "--all-accounts", "--yes"])
     assert ei.value.code == 1, "报告说导出物没删掉，就不能退 0"
@@ -2065,6 +2065,7 @@ def test_purge_chat_without_an_index_names_the_leftover_export(tmp_path, monkeyp
     assert ei.value.code == 1
     err = capsys.readouterr().err
     assert "索引库不在" in err and "--undo" in err
+    assert "已记下" not in err, f"什么都没做，不许说已记下：{err!r}"
     assert "导出物仍在盘上" in err, f"盘上那份导出物必须点名：{err!r}"
     assert str(media / md5) in err
     assert not (home / "index.db").exists(), "删除路线不许把刚删掉的索引建回来"

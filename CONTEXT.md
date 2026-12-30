@@ -31,8 +31,14 @@ _不要与排除清单混用_：读取范围只管返回什么，数据还在；
 本仓库有三种，互不相干：
 - **消息墓碑**：`exclusions.excluded` 的一行，记着「这条消息被 `purge --chat` 销毁过，不许再进索引」。整份叫**排除清单**
   （`exclusions.db`）。读消息的查询一律不返回立了墓碑的行，即使它还没来得及从 `messages` 里删掉。出处：`exclusions.py`、`readable.py`。
+  清单里每个销毁过的会话另有一行记着**销毁时刻**（见下），它不指任何一条消息，数「条」时不算。
 - **派生墓碑**：`derived_tombstone` 的一行，记着「这条 OCR/ASR 被人删过，重扫不要写回来」。出处：`derived.py`。
 - **近似索引里的墓碑**：主文件里作废的向量，见「近似索引」。
+
+## 销毁时刻（destruction time）
+一个（账号，会话）最近一次被 `purge --chat` 的时刻，本机时钟。这个会话里不晚于它的消息一律不再写进索引，认不认得出编号都一样；
+之后的新消息照常进。`--undo` 把它与墓碑一起撤掉。`manual import` 用同一个时刻判一条人工数据是不是销毁之前的。
+出处：`exclusions.destroyed_at`、[ADR-0008](docs/adr/0008-purge-blocks-by-time.md)。
 
 ## 私有产物（private artifact）
 本工具在数据目录 / 导出目标里创建或持有的本地文件与目录：`index.db`、`exclusions.db`、

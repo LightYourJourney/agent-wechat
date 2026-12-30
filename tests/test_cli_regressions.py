@@ -260,7 +260,7 @@ def _exit_code(*argv: str) -> object:
     return ei.value.code
 
 
-# ---------- 8. purge --chat：一条墓碑都没有，不许说成「已建立排除」 ----------
+# ---------- 8. purge --chat：一条墓碑都没有，照样记下销毁时刻并照实说 ----------
 
 def _purge_victim(tmp_path, monkeypatch, capsys, *, seeded: str) -> str:
     """索引里只有 `seeded` 这个会话，对 victim 跑 `purge --chat --yes`，返回 stdout。"""
@@ -272,17 +272,25 @@ def _purge_victim(tmp_path, monkeypatch, capsys, *, seeded: str) -> str:
     return capsys.readouterr().out
 
 
-def test_purge_chat_not_in_the_index_says_no_exclusion_was_made(tmp_path, monkeypatch, capsys):
+def _victim_destroyed_at(chat: str = "victim") -> int | None:
+    with exclusions.standalone(store.DB_PATH, readonly=True) as con:
+        return exclusions.destroyed_at(con, ACCT, messages.chat_md5(chat))
+
+
+def test_purge_chat_not_in_the_index_records_the_destroy_time(tmp_path, monkeypatch, capsys):
     out = _purge_victim(tmp_path, monkeypatch, capsys, seeded="别的会话")
-    assert "没有建立排除" in out and "先导出这个会话再 purge" in out
-    assert "不可逆性已建立" not in out
-    assert "✅ 排除清单" not in out
+    assert "✅ 排除清单：0 条，销毁时刻 " in out and "（不可逆性已建立）" in out
+    assert "不可逆性未建立" not in out
+    assert _victim_destroyed_at() is not None
+    assert _victim_destroyed_at("别的会话") is None
+    with store.open() as con:                      # 打勾要作数：它的旧消息写不进来
+        assert store.upsert_batch(con, [_chat_row(1, chat_id="victim", account=ACCT)]) == 1
 
 
 @pytest.mark.parametrize("excluded_before", [False, True])
-def test_purge_chat_preview_says_when_nothing_would_be_excluded(
+def test_purge_chat_preview_with_no_messages_says_what_will_be_recorded(
         tmp_path, monkeypatch, capsys, excluded_before):
-    """预览就得说清「不会建立排除」，别等删完才知道；以前销毁过、排除还在的不说。"""
+    """一条消息都没有时，预览就得说清会记下销毁时刻；以前销毁过的另印上次销毁于何时。"""
     _isolate(tmp_path, monkeypatch)
     with store.open() as con:
         store.upsert_batch(con, [_chat_row(1, chat_id="别的会话", account=ACCT)])
@@ -292,16 +300,17 @@ def test_purge_chat_preview_says_when_nothing_would_be_excluded(
     _contact_tree(tmp_path, monkeypatch, "victim")
     assert _exit_code("purge", "--chat", "小李", "--account", ACCT) == 0
     out = capsys.readouterr().out
-    assert "随后列入永久排除：0 条" in out
-    assert ("不会建立排除" in out) is not excluded_before
+    assert "随后永久排除：登记 0 条消息，并记下销毁时刻。" in out
+    assert ("上次销毁于 " in out) is excluded_before
+    assert (_victim_destroyed_at() is not None) is excluded_before, "预览不记"
 
 
 def test_purge_chat_with_tombstones_says_what_they_cover(tmp_path, monkeypatch, capsys):
-    """正对照：登记到了消息就照旧打勾，并说清只挡登记过的那些。"""
+    """正对照：登记到了消息就照旧打勾，并说清挡到哪一刻为止。"""
     out = _purge_victim(tmp_path, monkeypatch, capsys, seeded="victim")
-    assert "✅ 排除清单：1 条（不可逆性已建立）" in out
-    assert "之后导出到的其它消息照常进来" in out
-    assert "没有建立排除" not in out
+    assert "✅ 排除清单：1 条，销毁时刻 " in out and "（不可逆性已建立）" in out
+    assert "那之前的消息不会再被导入，之后的新消息照常进来" in out
+    assert "不可逆性未建立" not in out
 
 
 @pytest.mark.parametrize("tombstone", [True, False])
@@ -313,11 +322,17 @@ def test_purge_chat_without_index_tells_whether_an_exclusion_exists(
         exclusions.add(con, [(f"{ACCT}|{md5}|message_0.db|1", ACCT, md5)])
     (home / "index.db").unlink()                   # 模拟 purge --index
     _contact_tree(tmp_path, monkeypatch, "victim")
+    assert _exit_code("purge", "--chat", "小李", "--account", ACCT) == 0
+    err = capsys.readouterr().err
+    assert "索引库不在" in err
+    assert ("上次销毁于 " in err) is tombstone
+    assert ("加 --yes 会记下销毁时刻" in err) is not tombstone
     assert _exit_code("purge", "--chat", "小李", "--account", ACCT, "--yes") == 0
     err = capsys.readouterr().err
     assert "索引库不在" in err
-    assert ("要解除排除请加 --undo" in err) is tombstone
-    assert ("没有建立排除" in err) is not tombstone
+    assert "已记下销毁时刻 " in err and "要解除请加 --undo" in err
+    assert "没有建立排除" not in err
+    assert _victim_destroyed_at() is not None
     assert not (home / "index.db").exists()
 
 

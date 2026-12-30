@@ -708,7 +708,7 @@ def _known_chat(con: sqlite3.Connection, account: str, chat_id: str) -> bool:
                         ident.messages_args).fetchone() is not None
             or con.execute("SELECT 1 FROM display_names WHERE account=? AND chat_id=? LIMIT 1",
                            (account, chat_id)).fetchone() is not None
-            or exclusions.count_chat(con, account, ident.md5) > 0)
+            or exclusions.destroyed_at(con, account, ident.md5) is not None)
 
 
 def add_claim(account: str, claim: str, *, evidence: list[str],

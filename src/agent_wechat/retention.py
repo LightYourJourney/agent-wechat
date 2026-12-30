@@ -546,11 +546,11 @@ class _Destroyed:
     """「这条人工记录属于已被 `purge --chat` 销毁的内容吗」——`import_manual` 的**唯一判据**，按时间判：
 
     - 键本身有墓碑（含 4 段旧墓碑）→ 已销毁；
-    - 否则该会话有墓碑，且键的 create_time 不晚于该会话**最晚**销毁时刻（墓碑的 `excluded_at`）→ 已销毁。
+    - 否则该会话销毁过，且键的 create_time 不晚于它的销毁时刻（`exclusions.destroyed_at`）→ 已销毁。
       这一支覆盖「备份之后消息在微信里删了、重导回不来、于是没有墓碑」的键（单按键判会让它复活）；
       4 段旧键没有 create_time，按已销毁处理；
-    - 会话在销毁**之后**才到的消息（create_time 晚于销毁时刻）及其上的人工数据，不受影响——「新消息照常
-      进索引」，在它们上面建的主张 / 人工 OCR 是合法数据，恢复时不能连坐（按整个会话判会误杀）；
+    - 会话在销毁**之后**才到的消息（create_time 晚于销毁时刻）及其上的人工数据，不受影响——「之后的
+      新消息照常进索引」，在它们上面建的主张 / 人工 OCR 是合法数据，恢复时不能连坐（按整个会话判会误杀）；
     - 主张按 `created_at` 同样与销毁时刻比。
 
     一次导入是一个写事务、且与 `purge` 互斥，墓碑在其间不变，所以每个会话的销毁时刻只查一次。"""
@@ -562,7 +562,7 @@ class _Destroyed:
     def _last(self, account: str, chat_md5: str) -> int | None:
         k = (account, chat_md5)
         if k not in self._cutoff:
-            self._cutoff[k] = exclusions.last_excluded_at(self._con, account, chat_md5)
+            self._cutoff[k] = exclusions.destroyed_at(self._con, account, chat_md5)
         return self._cutoff[k]
 
     def key(self, msg_key: str) -> bool:

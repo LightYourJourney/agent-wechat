@@ -365,7 +365,7 @@ DDL 归 `exclusions.py` 的 `exclusions.SCHEMA`，由 `store.connect()` 把它 `
 
 ```sql
 CREATE TABLE IF NOT EXISTS exclusions.excluded (
-    msg_key     TEXT PRIMARY KEY,   -- 与 messages.msg_key 逐字相同（v10 之前写下的是 4 段旧键）
+    msg_key     TEXT PRIMARY KEY,   -- 与 messages.msg_key 逐字相同（v10 之前写下的是 4 段旧键）；会话级那一行只有前两段
     account     TEXT NOT NULL,      -- 从 msg_key 派生，存下来只为能建索引
     chat_md5    TEXT NOT NULL,      -- 同上
     excluded_at INTEGER NOT NULL
@@ -373,7 +373,8 @@ CREATE TABLE IF NOT EXISTS exclusions.excluded (
 CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, chat_md5);
 ```
 
-- 一行 = 一条「被用户明确要求销毁过」的消息。**它是本工具唯一删了就不可重建的独立文件**（`index.db` 里的人工记录见 §15）：
+- 一行 = 一条「被用户明确要求销毁过」的消息；另外每个销毁过的（账号，会话）有**会话级的一行**：`msg_key` 只有前两段
+  （`账号|会话md5|`），`excluded_at` 就是**销毁时刻**。**它是本工具唯一删了就不可重建的独立文件**（`index.db` 里的人工记录见 §15）：
   `index.db` 能重扫微信库重建、`media/` 能从本机重新导出（仅贴纸在显式开启 `--with-cdn` 时联网取件；历史媒体可能已被微信清理）、密钥能重新 bootstrap，而这张表没了，
   被删的会话会在下一次全量导出时**整批复活**（见 §9）。
 - `account` / `chat_md5` 两列是 `msg_key` 前两段的投影，存下来只为能建上面那条索引：
@@ -388,9 +389,14 @@ CREATE INDEX IF NOT EXISTS exclusions.idx_excluded_chat ON excluded(account, cha
   同一轮还会由 `exclusions.add_from_side_tables` 把该会话在 `msg_parts` / `media_refs` /
   `msg_extras` 里的**孤儿** `msg_key` 也写进清单（`messages` 里有的那些已由
   `add_from_messages` 写过，`OR IGNORE` 跳过）——不挡的话，下次回填命令会把刚删掉的
-  载荷原样写回来。写完之后把该会话**全部**墓碑的 `excluded_at` 刷成这一次的时间：再次销毁时若没有新消息可立碑，
-  时间停在上一次，两次之间记下的主张就会从备份里复活（§15「恢复时的『已销毁』判据」）。读出端有三类：那五条复活路径上的拦截判据；所有返回消息内容的查询（检索、时间线、上下文、语义、
-  派生文本、事实记忆，删除没做完时行还在也不返回）；`manual import` 与 `purge --excluded`。
+  载荷原样写回来。最后写会话级那一行，并把该会话**全部**行的 `excluded_at` 刷成这一次的时间（`exclusions.mark_chat`）：再次销毁时若没有新消息可立碑，
+  时间停在上一次，两次之间记下的主张就会从备份里复活（§15「恢复时的『已销毁』判据」）。
+- **写入侧的判据**（`exclusions.blocked_keys`，五条复活路径都经过它）：键立过碑，或者所在会话销毁过、`create_time` 不晚于销毁时刻、
+  `messages` 里又没有这个键，就不写。按时间挡的那一半管两种：重装微信、换电脑、迁移聊天记录之后换了编号的旧消息；销毁时还没导出过的旧消息。
+  索引里已有的照常更新：0.8.0 之前销毁的会话，销毁之后补同步到的旧消息可能已经导进来了。0.8.0 之前写下的清单没有会话级那一行，
+  销毁时刻取该会话最晚的 `excluded_at`。理由与代价见 [ADR-0008](adr/0008-purge-blocks-by-time.md)。
+- **读取侧只按键判**：所有返回消息内容的查询（检索、时间线、上下文、语义、派生文本、事实记忆）都不返回立了碑的行，删除没做完时行还在也一样。
+  另外读这份清单的有 `manual import`（§15）与 `purge --excluded`。
 
 **一个会话在哪些表里**：唯一来源是 `chat_copies.COPIES`——每张表一行，写明按哪一列认这个会话（`msg_key` 前缀 /
 `chat_md5` / `chat_id` / 向量分区键）、`purge --chat` 的计划里叫什么、删完之后会不会被新消息合法重建。计数、删除、核查、
@@ -420,7 +426,7 @@ msg_key = "<account>|<chat_md5>|<shard>|<local_id>|<create_time>"
   4 段那行再也对不上）由 **v11 删掉**——这部分消息导出后，重跑一次 `appmsg rebuild` /
   `media rebuild-refs` / `extras rebuild` 即补回；派生文本墓碑等其余孤儿保持 4 段，判据照认。
 - **`exclusions.db` 不迁移**（被销毁的消息已不在索引里，补不出第五段）：判据把 4 段旧墓碑当前缀，
-  挡住前四段相同的所有消息——宁可多挡，不让被删内容回来。新墓碑写 5 段。
+  挡住前四段相同的所有消息——宁可多挡，不让被删内容回来。新墓碑写 5 段（会话级那一行只有前两段，见 §3）。
 - **旧键输入**：工具与 CLI 收到 4 段键时，库里恰好一条匹配就换成它的新键（结果里返回新键）；
   没有匹配按「找不到」；多条（表确实重建过）报参数错误，请重新检索拿新键。
 - 导出的 HTML 锚点由整个键取哈希，升级后重新导出的页面锚点会变。
@@ -454,7 +460,7 @@ CREATE TABLE watermark (
   最多重复处理一批（被幂等 upsert 吸收），不丢数据。只有把水位线**归零**的两处先单独提交（识别到表重建、`--full` 开始时）：
   崩在中间最坏是多扫一遍
 - **销毁**：`purge --chat` 会删掉该会话的 watermark 行（按 `account` + `chat_md5`）；下次同步
-  重扫该会话历史，旧行由排除清单墓碑挡住，新的照常进索引
+  重扫该会话历史，不晚于销毁时刻的由排除清单挡住（§3），之后的照常进索引
 - **幂等修正**：`ON CONFLICT(msg_key) DO UPDATE ... WHERE` `content` / `sender_name` /
   `msg_type` / `chat_id` 任一不同——重扫时只有这几列变化的行被更新（吸收撤回/编辑、
   发送者名与会话名的修正），无写放大。`chat_id` 有一条单向约束：退化名 `md5:<hex>`
