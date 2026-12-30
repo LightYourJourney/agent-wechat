@@ -61,6 +61,11 @@ teardown 还原值、子进程的默认值全部落在里面。`IMPORT_TIME_PATH
 生产代码载入它之前会关掉（`vector._text_embedding`），但用例桩 `fastembed.TextEmbedding` 时是直接 import 的，绕过了那里。
 所以整个测试会话都关掉。全量跑过之后进程退出时偶尔 abort（`recursive_mutex lock failed`，本机见过两次）多半也是它的上传线程：
 装进来的原生库里只有它用得到 `std::recursive_mutex`。
+
+**第十一个闸（2026-12-30 补）**：从链接的 worktree 里 `git push`，git 给钩子设 `GIT_DIR`，门禁里的 pytest 跟着继承。
+`test_scan.py` 在临时目录里跑的 `git init` / `git config` / `git add` 于是全落到真仓库上：实测 `core.bare` 变成 true
+（主检出从此报「must be run in a work tree」）、写进假身份与 `diff.external`、worktree 的索引被换成两个测试文件，而那些用例
+照样绿。现在会话一开始就清掉所有 `GIT_` 开头的环境变量，用例里的 git 只认自己的工作目录。
 """
 import atexit
 import os
@@ -75,6 +80,8 @@ _SESSION_HOME = pathlib.Path(tempfile.mkdtemp(prefix="aw-test-home-")).resolve()
 os.environ["AGENT_WECHAT_HOME"] = str(_SESSION_HOME)
 atexit.register(shutil.rmtree, _SESSION_HOME, ignore_errors=True)
 os.environ["ORT_DISABLE_TELEMETRY"] = "1"       # 见「第十个闸」；要在任何 fastembed import 之前
+for _name in [n for n in os.environ if n.startswith("GIT_")]:      # 见「第十一个闸」
+    del os.environ[_name]
 
 import pytest  # noqa: E402
 
