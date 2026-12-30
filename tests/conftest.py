@@ -56,6 +56,11 @@ teardown 还原值、子进程的默认值全部落在里面。`IMPORT_TIME_PATH
 **第九个闸（2026-12-29 补）**：当前账号靠 `account._run` 跑 `pgrep` / `lsof` 判（`status`、`doctor`、省略 `account` 的入口、
 0 命中时的索引状态都会走到），没桩的用例就在查用户机器上真开着的微信，结果还随它开没开而变。现在默认答「微信没在跑」；
 要测识别本身的用例自己桩 `account._run`。
+
+**第十个闸（2026-12-29 补）**：onnxruntime 的官方包默认开着遥测，一载入就往用户目录写设备标识与待发队列、再发给微软。
+生产代码载入它之前会关掉（`vector._text_embedding`），但用例桩 `fastembed.TextEmbedding` 时是直接 import 的，绕过了那里。
+所以整个测试会话都关掉。全量跑过之后进程退出时偶尔 abort（`recursive_mutex lock failed`，本机见过两次）多半也是它的上传线程：
+装进来的原生库里只有它用得到 `std::recursive_mutex`。
 """
 import atexit
 import os
@@ -69,6 +74,7 @@ import types
 _SESSION_HOME = pathlib.Path(tempfile.mkdtemp(prefix="aw-test-home-")).resolve()
 os.environ["AGENT_WECHAT_HOME"] = str(_SESSION_HOME)
 atexit.register(shutil.rmtree, _SESSION_HOME, ignore_errors=True)
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"       # 见「第十个闸」；要在任何 fastembed import 之前
 
 import pytest  # noqa: E402
 

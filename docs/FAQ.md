@@ -55,7 +55,8 @@
 本工具有三类按需发起的下载请求（编号同 SECURITY.md §1「零网络例外」）。
 
 1. 首次构建向量索引时下载约 95MB 的模型文件（fastembed + `bge-small-zh-v1.5`）到
-   `~/.agent-wechat/models`；模型就位后嵌入与检索完全离线（见 Q15）。
+   `~/.agent-wechat/models`；模型就位后嵌入与检索完全离线（见 Q15）。嵌入运行时 onnxruntime 自带的遥测从 0.8.0 起关掉；
+   之前的版本没有关，会发什么、留下什么文件见 SECURITY.md §1。
 2. **朋友圈媒体下载**：只有显式指定 `--with-media`（CLI）/ `with_media=True`
    （MCP `export_moments`）时才发起请求，且**只连微信 CDN**——后缀 `*.qpic.cn` /
    `*.video.qq.com`，加精确主机 `wxapp.tc.qq.com`（**不含子域**）；不指定则一个网络

@@ -16,6 +16,9 @@
     `-wal` 就会被当成没人用删掉：导出报成功却少了行，或者报 `database disk image is malformed`；`exclusions.db` 同样受影响，刚写下的排除记录
     没了，被 `purge --chat` 销毁的内容会随下次导出回来。现在按路径改权限，不再打开库文件。
     怎么查、怎么补见 [TROUBLESHOOTING §3.4](TROUBLESHOOTING.md)。
+  - **语义检索不再向微软发遥测**（有语义检索以来一直有，与「嵌入与检索完全离线」的承诺相反）。嵌入用的 onnxruntime 官方包默认开着遥测，本工具没有关：
+    一载入就在用户目录里建设备标识与待发队列，把机型、系统、运行时与模型的名称、次数、耗时、错误经 HTTPS 发出去（不含消息内容）。
+    现在载入之前就关掉，标识、队列与上传线程都不建。以前会发什么、留下的文件在哪见 [SECURITY §1](SECURITY.md)。
   - `status` / `get_account_status` 在 `exclusions.db` 缺失时照报索引规模，不再整段报 0；会话数按 `chat_md5` 去重，
     同一会话的真名行与退化 id 行不再算成两个。
   - `sync` 的向量阶段读索引出错时记 `vector_unavailable`（消息已同步完、向量没成），不再把整轮记成 `failed`。

@@ -30,6 +30,16 @@ def _sqlite_vec() -> Any:
     import sqlite_vec
     return sqlite_vec
 
+
+def _text_embedding() -> Any:
+    """fastembed 的 `TextEmbedding` 类。**只许从这里载入 fastembed**：它会带出 onnxruntime，而官方包默认开着遥测
+    ——一载入就在 `~/Library/Application Support/Microsoft` 下建设备标识与待发队列，再经 HTTPS 发给微软。
+    这个变量要在载入之前设好才管用；设好了，标识、队列与上传线程都不会建。"""
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    from fastembed import TextEmbedding
+    return TextEmbedding
+
+
 MODEL_NAME = "BAAI/bge-small-zh-v1.5"
 DIM = store.VECTOR_DIM                      # 单一真值在 store；本模块只做短别名
 MODEL_ID = f"fastembed:{MODEL_NAME}:{DIM}"
@@ -379,7 +389,7 @@ class FastEmbedEmbedder:
     def _ensure(self) -> Any:
         if self._model is None:
             try:
-                from fastembed import TextEmbedding
+                TextEmbedding = _text_embedding()
             except ImportError as exc:
                 # 语义检索是可选安装项（pyproject `[semantic]`）：没装就明确报「没装」，
                 # 而不是让裸 ImportError 穿出去（检索侧会据此降级成只有关键词）。
@@ -445,9 +455,8 @@ class FastEmbedEmbedder:
         """
         with self._lock:
             if self._model is None:
-                from fastembed import TextEmbedding
-                self._model = TextEmbedding(model_name=MODEL_NAME, cache_dir=str(MODEL_CACHE_DIR),
-                                            local_files_only=True)
+                self._model = _text_embedding()(model_name=MODEL_NAME, cache_dir=str(MODEL_CACHE_DIR),
+                                                local_files_only=True)
             next(iter(self._model.query_embed([query_text("预热")])))
 
     def embed(self, texts: list[str]) -> list[Sequence[float]]:

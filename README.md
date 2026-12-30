@@ -71,7 +71,7 @@
    这是最大的出口，也无法撤回。不想让某会话被读到：`AGENT_WECHAT_DENY`；不想让某类内容离开本机：不要调用会返回它的工具。
 2. **三条按需发起的入站下载**（不上传任何聊天内容，默认关闭）：首次构建向量索引时下载约 95 MB 模型；`moments export --with-media` 下载
    朋友圈媒体（图片 / 视频走 HTTPS，**评论表情是明文 HTTP**）；`media export --with-cdn` 取贴纸本体（**明文 HTTP**）。后两条只连微信 CDN
-   白名单，明文的那两种 URL 带 `filekey`。详见 [SECURITY.md](docs/SECURITY.md) §1。
+   白名单，明文的那两种 URL 带 `filekey`。嵌入运行时 onnxruntime 自带的遥测 0.8.0 起关掉（之前没有关）。详见 [SECURITY.md](docs/SECURITY.md) §1。
 3. **特权只出现一次**：`bootstrap`（lldb 读一次 passphrase，需 sudo 与微信重签名）；之后 MCP、导出、检索全部普通用户权限。
 
 **清理有几档**（都默认只预览，加 `--yes` 才删）：`purge --chat <会话>`（只清**一个账号**里该会话的副本，跨账号要 `--all-accounts`）·
