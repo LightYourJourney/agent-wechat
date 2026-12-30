@@ -404,6 +404,36 @@ def test_counts_show_messages_and_chats(world, clock, monkeypatch, capsys):
         in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("step", ["mark", "delete"])
+def test_a_failed_delete_says_whether_the_exclusion_already_holds(world, clock, monkeypatch, capsys, step):
+    """两段式：先记销毁时刻、再删。第二段失败时一条没删，但那一刻之前的消息已经导不进来——只说「删除未执行」，
+    人会以为什么都没发生。"""
+    export.run_export(A)
+
+    def boom(*_a, **_k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(*((purge, "_write_tombstone") if step == "mark" else (store, "delete_chat")), boom)
+    assert _purge("--yes") == 1
+    err = capsys.readouterr().err
+    held = step == "delete"
+    assert "删除未执行" in err and "disk I/O error" in err
+    assert ("销毁时刻已经记下" in err) is held, err
+    assert (_destroyed_at(A) is not None) is held
+
+
+@pytest.mark.parametrize("list_there", [True, False])
+def test_an_empty_list_is_not_reported_as_kept(world, capsys, list_there):
+    """谁都没销毁过（清单是空的，或者还没有这个文件）：没有排除可言，不必说「保留 0 条」。"""
+    export.run_export(A)
+    if not list_there:
+        exclusions.path().unlink()
+    capsys.readouterr()
+    assert _cli("purge", "--index", "--yes") == 0
+    out = capsys.readouterr().out
+    assert "已删除" in out and "排除清单" not in out, out
+
+
 def test_listing_has_one_line_per_account_and_chat(world, clock, capsys):
     """同一个会话在两个账号里都销毁过：首行说几个会话，下面就有几行，各有各的时刻。"""
     export.run_export(A)

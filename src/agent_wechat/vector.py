@@ -1913,6 +1913,19 @@ def ann_residue(con: sqlite3.Connection, account: str) -> list[pathlib.Path]:
     return [p for p in _ann_all_files(account) if p not in keep]
 
 
+def ann_holds_removed(con: sqlite3.Connection, account: str, chat_id: str) -> bool:
+    """近似索引里是不是还有这个会话**已经作废**的向量：撤回、改写之后向量当场从 sqlite-vec 删掉，主文件里的
+    那一份要等合并才清，期间只记着墓碑（消息的 rowid）。`ann_residue` 不算它——文件本身没过期。
+    要在删消息行之前问：行没了，就对不上墓碑是谁的。"""
+    st = _ann_status(con, account)
+    if st.delta is None or not st.delta["tombstones"]:
+        return False
+    ident = messages.ChatIdentity.of(account, chat_id)
+    return not {r[0] for r in con.execute(
+        f"SELECT id FROM messages WHERE account=? AND {ident.messages_where}",
+        ident.messages_args)}.isdisjoint(st.delta["tombstones"])
+
+
 def _ann_note(why: str | AnnReason) -> dict:
     return {"capability": ANN_NOTE_CAPABILITY,
             "effect": f"全局语义检索没用上近似索引（{why}）；本次改走精确扫描，结果完整、只是更慢"}

@@ -1511,6 +1511,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                  f"否则检查 {exclusions.path()} 是否可读——它没了，被删内容下次导出就会回来"
         ) from _root_cause(exc)
     for e in plan.entries:
+        marked = False
         try:
             with _open_index() as con:
                 con.execute("PRAGMA secure_delete=ON")   # 必须在任何 DELETE 之前（spec §2.2b 实测）
@@ -1525,6 +1526,7 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                     con.commit()
                 except (sqlite3.Error, OSError) as exc:
                     raise store.index_unavailable(exc) from exc
+                marked = True
                 # ---- ② 再派生一次 + 删除，同一事务 ----
                 # 重派生是为了盖住「① 提交之后、② 删除之前别人写进来的行」：那些行会被下面的
                 # 谓词 DELETE 删掉，必须同时被墓碑挡住。INSERT OR IGNORE，幂等。
@@ -1540,7 +1542,8 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
                         f"删除未执行：{e.account}/{e.chat_id} 有 {unblocked} 条消息没能写进"
                         f"排除清单（本次计划 {len(plan.entries)} 项，此前已完成 {len(out)} 项）",
                         hint=f"删掉它们下次导出就会复活；检查 {exclusions.path()} 是否可写后重试")
-                deleted = store.delete_chat(con, account=e.account, chat_id=e.chat_id)
+                deleted = store.delete_chat(con, account=e.account, chat_id=e.chat_id,
+                                            in_ann=vector.ann_holds_removed(con, e.account, e.chat_id))
                 try:
                     con.commit()
                 except (sqlite3.Error, OSError) as exc:
@@ -1554,7 +1557,8 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
             # 该账号的 ANN 文件里有这个会话的向量（int8 量化）：删向量的同时删掉它（token 已在
             # `store.delete_chat` 里换过，下一次向量构建按删后的向量重建）。删不掉由核查报出。
             # 没删到向量（只有图片 / 还没嵌入的会话，或只为删导出物而设的目标）时不碰它：
-            # 否则会无谓地让这个账号的整份 ANN 作废、下次重建。
+            # 否则会无谓地让这个账号的整份 ANN 作废、下次重建。（ANN 里还有它作废了的向量时，
+            # `delete_chat` 换过 token，下面的残留判据就认得出来。）
             #
             # 判据与核查同源：删到了向量，**或** `vector.ann_residue` 非空（该账号有与当前向量状态对不上的
             # ANN 文件）。只看前者的话，上一次删行已提交、ANN 没删掉（EACCES / 进程被杀）时重跑删到 0 条，
@@ -1583,12 +1587,11 @@ def _execute_chat_locked(plan: ChatPlan, own_task: str) -> tuple[ChatReport, ...
             # 都会落到这一支，真因在 `{exc}` 里），并带上本轮进度——不然「此前已完成的」
             # 会被说成没发生。两个数字数的是**项**（`plan.entries` 的条数 = 账号 × 会话），
             # **不是会话数**：跨账号 purge 里同一个会话是两项（每个有它的账号各一条）。
-            raise errors.PurgeRefused(
+            # ① 已提交的话排除已经生效：不说，人会以为什么都没发生。
+            raise _unreadable(
                 f"删除未执行：{e.account}/{e.chat_id} 未被删除"
-                f"（本次计划 {len(plan.entries)} 项，此前已完成 {len(out)} 项）：{exc}",
-                hint="`database is locked` → 有别的进程正在写索引（导出任务 / MCP server），"
-                     "等它结束后重试；库损坏（file is not a database 等）→ "
-                     + errors.INDEX_REPAIR_HINT) from exc
+                + ("，但销毁时刻已经记下、那之前的消息不再导入，重跑同一条命令会接着删" if marked else "")
+                + f"（本次计划 {len(plan.entries)} 项，此前已完成 {len(out)} 项）", exc) from exc
         # 删**这条 entry 自己的**导出物目录（`media/<账号目录>/<md5>/`，账号级、不与别的账号共享）。
         # 判据取**当下**的文件系统，不用计划时刻的 `e.export_exists`：plan → --yes 之间
         # 目录可能被删掉、也可能被重新导出出来，后者同样该删（本命令要的正是它消失）。

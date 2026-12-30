@@ -12,12 +12,13 @@ import functools
 import hashlib
 import json
 import math
+import os
 import random
 import time
 
 import pytest
 
-from agent_wechat import messages, purge, store, vector
+from agent_wechat import errors, messages, purge, store, vector
 from agent_wechat.scope import ReadScope
 
 from helpers import mk_row, requires_usearch
@@ -283,6 +284,64 @@ def test_purge_chat_removes_delta_files_and_passes_the_residue_check(ann_env):
     assert not [x for x in purge.verify_chat(p).leftover if "近似索引" in x]
     didx.write_bytes(b"stale delta")                              # 晚一步写回的增量：核查要报
     assert [x for x in purge.verify_chat(p).leftover if "近似索引" in x]
+
+
+@pytest.mark.parametrize("dropped", [True, False], ids=["file_dropped", "file_stuck"])
+def test_purge_chat_clears_the_old_vectors_of_a_revoked_chat(ann_env, monkeypatch, dropped):
+    """会话里嵌入过的消息都撤回了：现存向量是 0，主文件里还有它们作废了的量化向量，只靠墓碑挡着。
+    按「没删到向量」放过的话，要等下一次合并才清，核查却报干净。"""
+    con = ann_env.con
+    solo = "wxid_friend01"
+    store.upsert_batch(con, [mk_row(ACCT, solo, 1, "这一句后来撤回了", ts=T1)])
+    vector.drop_ann(ACCT)
+    vector.build_index(embedder=ann_env.emb)
+    main = vector.ann_files(ACCT)[0]
+    secret = _main_i8(con.execute("SELECT id FROM messages WHERE chat_id=?", (solo,)).fetchone()[0])
+    store.upsert_batch(con, [mk_row(ACCT, solo, 1, "对方撤回了一条消息", ts=T1, msg_type=10000)])
+    vector.build_index(embedder=ann_env.emb)                     # 只写增量，不合并
+    assert secret in main.read_bytes() and vector.ann_residue(con, ACCT) == []
+    assert store.chat_row_counts(con, ACCT, solo)["vectors"] == 0
+    con.close()
+
+    p = purge.plan_chat([{"account": ACCT, "chat_id": "wxid_friend02"}])
+    purge.execute_chat(p)
+    assert secret in main.read_bytes(), "正对照：销毁别的会话不动这份文件"
+
+    if not dropped:
+        monkeypatch.setattr(vector, "drop_ann", lambda _acct: None)
+    p = purge.plan_chat([{"account": ACCT, "chat_id": solo}])
+    purge.execute_chat(p)
+    left = [x for x in purge.verify_chat(p).leftover if "近似索引" in x]
+    assert main.exists() is not dropped and bool(left) is not dropped, left
+
+
+@pytest.mark.parametrize("how", ["locked", "unplugged"])
+def test_the_residue_check_does_not_pass_a_vector_directory_it_cannot_see(ann_env, tmp_path, how):
+    """`vector_ann/` 进不去，或者它是指到外置盘的链接、盘没插：文件没删掉，也列不出来。核查不许当成「没有残留」；
+    看得见了再跑一次，要真的删掉。"""
+    if how == "locked" and os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    ann, disk, off = vector.ann_dir(), tmp_path / "disk_ann", tmp_path / "off"
+    if how == "unplugged":
+        ann.rename(disk)
+        ann.symlink_to(disk, target_is_directory=True)
+    files = vector._ann_all_files(ACCT)
+    ann_env.con.close()
+    target = [{"account": ACCT, "chat_id": CHAT_A}]
+    p = purge.plan_chat(target)
+    ann.chmod(0) if how == "locked" else disk.rename(off)
+    try:
+        purge.execute_chat(p)
+        with pytest.raises(errors.PurgeRefused, match="核查失败，本次结果不可信") as ei:
+            purge.verify_chat(p)
+        assert str(ann) in str(ei.value)
+    finally:
+        ann.chmod(0o700) if how == "locked" else off.rename(disk)
+    assert files and all(f.exists() for f in files), "正对照：文件确实还在"
+    p = purge.plan_chat(target)
+    purge.execute_chat(p)
+    assert not [x for x in purge.verify_chat(p).leftover if "近似索引" in x]
+    assert not any(f.exists() for f in files)
 
 
 @pytest.mark.parametrize("all_", [False, True])

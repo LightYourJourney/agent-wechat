@@ -1839,7 +1839,8 @@ def drop_aux_vectors(con: sqlite3.Connection) -> list[str]:
     return sorted(affected)
 
 
-def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[str, int]:
+def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str,
+                in_ann: bool = False) -> dict[str, int]:
     """删掉一个会话在本工具里的全部副本：`chat_copies.COPIES` 登记的每一张表，一张不漏（spec §5.1）；
     FTS 由触发器跟随、两张向量元数据表就地改写。
 
@@ -1856,6 +1857,9 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     - **墓碑必须先落**（由调用方在本函数之前写，同一事务）：先删后挡的话，崩在中间就是
       「删了但没挡」，那批东西会复活；先挡后删最坏只是「挡住了但没删掉」，核查看得见、重跑能收口。
 
+    `in_ann`：一个向量都没删到，也要让该账号的 ANN 失效——里面还有这个会话作废了的向量
+    （`vector.ann_holds_removed`，本模块看不到 ANN 文件）。
+
     各表**按自己的列认行**，不是经 `messages` 子查询删——所以它们与 `messages` 的先后没有约束，
     而且消息行早就不在了的**孤儿行照样盖得住**（子查询版会漏掉孤儿，见 `chat_row_counts`）。
     """
@@ -1863,12 +1867,12 @@ def delete_chat(con: sqlite3.Connection, *, account: str, chat_id: str) -> dict[
     # 四张 FTS 都由这里的删除带动（正文两张、派生、辅助）：删得多就整表 optimize，不逐行抹零
     with fts_bulk_delete(con, SECURE_DELETE_FTS,
                          before["messages"] + before["aux"] + before["derived"]):
-        _delete_chat_rows(con, account, chat_id, before)
+        _delete_chat_rows(con, account, chat_id, before, in_ann)
     return before
 
 
 def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
-                      before: dict[str, int]) -> None:
+                      before: dict[str, int], in_ann: bool) -> None:
     """`delete_chat` 的删除段（顺序与谓词的约束见那里）。"""
     chat_copies.register(con)
     # `ident` 是全部派生值的唯一来源。
@@ -1887,10 +1891,10 @@ def _delete_chat_rows(con: sqlite3.Connection, account: str, chat_id: str,
         # 同一事务里让该账号的 ANN 失效（ANN 文件本身由 purge 删除并核查）、向量数扣掉删的这些；
         # 变更日志整段作废而不是逐条记删：ANN 文件反正要删（int8 向量是被删内容的派生物，增量
         # remove 只是打删除标记、数据还在文件里），下一次构建整份重建。
-        # **只在真删到向量时做**：换 token 等于作废整个账号的近似索引。重跑时（上次提交了删除、
-        # 没来得及删 ANN 文件）这里删到 0 条，旧文件记的 token 仍与当前对不上，`vector.ann_residue`
-        # 照样认得出它。
-        if before["vectors"]:
+        # **只在真删到向量、或 ANN 里还有它的向量（`in_ann`）时做**：换 token 等于作废整个账号的
+        # 近似索引。重跑时（上次提交了删除、没来得及删 ANN 文件）这里删到 0 条，旧文件记的 token
+        # 仍与当前对不上，`vector.ann_residue` 照样认得出它。
+        if before["vectors"] or in_ann:
             bump_vector_state(con, account, -before["vectors"])
             reset_vector_changes(con, account)
     # 本会话主张的**全部证据**都要删：证据可能挂在别的会话的消息上（跨会话引用），
